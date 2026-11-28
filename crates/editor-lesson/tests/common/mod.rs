@@ -1,0 +1,258 @@
+//! Общее для тестов уроков: выдуманный урок и диск, которого нет.
+//!
+//! Уроки курса лежат у автора и в открытый код не попадают: тесты идут на выдуманном уроке,
+//! в котором есть проверка каждого вида.
+
+#![allow(dead_code)]
+
+use mixpilot_editor_lesson::lesson::{AudioFormat, Disk, Lesson};
+use std::path::{Path, PathBuf};
+
+/// Диск для чтения урока: есть всё, кроме названного в `missing`.
+pub struct FakeDisk {
+    pub missing: Vec<PathBuf>,
+    pub format: Result<AudioFormat, String>,
+}
+
+impl Default for FakeDisk {
+    fn default() -> FakeDisk {
+        FakeDisk {
+            // шаблона редактора у выдуманного урока нет: проект ученика собирается из записи
+            missing: vec![lesson_dir().join("template.mixproj")],
+            format: Ok(AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                bits: 24,
+            }),
+        }
+    }
+}
+
+impl Disk for FakeDisk {
+    fn exists(&self, path: &Path) -> bool {
+        !self.missing.iter().any(|missing| missing == path)
+    }
+
+    fn audio_format(&self, _path: &Path) -> Result<AudioFormat, String> {
+        self.format.clone()
+    }
+}
+
+pub fn lesson_dir() -> PathBuf {
+    PathBuf::from("/lessons/probe-cut-01")
+}
+
+/// Урок целиком.
+pub fn lesson() -> Lesson {
+    parse(LESSON).expect("выдуманный урок читается")
+}
+
+pub fn parse(text: &str) -> Result<Lesson, String> {
+    Lesson::parse(&lesson_dir(), text, &FakeDisk::default()).map_err(|e| e.0)
+}
+
+/// Урок с одной заменой в тексте: место замены обязано найтись, иначе тест проверял бы не то.
+pub fn changed(from: &str, to: &str) -> String {
+    assert!(LESSON.contains(from), "в выдуманном уроке нет строки {from:?}");
+    LESSON.replacen(from, to, 1)
+}
+
+pub const LESSON: &str = r#"version: 2
+kind: editor
+id: probe-cut-01
+title: Пробный монтаж
+description: Выдуманный урок для автотестов редактора.
+module: Проба
+order: 9.1
+material: ../media/talk.wav
+template: template.rpp
+screencast: screen.mp4
+solutionAfter: 3
+ribbon: false
+render:
+  format: wav
+  bounds: project
+  target: { lufs: -16, truePeak: -1.0 }
+steps:
+  - id: listen
+    title: Послушай запись {material.name}
+    text: |
+      Запись **{material.name}**: {material.srate} Гц, каналов: {material.channels}, {material.bits} бит.
+
+      1. Нажми пробел.
+      2. Дослушай до конца.
+
+      ![Запись на ленте](img/wave.png)
+    theory: basics.md
+    screencast: { from: 0, to: 42.5 }
+    hints:
+      - Пробел включает воспроизведение.
+      - Щёлкни по линейке, чтобы переставить курсор.
+    slides:
+      - image: img/wave.png
+        text: Так запись выглядит на ленте.
+      - text: А это подпись без картинки.
+    checks:
+      - type: seen
+        what: playing
+        severity: soft
+        message: Запись прослушана
+      - id: one-item
+        type: item
+        track: 1
+        prop: count
+        equals: 1
+        message: На дорожке один элемент
+        theory: basics.md
+    quiz:
+      - q: Чем включается воспроизведение?
+        options: [Пробелом, Клавишей M]
+        answer: 0
+        why: Пробел включает и останавливает воспроизведение.
+        theory: basics.md
+  - id: cut
+    title: Убери лишнее
+    text: Отрежь тишину в начале и поставь маркеры.
+    checks:
+      - id: src-start
+        type: item
+        track: Речь
+        item: first
+        prop: srcStart
+        near: ref
+        tolerance: 0.25
+        message: Начало подрезано там же, где у преподавателя
+      - type: item
+        track: 1
+        item: 2
+        prop: name
+        matches: 'talk\.wav$'
+        severity: soft
+        message: Второй элемент из записи урока
+      - type: gap
+        track: 1
+        max: 0.05
+        message: Между элементами нет дыр
+      - type: overlap
+        track: 1
+        max: 0
+        message: Элементы не наложены
+      - type: marker
+        name: начало
+        message: Есть маркер «начало»
+      - type: marker
+        name: начало
+        prop: pos
+        near: 1.5
+        tolerance: 0.5
+        severity: soft
+        message: Маркер «начало» стоит у первой фразы
+      - type: marker
+        max: 4
+        message: Маркеров не больше четырёх
+      - type: region
+        name: вступление
+        prop: length
+        min: 2
+        message: Область «вступление» не короче двух секунд
+      - type: track
+        prop: count
+        equals: 1
+        message: В проекте одна дорожка
+      - type: track
+        track: 1
+        prop: mute
+        equals: false
+        message: Дорожка не заглушена
+      - type: project
+        prop: srate
+        equals: material
+        message: Частота проекта как у записи
+      - type: project
+        prop: saved
+        equals: true
+        message: Проект сохранён
+      - type: action
+        name: [Разрезать, split]
+        message: Сделан разрез
+      - type: action
+        name: Удалить
+        used: false
+        message: Ничего не удалено клавишей Delete
+      - type: seen
+        what: mute
+        track: 1
+        message: Кнопка M нажималась
+      - type: relative
+        a: { track: 1 }
+        b: { track: 2, prop: pan }
+        min: -3
+        max: 3
+        severity: soft
+        message: Дорожки звучат вровень
+      - type: source
+        track: 1
+        message: Вырезанное преподавателем не звучит
+      - type: source
+        track: 1
+        prop: kept
+        intervals: [[1.5, 10], [12, 20.5]]
+        file: talk.wav
+        tolerance: 0.4
+        message: Нужные куски на месте
+      - type: source
+        track: 1
+        prop: order
+        message: Куски идут по порядку
+  - id: export
+    title: Собери готовый файл
+    text: Собери готовый файл и проверь громкость.
+    checks:
+      - type: render
+        prop: exists
+        message: Готовый файл собран
+      - type: result
+        prop: lufs
+        near: -16
+        tolerance: 1
+        message: Громкость около −16 LUFS
+      - type: result
+        prop: truePeak
+        max: -1
+        message: Пики не выше −1 dBTP
+      - type: result
+        prop: clicks
+        vs: material
+        max: 0
+        severity: soft
+        message: Щелчков не больше, чем в записи
+      - type: result
+        prop: duration
+        vs: ref
+        near: 0
+        tolerance: 1
+        severity: soft
+        message: Длина как у преподавателя
+      - type: fx
+        track: 1
+        name: Эквалайзер
+        severity: soft
+        message: Эквалайзер стоит на дорожке
+      - type: envelope
+        track: 1
+        severity: soft
+        message: Нарисована огибающая громкости
+      - type: result
+        prop: hum
+        max: -60
+        severity: soft
+        message: Гула не слышно
+quiz:
+  - q: Что показывает LUFS?
+    options: [Громкость на слух, Пик сигнала, Длину файла]
+    answer: 0
+    why: LUFS показывает громкость так, как её слышит человек.
+  - q: Сколько бит в записи {material.name}?
+    options: ['{material.bits}', '8']
+    answer: 0
+"#;
