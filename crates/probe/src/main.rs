@@ -9,7 +9,7 @@
 // Что делает: перечисляет звуковые драйверы компьютера, открывает драйвер ASIO пульта тем же путём,
 // каким его будет открывать плеер MixPilot (библиотека cpal), даёт тихий тон по очереди в выходы
 // 1…N и меряет, насколько ровно драйвер забирает звук. Отчёт печатает в окно и пишет в файл
-// mixpilot-probe-report.txt рядом с программой.
+// mixpilot-probe-report.txt рядом с программой (нельзя туда писать — на рабочий стол).
 
 #[cfg(not(windows))]
 fn main() {
@@ -135,6 +135,9 @@ mixpilot-probe — проба звукового драйвера стенда M
             self.lines.push(line);
         }
 
+        /// Куда пишем отчёт: рядом с программой; если туда нельзя (программа установлена в
+        /// Program Files), то на рабочий стол, где файл легко найти; дальше текущая папка и
+        /// временная.
         fn save(&self) -> Option<std::path::PathBuf> {
             let text = self.lines.join("\r\n") + "\r\n";
             let beside_exe = std::env::current_exe()
@@ -142,6 +145,7 @@ mixpilot-probe — проба звукового драйвера стенда M
                 .map(|p| p.with_file_name(REPORT_FILE));
             let candidates = [
                 beside_exe,
+                desktop().map(|d| d.join(REPORT_FILE)),
                 std::env::current_dir().ok().map(|d| d.join(REPORT_FILE)),
                 Some(std::env::temp_dir().join(REPORT_FILE)),
             ];
@@ -150,6 +154,16 @@ mixpilot-probe — проба звукового драйвера стенда M
                 .flatten()
                 .find(|path| std::fs::write(path, &text).is_ok())
         }
+    }
+
+    /// Рабочий стол пользователя. Когда его держит OneDrive, прежняя папка в профиле обычно
+    /// остаётся пустой и на экране не видна, поэтому папку OneDrive проверяем первой.
+    fn desktop() -> Option<std::path::PathBuf> {
+        ["OneDrive", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|home| std::path::PathBuf::from(home).join("Desktop"))
+            .find(|dir| dir.is_dir())
     }
 
     /// То, что звуковой обработчик сообщает наружу. Только атомарные счётчики: в обработчике нельзя
