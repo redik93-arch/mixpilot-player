@@ -6,7 +6,10 @@
 
 mod common;
 
-use common::window::{click, items, key, settle, window, window_with_recording, CTRL};
+use common::window::{
+    add_recording, click, hold, items, key, live_window, press, release, settle, stroke, window,
+    window_with_recording, CTRL,
+};
 use common::{scratch, secs, steady_tone, tone, RATE};
 use egui::{accesskit::Role, Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -201,6 +204,105 @@ fn keys_run_the_same_commands() {
     key(&mut harness, Modifiers::NONE, Key::Space);
     assert!(!harness.state().editor.playing(), "и останавливает");
     harness.get_by_label("Пуск");
+}
+
+#[test]
+fn tab_leaves_the_keys_with_the_editor_but_a_typed_number_takes_them() {
+    let (mut harness, asked) = live_window(vec![]);
+    add_recording(&mut harness, "window-tab", 2.0);
+    harness.state_mut().editor.clear_selection();
+    harness.state_mut().editor.set_cursor(secs(1.0));
+    harness.run_steps(2);
+
+    // Tab переводит рамку на кнопку окна. Клавиши редактора при этом работают как работали
+    key(&mut harness, Modifiers::NONE, Key::Tab);
+    assert!(harness.ctx.egui_wants_keyboard_input(), "рамка стоит на кнопке");
+    stroke(&mut harness, Modifiers::NONE, Key::M, "m");
+    assert_eq!(harness.state().editor.project().markers.len(), 1);
+    stroke(&mut harness, Modifiers::NONE, Key::S, "s");
+    assert_eq!(items(&harness), 2);
+    // пробел зажали: звук пущен один раз, а до кнопки с рамкой не дошло ни нажатие, ни повторы
+    hold(&mut harness, Modifiers::NONE, Key::Space, " ", 3);
+    release(&mut harness, Key::Space);
+    assert!(
+        harness.state().editor.playing(),
+        "пробел пускает звук, а не нажимает кнопку"
+    );
+    assert!(
+        harness.query_by_label("Выход").is_none() && asked.borrow().is_empty(),
+        "кнопка с рамкой не нажата"
+    );
+    stroke(&mut harness, Modifiers::NONE, Key::Space, " ");
+    assert!(!harness.state().editor.playing());
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    assert!(!harness.ctx.egui_wants_keyboard_input());
+
+    // громкость дорожки вводят числом, щелчок по ней открывает ввод. Пока число набирают, минус
+    // и буквы — текст, а не команды
+    let zoom = harness.state().editor.view.px_per_sec;
+    let gain = harness.get_by_role(Role::SpinButton).rect().center();
+    press(&mut harness, gain, Modifiers::NONE);
+    assert!(harness.get_by_role(Role::SpinButton).is_focused());
+    stroke(&mut harness, CTRL, Key::A, "");
+    stroke(&mut harness, Modifiers::NONE, Key::Minus, "-");
+    stroke(&mut harness, Modifiers::NONE, Key::Num6, "6");
+    stroke(&mut harness, Modifiers::NONE, Key::M, "m");
+    assert_eq!(
+        harness.state().editor.view.px_per_sec,
+        zoom,
+        "минус не сменил масштаб"
+    );
+    assert_eq!(harness.state().editor.project().markers.len(), 1);
+    assert_eq!(items(&harness), 2, "Ctrl+A выделил текст в поле, а не элементы");
+    assert!(harness.state().editor.selection().is_empty());
+    key(&mut harness, Modifiers::NONE, Key::Backspace);
+    key(&mut harness, Modifiers::NONE, Key::Enter);
+    assert_eq!(harness.state().editor.project().tracks[0].gain_db, -6.0);
+    // число принято: клавиши снова командуют редактором
+    stroke(&mut harness, Modifiers::NONE, Key::M, "m");
+    assert_eq!(harness.state().editor.project().markers.len(), 2);
+}
+
+#[test]
+fn a_held_key_runs_its_command_once_unless_it_is_zoom_or_undo() {
+    let (mut harness, _) = window_with_recording("window-held", 2.0, vec![]);
+    harness.state_mut().editor.clear_selection();
+    harness.state_mut().editor.set_cursor(secs(1.0));
+    let markers = |harness: &common::window::Window| harness.state().editor.project().markers.len();
+
+    // пробел зажали: клавиатура шлёт повторы, а звук пущен один раз и идёт
+    hold(&mut harness, Modifiers::NONE, Key::Space, " ", 5);
+    assert!(harness.state().editor.playing());
+    release(&mut harness, Key::Space);
+    assert!(harness.state().editor.playing());
+    stroke(&mut harness, Modifiers::NONE, Key::Space, " ");
+    assert!(!harness.state().editor.playing());
+
+    // маркер и разрез тоже по одному на нажатие
+    harness.state_mut().editor.set_cursor(secs(1.0));
+    hold(&mut harness, Modifiers::NONE, Key::M, "m", 4);
+    release(&mut harness, Key::M);
+    assert_eq!(markers(&harness), 1);
+    hold(&mut harness, Modifiers::NONE, Key::S, "s", 4);
+    release(&mut harness, Key::S);
+    assert_eq!(items(&harness), 2);
+    assert_eq!(
+        harness.state().editor.notice().map(|n| n.text.as_str()),
+        Some("Разрезано на 0:01.000"),
+        "повторы не дошли до команды: она не жаловалась, что резать нечего"
+    );
+
+    // масштаб листается, пока клавишу держат: нажатие и три повтора
+    let before = harness.state().editor.view.px_per_sec;
+    hold(&mut harness, Modifiers::NONE, Key::Plus, "+", 3);
+    release(&mut harness, Key::Plus);
+    let zoomed = harness.state().editor.view.px_per_sec / before;
+    assert!((zoomed - 1.5f64.powi(4)).abs() < 1e-6, "{zoomed}");
+
+    // и отмена тоже: маркер и разрез уходят за одно долгое нажатие
+    hold(&mut harness, CTRL, Key::Z, "", 1);
+    release(&mut harness, Key::Z);
+    assert_eq!((markers(&harness), items(&harness)), (0, 1));
 }
 
 #[test]

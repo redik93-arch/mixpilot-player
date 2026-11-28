@@ -767,9 +767,7 @@ impl Timeline {
                                 .ok()
                         }),
                 )
-                .on_hover_text(
-                    "Громкость дорожки. Потяните в сторону или щёлкните дважды, чтобы ввести число",
-                );
+                .on_hover_text("Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число");
             if response.changed() {
                 self.gain_drag = Some((track.id, gain));
                 editor.preview(&Action::SetTrackGain {

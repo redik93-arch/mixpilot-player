@@ -328,18 +328,40 @@ impl EditorApp {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        // пока человек печатает имя или число, клавиши принадлежат полю ввода
-        if ctx.egui_wants_keyboard_input() {
+        // пока человек печатает имя или число, клавиши принадлежат полю ввода. Рамка на кнопке,
+        // которую переводит Tab, клавиш не отнимает: пробел по-прежнему пускает звук
+        if ctx.text_edit_focused() {
             return;
         }
         for command in Command::ALL {
-            let pressed = ctx.input_mut(|input| {
-                command
-                    .shortcuts()
-                    .iter()
-                    .any(|shortcut| input.consume_shortcut(shortcut))
+            // нажатие и повторы зажатой клавиши забираются из событий кадра: до кнопок окна они
+            // не доходят. Лишние Shift и Alt клавише не мешают, как и в самом egui
+            let (pressed, held) = ctx.input_mut(|input| {
+                let (mut pressed, mut held) = (false, false);
+                input.events.retain(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } if command
+                        .shortcuts()
+                        .iter()
+                        .any(|s| s.logical_key == *key && modifiers.matches_logically(s.modifiers)) =>
+                    {
+                        if *repeat {
+                            held = true;
+                        } else {
+                            pressed = true;
+                        }
+                        false
+                    }
+                    _ => true,
+                });
+                (pressed, held)
             });
-            if pressed && self.enabled(command) {
+            if (pressed || (held && command.repeats())) && self.enabled(command) {
                 self.run(command, ctx);
             }
         }
