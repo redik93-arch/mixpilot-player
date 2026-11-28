@@ -116,6 +116,9 @@ struct Shared {
     flush_request: AtomicU64,
     /// Эпоха, для которой очередь уже сброшена.
     flush_ack: AtomicU64,
+    /// Номер состояния проекта, на которое поток сведения уже перешёл: записи более ранних
+    /// состояний он отпустил.
+    adopted: AtomicU64,
     /// Кадр, с которого начнётся звук после сброса.
     origin: AtomicI64,
     clock: Clock,
@@ -172,6 +175,7 @@ impl Player {
             wake: Condvar::new(),
             flush_request: AtomicU64::new(0),
             flush_ack: AtomicU64::new(0),
+            adopted: AtomicU64::new(0),
             origin: AtomicI64::new(0),
             clock: Clock {
                 seq: AtomicU64::new(0),
@@ -274,6 +278,26 @@ impl Player {
             control.bank = bank;
             control.revision += 1;
         });
+    }
+
+    /// Дождаться, пока поток сведения перейдёт на последнее состояние проекта. После этого
+    /// записи прежнего проекта плеер не держит: их можно заменить или удалить (в Windows открытый
+    /// файл нельзя ни то, ни другое). Нужно при смене проекта; пока звук идёт, прежнее состояние
+    /// ещё доигрывает переход, поэтому сначала стоп.
+    ///
+    /// Обычно это доли миллисекунды. Если поток застрял (читает запись с диска, который не
+    /// отвечает), через секунду ждать перестаём и возвращаем `false`.
+    pub fn release_old_project(&self) -> bool {
+        let wanted = self.shared.control.lock().expect("замок плеера").revision;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.shared.adopted.load(SeqCst) < wanted {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            self.shared.wake.notify_all();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        true
     }
 
     /// Играть с момента `from`. Если звук уже идёт, он перескакивает на это место.
@@ -390,6 +414,10 @@ fn run(shared: Arc<Shared>, mut producer: Producer<f32>, rate: u32) {
                     shared.origin.store(pos, SeqCst);
                     shared.flush_request.store(epoch, SeqCst);
                     asked = Some(Instant::now());
+                }
+                if previous.is_none() {
+                    // прежних состояний у потока не осталось: их записи закрыты
+                    shared.adopted.store(revision, SeqCst);
                 }
                 if let Some(since) = asked {
                     if shared.flush_ack.load(SeqCst) == epoch {

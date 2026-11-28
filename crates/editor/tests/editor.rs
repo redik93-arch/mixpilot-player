@@ -8,6 +8,7 @@ use mixpilot_editor::media::Wave;
 use mixpilot_editor_audio::WavFile;
 use mixpilot_editor_core::{file, Action, Time};
 use std::fs;
+use std::sync::Arc;
 
 fn notice_of(editor: &mixpilot_editor::editor::Editor) -> (NoticeKind, String) {
     let notice = editor.notice().expect("редактор что-то сообщил");
@@ -369,6 +370,64 @@ fn a_project_whose_recording_is_gone_still_opens() {
     assert!(!editor.open_project(&junk));
     assert!(notice_of(&editor).1.starts_with("Проект не открылся. "));
     assert_eq!(editor.project().item_count(), 1);
+}
+
+#[test]
+fn a_closed_project_lets_go_of_its_recordings_at_once() {
+    // В Windows открытый файл нельзя ни заменить, ни убрать вместе с папкой. Поэтому запись
+    // закрыта уже тогда, когда команда «новый проект» вернулась, а не чуть погодя: её не держит
+    // ни поток, который строит волну, ни экспорт, ни поток сведения, ни сам редактор.
+    let dir = scratch("release");
+    let wav = dir.join("долгая.wav");
+    tone(&wav, RATE, 2, 20.0);
+    let (mut editor, mut card) = editor();
+    let open_file = |editor: &mixpilot_editor::editor::Editor| {
+        let source = editor.project().sources[0].id;
+        Arc::downgrade(editor.file_of(source).expect("запись открыта"))
+    };
+
+    // волна ещё строится, экспорт идёт, звук играет
+    editor.import_files(std::slice::from_ref(&wav));
+    let file = open_file(&editor);
+    editor.export_wav(&dir.join("готово.wav"));
+    editor.toggle_play();
+    card.play(editor.player(), 4_800);
+    assert!(editor.busy() && editor.export_progress().is_some());
+    assert!(file.upgrade().is_some());
+    editor.new_project();
+    assert!(file.upgrade().is_none(), "новый проект: прежняя запись закрыта");
+    assert!(!editor.busy());
+    assert!(
+        !dir.join("готово.wav").exists(),
+        "недописанный файл экспорта убран"
+    );
+
+    // то же, когда открывают другой проект
+    editor.import_files(std::slice::from_ref(&wav));
+    let project = dir.join(format!("p.{}", file::EXTENSION));
+    assert!(editor.save_as(&project));
+    let file = open_file(&editor);
+    editor.toggle_play();
+    card.play(editor.player(), 4_800);
+    // правка во время звука: поток сведения держит и прежнее состояние, пока доигрывает переход
+    let track = editor.project().tracks[0].id;
+    editor.set_track_mute(track, true);
+    assert!(editor.open_project(&project));
+    assert!(
+        file.upgrade().is_none(),
+        "проект открыт заново: прежняя запись закрыта"
+    );
+    let reopened = open_file(&editor);
+    assert!(
+        reopened.upgrade().is_some(),
+        "а запись открытого проекта читается с диска заново"
+    );
+
+    // и когда редактор закрывают
+    editor.export_wav(&dir.join("готово.wav"));
+    drop(editor);
+    assert!(reopened.upgrade().is_none(), "редактор закрыт: запись закрыта");
+    fs::remove_dir_all(&dir).expect("папку с записью можно убрать сразу");
 }
 
 #[test]

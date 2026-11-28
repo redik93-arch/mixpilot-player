@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 /// Что известно о волне записи.
 #[derive(Clone)]
@@ -19,6 +20,8 @@ pub enum Wave {
 struct Entry {
     wave: Wave,
     cancel: Arc<AtomicBool>,
+    /// Поток, который строит волну. Пока он жив, запись открыта.
+    worker: Option<JoinHandle<()>>,
 }
 
 type Done = (String, Result<Peaks, String>);
@@ -65,6 +68,7 @@ impl Media {
             Entry {
                 wave: Wave::Building(progress.clone()),
                 cancel: cancel.clone(),
+                worker: None,
             },
         );
         let (file, sender, wake, key) = (
@@ -85,9 +89,10 @@ impl Media {
                 let _ = sender.send((key, result));
                 wake();
             });
-        if let Err(e) = spawned {
-            if let Some(entry) = self.waves.get_mut(path) {
-                entry.wave = Wave::Failed(format!("не запустился поток: {e}"));
+        if let Some(entry) = self.waves.get_mut(path) {
+            match spawned {
+                Ok(worker) => entry.worker = Some(worker),
+                Err(e) => entry.wave = Wave::Failed(format!("не запустился поток: {e}")),
             }
         }
     }
@@ -120,18 +125,24 @@ impl Media {
     }
 
     /// Забыть все волны: открывается другой проект, и его записи читаются с диска заново.
+    ///
+    /// Потоки, которые ещё строят волны, останавливаются, и мы их дожидаемся: пока поток жив, он
+    /// держит запись открытой, а открытый файл в Windows нельзя ни заменить, ни убрать вместе с
+    /// папкой. Ждать недолго: поток проверяет отмену после каждого прочитанного куска.
     pub fn clear(&mut self) {
         for entry in self.waves.values() {
             entry.cancel.store(true, Relaxed);
         }
-        self.waves.clear();
+        for (_, entry) in self.waves.drain() {
+            if let Some(worker) = entry.worker {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
 impl Drop for Media {
     fn drop(&mut self) {
-        for entry in self.waves.values() {
-            entry.cancel.store(true, Relaxed);
-        }
+        self.clear();
     }
 }

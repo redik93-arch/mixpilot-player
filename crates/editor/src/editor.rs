@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// Частота нового проекта, пока в нём нет записей. Первая запись приносит свою.
@@ -49,6 +50,16 @@ struct Export {
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
     done: Receiver<Result<Option<RenderReport>, String>>,
+    worker: JoinHandle<()>,
+}
+
+impl Export {
+    /// Остановить экспорт и дождаться его потока: пока поток жив, он держит открытыми записи
+    /// проекта и готовый файл. Ждать недолго: поток проверяет отмену после каждого блока звука.
+    fn stop(self) {
+        self.cancel.store(true, Relaxed);
+        let _ = self.worker.join();
+    }
 }
 
 pub struct Editor {
@@ -335,10 +346,12 @@ impl Editor {
         self.played_from = Time::ZERO;
         self.selection.clear();
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
-        // откроют снова, файлы прочитаются с диска заново
+        // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
+        // уже остановлен, потоки волн останавливает `clear`, а поток сведения дожидаемся в конце
         self.library = Library::default();
         self.media.clear();
         self.sync();
+        self.player.release_old_project();
     }
 
     /// Открыть проект из файла. Возвращает `false`, если не получилось (причина в сообщении).
@@ -535,13 +548,14 @@ impl Editor {
                 let _ = sender.send(result);
             });
         match spawned {
-            Ok(_) => {
+            Ok(worker) => {
                 self.session.note("export");
                 self.export = Some(Export {
                     path,
                     progress,
                     cancel,
                     done,
+                    worker,
                 });
             }
             Err(e) => self.error(format!("Экспорт не начался: {e}")),
@@ -557,7 +571,7 @@ impl Editor {
 
     pub fn cancel_export(&mut self) {
         if let Some(export) = self.export.take() {
-            export.cancel.store(true, Relaxed);
+            export.stop();
             self.info("Экспорт отменён");
         }
     }
@@ -572,7 +586,10 @@ impl Editor {
             Err(TryRecvError::Disconnected) => Err("поток экспорта оборвался".into()),
         };
         let name = file_name(&export.path);
-        self.export = None;
+        // поток уже ответил и кончается: с ним закрываются и его копии записей
+        if let Some(export) = self.export.take() {
+            let _ = export.worker.join();
+        }
         match result {
             Ok(Some(report)) => {
                 let rate = self.project().sample_rate;
@@ -843,8 +860,8 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        if let Some(export) = &self.export {
-            export.cancel.store(true, Relaxed);
+        if let Some(export) = self.export.take() {
+            export.stop();
         }
     }
 }
