@@ -8,6 +8,8 @@
 pub mod checks;
 pub mod fmt;
 pub mod lesson;
+pub mod report;
+pub mod session;
 pub mod stamp;
 
 pub use lesson::{Check, CheckKind, Lesson, LessonError, Question, Severity, Slide, Step, When};

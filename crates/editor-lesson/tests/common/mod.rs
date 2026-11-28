@@ -9,6 +9,9 @@ use mixpilot_editor_audio::Measure;
 use mixpilot_editor_core::{Action, ItemId, Outcome, Project, Session, Time, TrackId};
 use mixpilot_editor_lesson::checks::{ActionDone, Context, RenderOutcome, Seen, Verdict};
 use mixpilot_editor_lesson::lesson::{AudioFormat, Check, Disk, Lesson};
+use mixpilot_editor_lesson::session::{
+    CheckReport, CheckStart, Hint, LessonSession, QuizState, Regime, Setup, World,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -275,6 +278,12 @@ pub fn secs(seconds: f64) -> Time {
     Time::from_secs_f64(seconds)
 }
 
+/// Начало занятий в тестах: 28 ноября 2026 года, 12:05:00 по Гринвичу.
+pub const START_MS: i64 = 1_795_867_500_000;
+
+/// Папка ученика для выдуманного урока.
+pub const WORK_DIR: &str = "/students/Иван Петров/probe-cut-01_2026-11-28T19-05";
+
 /// Стол ученика: проект и всё остальное, на что смотрят проверки.
 pub struct Desk {
     pub session: Session,
@@ -286,6 +295,11 @@ pub struct Desk {
     pub actions: BTreeSet<ActionDone>,
     pub seen: BTreeSet<Seen>,
     pub work_dir: Option<PathBuf>,
+    /// Часы стола, миллисекунды от 1970 года.
+    pub now_ms: i64,
+    /// Номер открытого проекта.
+    pub epoch: u64,
+    pub playing: bool,
 }
 
 impl Default for Desk {
@@ -306,6 +320,9 @@ impl Desk {
             actions: BTreeSet::new(),
             seen: BTreeSet::new(),
             work_dir: None,
+            now_ms: START_MS,
+            epoch: 1,
+            playing: false,
         }
     }
 
@@ -375,6 +392,21 @@ impl Desk {
         }
     }
 
+    /// Мир, каким его видит занятие.
+    pub fn world(&self) -> World<'_> {
+        World {
+            now_ms: self.now_ms,
+            project: self.session.project(),
+            file: self.session.file(),
+            dirty: self.session.is_dirty(),
+            serial: self.session.serial(),
+            epoch: self.epoch,
+            cursor: self.cursor,
+            playing: self.playing,
+            journal: self.session.journal(),
+        }
+    }
+
     pub fn verdict(&self, fields: &str) -> Verdict {
         mixpilot_editor_lesson::checks::evaluate(&check(fields), &self.context())
     }
@@ -423,5 +455,208 @@ pub fn rendered(measure: Measure) -> RenderOutcome {
         measure: Some(measure),
         bits: Some(24),
         error: None,
+    }
+}
+
+/// Монтаж записи урока: начало подрезано до `from`, кусок `hole` вырезан и стык подтянут, конец
+/// подрезан до `to`. Всё время — в записи. Удаления нет: урок его запрещает.
+pub fn cut(desk: &mut Desk, talk: ItemId, from: f64, hole: (f64, f64), to: f64) {
+    desk.apply(Action::TrimStart {
+        item: talk,
+        to: secs(from),
+    });
+    let right = desk
+        .apply(Action::Split {
+            items: vec![talk],
+            at: secs(hole.0),
+        })
+        .items[0];
+    desk.apply(Action::TrimStart {
+        item: right,
+        to: secs(hole.1),
+    });
+    desk.apply(Action::Move {
+        items: vec![right],
+        delta: secs(hole.0 - hole.1),
+        track_delta: 0,
+    });
+    desk.apply(Action::TrimEnd {
+        item: right,
+        to: secs(to - (hole.1 - hole.0)),
+    });
+}
+
+/// Решение преподавателя для выдуманного урока.
+pub fn teacher_project() -> Project {
+    let (mut desk, talk) = Desk::with_talk();
+    let track = desk.track(0);
+    desk.apply(Action::RenameTrack {
+        track,
+        name: "Речь".into(),
+    });
+    cut(&mut desk, talk, 1.5, (10.0, 12.0), 20.5);
+    desk.project().clone()
+}
+
+/// Занятие по выдуманному уроку: стол ученика и ход урока.
+pub struct Class {
+    pub desk: Desk,
+    pub run: LessonSession,
+    /// Запись на ленте, с которой ученик начинает.
+    pub talk: ItemId,
+}
+
+impl Class {
+    pub fn project_file() -> PathBuf {
+        Path::new(WORK_DIR).join("probe-cut-01.mixproj")
+    }
+
+    pub fn new(regime: Regime) -> Class {
+        Class::with_lesson(lesson(), regime)
+    }
+
+    /// Проект ученика собран из записи и сохранён, занятие начато.
+    pub fn with_lesson(lesson: Lesson, regime: Regime) -> Class {
+        let (mut desk, talk) = Desk::with_talk();
+        let track = desk.track(0);
+        desk.apply(Action::RenameTrack {
+            track,
+            name: "Речь".into(),
+        });
+        desk.session.mark_saved(Class::project_file());
+        let setup = Setup {
+            student: "Иван Петров".into(),
+            regime,
+            work_dir: WORK_DIR.into(),
+            project_file: Some(Class::project_file()),
+        };
+        let mut run = LessonSession::new(lesson, setup);
+        run.start(&desk.world());
+        Class { desk, run, talk }
+    }
+
+    /// Занятие смотрит на стол; `true` — на экране есть что обновить.
+    pub fn look(&mut self) -> bool {
+        let world = self.desk.world();
+        self.run.observe(&world)
+    }
+
+    /// Прошло столько секунд.
+    pub fn pass(&mut self, seconds: f64) {
+        self.desk.now_ms += (seconds * 1000.0) as i64;
+        self.look();
+    }
+
+    /// Ученик сделал действие.
+    pub fn act(&mut self, action: Action) -> Outcome {
+        let outcome = self.desk.apply(action);
+        self.look();
+        outcome
+    }
+
+    pub fn save(&mut self) {
+        self.desk.session.mark_saved(Class::project_file());
+        self.look();
+    }
+
+    /// «Проверить». Если шагу нужен готовый файл, он собран за две секунды и измерен так.
+    pub fn check(&mut self, built: Option<Measure>) -> CheckReport {
+        let world = self.desk.world();
+        match self.run.begin_check(&world).expect("«Проверить» принято") {
+            CheckStart::Done(report) => report,
+            CheckStart::Render(path) => {
+                let outcome = RenderOutcome {
+                    path,
+                    exists: built.is_some(),
+                    bits: built.as_ref().map(|_| 24),
+                    error: built.is_none().then(|| "диск переполнен".to_string()),
+                    measure: built,
+                };
+                self.desk.now_ms += 2_000;
+                let world = self.desk.world();
+                self.run
+                    .finish_check(&world, outcome, 2_000)
+                    .expect("готовый файл принят")
+            }
+        }
+    }
+
+    pub fn next(&mut self) -> Result<(), String> {
+        let world = self.desk.world();
+        self.run.next(&world, false)
+    }
+
+    pub fn hint(&mut self) -> Result<Hint, String> {
+        let world = self.desk.world();
+        self.run.hint(&world)
+    }
+
+    /// Ответы на мини-тест шага.
+    pub fn answer_step(&mut self, answers: &[Option<usize>]) -> Result<QuizState, String> {
+        let world = self.desk.world();
+        self.run.answer_step_quiz(&world, answers).cloned()
+    }
+
+    /// Ответы на тест после урока.
+    pub fn answer(&mut self, answers: &[Option<usize>]) -> Result<QuizState, String> {
+        let world = self.desk.world();
+        self.run.answer_quiz(&world, answers).cloned()
+    }
+
+    /// Урок закрывают.
+    pub fn finish(&mut self, reason: &str) {
+        let world = self.desk.world();
+        self.run.finish(&world, reason);
+    }
+
+    /// Преподаватель пропускает шаг.
+    pub fn skip(&mut self) {
+        let world = self.desk.world();
+        self.run.next(&world, true).expect("преподаватель пропускает шаг");
+    }
+
+    /// Шаг «Убери лишнее» сделан как надо: монтаж, маркер, область, кнопка M, сохранение.
+    pub fn solve_cut(&mut self) {
+        cut(&mut self.desk, self.talk, 1.6, (10.1, 12.0), 20.4);
+        self.desk.apply(Action::AddMarker {
+            pos: secs(1.6),
+            name: "начало".into(),
+        });
+        self.desk.apply(Action::AddRegion {
+            from: secs(1.6),
+            to: secs(5.0),
+            name: "вступление".into(),
+        });
+        let track = self.desk.track(0);
+        self.act(Action::SetTrackMute { track, mute: true });
+        self.act(Action::SetTrackMute { track, mute: false });
+        self.save();
+    }
+
+    /// Что с проверкой: по номеру шага (с нуля) и номеру проверки в нём среди посчитанных.
+    pub fn status(&self, step: usize, check: usize) -> &'static str {
+        let id = &self.run.steps()[step].id;
+        self.run
+            .checks_of(id)
+            .nth(check)
+            .unwrap_or_else(|| panic!("у шага {id} нет проверки {check}"))
+            .status
+            .name()
+    }
+
+    /// Статусы всех проверок шага одной строкой: «ok watching pending».
+    pub fn statuses(&self, step: usize) -> String {
+        let id = &self.run.steps()[step].id;
+        let names: Vec<&str> = self.run.checks_of(id).map(|check| check.status.name()).collect();
+        names.join(" ")
+    }
+
+    /// Виды событий лога по порядку.
+    pub fn log_types(&self) -> Vec<String> {
+        self.run
+            .events()
+            .iter()
+            .map(|event| event["type"].as_str().unwrap_or("?").to_string())
+            .collect()
     }
 }
