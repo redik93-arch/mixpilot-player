@@ -5,12 +5,14 @@
 //! - `resample` — пересчёт частоты дискретизации;
 //! - `mix` — сведение проекта в стерео: одно и то же для воспроизведения и для файла;
 //! - `render` — готовый файл;
+//! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки;
 //! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
 //!   забирает готовое;
 //! - `output` — выход на звуковую карту.
 //!
 //! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
 
+pub mod measure;
 pub mod mix;
 pub mod output;
 pub mod peaks;
@@ -19,6 +21,7 @@ pub mod render;
 pub mod resample;
 pub mod wav;
 
+pub use measure::{measure_file, Measure, MeasureOptions, Meter};
 pub use mix::{db_to_gain, Library, Mixer, SourceBank};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};
