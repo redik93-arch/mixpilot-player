@@ -5,7 +5,11 @@
 
 #![allow(dead_code)]
 
-use mixpilot_editor_lesson::lesson::{AudioFormat, Disk, Lesson};
+use mixpilot_editor_audio::Measure;
+use mixpilot_editor_core::{Action, ItemId, Outcome, Project, Session, Time, TrackId};
+use mixpilot_editor_lesson::checks::{ActionDone, Context, RenderOutcome, Seen, Verdict};
+use mixpilot_editor_lesson::lesson::{AudioFormat, Check, Disk, Lesson};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Диск для чтения урока: есть всё, кроме названного в `missing`.
@@ -256,3 +260,168 @@ quiz:
     options: ['{material.bits}', '8']
     answer: 0
 "#;
+
+/// Одна проверка, записанная как в файле урока: `type: item, track: 1, prop: count, equals: 1`.
+pub fn check(fields: &str) -> Check {
+    let text = format!(
+        "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Т\nmaterial: ../media/talk.wav\nrender:\n  format: wav\n\
+         steps:\n  - id: s\n    title: Ш\n    checks:\n      - {{ {fields}, message: m }}\n"
+    );
+    let lesson = parse(&text).unwrap_or_else(|e| panic!("проверка «{fields}» не читается: {e}"));
+    lesson.steps[0].checks[0].clone()
+}
+
+pub fn secs(seconds: f64) -> Time {
+    Time::from_secs_f64(seconds)
+}
+
+/// Стол ученика: проект и всё остальное, на что смотрят проверки.
+pub struct Desk {
+    pub session: Session,
+    pub cursor: f64,
+    pub reference: Option<Project>,
+    pub reference_measure: Option<Measure>,
+    pub material_measure: Option<Measure>,
+    pub render: Option<RenderOutcome>,
+    pub actions: BTreeSet<ActionDone>,
+    pub seen: BTreeSet<Seen>,
+    pub work_dir: Option<PathBuf>,
+}
+
+impl Default for Desk {
+    fn default() -> Desk {
+        Desk::new()
+    }
+}
+
+impl Desk {
+    pub fn new() -> Desk {
+        Desk {
+            session: Session::new(Project::new(48_000)),
+            cursor: 0.0,
+            reference: None,
+            reference_measure: None,
+            material_measure: None,
+            render: None,
+            actions: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            work_dir: None,
+        }
+    }
+
+    /// Стол с записью урока (минута звука) на первой дорожке.
+    pub fn with_talk() -> (Desk, ItemId) {
+        let mut desk = Desk::new();
+        let item = desk.import("/lessons/media/talk.wav", 60.0, None);
+        (desk, item)
+    }
+
+    pub fn apply(&mut self, action: Action) -> Outcome {
+        let text = format!("{action:?}");
+        self.session
+            .apply(action)
+            .unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    /// Положить запись на ленту целиком; без дорожки — на новую.
+    pub fn import(&mut self, path: &str, seconds: f64, track: Option<TrackId>) -> ItemId {
+        let outcome = self.apply(Action::ImportFile {
+            path: path.into(),
+            sample_rate: 48_000,
+            channels: 2,
+            frames: (seconds * 48_000.0) as u64,
+            track,
+            pos: Time::ZERO,
+        });
+        outcome.items[0]
+    }
+
+    pub fn project(&self) -> &Project {
+        self.session.project()
+    }
+
+    /// Номер дорожки по порядку сверху вниз, с нуля.
+    pub fn track(&self, index: usize) -> TrackId {
+        self.project().tracks[index].id
+    }
+
+    /// Элементы дорожки по порядку на ленте.
+    pub fn items(&self, track: usize) -> Vec<ItemId> {
+        self.project().tracks[track]
+            .items
+            .iter()
+            .map(|item| item.id)
+            .collect()
+    }
+
+    /// Решение преподавателя: тот же стол, как он выглядит сейчас.
+    pub fn keep_as_reference(&mut self) {
+        self.reference = Some(self.project().clone());
+    }
+
+    pub fn context(&self) -> Context<'_> {
+        Context {
+            project: self.session.project(),
+            file: self.session.file(),
+            dirty: self.session.is_dirty(),
+            cursor: self.cursor,
+            reference: self.reference.as_ref(),
+            reference_measure: self.reference_measure.as_ref(),
+            material_measure: self.material_measure.as_ref(),
+            render: self.render.as_ref(),
+            actions: &self.actions,
+            seen: &self.seen,
+            work_dir: self.work_dir.as_deref(),
+        }
+    }
+
+    pub fn verdict(&self, fields: &str) -> Verdict {
+        mixpilot_editor_lesson::checks::evaluate(&check(fields), &self.context())
+    }
+
+    /// Вердикт коротко: выполнено ли и что показано.
+    #[track_caller]
+    pub fn see(&self, fields: &str) -> (Option<bool>, String) {
+        let verdict = self.verdict(fields);
+        (verdict.ok, verdict.value)
+    }
+}
+
+/// Измерение обычного готового файла: десять секунд речи на −16 LUFS.
+pub fn measure() -> Measure {
+    Measure {
+        sample_rate: 48_000,
+        channels: 2,
+        frames: 480_000,
+        sample_peak_db: -3.2,
+        true_peak_db: -2.9,
+        clipped_samples: 0,
+        clip_runs: 0,
+        lufs_integrated: -16.2,
+        lufs_momentary_max: -11.0,
+        lufs_short_term_max: -13.5,
+        loudness_range: 6.4,
+        leading_silence: 0.12,
+        trailing_silence: 0.3,
+        noise_floor_db: -62.0,
+        dc_offset: vec![0.0004, -0.0012],
+        segment_rms_db: vec![
+            -22.0, -20.0, -19.0, -24.0, -18.0, -21.0, -23.0, -20.5, -19.5, -70.0,
+        ],
+        clicks: 0,
+        click_times: Vec::new(),
+        channel_rms_db: vec![-20.4, -20.9],
+        correlation: 0.97,
+    }
+}
+
+/// Готовый файл на месте и измерен.
+pub fn rendered(measure: Measure) -> RenderOutcome {
+    RenderOutcome {
+        path: PathBuf::from("/students/ivan/probe-cut-01_попытка-1.wav"),
+        exists: true,
+        measure: Some(measure),
+        bits: Some(24),
+        error: None,
+    }
+}
