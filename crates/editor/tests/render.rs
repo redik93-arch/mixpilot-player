@@ -266,3 +266,63 @@ fn the_exported_file_and_its_numbers() {
     let image = shoot(&mut harness, "13-готовый-файл.png");
     looks_right(&image).unwrap();
 }
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn markers_are_named_and_carried_by_their_flags() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-markers");
+    settle(&mut harness);
+    let ruler = harness.get_by_label("Линейка времени").rect();
+    let x_of = |harness: &Window, time: Time| ruler.left() + harness.state().editor.view.x_of(time) as f32;
+
+    // новый маркер с именем: поле стоит на линейке у его флажка, имя набирают сразу
+    harness.state_mut().editor.set_cursor(secs(8.4));
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::M);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("коне".into()));
+    harness.run_steps(2);
+    assert!(harness.state().naming_marker().is_some());
+    shoot(&mut harness, "14-имя-маркера-набирают.png");
+    harness.event(egui::Event::Text("ц".into()));
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert!(harness.state().naming_marker().is_none());
+    let names: Vec<&str> = harness
+        .state()
+        .editor
+        .project()
+        .markers
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["начало", "припев", "", "конец"]);
+
+    // указатель постоял над флажком: подсказка говорит, что с ним можно сделать
+    let grab = harness.get_by_label("Маркер начало").rect().center();
+    harness.event(egui::Event::PointerMoved(grab));
+    harness.run_steps(6);
+    harness.get_by_label_contains("Двойной щелчок — имя");
+    shoot(&mut harness, "15-указатель-над-флажком.png");
+
+    // флажок «начало» несут к стыку элементов: маркер прилип, рядом подпись, а подсказки уже нет
+    let near_joint = Pos2::new(
+        grab.x + x_of(&harness, secs(2.5)) - x_of(&harness, secs(1.0)) - 4.0,
+        grab.y,
+    );
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab + egui::vec2(40.0, 0.0));
+    move_to(&mut harness, near_joint);
+    assert_eq!(harness.state().editor.drag().unwrap().snapped(), Some(secs(2.5)));
+    assert!(harness.query_by_label_contains("Двойной щелчок — имя").is_none());
+    shoot(&mut harness, "16-маркер-несут-за-флажок.png");
+    up(&mut harness, near_joint);
+    assert_eq!(harness.state().editor.project().markers[0].pos, secs(2.5));
+
+    // меню флажка по правой кнопке
+    harness.get_by_label("Маркер конец").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Удалить маркер");
+    shoot(&mut harness, "17-меню-флажка.png");
+}

@@ -18,6 +18,8 @@ pub enum Command {
     RippleDelete,
     SelectAll,
     Marker,
+    /// Поставить маркер и сразу набрать его имя.
+    NamedMarker,
     PlayStop,
     StopReturn,
     GoStart,
@@ -50,7 +52,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 22] = [
+    pub const ALL: [Command; 23] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -64,6 +66,7 @@ impl Command {
         Command::Delete,
         Command::SelectAll,
         Command::Split,
+        Command::NamedMarker,
         Command::Marker,
         Command::StopReturn,
         Command::PlayStop,
@@ -92,6 +95,7 @@ impl Command {
             Command::RippleDelete => "Удалить с подтягиванием",
             Command::SelectAll => "Выделить всё",
             Command::Marker => "Поставить маркер",
+            Command::NamedMarker => "Маркер с именем…",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
             Command::GoStart => "В начало",
@@ -118,6 +122,7 @@ impl Command {
         const RIPPLE: [KeyboardShortcut; 2] = [key(SHIFT, Key::Delete), key(SHIFT, Key::Backspace)];
         const SELECT_ALL: [KeyboardShortcut; 1] = [key(CTRL, Key::A)];
         const MARKER: [KeyboardShortcut; 1] = [key(NONE, Key::M)];
+        const NAMED_MARKER: [KeyboardShortcut; 1] = [key(SHIFT, Key::M)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
         const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
@@ -140,6 +145,7 @@ impl Command {
             Command::RippleDelete => &RIPPLE,
             Command::SelectAll => &SELECT_ALL,
             Command::Marker => &MARKER,
+            Command::NamedMarker => &NAMED_MARKER,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
             Command::GoStart => &START,
@@ -218,6 +224,7 @@ mod tests {
             (Command::SaveAs, Command::Save),
             (Command::Redo, Command::Undo),
             (Command::RippleDelete, Command::Delete),
+            (Command::NamedMarker, Command::Marker),
             (Command::StopReturn, Command::PlayStop),
         ] {
             assert!(

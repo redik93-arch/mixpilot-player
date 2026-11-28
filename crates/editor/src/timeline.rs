@@ -1,6 +1,6 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
 
-use crate::drag::Grip;
+use crate::drag::{Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::Wave;
 use crate::theme;
@@ -12,8 +12,8 @@ use egui::{
 };
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
-use mixpilot_editor_core::{Action, Item, ItemId, Project, SourceId, Time, Track, TrackId};
-use std::collections::HashMap;
+use mixpilot_editor_core::{Action, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Ширина заголовков дорожек.
@@ -39,6 +39,12 @@ const HANDLE_PX: f32 = 7.0;
 const HANDLE_INSET: f32 = 7.0;
 /// Насколько указатель должен уйти от места нажатия, чтобы щелчок стал протяжкой.
 const DRAG_START_PX: f32 = 6.0;
+/// Ширина поля, в котором набирают имя маркера.
+const NAME_FIELD_WIDTH: f32 = 170.0;
+/// Сколько знаков в имени маркера можно набрать.
+const NAME_LIMIT: usize = 40;
+/// Сколько знаков имени помещается на флажке: имя длиннее обрезается многоточием.
+const FLAG_CHARS: usize = 24;
 
 /// Кусок записи в памяти: по нему рисуется волна на крупном масштабе.
 struct SampleWindow {
@@ -78,25 +84,81 @@ pub struct Timeline {
     gain_drag: Option<(TrackId, f32)>,
     /// В прошлом кадре звучащее место было видно: тогда лента перелистывается вслед за ним.
     playhead_was_visible: bool,
-    /// На элемент нажали: за что его взяли. Жест начнётся, когда указатель сдвинется.
+    /// На элемент или флажок маркера нажали. Жест начнётся, когда указатель сдвинется.
     grab: Option<Grab>,
+    /// Имя маркера набирают прямо на линейке.
+    naming: Option<Naming>,
 }
 
-/// Нажатие на элемент, которое может стать жестом.
+/// Нажатие на элемент или на флажок маркера, которое может стать жестом.
 struct Grab {
-    /// Лента, на которой нажали: она ведёт жест, куда бы ни ушёл указатель.
-    track: TrackId,
-    item: ItemId,
-    grip: Grip,
+    what: Grabbed,
     /// Момент под указателем при нажатии.
     at: Time,
     /// Точка экрана, где нажали.
     origin: Pos2,
-    /// Где эта лента стояла на экране, когда её рисовали в последний раз.
+    /// Где полоса, на которой нажали (лента дорожки или линейка), стояла на экране, когда её
+    /// рисовали в последний раз: от её левого края считается время под указателем.
     lane: Rect,
     state: GrabState,
-    /// Элемент был выделен вместе с другими: щелчок без протяжки оставит выделенным его одного.
-    collapse: bool,
+}
+
+/// На что нажали.
+#[derive(Clone, Copy)]
+enum Grabbed {
+    Item {
+        /// Лента, на которой нажали: она ведёт жест, куда бы ни ушёл указатель.
+        track: TrackId,
+        item: ItemId,
+        grip: Grip,
+        /// Элемент был выделен вместе с другими: щелчок без протяжки оставит выделенным его одного.
+        collapse: bool,
+    },
+    Marker(MarkerId),
+}
+
+/// Имя маркера, которое сейчас набирают.
+struct Naming {
+    marker: MarkerId,
+    text: String,
+    /// Поле только что появилось: ему ещё нужно отдать клавиатуру.
+    fresh: bool,
+    /// Клавиши, которыми поле открыли (Shift+M) и которые с тех пор не отпускали.
+    opened_with: HashSet<Key>,
+}
+
+/// Убрать из событий кадра повторы зажатых клавиш `held` вместе с буквами, которые они прислали
+/// (буква приходит сразу за своей клавишей). Так клавиша, которой открыли поле имени и которую
+/// держат чуть дольше обычного, не пишет в него «ммм».
+fn drop_repeats(events: &mut Vec<egui::Event>, held: &HashSet<Key>) {
+    let mut after_repeat = false;
+    events.retain(|event| {
+        let repeat = matches!(
+            event,
+            egui::Event::Key { key, pressed: true, repeat: true, .. } if held.contains(key)
+        );
+        let letter = after_repeat && matches!(event, egui::Event::Text(_));
+        after_repeat = repeat;
+        !(repeat || letter)
+    });
+}
+
+/// Что попросили сделать с маркером на линейке.
+enum Wish {
+    Name(MarkerId),
+    Remove(MarkerId),
+}
+
+/// Что написано на флажке маркера: его имя, а у маркера без имени — номер по порядку на ленте.
+fn flag_text(marker: &Marker, number: usize) -> String {
+    if marker.name.is_empty() {
+        format!("{}", number + 1)
+    } else if marker.name.chars().count() > FLAG_CHARS {
+        let short: String = marker.name.chars().take(FLAG_CHARS - 1).collect();
+        format!("{short}…")
+    } else {
+        marker.name.clone()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -367,7 +429,20 @@ impl Timeline {
             k += 1;
         }
 
-        // маркеры и области
+        // маркеры и области. Флажок — ручка маркера: за него тянут, по нему щёлкают
+        if let Some(grab) = self
+            .grab
+            .as_mut()
+            .filter(|grab| matches!(grab.what, Grabbed::Marker(_)))
+        {
+            // линейка могла сдвинуться: жест считает от того места, где она сейчас
+            grab.lane = rect;
+        }
+        let held = editor.drag().and_then(|drag| match drag.held() {
+            Held::Marker(marker) => Some(marker),
+            Held::Item(..) => None,
+        });
+        let mut wish = None;
         for (number, marker) in project.markers.iter().enumerate() {
             let x = screen_x(rect, &view, marker.pos);
             if let Some(end) = marker.end {
@@ -385,13 +460,11 @@ impl Timeline {
                 continue;
             }
             painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::MARKER));
-            // у маркера без имени на флажке его номер по порядку на ленте
-            let name = if marker.name.is_empty() {
-                format!("{}", number + 1)
-            } else {
-                marker.name.clone()
-            };
-            let galley = painter.layout_no_wrap(name, FontId::proportional(10.5), theme::WINDOW);
+            let galley = painter.layout_no_wrap(
+                flag_text(marker, number),
+                FontId::proportional(10.5),
+                theme::WINDOW,
+            );
             let flag = Rect::from_min_size(
                 pos2(x, band.top() + 2.0),
                 vec2(galley.size().x + 8.0, MARKER_BAND - 3.0),
@@ -399,6 +472,71 @@ impl Timeline {
             if flag.right() < rect.left() {
                 continue;
             }
+            let mut handle = ui.interact(
+                flag.intersect(rect),
+                ui.scope_id().with(("marker", marker.id.0)),
+                Sense::click_and_drag(),
+            );
+            // пока что-то держат мышью, подсказки нет: она закрыла бы подпись жеста
+            if self.grab.is_none() {
+                handle = handle.on_hover_text(
+                    "Потяните, чтобы передвинуть.\nДвойной щелчок — имя, правая кнопка — меню.",
+                );
+            }
+            handle.widget_info(|| {
+                // тому, кто читает экран на слух, имя называется целиком, даже если на флажке
+                // оно обрезано
+                let name = if marker.name.is_empty() {
+                    format!("{}", number + 1)
+                } else {
+                    marker.name.clone()
+                };
+                WidgetInfo::labeled(Role::Button, true, format!("Маркер {name}"))
+            });
+            if pressed_on(&handle, ui) {
+                let pos = ui
+                    .input(|i| i.pointer.press_origin())
+                    .or(handle.interact_pointer_pos())
+                    .unwrap_or(flag.center());
+                self.grab = Some(Grab {
+                    what: Grabbed::Marker(marker.id),
+                    at: time_under(rect, &view, pos),
+                    origin: pos,
+                    lane: rect,
+                    state: GrabState::Pressed,
+                });
+                // отпустить могли в том же кадре: тогда это щелчок, и он уже весь здесь
+                self.gesture(ui, editor, true);
+            }
+            if handle.double_clicked() {
+                wish = Some(Wish::Name(marker.id));
+            }
+            handle.context_menu(|ui| {
+                if ui.button("Переименовать").clicked() {
+                    wish = Some(Wish::Name(marker.id));
+                    ui.close();
+                }
+                if ui.button("Удалить маркер").clicked() {
+                    wish = Some(Wish::Remove(marker.id));
+                    ui.close();
+                }
+            });
+            let lit = match held {
+                Some(id) => id == marker.id,
+                None => handle.hovered(),
+            };
+            if lit {
+                ui.ctx().set_cursor_icon(if held.is_some() {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Grab
+                });
+            }
+            let fill = if lit {
+                theme::MARKER.lerp_to_gamma(Color32::WHITE, 0.3)
+            } else {
+                theme::MARKER
+            };
             painter.rect_filled(
                 flag,
                 CornerRadius {
@@ -407,13 +545,18 @@ impl Timeline {
                     sw: 0,
                     se: 3,
                 },
-                theme::MARKER,
+                fill,
             );
             painter.galley(
                 pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0),
                 galley,
                 theme::WINDOW,
             );
+        }
+        match wish {
+            Some(Wish::Name(marker)) => self.name_marker(editor, marker),
+            Some(Wish::Remove(marker)) => editor.remove_marker(marker),
+            None => {}
         }
 
         // курсор и звучащее место: треугольник на линейке
@@ -434,6 +577,80 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
+        self.name_field(ui, editor, rect);
+    }
+
+    /// Начать набирать имя маркера: на линейке у его флажка появляется поле с прежним именем.
+    pub fn name_marker(&mut self, editor: &mut Editor, marker: MarkerId) {
+        let Some(found) = editor.project().marker(marker) else {
+            return;
+        };
+        let (pos, text) = (found.pos, found.name.clone());
+        // маркер за краем окна: показать его, иначе поле окажется не у своего флажка
+        editor.view.reveal(pos, editor.lane_width);
+        self.naming = Some(Naming {
+            marker,
+            text,
+            fresh: true,
+            opened_with: HashSet::new(),
+        });
+    }
+
+    /// Имя какого маркера сейчас набирают.
+    pub fn naming(&self) -> Option<MarkerId> {
+        self.naming.as_ref().map(|naming| naming.marker)
+    }
+
+    /// Поле, в котором набирают имя маркера. Enter и щелчок мимо поля принимают имя, Escape
+    /// оставляет прежнее.
+    fn name_field(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
+        let Some(naming) = self.naming.as_mut() else {
+            return;
+        };
+        // маркера могло не стать (отмена, новый проект): набирать имя больше нечему
+        let Some(pos) = editor.project().marker(naming.marker).map(|marker| marker.pos) else {
+            self.naming = None;
+            return;
+        };
+        if naming.fresh {
+            naming.opened_with = ui.input(|i| i.keys_down.clone());
+        }
+        naming.opened_with.retain(|key| ui.input(|i| i.key_down(*key)));
+        if !naming.opened_with.is_empty() {
+            ui.input_mut(|i| drop_repeats(&mut i.events, &naming.opened_with));
+        }
+        let width = NAME_FIELD_WIDTH.min(rect.width());
+        let left = screen_x(rect, &editor.view, pos).clamp(rect.left(), rect.right() - width);
+        let field = Rect::from_min_size(pos2(left, rect.top()), vec2(width, 20.0));
+        let mut output = ui
+            .scope_builder(UiBuilder::new().max_rect(field), |ui| {
+                egui::TextEdit::singleline(&mut naming.text)
+                    .font(FontId::proportional(12.0))
+                    .hint_text("имя маркера")
+                    .char_limit(NAME_LIMIT)
+                    .desired_width(width)
+                    .margin(vec2(4.0, 2.0))
+                    .show(ui)
+            })
+            .inner;
+        if naming.fresh {
+            naming.fresh = false;
+            output.response.request_focus();
+            // прежнее имя выделено целиком: новое набирается поверх него
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(naming.text.chars().count()),
+            );
+            output.state.cursor.set_char_range(Some(all));
+            output.state.store(ui.ctx(), output.response.id);
+        }
+        if output.response.lost_focus() {
+            let (marker, text) = (naming.marker, std::mem::take(&mut naming.text));
+            self.naming = None;
+            if !ui.input(|i| i.key_pressed(Key::Escape)) {
+                editor.rename_marker(marker, &text);
+            }
+        }
     }
 
     fn tracks(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Arc<Project>, body: Rect) {
@@ -626,14 +843,16 @@ impl Timeline {
                         editor.click_item(item, false);
                     }
                     self.grab = Some(Grab {
-                        track: track.id,
-                        item,
-                        grip,
+                        what: Grabbed::Item {
+                            track: track.id,
+                            item,
+                            grip,
+                            collapse,
+                        },
                         at: time_under(rect, &view, pos),
                         origin: pos,
                         lane: rect,
                         state: GrabState::Pressed,
-                        collapse,
                     });
                     // отпустить могли в том же кадре: тогда это щелчок, и он уже весь здесь
                     self.gesture(ui, editor, true);
@@ -647,8 +866,11 @@ impl Timeline {
         let mut hovered = None;
         match self.grab.as_mut() {
             // лента могла сдвинуться (дорожки прокрутили): жест считает от того места, где она сейчас
-            Some(grab) if grab.track == track.id => grab.lane = rect,
-            Some(_) => {}
+            Some(grab) => {
+                if matches!(grab.what, Grabbed::Item { track: held, .. } if held == track.id) {
+                    grab.lane = rect;
+                }
+            }
             None if on_item => {}
             None => {
                 // мимо элементов (или с клавишей выделения) курсор встаёт под указатель и ходит за ним
@@ -662,7 +884,10 @@ impl Timeline {
                 }
             }
         }
-        let held = editor.drag().map(|drag| (drag.item(), drag.grip()));
+        let held = editor.drag().and_then(|drag| match drag.held() {
+            Held::Item(item, grip) => Some((item, grip)),
+            Held::Marker(_) => None,
+        });
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::LANE);
@@ -685,7 +910,7 @@ impl Timeline {
         self.lines(&painter, editor, project, rect);
     }
 
-    /// Жест над элементом, на который нажали: протяжка, отпускание, отмена.
+    /// Жест над элементом или маркером, на который нажали: протяжка, отпускание, отмена.
     ///
     /// Где щелчок, а где протяжка, лента решает сама, по пути указателя: так медленный щелчок
     /// остаётся щелчком, а быстрый рывок, который уложился в один кадр, не теряется.
@@ -710,7 +935,11 @@ impl Timeline {
         let pointer = pointer.unwrap_or(grab.origin);
         let lane = grab.lane;
         if grab.state == GrabState::Pressed && (pointer - grab.origin).length() > DRAG_START_PX {
-            grab.state = if editor.begin_drag(grab.item, grab.grip, grab.at) {
+            let begun = match grab.what {
+                Grabbed::Item { item, grip, .. } => editor.begin_drag(item, grip, grab.at),
+                Grabbed::Marker(marker) => editor.begin_marker_drag(marker, grab.at),
+            };
+            grab.state = if begun {
                 GrabState::Dragging
             } else {
                 GrabState::Cancelled
@@ -725,28 +954,32 @@ impl Timeline {
                 grab.state = GrabState::Cancelled;
             } else {
                 // на сколько лент указатель ушёл вниз от той, на которой нажали
-                let lanes = match grab.grip {
-                    Grip::Body => ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32,
+                let lanes = match grab.what {
+                    Grabbed::Item { grip: Grip::Body, .. } => {
+                        ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32
+                    }
                     _ => 0,
                 };
                 editor.drag_to(time_under(lane, &editor.view, pointer), lanes, !free);
-                ui.ctx().set_cursor_icon(match grab.grip {
-                    Grip::Body => CursorIcon::Grabbing,
-                    _ => CursorIcon::ResizeHorizontal,
+                ui.ctx().set_cursor_icon(match grab.what {
+                    Grabbed::Item { grip: Grip::Body, .. } | Grabbed::Marker(_) => CursorIcon::Grabbing,
+                    Grabbed::Item { .. } => CursorIcon::ResizeHorizontal,
                 });
             }
         }
         if released {
-            match grab.state {
+            match (grab.state, grab.what) {
                 // щелчок без протяжки: выделенным остаётся этот элемент, курсор встаёт под указатель
-                GrabState::Pressed => {
-                    if grab.collapse {
-                        editor.click_item(grab.item, false);
+                (GrabState::Pressed, Grabbed::Item { item, collapse, .. }) => {
+                    if collapse {
+                        editor.click_item(item, false);
                     }
                     editor.set_cursor(editor.view.time_at((pointer.x - lane.left()) as f64));
                 }
-                GrabState::Dragging => editor.end_drag(),
-                GrabState::Cancelled => {}
+                // щелчок по флажку: курсор встаёт точно на маркер
+                (GrabState::Pressed, Grabbed::Marker(marker)) => editor.go_to_marker(marker),
+                (GrabState::Dragging, _) => editor.end_drag(),
+                (GrabState::Cancelled, _) => {}
             }
             self.grab = None;
         }

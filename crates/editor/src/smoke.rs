@@ -1,8 +1,8 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
 //! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез во время звука,
-//! маркер, экспорт с измерением готового файла, сохранение и повторное открытие проекта — и
-//! закрывается. Так готовую сборку проверяют там, где за компьютером никого нет. Тот же сценарий
+//! маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие проекта —
+//! и закрывается. Так готовую сборку проверяют там, где за компьютером никого нет. Тот же сценарий
 //! идёт в тестах без окна.
 
 use crate::app::EditorApp;
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 const RATE: u32 = 44_100;
 const SECONDS: u32 = 2;
+/// Имя, которое проверка даёт своему маркеру.
+const MARKER_NAME: &str = "начало";
 
 /// Чем кончилась проверка: отчёт или причина неудачи.
 pub type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
@@ -200,9 +202,10 @@ impl Smoke {
                         editor.project().item_count()
                     ));
                 }
-                editor.add_marker();
-                if editor.project().markers.len() != 1 {
-                    return Err("маркер не встал".into());
+                let marker = editor.add_marker().ok_or("маркер не встал")?;
+                // имя с русскими буквами должно пережить файл проекта
+                if !editor.rename_marker(marker, MARKER_NAME) || editor.project().markers.len() != 1 {
+                    return Err("маркер не получил имя".into());
                 }
                 editor.toggle_play();
                 if editor.playing() || editor.cursor() < Time::from_millis(400) {
@@ -266,6 +269,7 @@ impl Smoke {
                     return Err(self.said());
                 }
                 editor.undo();
+                editor.undo();
                 if !editor.project().markers.is_empty() {
                     return Err("отмена не убрала маркер".into());
                 }
@@ -273,7 +277,8 @@ impl Smoke {
                     return Err(self.said());
                 }
                 let opened = editor.project();
-                if opened.item_count() != 2 || opened.markers.len() != 1 || editor.session().is_dirty() {
+                let named = opened.markers.len() == 1 && opened.markers[0].name == MARKER_NAME;
+                if opened.item_count() != 2 || !named || editor.session().is_dirty() {
                     return Err("проект открылся не таким, каким был сохранён".into());
                 }
                 Ok(Some(if self.want_shot { Step::Shot } else { Step::Close }))
@@ -319,8 +324,8 @@ impl Smoke {
         }
         let report = result.map(|()| {
             let mut lines = vec![
-                "Проверка пройдена: запись импортирована, звук шёл, разрез, маркер, экспорт, сохранение и \
-                 открытие проекта сработали."
+                "Проверка пройдена: запись импортирована, звук шёл, разрез, маркер с именем, экспорт, \
+                 сохранение и открытие проекта сработали."
                     .to_string(),
             ];
             lines.append(&mut self.notes);

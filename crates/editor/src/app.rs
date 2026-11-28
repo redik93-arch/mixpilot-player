@@ -10,7 +10,7 @@ use egui::{
     Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
-use mixpilot_editor_core::{format_clock, Time};
+use mixpilot_editor_core::{format_clock, MarkerId, Time};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,7 +201,14 @@ impl EditorApp {
             Command::Delete => self.editor.delete(false),
             Command::RippleDelete => self.editor.delete(true),
             Command::SelectAll => self.editor.select_all(),
-            Command::Marker => self.editor.add_marker(),
+            Command::Marker => {
+                self.editor.add_marker();
+            }
+            Command::NamedMarker => {
+                if let Some(marker) = self.editor.add_marker() {
+                    self.timeline.name_marker(&mut self.editor, marker);
+                }
+            }
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::GoStart => self.editor.go_start(),
@@ -270,6 +277,11 @@ impl EditorApp {
     /// Ждёт ли окно ответа на вопрос о несохранённых правках.
     pub fn asking(&self) -> bool {
         self.question.is_some()
+    }
+
+    /// Имя какого маркера сейчас набирают на линейке.
+    pub fn naming_marker(&self) -> Option<MarkerId> {
+        self.timeline.naming()
     }
 
     fn ask(&mut self, ctx: &egui::Context) {
@@ -368,7 +380,9 @@ impl EditorApp {
                 }
                 ui.separator();
                 self.menu_item(ui, Command::SelectAll);
+                ui.separator();
                 self.menu_item(ui, Command::Marker);
+                self.menu_item(ui, Command::NamedMarker);
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {

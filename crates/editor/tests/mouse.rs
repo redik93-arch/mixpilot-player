@@ -11,7 +11,7 @@ use common::window::{
 use common::{scratch, secs, tone, RATE};
 use egui::{CursorIcon, Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::Queryable;
-use mixpilot_editor::drag::Grip;
+use mixpilot_editor::drag::{Grip, Held};
 use mixpilot_editor_core::{Item, ItemId, Time};
 
 /// Высота полосы с именем элемента: в ней стоят ручки фейдов.
@@ -233,7 +233,7 @@ fn dragging_an_edge_trims_the_item() {
     );
     move_to(&mut harness, grab - egui::vec2(60.0, 0.0));
     let editor = &harness.state().editor;
-    assert_eq!(editor.drag().map(|d| (d.item(), d.grip())), Some((id, Grip::End)));
+    assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Item(id, Grip::End)));
     assert_near(shown(&harness, id).len, secs(2.0) - px(&harness, 60.0));
     assert_eq!(
         recorded(&harness, id).len,
@@ -310,7 +310,10 @@ fn dragging_the_middle_moves_the_item_in_time_and_between_tracks() {
     assert_eq!(selection(&harness), [first]);
     move_to(&mut harness, grab + egui::vec2(80.0, 0.0));
     let editor = &harness.state().editor;
-    assert_eq!(editor.drag().map(|d| d.grip()), Some(Grip::Body));
+    assert_eq!(
+        editor.drag().map(|d| d.held()),
+        Some(Held::Item(first, Grip::Body))
+    );
     assert_eq!(editor.shown().find_item(first), Some((0, 0)));
     assert_eq!(harness.output().platform_output.cursor_icon, CursorIcon::Grabbing);
     // указатель ушёл на ленту ниже: элемент уже там, подпись называет дорожку
@@ -388,7 +391,10 @@ fn fade_handles_are_taken_in_the_title_strip() {
     down(&mut harness, grab, Modifiers::ALT);
     move_to(&mut harness, grab + egui::vec2(120.0, 0.0));
     let editor = &harness.state().editor;
-    assert_eq!(editor.drag().map(|d| d.grip()), Some(Grip::FadeIn));
+    assert_eq!(
+        editor.drag().map(|d| d.held()),
+        Some(Held::Item(id, Grip::FadeIn))
+    );
     assert!(editor.drag_readout().unwrap().starts_with("Фейд в начале: 0,"));
     up(&mut harness, grab + egui::vec2(120.0, 0.0));
     let fade = recorded(&harness, id).fade_in.len;
@@ -424,7 +430,10 @@ fn fade_handles_are_taken_in_the_title_strip() {
     let grab = Pos2::new(x_of(&harness, Time::ZERO) + 3.0, top + TITLE + 20.0);
     down(&mut harness, grab, Modifiers::NONE);
     move_to(&mut harness, grab + egui::vec2(40.0, 0.0));
-    assert_eq!(harness.state().editor.drag().map(|d| d.grip()), Some(Grip::Start));
+    assert_eq!(
+        harness.state().editor.drag().map(|d| d.held()),
+        Some(Held::Item(id, Grip::Start))
+    );
     key(&mut harness, Modifiers::NONE, Key::Escape);
     up(&mut harness, grab + egui::vec2(40.0, 0.0));
     assert_eq!(recorded(&harness, id).pos, Time::ZERO);
@@ -534,7 +543,7 @@ fn a_press_in_the_frame_of_a_release_starts_its_own_gesture() {
     let dropped = grab + egui::vec2(90.0, 0.0);
     move_to(&mut harness, dropped);
     let editor = &harness.state().editor;
-    assert_eq!(editor.drag().map(|d| d.grip()), Some(Grip::Body));
+    assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Item(id, Grip::Body)));
     assert_near(shown(&harness, id).pos, px(&harness, 90.0));
     up(&mut harness, dropped);
     let editor = &harness.state().editor;

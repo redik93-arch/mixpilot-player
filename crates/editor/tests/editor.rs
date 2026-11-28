@@ -6,7 +6,7 @@ use common::{editor, scratch, secs, steady_tone, tone, wait, RATE};
 use mixpilot_editor::editor::{Editor, ExportStage, Exported, NoticeKind, Saved, DEFAULT_RATE};
 use mixpilot_editor::media::Wave;
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, FadeShape, Time};
+use mixpilot_editor_core::{file, Action, FadeShape, MarkerId, Time};
 use std::fs;
 use std::sync::Arc;
 
@@ -287,6 +287,93 @@ fn the_cursor_and_markers_stand_on_the_sample_grid() {
     assert_eq!(notice_of(&editor).1, "Маркер на 0:00.250");
     editor.undo();
     assert_eq!(editor.project().markers.len(), 1);
+}
+
+#[test]
+fn a_marker_is_named_renamed_and_removed() {
+    let dir = scratch("marker-names");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    editor.set_cursor(secs(0.5));
+    let start = editor.add_marker().expect("маркер встал");
+    let placed = editor.project().marker(start).expect("маркер в проекте");
+    assert_eq!((placed.pos, placed.name.as_str()), (secs(0.5), ""));
+    editor.set_cursor(secs(1.5));
+    let end = editor.add_marker().expect("маркер встал");
+    assert_ne!(start, end);
+    let steps = editor.session().serial();
+    let name = |editor: &Editor, id: MarkerId| {
+        editor
+            .project()
+            .marker(id)
+            .expect("маркер в проекте")
+            .name
+            .clone()
+    };
+
+    // пробелы по краям в имя не входят
+    assert!(editor.rename_marker(start, "  начало "));
+    assert_eq!(name(&editor, start), "начало");
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Маркер назван «начало»".into())
+    );
+    assert_eq!(editor.session().undo_label(), Some("Переименовать маркер"));
+    assert_eq!(editor.session().serial(), steps + 1);
+
+    // то же имя ещё раз: ни шага отмены, ни сообщения
+    editor.notify(NoticeKind::Info, "прежнее сообщение");
+    assert!(!editor.rename_marker(start, "начало "));
+    // и пустое имя у маркера, у которого имени нет, тоже
+    assert!(!editor.rename_marker(end, "   "));
+    assert_eq!(editor.session().serial(), steps + 1);
+    assert_eq!(notice_of(&editor).1, "прежнее сообщение");
+
+    // пустое имя убирает прежнее, отмена его возвращает
+    assert!(editor.rename_marker(end, "конец"));
+    assert!(editor.rename_marker(end, ""));
+    assert_eq!(name(&editor, end), "");
+    assert_eq!(notice_of(&editor).1, "Имя маркера убрано");
+    editor.undo();
+    assert_eq!(name(&editor, end), "конец");
+
+    // курсор встаёт точно на маркер
+    editor.set_cursor(secs(0.1));
+    editor.go_to_marker(end);
+    assert_eq!(editor.cursor(), secs(1.5));
+
+    // имена записываются в файл проекта
+    assert!(editor.save_as(&dir.join("имена")));
+    let (mut other, _other_card) = common::editor();
+    assert!(other.open_project(&dir.join(format!("имена.{}", file::EXTENSION))));
+    let names: Vec<&str> = other.project().markers.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["начало", "конец"]);
+
+    // удалённый маркер возвращается отменой вместе с именем
+    editor.remove_marker(start);
+    assert!(editor.project().marker(start).is_none());
+    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Маркер удалён".into()));
+    assert_eq!(editor.session().undo_label(), Some("Удалить маркер"));
+    editor.undo();
+    assert_eq!(name(&editor, start), "начало");
+
+    // маркера с таким номером нет: команды говорят об этом и ничего не меняют
+    let steps = editor.session().serial();
+    let missing = MarkerId(9_999);
+    assert!(!editor.rename_marker(missing, "имя"));
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Error, "Маркера с номером 9999 нет".into())
+    );
+    editor.notify(NoticeKind::Info, "прежнее сообщение");
+    editor.remove_marker(missing);
+    assert_eq!(notice_of(&editor).0, NoticeKind::Error);
+    editor.set_cursor(secs(0.3));
+    editor.go_to_marker(missing);
+    assert_eq!(editor.cursor(), secs(0.3));
+    assert_eq!(editor.session().serial(), steps);
 }
 
 #[test]

@@ -11,7 +11,8 @@ use mixpilot_editor_audio::{
     SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, Action, ActionError, ItemId, Outcome, Project, Session, SourceId, Time, TrackId,
+    file, format_clock, Action, ActionError, ItemId, MarkerId, Outcome, Project, Session, SourceId, Time,
+    TrackId,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -886,17 +887,50 @@ impl Editor {
         }
     }
 
-    /// Поставить маркер туда, где сейчас звук или курсор.
-    pub fn add_marker(&mut self) {
+    /// Поставить маркер туда, где сейчас звук или курсор. Возвращает его.
+    pub fn add_marker(&mut self) -> Option<MarkerId> {
         let pos = self.now();
-        if self
-            .apply(Action::AddMarker {
-                pos,
-                name: String::new(),
+        let outcome = self.apply(Action::AddMarker {
+            pos,
+            name: String::new(),
+        })?;
+        self.info(format!("Маркер на {}", format_clock(pos)));
+        outcome.marker
+    }
+
+    /// Назвать маркер или область; пустое имя убирает прежнее. Пробелы по краям не в счёт.
+    /// Возвращает, изменилось ли имя: то же самое имя не оставляет ни шага отмены, ни сообщения.
+    pub fn rename_marker(&mut self, marker: MarkerId, name: &str) -> bool {
+        let name = name.trim();
+        if self.project().marker(marker).is_some_and(|m| m.name == name) {
+            return false;
+        }
+        let renamed = self
+            .apply(Action::RenameMarker {
+                marker,
+                name: name.to_string(),
             })
-            .is_some()
-        {
-            self.info(format!("Маркер на {}", format_clock(pos)));
+            .is_some();
+        if renamed {
+            self.info(if name.is_empty() {
+                "Имя маркера убрано".to_string()
+            } else {
+                format!("Маркер назван «{name}»")
+            });
+        }
+        renamed
+    }
+
+    pub fn remove_marker(&mut self, marker: MarkerId) {
+        if self.apply(Action::RemoveMarker { marker }).is_some() {
+            self.info("Маркер удалён");
+        }
+    }
+
+    /// Поставить курсор на маркер.
+    pub fn go_to_marker(&mut self, marker: MarkerId) {
+        if let Some(pos) = self.project().marker(marker).map(|m| m.pos) {
+            self.set_cursor(pos);
         }
     }
 

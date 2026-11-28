@@ -20,24 +20,43 @@ pub const CTRL: Modifiers = Modifiers::COMMAND;
 /// Окно редактора и список того, что оно спросило у окон выбора файла. `answers` — что в этих
 /// окнах «выбрали», по порядку; когда ответы кончились, в окне «нажали „Отмена“».
 pub fn window(answers: Vec<PathBuf>) -> (Window, Asked) {
+    build(answers, None)
+}
+
+/// Такое же окно, но кадры в нём идут 60 раз в секунду, как на настоящем экране (в обычном
+/// окне тестов между кадрами проходит четверть секунды). Нужно там, где важно время между
+/// событиями: два щелчка подряд становятся двойным, только если между ними меньше трети секунды.
+pub fn live_window(answers: Vec<PathBuf>) -> (Window, Asked) {
+    build(answers, Some(1.0 / 60.0))
+}
+
+fn build(answers: Vec<PathBuf>, frame_secs: Option<f32>) -> (Window, Asked) {
     let dialogs = Scripted::new(answers);
     let asked = dialogs.asked.clone();
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 760.0))
-        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
+    let mut builder = Harness::builder().with_size(Vec2::new(1280.0, 760.0));
+    if let Some(secs) = frame_secs {
+        builder = builder.with_step_dt(secs);
+    }
+    let mut harness =
+        builder.build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
     harness.run_steps(2);
     (harness, asked)
 }
 
 /// Окно с одной записью на ленте длиной `seconds`.
 pub fn window_with_recording(name: &str, seconds: f64, answers: Vec<PathBuf>) -> (Window, Asked) {
+    let (mut harness, asked) = window(answers);
+    add_recording(&mut harness, name, seconds);
+    (harness, asked)
+}
+
+/// Положить на ленту запись длиной `seconds`; `name` — папка теста, где она будет лежать.
+pub fn add_recording(harness: &mut Window, name: &str, seconds: f64) {
     let dir = scratch(name);
     let wav = dir.join("запись.wav");
     tone(&wav, RATE, 2, seconds);
-    let (mut harness, asked) = window(answers);
     assert_eq!(harness.state_mut().editor.import_files(&[wav]), 1);
-    settle(&mut harness);
-    (harness, asked)
+    settle(harness);
 }
 
 /// Дать окну дорисоваться: пока строится волна, оно перерисовывается само.
@@ -108,6 +127,71 @@ pub fn move_to(harness: &mut Window, pos: Pos2) {
 pub fn up(harness: &mut Window, pos: Pos2) {
     send(harness, button(pos, false, Modifiers::NONE));
     send(harness, egui::Event::ModifiersChanged(Modifiers::NONE));
+    harness.step();
+}
+
+/// Двойной щелчок левой кнопкой в точке окна: два нажатия подряд, каждое событие в своём кадре.
+/// Двойным он выходит только в окне с настоящим временем между кадрами (`live_window`).
+pub fn double_click(harness: &mut Window, pos: Pos2) {
+    // полсекунды покоя: иначе недавний щелчок сложился бы с этими двумя в тройной
+    harness.run_steps(30);
+    send(harness, egui::Event::PointerMoved(pos));
+    for _ in 0..2 {
+        send(harness, button(pos, true, Modifiers::NONE));
+        send(harness, button(pos, false, Modifiers::NONE));
+    }
+    harness.run_steps(2);
+}
+
+/// Клавиша с буквой, как их присылает настоящая клавиатура: нажатие и буква приходят в одном
+/// кадре. У клавиши без буквы (Delete, Home) `text` пустой.
+pub fn stroke(harness: &mut Window, modifiers: Modifiers, key: Key, text: &str) {
+    hold(harness, modifiers, key, text, 0);
+    release(harness, key);
+}
+
+/// Нажать клавишу и держать её: за нажатием приходит `repeats` повторов, как их шлёт клавиатура,
+/// пока клавишу не отпустили. Отпускает её `release`.
+pub fn hold(harness: &mut Window, modifiers: Modifiers, key: Key, text: &str, repeats: usize) {
+    send(harness, egui::Event::ModifiersChanged(modifiers));
+    for _ in 0..=repeats {
+        harness.input_mut().events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            // повтор это или первое нажатие, egui решает сам: по тому, отпускали ли клавишу
+            repeat: false,
+            modifiers,
+        });
+        if !text.is_empty() {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text(text.to_string()));
+        }
+        harness.step();
+    }
+}
+
+/// Отпустить клавишу, которую держали.
+pub fn release(harness: &mut Window, key: Key) {
+    send(
+        harness,
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+    );
+    send(harness, egui::Event::ModifiersChanged(Modifiers::NONE));
+    harness.step();
+}
+
+/// Набрать текст с клавиатуры: он попадает туда, где сейчас стоит ввод.
+pub fn type_text(harness: &mut Window, text: &str) {
+    send(harness, egui::Event::Text(text.to_string()));
     harness.step();
 }
 

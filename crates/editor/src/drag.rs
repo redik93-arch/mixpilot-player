@@ -1,12 +1,12 @@
-//! Правки мышью на ленте: подрезка краёв, перетаскивание элементов и фейды.
+//! Правки мышью на ленте: подрезка краёв, перетаскивание элементов, фейды и перенос маркеров.
 //!
-//! Экран сообщает только, за что взяли элемент и где сейчас указатель. Что из этого выйдет,
-//! решается здесь: куда встанет край, к чему он прилипнет, какое действие запишется. Пока жест
-//! идёт, правка видна и слышна, но в истории её нет; с концом жеста записывается один шаг
+//! Экран сообщает только, за что взяли элемент или маркер и где сейчас указатель. Что из этого
+//! выйдет, решается здесь: куда встанет край, к чему он прилипнет, какое действие запишется. Пока
+//! жест идёт, правка видна и слышна, но в истории её нет; с концом жеста записывается один шаг
 //! отмены.
 
 use crate::editor::Editor;
-use mixpilot_editor_core::{format_clock, Action, Item, ItemId, Project, Time};
+use mixpilot_editor_core::{format_clock, Action, Item, ItemId, Marker, MarkerId, Project, Time};
 
 /// На каком расстоянии (в точках экрана) край прилипает к курсору, маркеру или чужому краю.
 pub const SNAP_PX: f64 = 8.0;
@@ -26,19 +26,39 @@ pub enum Grip {
     FadeOut,
 }
 
+/// Что тянут.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Элемент: за край, за середину или за ручку фейда.
+    Item(ItemId, Grip),
+    /// Маркер или область: за флажок на линейке.
+    Marker(MarkerId),
+}
+
+/// Что тянут и каким оно было в начале жеста.
+#[derive(Debug, Clone)]
+enum Target {
+    Item {
+        item: ItemId,
+        grip: Grip,
+        origin: Item,
+        /// На какой по счёту дорожке элемент лежал (счёт с нуля).
+        origin_track: usize,
+        /// Что едет вместе с ним, когда его взяли за середину.
+        items: Vec<ItemId>,
+    },
+    Marker {
+        marker: MarkerId,
+        origin: Marker,
+    },
+}
+
 /// Жест, который сейчас идёт.
 #[derive(Debug, Clone)]
 pub struct Drag {
-    grip: Grip,
-    item: ItemId,
+    target: Target,
     /// Момент под указателем в начале жеста.
     grabbed_at: Time,
-    /// Каким элемент был в начале жеста.
-    origin: Item,
-    /// На какой по счёту дорожке он тогда лежал (счёт с нуля).
-    origin_track: usize,
-    /// Что едет вместе с ним, когда его взяли за середину.
-    items: Vec<ItemId>,
     /// Места, к которым прилипают края: начало проекта, курсор, маркеры, края других элементов.
     points: Vec<Time>,
     /// Правка, которая запишется, если жест закончить сейчас.
@@ -47,16 +67,15 @@ pub struct Drag {
 }
 
 impl Drag {
-    pub fn grip(&self) -> Grip {
-        self.grip
+    /// Что тянут.
+    pub fn held(&self) -> Held {
+        match &self.target {
+            Target::Item { item, grip, .. } => Held::Item(*item, *grip),
+            Target::Marker { marker, .. } => Held::Marker(*marker),
+        }
     }
 
-    /// Элемент, который взяли.
-    pub fn item(&self) -> ItemId {
-        self.item
-    }
-
-    /// Место, к которому сейчас прилип край: экран рисует там линию.
+    /// Место, к которому сейчас прилип край или маркер: экран рисует там линию.
     pub fn snapped(&self) -> Option<Time> {
         self.snapped
     }
@@ -68,16 +87,40 @@ impl Drag {
 
     /// Что вышло у жеста в проекте `project`, словами.
     fn readout(&self, project: &Project) -> String {
-        match project.find_item(self.item) {
-            Some((track, index)) => readout(
-                self.grip,
-                &self.origin,
-                &project.tracks[track].items[index],
-                // дорожку называем, только если элемент переехал на другую
-                (track != self.origin_track).then_some(track + 1),
-            ),
-            None => String::new(),
+        match &self.target {
+            Target::Item {
+                item,
+                grip,
+                origin,
+                origin_track,
+                ..
+            } => match project.find_item(*item) {
+                Some((track, index)) => readout(
+                    *grip,
+                    origin,
+                    &project.tracks[track].items[index],
+                    // дорожку называем, только если элемент переехал на другую
+                    (track != *origin_track).then_some(track + 1),
+                ),
+                None => String::new(),
+            },
+            Target::Marker { marker, .. } => project.marker(*marker).map(marker_readout).unwrap_or_default(),
         }
+    }
+}
+
+/// Где сейчас маркер, словами.
+fn marker_readout(marker: &Marker) -> String {
+    let what = if marker.is_region() {
+        "Область"
+    } else {
+        "Маркер"
+    };
+    let place = format_clock(marker.pos);
+    if marker.name.is_empty() {
+        format!("{what}: {place}")
+    } else {
+        format!("{what} «{}»: {place}", marker.name)
     }
 }
 
@@ -120,14 +163,16 @@ impl Editor {
         } else {
             vec![item]
         };
-        let points = self.snap_points(&items);
+        let points = self.snap_points(&items, None);
         self.drag = Some(Drag {
-            grip,
-            item,
+            target: Target::Item {
+                item,
+                grip,
+                origin,
+                origin_track,
+                items,
+            },
             grabbed_at: at,
-            origin,
-            origin_track,
-            items,
             points,
             action: None,
             snapped: None,
@@ -135,13 +180,34 @@ impl Editor {
         true
     }
 
-    /// Места, к которым прилипают края. Элементы из `skip` не в счёт: это они и едут.
-    fn snap_points(&self, skip: &[ItemId]) -> Vec<Time> {
+    /// Взять маркер или область за флажок; `at` — момент под указателем. Область едет целиком.
+    /// Прежний незаконченный жест отменяется. Возвращает, есть ли такой маркер.
+    pub fn begin_marker_drag(&mut self, marker: MarkerId, at: Time) -> bool {
+        self.cancel_drag();
+        let Some(origin) = self.project().marker(marker).cloned() else {
+            return false;
+        };
+        let points = self.snap_points(&[], Some(marker));
+        self.drag = Some(Drag {
+            target: Target::Marker { marker, origin },
+            grabbed_at: at,
+            points,
+            action: None,
+            snapped: None,
+        });
+        true
+    }
+
+    /// Места, к которым прилипают края и маркеры. Элементы из `skip` и маркер `skip_marker` не в
+    /// счёт: это они и едут.
+    fn snap_points(&self, skip: &[ItemId], skip_marker: Option<MarkerId>) -> Vec<Time> {
         let project = self.project();
         let mut points = vec![Time::ZERO, self.cursor()];
         for marker in &project.markers {
-            points.push(marker.pos);
-            points.extend(marker.end);
+            if Some(marker.id) != skip_marker {
+                points.push(marker.pos);
+                points.extend(marker.end);
+            }
         }
         for item in project.tracks.iter().flat_map(|track| track.items.iter()) {
             if !skip.contains(&item.id) {
@@ -168,77 +234,90 @@ impl Editor {
             Time(-1)
         };
         let shift = at - drag.grabbed_at;
-        let origin = &drag.origin;
+        let points = &drag.points;
         let mut snapped = None;
         // край, который едет за указателем, прилипает к соседнему месту, а иначе встаёт на
         // границу сэмпла
-        let mut settle = |edge: Time| match nearest(&drag.points, edge, reach) {
+        let mut settle = |edge: Time| match nearest(points, edge, reach) {
             Some(point) => {
                 snapped = Some(point);
                 point
             }
             None => edge.snap_to_frames(rate),
         };
-        let action = match drag.grip {
-            Grip::Start => Action::TrimStart {
-                item: drag.item,
-                to: settle(origin.pos + shift),
+        let action = match &drag.target {
+            Target::Marker { marker, origin } => Action::MoveMarker {
+                marker: *marker,
+                pos: settle(origin.pos + shift),
             },
-            Grip::End => Action::TrimEnd {
-                item: drag.item,
-                to: settle(origin.end() + shift),
-            },
-            Grip::Body => {
-                // прилипает тот край взятого элемента, которому до своего места ближе
-                let by_start = nearest(&drag.points, origin.pos + shift, reach).map(|p| (p - origin.pos, p));
-                let by_end =
-                    nearest(&drag.points, origin.end() + shift, reach).map(|p| (p - origin.end(), p));
-                let closer = match (by_start, by_end) {
-                    (Some(a), Some(b)) if (b.0 - shift).0.abs() < (a.0 - shift).0.abs() => Some(b),
-                    (Some(a), _) => Some(a),
-                    (None, b) => b,
-                };
-                let delta = match closer {
-                    Some((delta, point)) => {
-                        snapped = Some(point);
-                        delta
+            Target::Item {
+                item,
+                grip,
+                origin,
+                items,
+                ..
+            } => match grip {
+                Grip::Start => Action::TrimStart {
+                    item: *item,
+                    to: settle(origin.pos + shift),
+                },
+                Grip::End => Action::TrimEnd {
+                    item: *item,
+                    to: settle(origin.end() + shift),
+                },
+                Grip::Body => {
+                    // прилипает тот край взятого элемента, которому до своего места ближе
+                    let by_start = nearest(points, origin.pos + shift, reach).map(|p| (p - origin.pos, p));
+                    let by_end = nearest(points, origin.end() + shift, reach).map(|p| (p - origin.end(), p));
+                    let closer = match (by_start, by_end) {
+                        (Some(a), Some(b)) if (b.0 - shift).0.abs() < (a.0 - shift).0.abs() => Some(b),
+                        (Some(a), _) => Some(a),
+                        (None, b) => b,
+                    };
+                    let delta = match closer {
+                        Some((delta, point)) => {
+                            snapped = Some(point);
+                            delta
+                        }
+                        None => shift.snap_to_frames(rate),
+                    };
+                    Action::Move {
+                        items: items.clone(),
+                        delta,
+                        track_delta,
                     }
-                    None => shift.snap_to_frames(rate),
-                };
-                Action::Move {
-                    items: drag.items.clone(),
-                    delta,
-                    track_delta,
                 }
-            }
-            Grip::FadeIn => {
-                let end = settle(origin.pos + origin.fade_in.len + shift);
-                Action::SetFadeIn {
-                    item: drag.item,
-                    len: (end - origin.pos).max(Time::ZERO),
-                    shape: origin.fade_in.shape,
+                Grip::FadeIn => {
+                    let end = settle(origin.pos + origin.fade_in.len + shift);
+                    Action::SetFadeIn {
+                        item: *item,
+                        len: (end - origin.pos).max(Time::ZERO),
+                        shape: origin.fade_in.shape,
+                    }
                 }
-            }
-            Grip::FadeOut => {
-                let start = settle(origin.end() - origin.fade_out.len + shift);
-                Action::SetFadeOut {
-                    item: drag.item,
-                    len: (origin.end() - start).max(Time::ZERO),
-                    shape: origin.fade_out.shape,
+                Grip::FadeOut => {
+                    let start = settle(origin.end() - origin.fade_out.len + shift);
+                    Action::SetFadeOut {
+                        item: *item,
+                        len: (origin.end() - start).max(Time::ZERO),
+                        shape: origin.fade_out.shape,
+                    }
                 }
-            }
+            },
         };
         if self.preview(&action) {
             // линия прилипания честная: её нет, если край до места не дошёл (упёрся в начало
             // записи, в начало проекта или в другой край того же элемента)
-            let landed = |point: Time| {
-                self.shown().item(drag.item).is_some_and(|item| match drag.grip {
+            let shown = self.shown();
+            let landed = |point: Time| match drag.held() {
+                Held::Marker(marker) => shown.marker(marker).is_some_and(|m| m.pos == point),
+                Held::Item(item, grip) => shown.item(item).is_some_and(|item| match grip {
                     Grip::Start => item.pos == point,
                     Grip::End => item.end() == point,
                     Grip::Body => item.pos == point || item.end() == point,
                     Grip::FadeIn => item.pos + item.fade_in.len == point,
                     Grip::FadeOut => item.end() - item.fade_out.len == point,
-                })
+                }),
             };
             drag.snapped = snapped.filter(|point| landed(*point));
             drag.action = Some(action);

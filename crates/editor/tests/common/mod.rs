@@ -17,12 +17,14 @@ pub const RATE: u32 = 48_000;
 /// Блок звуковой карты: 10 мс.
 const CARD_BLOCK: usize = 480;
 
-/// Пустая папка для одного теста.
+/// Пустая папка для одного теста. Путь к ней полный, с диском: редактор сам приводит пути к
+/// такому виду, и тесты сравнивают их как есть. (Когда тесты для Windows идут под Wine, папка
+/// сборки названа по-линуксовски, без диска.)
 pub fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("editor").join(name);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    dir
+    std::path::absolute(&dir).unwrap()
 }
 
 pub fn secs(s: f64) -> Time {

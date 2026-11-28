@@ -1,13 +1,13 @@
 //! Правки мышью без окна: жест начинают, ведут и заканчивают теми же командами, что и экран.
-//! Масштаб везде 100 точек экрана на секунду: край прилипает к месту, до которого не дальше
-//! 8 точек, то есть 0,08 с.
+//! Масштаб везде 100 точек экрана на секунду: край или маркер прилипает к месту, до которого не
+//! дальше 8 точек, то есть 0,08 с.
 
 mod common;
 
 use common::{editor, scratch, secs, tone, Card, RATE};
-use mixpilot_editor::drag::Grip;
+use mixpilot_editor::drag::{Grip, Held};
 use mixpilot_editor::editor::{Editor, NoticeKind};
-use mixpilot_editor_core::{Action, FadeShape, Item, ItemId, Time};
+use mixpilot_editor_core::{Action, FadeShape, Item, ItemId, MarkerId, Time};
 
 /// Редактор с двумя записями: первая длиной `first` секунд в начале первой дорожки, вторая
 /// длиной `second` секунд на второй дорожке с момента `second_at`. Ничего не выделено.
@@ -57,7 +57,7 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
 
     // взяли правый край чуть левее него самого: край едет на столько же, на сколько указатель
     assert!(editor.begin_drag(a, Grip::End, secs(3.98)));
-    assert_eq!(editor.drag().map(|d| (d.item(), d.grip())), Some((a, Grip::End)));
+    assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Item(a, Grip::End)));
     assert!(!changed(&editor), "пока указатель на месте, менять нечего");
     assert_eq!(editor.drag_readout().unwrap(), "Конец: 0:04.000, длина 4,00 с");
 
@@ -399,6 +399,130 @@ fn fade_handles_set_the_fade_length() {
     editor.end_drag();
     let fade = recorded(&editor, a).fade_out;
     assert_eq!((fade.len, fade.shape), (Time::ZERO, FadeShape::EqualPower));
+}
+
+#[test]
+fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
+    // первый элемент лежит от 0 до 4 с, второй — на другой дорожке от 6 до 8 с
+    let (mut editor, _card, a, _) = tape("drag-marker", 4.0, 2.0, 6.0);
+    editor.set_cursor(secs(5.0));
+    let other = editor.add_marker().expect("маркер встал");
+    editor.set_cursor(secs(2.5));
+    let marker = editor.add_marker().expect("маркер встал");
+    editor.set_cursor(secs(1.0));
+    let steps = editor.session().serial();
+    let place = |editor: &Editor| editor.shown().marker(marker).expect("маркер на ленте").pos;
+    let recorded_place = |editor: &Editor| editor.project().marker(marker).expect("маркер в проекте").pos;
+
+    // флажок взяли правее самого маркера: маркер едет на столько же, на сколько указатель
+    assert!(editor.begin_marker_drag(marker, secs(2.6)));
+    assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Marker(marker)));
+    assert!(!changed(&editor), "пока указатель на месте, менять нечего");
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:02.500");
+
+    editor.drag_to(secs(3.3), 0, true);
+    assert_eq!(place(&editor), secs(3.2), "на экране маркер уже на новом месте");
+    assert_eq!(recorded_place(&editor), secs(2.5), "в проекте пока на прежнем");
+    assert_eq!(editor.session().serial(), steps);
+    assert!(changed(&editor));
+    assert_eq!(snapped(&editor), None);
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:03.200");
+    // между кадрами маркер не встаёт
+    editor.drag_to(secs(3.300_007), 0, true);
+    assert_eq!(place(&editor), secs(3.2));
+
+    // маркер прилипает к концу элемента, к курсору, к началу элемента на другой дорожке, к
+    // другому маркеру и к началу проекта
+    for (pointer, sticks_to) in [(4.05, 4.0), (1.16, 1.0), (6.03, 6.0), (5.17, 5.0), (0.15, 0.0)] {
+        editor.drag_to(secs(pointer), 0, true);
+        assert_eq!(place(&editor), secs(sticks_to), "указатель на {pointer} с");
+        assert_eq!(snapped(&editor), Some(secs(sticks_to)));
+    }
+    // к месту, с которого его взяли, он не прилипает: это его собственное место, а не чужое
+    editor.drag_to(secs(2.63), 0, true);
+    assert_eq!(place(&editor), secs(2.53));
+    assert_eq!(snapped(&editor), None);
+    // с клавишей Alt маркер не прилипает ни к чему
+    editor.drag_to(secs(4.05), 0, false);
+    assert_eq!(place(&editor), secs(3.95));
+    assert_eq!(snapped(&editor), None);
+
+    // маркер проехал мимо соседнего: на ленте они по-прежнему идут по порядку
+    editor.drag_to(secs(5.6), 0, true);
+    let order: Vec<MarkerId> = editor.shown().markers.iter().map(|m| m.id).collect();
+    assert_eq!(order, [other, marker]);
+    // левее начала проекта маркеру некуда
+    editor.drag_to(secs(-3.0), 0, false);
+    assert_eq!(place(&editor), Time::ZERO);
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:00.000");
+
+    editor.drag_to(secs(3.6), 0, true);
+    editor.end_drag();
+    assert!(editor.drag().is_none());
+    assert_eq!(recorded_place(&editor), secs(3.5));
+    assert_eq!(editor.shown(), editor.project());
+    assert_eq!(
+        editor.session().serial(),
+        steps + 1,
+        "сколько бы маркер ни ездил, шаг один"
+    );
+    assert_eq!(editor.session().undo_label(), Some("Передвинуть маркер"));
+    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Маркер: 0:03.500".into()));
+    assert_eq!(editor.cursor(), secs(1.0), "курсор жест не двигает");
+    editor.undo();
+    assert_eq!(recorded_place(&editor), secs(2.5));
+
+    // маркер увели и вернули на место: записывать нечего
+    assert!(editor.begin_marker_drag(marker, secs(2.5)));
+    editor.drag_to(secs(3.0), 0, true);
+    editor.drag_to(secs(2.5), 0, true);
+    assert!(!changed(&editor));
+    editor.end_drag();
+    assert_eq!(editor.session().serial(), steps);
+
+    // у маркера с именем подпись называет его; брошенный жест возвращает маркер на место
+    assert!(editor.rename_marker(marker, "начало"));
+    let steps = editor.session().serial();
+    assert!(editor.begin_marker_drag(marker, secs(2.5)));
+    editor.drag_to(secs(3.0), 0, false);
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер «начало»: 0:03.000");
+    editor.cancel_drag();
+    assert_eq!(place(&editor), secs(2.5));
+    assert_eq!(notice_of(&editor).1, "Правка мышью отменена");
+    // новый жест поверх незаконченного бросает его так же
+    assert!(editor.begin_marker_drag(marker, secs(2.5)));
+    editor.drag_to(secs(3.0), 0, false);
+    assert!(editor.begin_drag(a, Grip::End, secs(4.0)));
+    assert_eq!(place(&editor), secs(2.5));
+    editor.cancel_drag();
+    assert_eq!(editor.session().serial(), steps);
+
+    // область едет целиком и прилипает своим началом; подпись зовёт её областью
+    let region = editor
+        .apply(Action::AddRegion {
+            from: secs(6.5),
+            to: secs(7.5),
+            name: "припев".into(),
+        })
+        .and_then(|outcome| outcome.marker)
+        .expect("область встала");
+    assert!(editor.begin_marker_drag(region, secs(6.7)));
+    editor.drag_to(secs(6.21), 0, true);
+    let moved = editor.shown().marker(region).unwrap();
+    assert_eq!((moved.pos, moved.end), (secs(6.0), Some(secs(7.0))));
+    assert_eq!(snapped(&editor), Some(secs(6.0)));
+    assert_eq!(editor.drag_readout().unwrap(), "Область «припев»: 0:06.000");
+    editor.cancel_drag();
+    // к концу области маркер прилипает так же, как к её началу
+    assert!(editor.begin_marker_drag(marker, secs(2.5)));
+    editor.drag_to(secs(7.54), 0, true);
+    assert_eq!(place(&editor), secs(7.5));
+    assert_eq!(snapped(&editor), Some(secs(7.5)));
+    editor.cancel_drag();
+
+    // маркера нет: жест не начинается
+    assert!(!editor.begin_marker_drag(MarkerId(9_999), Time::ZERO));
+    assert!(editor.drag().is_none());
 }
 
 #[test]
