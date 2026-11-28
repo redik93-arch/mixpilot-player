@@ -13,7 +13,7 @@
 mod common;
 
 use common::window::{down, move_to, settle, up, Window};
-use common::{deaf_player, scratch, secs, tone, RATE};
+use common::{deaf_player, scratch, secs, steady_tone, tone, RATE};
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -236,4 +236,33 @@ fn gestures_show_what_they_do() {
     move_to(&mut harness, handle - egui::vec2(90.0, 0.0));
     shoot(&mut harness, "12-фейд-тянут-за-ручку.png");
     up(&mut harness, handle - egui::vec2(90.0, 0.0));
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_exported_file_and_its_numbers() {
+    let mut harness = window(1.0);
+    let dir = scratch("render-export");
+    let wav = dir.join("диктор.wav");
+    steady_tone(&wav, RATE, 6.0, 1000.0, -14.0);
+    {
+        let editor = &mut harness.state_mut().editor;
+        editor.set_cursor(secs(0.75));
+        assert_eq!(editor.import_files(&[wav]), 1);
+        // жёсткий стык без фейда: в готовом файле он щёлкнет
+        editor.clear_selection();
+        for at in [secs(3.0), secs(3.4) + Time::from_frames(12, RATE)] {
+            editor.set_cursor(at);
+            editor.split();
+        }
+        let middle = editor.project().tracks[0].items[1].id;
+        editor.click_item(middle, false);
+        editor.delete(true);
+        editor.export_wav(&dir.join("выпуск 12.wav"));
+    }
+    settle(&mut harness);
+    assert!(harness.state().editor.last_export().is_some());
+    harness.get_by_label("выпуск 12.wav");
+    let image = shoot(&mut harness, "13-готовый-файл.png");
+    looks_right(&image).unwrap();
 }

@@ -51,6 +51,21 @@ pub fn tone(path: &Path, rate: u32, channels: u16, seconds: f64) {
     assert_eq!(writer.finish().unwrap(), frames as u64);
 }
 
+/// Записать стереофайл WAV с ровным тоном, пик `peak_db` дБFS. Сэмплы ложатся в файл как есть
+/// (32 бита с плавающей точкой), поэтому громкость и пик такой записи известны заранее.
+pub fn steady_tone(path: &Path, rate: u32, seconds: f64, freq: f64, peak_db: f64) {
+    let amp = 10f64.powf(peak_db / 20.0);
+    let frames = (rate as f64 * seconds).round() as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let value = (amp * (2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64).sin()) as f32;
+        samples.extend_from_slice(&[value, value]);
+    }
+    let mut writer = WavWriter::create(path, rate, 2, SampleFormat::Float32).unwrap();
+    writer.write(&samples).unwrap();
+    assert_eq!(writer.finish().unwrap(), frames as u64);
+}
+
 /// Звуковая карта теста: забирает звук у плеера тогда и столько, сколько скажет тест. Поэтому
 /// место воспроизведения в тестах известно точно, до кадра.
 pub struct Card {

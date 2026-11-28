@@ -25,6 +25,8 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    /// Показать или убрать окно с измерениями готового файла.
+    Results,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -48,7 +50,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 21] = [
+    pub const ALL: [Command; 22] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -70,6 +72,7 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomFit,
+        Command::Results,
     ];
 
     /// Название в меню.
@@ -96,6 +99,7 @@ impl Command {
             Command::ZoomIn => "Крупнее",
             Command::ZoomOut => "Мельче",
             Command::ZoomFit => "Весь проект",
+            Command::Results => "Измерения готового файла",
         }
     }
 
@@ -143,6 +147,7 @@ impl Command {
             Command::ZoomIn => &ZOOM_IN,
             Command::ZoomOut => &ZOOM_OUT,
             Command::ZoomFit => &ZOOM_FIT,
+            Command::Results => &[],
         }
     }
 

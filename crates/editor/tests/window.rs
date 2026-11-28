@@ -7,9 +7,10 @@
 mod common;
 
 use common::window::{click, items, key, settle, window, window_with_recording, CTRL};
-use common::{scratch, secs, tone, RATE};
+use common::{scratch, secs, steady_tone, tone, RATE};
 use egui::{accesskit::Role, Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
+use mixpilot_editor::commands::Command;
 use mixpilot_editor::editor::NoticeKind;
 use mixpilot_editor_core::{file, Time};
 
@@ -340,4 +341,98 @@ fn a_dropped_project_or_recording_opens() {
     assert!(harness.state().asking());
     click(&mut harness, "Не сохранять");
     assert!(harness.state().editor.project().markers.is_empty());
+}
+
+#[test]
+fn export_shows_what_is_in_the_file() {
+    let dir = scratch("window-export");
+    let wav = dir.join("тон.wav");
+    // стереотон 1 кГц с пиком −20 дБFS
+    steady_tone(&wav, RATE, 3.0, 1000.0, -20.0);
+    let (mut harness, asked) = window(vec![dir.join("ровно.wav"), dir.join("стык.wav")]);
+    // запись лежит с половины секунды: в начале готового файла тишина
+    harness.state_mut().editor.set_cursor(secs(0.5));
+    assert_eq!(harness.state_mut().editor.import_files(&[wav]), 1);
+    settle(&mut harness);
+    let results = |harness: &common::window::Window| {
+        harness
+            .query_by_role_and_label(Role::Window, "Готовый файл")
+            .is_some()
+    };
+    assert!(!results(&harness) && !harness.state().enabled(Command::Results));
+
+    // после экспорта окно с измерениями открывается само
+    click(&mut harness, "Экспорт");
+    assert_eq!(*asked.borrow(), ["export Новый проект.wav"]);
+    settle(&mut harness);
+    assert!(results(&harness));
+    for label in [
+        "ровно.wav",
+        "0:03.500",
+        "−20,2 LUFS",
+        "−20,0 dBTP",
+        "0,50 с",
+        "0,00 с",
+    ] {
+        harness.get_by_label(label);
+    }
+    assert_eq!(
+        harness.query_all_by_label("нет").count(),
+        2,
+        "ни перегруза, ни щелчков"
+    );
+
+    // жёсткий стык: в готовом файле щелчок, и по его времени в окне курсор встаёт на стык
+    {
+        let editor = &mut harness.state_mut().editor;
+        editor.clear_selection();
+        for at in [secs(1.5), secs(1.6) + Time::from_frames(12, RATE)] {
+            editor.set_cursor(at);
+            editor.split();
+        }
+        let middle = editor.project().tracks[0].items[1].id;
+        editor.click_item(middle, false);
+        editor.delete(true);
+        editor.set_cursor(Time::ZERO);
+    }
+    click(&mut harness, "Экспорт");
+    settle(&mut harness);
+    harness.get_by_label("стык.wav");
+    assert_eq!(harness.query_all_by_label("нет").count(), 1, "перегруза нет");
+    click(&mut harness, "0:01.500");
+    assert_eq!(harness.state().editor.cursor(), secs(1.5));
+
+    // колесо над окном измерений ленту под ним не трогает, а над лентой меняет масштаб
+    let wheel = |harness: &mut common::window::Window, at: egui::Pos2| {
+        harness.event(egui::Event::PointerMoved(at));
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run_steps(12);
+        harness.state().editor.view.px_per_sec
+    };
+    let before = harness.state().editor.view.px_per_sec;
+    let over_window = harness
+        .get_by_role_and_label(Role::Window, "Готовый файл")
+        .rect()
+        .center();
+    assert_eq!(wheel(&mut harness, over_window), before);
+    let over_tape = harness.get_by_label("Лента дорожки 1").rect().center();
+    assert!(wheel(&mut harness, over_tape) > before);
+
+    // окно закрывается и открывается снова из меню
+    click(&mut harness, "Close window");
+    assert!(!results(&harness));
+    click(&mut harness, "Вид");
+    click(&mut harness, "Измерения готового файла");
+    assert!(results(&harness));
+
+    // у нового проекта готового файла нет
+    key(&mut harness, CTRL, Key::N);
+    click(&mut harness, "Не сохранять");
+    assert!(!results(&harness) && !harness.state().enabled(Command::Results));
 }

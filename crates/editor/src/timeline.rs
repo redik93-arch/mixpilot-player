@@ -304,7 +304,8 @@ impl Timeline {
     fn wheel(&mut self, ui: &Ui, editor: &mut Editor, area: Rect) {
         let (scroll, zoom, pointer) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
-        let Some(pointer) = pointer.filter(|p| area.contains(*p)) else {
+        // над лентой, а не над тем, что лежит поверх неё: меню или окно измерений
+        let Some(pointer) = pointer.filter(|_| ui.rect_contains_pointer(area)) else {
             return;
         };
         let x = (pointer.x - area.left()) as f64;

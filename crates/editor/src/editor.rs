@@ -7,7 +7,8 @@ use crate::drag::Drag;
 use crate::media::{Media, Wave};
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
-    render_to_file, Library, Player, RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
+    measure_file, render_to_file, Library, Measure, Player, RenderReport, RenderSpec, SampleFormat,
+    SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
     file, format_clock, Action, ActionError, ItemId, Outcome, Project, Session, SourceId, Time, TrackId,
@@ -46,21 +47,72 @@ pub enum Saved {
     Failed,
 }
 
+/// Чем занят экспорт.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportStage {
+    /// Проект сводится в файл.
+    Writing,
+    /// Готовый файл читается с диска и измеряется.
+    Measuring,
+}
+
+/// Готовый файл последнего экспорта и то, что в нём получилось.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Exported {
+    pub path: PathBuf,
+    /// Длина файла.
+    pub length: Time,
+    pub report: RenderReport,
+    /// Измерение файла, прочитанного с диска: громкость, пики, тишина по краям, щелчки. Если
+    /// измерения нет — причина словами.
+    pub measure: Result<Measure, String>,
+}
+
+/// Что ответил поток экспорта, когда файл записан.
+struct Written {
+    report: RenderReport,
+    /// `Ok(None)` — измерение прервали.
+    measure: Result<Option<Measure>, String>,
+}
+
+type ExportResult = Result<Option<Written>, String>;
+
 struct Export {
     path: PathBuf,
-    progress: Arc<AtomicU32>,
+    /// Частота готового файла.
+    rate: u32,
+    /// Готовая доля записи файла и его измерения, в тысячных.
+    written: Arc<AtomicU32>,
+    measured: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
-    done: Receiver<Result<Option<RenderReport>, String>>,
+    done: Receiver<ExportResult>,
     worker: JoinHandle<()>,
 }
 
 impl Export {
     /// Остановить экспорт и дождаться его потока: пока поток жив, он держит открытыми записи
     /// проекта и готовый файл. Ждать недолго: поток проверяет отмену после каждого блока звука.
-    fn stop(self) {
+    /// Возвращает то, что поток успел: недописанный файл он убирает сам, записанный остаётся.
+    fn stop(self) -> (PathBuf, u32, ExportResult) {
         self.cancel.store(true, Relaxed);
         let _ = self.worker.join();
+        let result = self
+            .done
+            .try_recv()
+            .unwrap_or_else(|_| Err("поток экспорта оборвался".into()));
+        (self.path, self.rate, result)
     }
+}
+
+/// Измерить готовый файл. Он читается с диска заново: измеряется то, что на самом деле записано,
+/// после округления до 24 бит и среза по полной шкале. `Ok(None)` — измерение прервали.
+fn measure_written(
+    path: &Path,
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+) -> Result<Option<Measure>, String> {
+    let file = WavFile::open(path).map_err(|e| e.to_string())?;
+    measure_file(&file, progress, cancel).map_err(|e| e.to_string())
 }
 
 pub struct Editor {
@@ -87,6 +139,9 @@ pub struct Editor {
     pub fit_pending: bool,
     notice: Option<Notice>,
     export: Option<Export>,
+    exported: Option<Exported>,
+    /// Сколько раз экспорт закончился записанным файлом.
+    export_count: u64,
     started: Instant,
 }
 
@@ -141,6 +196,8 @@ impl Editor {
             fit_pending: false,
             notice: None,
             export: None,
+            exported: None,
+            export_count: 0,
             started: Instant::now(),
         };
         if let Some(problem) = editor.player.output_problem() {
@@ -346,6 +403,8 @@ impl Editor {
     fn replace_session(&mut self, session: Session) {
         self.player.stop();
         self.cancel_export();
+        // готовый файл прежнего проекта к новому не относится
+        self.exported = None;
         self.session = session;
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.cursor = Time::ZERO;
@@ -542,15 +601,26 @@ impl Editor {
             format: SampleFormat::Pcm24,
             ..RenderSpec::whole_project(&project, path.clone())
         };
-        let progress = Arc::new(AtomicU32::new(0));
+        let rate = spec.sample_rate;
+        let written = Arc::new(AtomicU32::new(0));
+        let measured = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, done) = channel();
-        let (thread_progress, thread_cancel) = (progress.clone(), cancel.clone());
+        let (thread_written, thread_measured, thread_cancel) =
+            (written.clone(), measured.clone(), cancel.clone());
         let spawned = std::thread::Builder::new()
             .name("mixpilot-editor-export".into())
             .spawn(move || {
-                let result = render_to_file(&project, &bank, &spec, &thread_progress, &thread_cancel)
+                let rendered = render_to_file(&project, &bank, &spec, &thread_written, &thread_cancel)
                     .map_err(|e| e.to_string());
+                // записи проекта больше не нужны: дальше читается только готовый файл
+                drop((project, bank));
+                let result = rendered.map(|written| {
+                    written.map(|report| Written {
+                        report,
+                        measure: measure_written(&spec.path, &thread_measured, &thread_cancel),
+                    })
+                });
                 let _ = sender.send(result);
             });
         match spawned {
@@ -558,7 +628,9 @@ impl Editor {
                 self.session.note("export");
                 self.export = Some(Export {
                     path,
-                    progress,
+                    rate,
+                    written,
+                    measured,
                     cancel,
                     done,
                     worker,
@@ -568,17 +640,41 @@ impl Editor {
         }
     }
 
-    /// Готовая доля экспорта от 0 до 1, пока он идёт.
+    /// Готовая доля экспорта от 0 до 1, пока он идёт: первая половина — запись файла, вторая —
+    /// его измерение.
     pub fn export_progress(&self) -> Option<f32> {
         self.export
             .as_ref()
-            .map(|e| e.progress.load(Relaxed) as f32 / 1000.0)
+            .map(|e| (e.written.load(Relaxed) + e.measured.load(Relaxed)) as f32 / 2000.0)
     }
 
+    /// Чем экспорт занят сейчас.
+    pub fn export_stage(&self) -> Option<ExportStage> {
+        self.export.as_ref().map(|e| {
+            if e.written.load(Relaxed) < 1000 {
+                ExportStage::Writing
+            } else {
+                ExportStage::Measuring
+            }
+        })
+    }
+
+    /// Готовый файл последнего экспорта этого проекта и его измерение.
+    pub fn last_export(&self) -> Option<&Exported> {
+        self.exported.as_ref()
+    }
+
+    /// Сколько раз экспорт закончился записанным файлом: по этому счёту экран замечает новый.
+    pub fn export_count(&self) -> u64 {
+        self.export_count
+    }
+
+    /// Остановить экспорт. Недописанный файл убирается. Если файл уже записан и шло его
+    /// измерение, файл остаётся, только без измерения.
     pub fn cancel_export(&mut self) {
         if let Some(export) = self.export.take() {
-            export.stop();
-            self.info("Экспорт отменён");
+            let (path, rate, result) = export.stop();
+            self.finish_export(path, rate, result);
         }
     }
 
@@ -591,29 +687,70 @@ impl Editor {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("поток экспорта оборвался".into()),
         };
-        let name = file_name(&export.path);
         // поток уже ответил и кончается: с ним закрываются и его копии записей
         if let Some(export) = self.export.take() {
             let _ = export.worker.join();
+            self.finish_export(export.path, export.rate, result);
         }
-        match result {
-            Ok(Some(report)) => {
-                let rate = self.project().sample_rate;
-                let length = format_clock(Time::from_frames(report.frames as i64, rate));
-                let peak = db_text(20.0 * report.peak.max(1e-10).log10());
-                if report.over > 0 {
-                    self.warn(format!(
-                        "Готово: {name}, {length}. Пик {peak} дБ: звук громче полной шкалы, срезано сэмплов: {}. \
-                         Убавьте громкость и экспортируйте ещё раз.",
-                        report.over
-                    ));
-                } else {
-                    self.info(format!("Готово: {name}, {length}, пик {peak} дБ"));
+    }
+
+    /// Экспорт кончился: сказать чем и запомнить готовый файл.
+    fn finish_export(&mut self, path: PathBuf, rate: u32, result: ExportResult) {
+        let name = file_name(&path);
+        let Written { report, measure } = match result {
+            Ok(Some(written)) => written,
+            Ok(None) => return self.info("Экспорт отменён"),
+            Err(e) => return self.error(format!("Экспорт не удался. {e}")),
+        };
+        let length = Time::from_frames(report.frames as i64, rate);
+        let clock = format_clock(length);
+        let peak = db_text(20.0 * report.peak.max(1e-10).log10());
+        let (kind, text, measure) = match measure {
+            Ok(Some(measure)) => {
+                let mut text = format!(
+                    "Готово: {name}, {clock} · {} LUFS · пик {} dBTP",
+                    db_text(measure.lufs_integrated as f32),
+                    db_text(measure.true_peak_db as f32)
+                );
+                if measure.clicks > 0 {
+                    text += &format!(" · щелчков: {}", measure.clicks);
                 }
+                let kind = if measure.clip_runs > 0 {
+                    text += &format!(". В файле перегруз, мест: {}.", measure.clip_runs);
+                    NoticeKind::Warning
+                } else {
+                    NoticeKind::Info
+                };
+                (kind, text, Ok(measure))
             }
-            Ok(None) => self.info("Экспорт отменён"),
-            Err(e) => self.error(format!("Экспорт не удался. {e}")),
+            Ok(None) => (
+                NoticeKind::Info,
+                format!("Готово: {name}, {clock}, пик {peak} дБ. Измерение прервано."),
+                Err("измерение прервано".to_string()),
+            ),
+            Err(e) => (
+                NoticeKind::Warning,
+                format!("Готово: {name}, {clock}, пик {peak} дБ. Измерить файл не удалось: {e}"),
+                Err(format!("файл не прочитался ({e})")),
+            ),
+        };
+        if report.over > 0 {
+            // звук вышел за полную шкалу ещё до записи: это важнее остальных чисел
+            self.warn(format!(
+                "Готово: {name}, {clock}. Пик {peak} дБ: звук громче полной шкалы, срезано сэмплов: {}. \
+                 Убавьте громкость и экспортируйте ещё раз.",
+                report.over
+            ));
+        } else {
+            self.notify(kind, text);
         }
+        self.exported = Some(Exported {
+            path,
+            length,
+            report,
+            measure,
+        });
+        self.export_count += 1;
     }
 
     // ---- правки ----
@@ -875,7 +1012,7 @@ impl Editor {
 impl Drop for Editor {
     fn drop(&mut self) {
         if let Some(export) = self.export.take() {
-            export.stop();
+            let _ = export.stop();
         }
     }
 }

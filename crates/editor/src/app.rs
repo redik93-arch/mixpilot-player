@@ -2,15 +2,15 @@
 
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
-use crate::editor::{Editor, NoticeKind, Saved};
+use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved};
 use crate::theme;
 use crate::timeline::Timeline;
 use egui::{
-    pos2, vec2, Align, Button, Color32, FontId, Layout, Painter, Rect, Response, RichText, Role, Sense,
-    Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, FontId, Layout, Painter, Rect, Response, RichText, Role,
+    Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
-use mixpilot_editor_core::format_clock;
+use mixpilot_editor_core::{format_clock, Time};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +39,10 @@ pub struct EditorApp {
     closing: bool,
     /// Заголовок, который сейчас стоит у окна.
     title: String,
+    /// Открыто ли окно с измерениями готового файла.
+    results_open: bool,
+    /// Который по счёту готовый файл в нём уже показан: новый открывает окно сам.
+    results_seen: u64,
 }
 
 impl EditorApp {
@@ -56,6 +60,8 @@ impl EditorApp {
             question: None,
             closing: false,
             title: String::new(),
+            results_open: false,
+            results_seen: 0,
         }
     }
 
@@ -120,6 +126,7 @@ impl EditorApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.timeline.show(ui, &mut self.editor));
+        self.results(&ctx);
         self.ask(&ctx);
 
         let title = self.editor.title();
@@ -137,6 +144,7 @@ impl EditorApp {
         match command {
             Command::Save => editor.session().is_dirty() || editor.session().file().is_none(),
             Command::Export => !editor.project().end().is_zero() && editor.export_progress().is_none(),
+            Command::Results => editor.last_export().is_some(),
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
             Command::Delete | Command::RippleDelete => !editor.selection().is_empty(),
@@ -201,6 +209,7 @@ impl EditorApp {
             Command::ZoomIn => self.editor.zoom(1.5),
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
+            Command::Results => self.results_open = !self.results_open,
         }
     }
 
@@ -365,6 +374,8 @@ impl EditorApp {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {
                     self.menu_item(ui, command);
                 }
+                ui.separator();
+                self.menu_item(ui, Command::Results);
             });
             ui.menu_button("Транспорт", |ui| {
                 for command in [
@@ -461,10 +472,14 @@ impl EditorApp {
                     if ui.button("Отмена").clicked() {
                         self.editor.cancel_export();
                     }
+                    let stage = match self.editor.export_stage() {
+                        Some(ExportStage::Measuring) => "Измерение",
+                        _ => "Экспорт",
+                    };
                     ui.add(
                         egui::ProgressBar::new(progress)
                             .desired_width(160.0)
-                            .text(format!("Экспорт: {:.0}%", progress * 100.0)),
+                            .text(format!("{stage}: {:.0}%", progress * 100.0)),
                     );
                 }
                 // сообщение занимает всё место, что осталось между часами и правым краем
@@ -483,6 +498,143 @@ impl EditorApp {
         });
         ui.add_space(5.0);
     }
+}
+
+/// Сколько мест щелчков показывает окно измерений.
+const CLICKS_SHOWN: usize = 4;
+
+impl EditorApp {
+    /// Окно с измерениями готового файла: что на самом деле легло на диск.
+    fn results(&mut self, ctx: &egui::Context) {
+        let count = self.editor.export_count();
+        if count != self.results_seen {
+            // новый готовый файл показывает свои измерения сам
+            self.results_seen = count;
+            self.results_open = true;
+        }
+        let Some(exported) = self.editor.last_export() else {
+            self.results_open = false;
+            return;
+        };
+        if !self.results_open {
+            return;
+        }
+        let mut open = true;
+        let mut jump = None;
+        // над строкой транспорта, у правого края
+        let corner = ctx.content_rect().right_bottom() - vec2(14.0, 68.0);
+        egui::Window::new("Готовый файл")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .default_pos(corner)
+            .show(ctx, |ui| jump = results_table(ui, exported));
+        self.results_open = open;
+        if let Some(time) = jump {
+            self.editor.set_cursor(time);
+            let width = self.editor.lane_width;
+            self.editor.view.reveal(time, width);
+        }
+    }
+}
+
+/// Секунды для показа: два знака и запятая.
+fn seconds_text(seconds: f64) -> String {
+    format!("{seconds:.2} с").replace('.', ",")
+}
+
+/// Строки окна измерений. Возвращает место щелчка, на которое нажали: туда нужно поставить курсор.
+fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
+    let mut jump = None;
+    let name = exported
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    ui.label(RichText::new(name).strong())
+        .on_hover_text(exported.path.display().to_string());
+    ui.add_space(4.0);
+    let row = |ui: &mut Ui, name: &str, hint: &str, value: RichText| {
+        ui.label(RichText::new(name).color(theme::TEXT_DIM))
+            .on_hover_text(hint);
+        ui.label(value);
+        ui.end_row();
+    };
+    egui::Grid::new("results")
+        .num_columns(2)
+        .spacing(vec2(18.0, 5.0))
+        .show(ui, |ui| {
+            row(ui, "Длина", "Длина готового файла", format_clock(exported.length).into());
+            let Ok(measure) = &exported.measure else {
+                return;
+            };
+            row(
+                ui,
+                "Громкость",
+                "Громкость всего файла по EBU R 128 (интегральная)",
+                format!("{} LUFS", db_text(measure.lufs_integrated as f32)).into(),
+            );
+            row(
+                ui,
+                "Истинный пик",
+                "Наибольшее значение волны, считая и то, что между сэмплами",
+                format!("{} dBTP", db_text(measure.true_peak_db as f32)).into(),
+            );
+            let clipping = if measure.clip_runs == 0 {
+                RichText::new("нет")
+            } else {
+                RichText::new(format!(
+                    "мест: {}, сэмплов: {}",
+                    measure.clip_runs, measure.clipped_samples
+                ))
+                .color(theme::WARNING)
+            };
+            row(
+                ui,
+                "Перегруз",
+                "Места, где два и больше сэмплов подряд стоят на полной шкале",
+                clipping,
+            );
+            row(
+                ui,
+                "Тишина в начале",
+                "Сколько секунд в начале файла тише −60 дБFS",
+                seconds_text(measure.leading_silence).into(),
+            );
+            row(
+                ui,
+                "Тишина в конце",
+                "Сколько секунд в конце файла тише −60 дБFS",
+                seconds_text(measure.trailing_silence).into(),
+            );
+            ui.label(RichText::new("Щелчки").color(theme::TEXT_DIM))
+                .on_hover_text(
+                    "Разрывы волны: стык или начало звука без фейда. Нажмите на время, чтобы поставить туда курсор.",
+                );
+            if measure.clicks == 0 {
+                ui.label("нет");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(measure.clicks.to_string()).color(theme::WARNING));
+                    for seconds in measure.click_times.iter().take(CLICKS_SHOWN) {
+                        let time = Time::from_secs_f64(*seconds);
+                        if ui.link(format_clock(time)).clicked() {
+                            jump = Some(time);
+                        }
+                    }
+                    if measure.clicks > CLICKS_SHOWN {
+                        ui.label("…");
+                    }
+                });
+            }
+            ui.end_row();
+        });
+    if let Err(why) = &exported.measure {
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Измерения нет: {why}.")).color(theme::WARNING));
+    }
+    jump
 }
 
 impl eframe::App for EditorApp {

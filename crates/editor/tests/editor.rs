@@ -2,11 +2,11 @@
 
 mod common;
 
-use common::{editor, scratch, secs, tone, wait, RATE};
-use mixpilot_editor::editor::{NoticeKind, Saved, DEFAULT_RATE};
+use common::{editor, scratch, secs, steady_tone, tone, wait, RATE};
+use mixpilot_editor::editor::{Editor, ExportStage, Exported, NoticeKind, Saved, DEFAULT_RATE};
 use mixpilot_editor::media::Wave;
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, Time};
+use mixpilot_editor_core::{file, Action, FadeShape, Time};
 use std::fs;
 use std::sync::Arc;
 
@@ -478,15 +478,177 @@ fn export_writes_the_whole_project_to_a_wav_file() {
 
     let (kind, text) = notice_of(&editor);
     assert_eq!(kind, NoticeKind::Info, "{text}");
-    assert!(text.starts_with("Готово: готово.wav, 0:01.500, пик "), "{text}");
+    assert!(text.starts_with("Готово: готово.wav, 0:01.500 · "), "{text}");
     let info = WavFile::open(&dir.join("готово.wav")).unwrap().info();
     assert_eq!((info.sample_rate, info.channels, info.bits()), (44_100, 2, 24));
     assert_eq!(info.frames, 66_150);
+    let exported = editor.last_export().expect("готовый файл запомнен");
+    assert_eq!(exported.path, dir.join("готово.wav"));
+    assert_eq!((exported.length, exported.report.frames), (secs(1.5), 66_150));
     assert!(!dir.join("ещё раз.wav").exists());
     assert!(
         !editor.session().is_dirty() || editor.session().can_undo(),
         "экспорт сам проект не меняет"
     );
+}
+
+/// Экспортировать проект и дождаться конца.
+fn export(editor: &mut Editor, path: &std::path::Path) -> Exported {
+    editor.export_wav(path);
+    wait(editor, "конец экспорта", |e| {
+        e.export_progress().is_none()
+    });
+    editor.last_export().expect("готовый файл запомнен").clone()
+}
+
+#[test]
+fn the_exported_file_is_measured() {
+    let dir = scratch("export-measure");
+    // стереотон 1 кГц с пиком −20 дБFS: его громкость по EBU R 128 — −20 LUFS
+    let wav = dir.join("тон.wav");
+    steady_tone(&wav, RATE, 3.0, 1000.0, -20.0);
+    let (mut editor, _card) = editor();
+    assert!(editor.last_export().is_none());
+    // запись лежит с половины секунды: в начале готового файла будет тишина
+    editor.set_cursor(secs(0.5));
+    editor.import_files(std::slice::from_ref(&wav));
+
+    let done = export(&mut editor, &dir.join("ровно.wav"));
+    // на 0,2 ниже −20: блоки по 400 мс, в которые попало начало тона, заполнены им не целиком
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Готово: ровно.wav, 0:03.500 · −20,2 LUFS · пик −20,0 dBTP".into()
+        )
+    );
+    assert_eq!((done.path, done.length), (dir.join("ровно.wav"), secs(3.5)));
+    assert_eq!(editor.export_count(), 1);
+    // измерен сам файл: 24 бита, прочитанные с диска
+    let m = done.measure.expect("файл измерен");
+    assert_eq!((m.sample_rate, m.channels, m.frames), (RATE, 2, 168_000));
+    assert!((m.lufs_integrated + 20.2).abs() < 0.05, "{}", m.lufs_integrated);
+    assert!(
+        (m.lufs_momentary_max + 20.0).abs() < 0.05,
+        "{}",
+        m.lufs_momentary_max
+    );
+    assert!((m.true_peak_db + 20.0).abs() < 0.05, "{}", m.true_peak_db);
+    assert!((m.leading_silence - 0.5).abs() < 0.011, "{}", m.leading_silence);
+    assert_eq!((m.trailing_silence, m.clip_runs, m.clicks), (0.0, 0, 0));
+
+    // вырезаем кусок так, чтобы на стыке волна рвалась: левая часть кончается у нуля, правая
+    // начинается с вершины (четверть периода тона — 12 кадров)
+    editor.clear_selection();
+    for at in [secs(1.5), secs(1.6) + Time::from_frames(12, RATE)] {
+        editor.set_cursor(at);
+        editor.split();
+    }
+    let items = &editor.project().tracks[0].items;
+    let (left, middle) = (items[0].id, items[1].id);
+    editor.click_item(middle, false);
+    editor.delete(true);
+    let right = editor.project().tracks[0].items[1].id;
+    let done = export(&mut editor, &dir.join("стык.wav"));
+    let (kind, text) = notice_of(&editor);
+    assert!(
+        kind == NoticeKind::Info && text.ends_with(" · щелчков: 1"),
+        "{text}"
+    );
+    let m = done.measure.expect("файл измерен");
+    assert_eq!(m.clicks, 1, "{:?}", m.click_times);
+    assert!((m.click_times[0] - 1.5).abs() < 0.001, "{:?}", m.click_times);
+
+    // с фейдами по 10 мс на стыке щелчка нет
+    for action in [
+        Action::SetFadeOut {
+            item: left,
+            len: Time::from_millis(10),
+            shape: FadeShape::Linear,
+        },
+        Action::SetFadeIn {
+            item: right,
+            len: Time::from_millis(10),
+            shape: FadeShape::Linear,
+        },
+    ] {
+        assert!(editor.apply(action).is_some());
+    }
+    let done = export(&mut editor, &dir.join("фейды.wav"));
+    assert_eq!(done.measure.expect("файл измерен").clicks, 0);
+    assert_eq!(notice_of(&editor).0, NoticeKind::Info);
+
+    // громкость дорожки +21 дБ: тон выходит за полную шкалу, и в файле он срезан
+    let track = editor.project().tracks[0].id;
+    assert!(editor
+        .apply(Action::SetTrackGain { track, gain_db: 21.0 })
+        .is_some());
+    let done = export(&mut editor, &dir.join("громко.wav"));
+    let (kind, text) = notice_of(&editor);
+    assert_eq!(kind, NoticeKind::Warning, "{text}");
+    assert!(
+        text.starts_with("Готово: громко.wav, ") && text.contains("Пик +1,0 дБ: звук громче полной шкалы"),
+        "{text}"
+    );
+    assert!(done.report.over > 0);
+    let m = done.measure.expect("файл измерен");
+    assert!(m.clip_runs > 0 && m.sample_peak_db.abs() < 0.001, "{m:?}");
+    assert_eq!(editor.export_count(), 4);
+
+    // готовый файл относится к своему проекту
+    editor.new_project();
+    assert!(editor.last_export().is_none());
+}
+
+#[test]
+fn cancelling_keeps_a_file_that_is_already_written() {
+    let dir = scratch("export-cancel");
+    let wav = dir.join("долгая.wav");
+    tone(&wav, RATE, 2, 20.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(std::slice::from_ref(&wav));
+
+    // отмена, пока файл пишется: файла нет
+    let early = dir.join("рано.wav");
+    editor.export_wav(&early);
+    assert_eq!(editor.export_stage(), Some(ExportStage::Writing));
+    assert!(editor.export_progress().is_some_and(|p| p < 0.5));
+    editor.cancel_export();
+    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Экспорт отменён".into()));
+    assert!(!early.exists() && editor.last_export().is_none());
+    assert_eq!((editor.export_stage(), editor.export_count()), (None, 0));
+
+    // отмена, пока записанный файл измеряется: файл остаётся, только без измерения. Измерение
+    // может кончиться раньше, чем тест успеет его прервать; тогда попытка повторяется
+    for attempt in 0..5 {
+        let path = dir.join(format!("поздно {attempt}.wav"));
+        editor.export_wav(&path);
+        wait(&mut editor, "запись файла", |e| {
+            e.export_stage() != Some(ExportStage::Writing)
+        });
+        if editor.export_stage().is_none() {
+            continue;
+        }
+        assert!(editor.export_progress().is_some_and(|p| p >= 0.5));
+        editor.cancel_export();
+        let exported = editor.last_export().expect("готовый файл запомнен");
+        if exported.measure.is_ok() {
+            continue;
+        }
+        assert_eq!(exported.path, path);
+        assert_eq!(exported.measure, Err("измерение прервано".to_string()));
+        assert_eq!(WavFile::open(&path).unwrap().info().frames, 20 * RATE as u64);
+        let (kind, text) = notice_of(&editor);
+        assert_eq!(kind, NoticeKind::Info, "{text}");
+        assert!(
+            text.starts_with(&format!("Готово: поздно {attempt}.wav, 0:20.000, пик "))
+                && text.ends_with(" дБ. Измерение прервано."),
+            "{text}"
+        );
+        assert!(editor.export_progress().is_none() && editor.export_stage().is_none());
+        return;
+    }
+    panic!("измерение пять раз кончилось раньше, чем его успели прервать");
 }
 
 #[test]

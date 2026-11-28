@@ -1,11 +1,12 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
 //! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез во время звука,
-//! маркер, экспорт, сохранение и повторное открытие проекта — и закрывается. Так готовую сборку
-//! проверяют там, где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
+//! маркер, экспорт с измерением готового файла, сохранение и повторное открытие проекта — и
+//! закрывается. Так готовую сборку проверяют там, где за компьютером никого нет. Тот же сценарий
+//! идёт в тестах без окна.
 
 use crate::app::EditorApp;
-use crate::editor::NoticeKind;
+use crate::editor::{db_text, NoticeKind};
 use crate::media::Wave;
 use crate::theme;
 use egui::{Color32, ColorImage, ViewportCommand};
@@ -234,6 +235,31 @@ impl Smoke {
                         info.sample_rate, info.channels, info.frames
                     ));
                 }
+                // редактор сам измерил записанный файл: числа те же на любой системе
+                let measured = self
+                    .app
+                    .editor
+                    .last_export()
+                    .ok_or("редактор не запомнил готовый файл")?
+                    .measure
+                    .clone()
+                    .map_err(|why| format!("готовый файл не измерен: {why}"))?;
+                let loudness = measured.lufs_integrated;
+                if measured.frames != info.frames
+                    || !(-14.0..-4.0).contains(&loudness)
+                    || measured.clip_runs != 0
+                    || measured.clicks != 0
+                {
+                    return Err(format!(
+                        "измерение готового файла не то: кадров {}, {loudness:.2} LUFS, перегрузов {}, щелчков {}",
+                        measured.frames, measured.clip_runs, measured.clicks
+                    ));
+                }
+                self.notes.push(format!(
+                    "Готовый файл: {} LUFS, истинный пик {} dBTP, перегруза и щелчков нет",
+                    db_text(loudness as f32),
+                    db_text(measured.true_peak_db as f32)
+                ));
                 let project = self.dir.join(format!("проба.{}", file::EXTENSION));
                 let editor = &mut self.app.editor;
                 if !editor.save_as(&project) {
