@@ -625,14 +625,33 @@ pub fn html(session: &LessonSession, info: &ReportInfo, theory: &dyn Fn(&str) ->
 
 /// Записать файл так, чтобы на его месте никогда не лежала половина: сначала рядом, потом
 /// переименовать.
+///
+/// В Windows только что записанный файл на миг держит антивирус, и переименование получает отказ:
+/// тогда оно повторяется, до девяти раз с паузой в 25 мс.
 pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     let temp = path.with_file_name(name);
     std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            // 32 и 33 — «файл занят другим процессом» и «часть файла заблокирована» в Windows
+            Err(e)
+                if tries < 8
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp);
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Записать сводку и страницу отчёта в папку ученика. Возвращает путь страницы.

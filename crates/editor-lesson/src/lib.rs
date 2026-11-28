@@ -6,6 +6,7 @@
 //! Окна здесь нет, поэтому уроки целиком проверяются автотестами на любой системе.
 
 pub mod checks;
+pub mod data;
 pub mod fmt;
 pub mod lesson;
 pub mod report;

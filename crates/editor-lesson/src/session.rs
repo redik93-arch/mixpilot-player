@@ -1275,17 +1275,19 @@ impl LessonSession {
     }
 }
 
-/// Имя папки или файла из имени ученика: без знаков, которых нет в именах файлов Windows.
+/// Имя папки или файла из имени ученика: без знаков, которых не терпит Windows.
 ///
-/// Подряд идущие запретные знаки дают один `_`, подряд идущие пробелы — один пробел; от имени
-/// остаётся не больше 60 знаков. Точки и пробелы в конце Windows отбрасывает сама, поэтому их
-/// здесь тоже нет: имя из одних точек не уводит из папки учеников.
+/// Правило то же, что у приложения MixPilot для папок учеников: подряд идущие запретные и
+/// управляющие знаки дают один `_`, подряд идущие пробелы — один пробел, точки и пробелы по краям
+/// отбрасываются (Windows отбрасывает их сама, а имя из одних точек увело бы из папки учеников),
+/// от имени остаётся не больше 60 знаков. Имена устройств Windows (CON, NUL, COM1…) папкой быть
+/// не могут и получают `_` в начале. Пустое имя — «ученик».
 pub fn safe_name(name: &str) -> String {
     let mut out = String::new();
     let (mut last_forbidden, mut last_space) = (false, false);
-    for c in name.trim().chars() {
-        let forbidden = "\\/:*?\"<>|".contains(c);
-        let space = c.is_whitespace();
+    for c in name.chars() {
+        let forbidden = "\\/:*?\"<>|".contains(c) || c < ' ';
+        let space = !forbidden && c.is_whitespace();
         if forbidden {
             if !last_forbidden {
                 out.push('_');
@@ -1299,10 +1301,19 @@ pub fn safe_name(name: &str) -> String {
         }
         (last_forbidden, last_space) = (forbidden, space);
     }
-    let short: String = out.chars().take(60).collect();
-    let short = short.trim_end_matches([' ', '.']);
+    let edge = [' ', '.'];
+    let short: String = out.trim_matches(edge).chars().take(60).collect();
+    let short = short.trim_end_matches(edge);
+    let lower = short.to_lowercase();
+    let numbered = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit())
+    };
     if short.is_empty() {
         "ученик".into()
+    } else if matches!(lower.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt") {
+        format!("_{short}")
     } else {
         short.into()
     }
@@ -1364,6 +1375,15 @@ mod tests {
         );
         // уже безопасное имя не меняется: папка из учётной записи приходит готовой
         assert_eq!(safe_name("кто_ _я_"), "кто_ _я_");
+        // управляющие знаки — как запретные; точки и пробелы в начале тоже лишние
+        assert_eq!(safe_name("Анна\tПетрова\n"), "Анна_Петрова_");
+        assert_eq!(safe_name(" .. Анна"), "Анна");
+        // имена устройств Windows папкой быть не могут
+        assert_eq!(safe_name("NUL"), "_NUL");
+        assert_eq!(safe_name("com7"), "_com7");
+        assert_eq!(safe_name("com"), "com");
+        assert_eq!(safe_name("com12"), "com12");
+        assert_eq!(safe_name("Конь"), "Конь");
     }
 
     #[test]
