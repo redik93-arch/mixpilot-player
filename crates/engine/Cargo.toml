@@ -1,0 +1,13 @@
+[package]
+name = "mixpilot-engine"
+description = "Ядро плеера MixPilot: чтение WAV, сведение стемов по выходам, транспорт, гейн. Без звуковых устройств"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rtrb = "0.4.1"
+
+[dev-dependencies]
+hound = "3.5"

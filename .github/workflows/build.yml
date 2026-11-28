@@ -1,0 +1,167 @@
+# Сборка плеера MixPilot.
+#
+# - Проверки и тесты идут на Linux и на Windows: звуковое устройство им не нужно, плеер
+#   проверяется с картой «без звука» (хост null).
+# - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
+#   не лежит: сборка скачивает его с steinberg.net во временную папку и называет её библиотеке cpal
+#   переменной CPAL_ASIO_DIR.
+# - Тег вида v1.2.3 создаёт выпуск с готовыми exe и контрольными суммами. Тег с дефисом
+#   (v0.1.0-beta.1) помечается как предварительный.
+name: Сборка
+
+# Ветки проверяются через свои запросы на слияние: отдельный запуск на каждый push в ветку дублировал бы их.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Проверки и тесты (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Формат кода
+        run: cargo fmt --all -- --check
+
+      - name: Замечания компилятора (clippy)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Тесты
+        run: cargo test --workspace --locked
+
+  windows:
+    name: Тесты и программы для Windows (ASIO)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      # Те же тесты, что на Linux, но с настоящей программой для Windows (без ASIO: SDK им не нужен).
+      - name: Тесты
+        run: cargo test --workspace --locked
+
+      - name: LLVM для генерации привязок к SDK ASIO
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvm\libclang.dll")) {
+            choco install llvm -y --no-progress
+          }
+          if (-not (Test-Path "$llvm\libclang.dll")) { throw "libclang.dll не найден в $llvm" }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # SDK скачиваем и распаковываем сами. Библиотека cpal умеет это и без нас, но распаковывает
+      # через Windows PowerShell 5.1, а тот, запущенный из PowerShell 7 (в нём GitHub выполняет шаги),
+      # подхватывает чужой модуль архивов и молча ничего не распаковывает: сборка падает на
+      # «Cannot open include file: 'asiodrivers.h'».
+      - name: SDK Steinberg ASIO
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
+          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip
+          "архив SDK: $((Get-Item $zip).Length) байт, SHA-256 $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $header = Get-ChildItem $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { throw "в архиве SDK нет common\asio.h" }
+          $root = $header.Directory.Parent.FullName
+          foreach ($need in 'common\asio.h', 'host\asiodrivers.h', 'host\pc\asiolist.h') {
+            if (-not (Test-Path (Join-Path $root $need))) { throw "в SDK нет $need" }
+          }
+          "SDK: $root"
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Сборка с ASIO
+        run: cargo build --release --locked -p mixpilot-probe -p mixpilot-audio --features mixpilot-probe/asio,mixpilot-audio/asio
+
+      - name: Программы запускаются
+        shell: pwsh
+        run: |
+          target\release\mixpilot-audio.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mixpilot-audio не запустился" }
+          $hello = ('{"id":1,"cmd":"hello"}' | target\release\mixpilot-audio.exe) -join "`n"
+          $hello
+          if ($hello -notmatch '"asio"') { throw "в сборке нет хоста asio" }
+          target\release\mixpilot-probe.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "mixpilot-probe не запустился" }
+          # Для сведения: что программы видят на сборочной машине (звуковых карт там обычно нет).
+          '{"id":1,"cmd":"devices"}' | target\release\mixpilot-audio.exe
+          target\release\mixpilot-probe.exe --list --no-wait
+          "код выхода пробы: $LASTEXITCODE"
+          exit 0
+
+      - name: Файлы и контрольные суммы
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\mixpilot-probe.exe, target\release\mixpilot-audio.exe dist\
+          Copy-Item LICENSE dist\LICENSE.txt
+          # Чужие библиотеки, вошедшие в программы, и тексты их лицензий.
+          python tools\third_party.py dist\THIRD-PARTY.txt
+          if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек" }
+          Get-ChildItem dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Out-File dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixpilot-player-windows
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Выпуск
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mixpilot-player-windows
+          path: dist
+
+      - name: Создать выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes "${flags[@]}"

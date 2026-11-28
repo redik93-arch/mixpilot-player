@@ -1,0 +1,23 @@
+[package]
+name = "mixpilot-audio"
+description = "Плеер MixPilot: играет стемы урока в выходы звукового драйвера пульта, управляется строками JSON"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Бэкенд ASIO: при сборке нужен SDK Steinberg ASIO (см. README).
+asio = ["cpal/asio"]
+
+[dependencies]
+mixpilot-engine = { path = "../engine" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
+
+[dev-dependencies]
+hound = "3.5"

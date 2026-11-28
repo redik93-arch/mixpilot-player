@@ -1,0 +1,15 @@
+[package]
+name = "mixpilot-probe"
+description = "Проба драйвера ASIO пульта для MixPilot: что видит компьютер стенда и идёт ли звук в выходы 1–14"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Бэкенд ASIO: при сборке нужен SDK Steinberg ASIO (см. README). Без него проба умеет только WASAPI.
+asio = ["cpal/asio"]
+
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true }
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
