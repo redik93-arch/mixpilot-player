@@ -2,8 +2,10 @@
 
 A small multitrack stem player for the MixPilot training stand: it plays one mono WAV per mixer
 channel straight into the outputs of the mixer's USB audio driver (ASIO), sample-accurately, and
-is driven by JSON lines over stdin/stdout. Windows, Rust, GPL-3.0-or-later. The rest of this
-README is in Russian, the language of the project.
+is driven by JSON lines over stdin/stdout. Windows, Rust, GPL-3.0-or-later. The repository also
+holds the MixPilot audio editor (work in progress): a small multitrack editor with built-in
+lessons for a sound editing course. The rest of this README is in Russian, the language of the
+project.
 
 ---
 
@@ -81,14 +83,61 @@ cargo run -p mixpilot-audio
 имени, `--outs N`, `--level ДБ`, `--buffer N`, `--wasapi` проверить обычное устройство Windows.
 Полный список: `mixpilot-probe --help`.
 
+## Редактор звука (в работе)
+
+`mixpilot-editor` — свой редактор для курса «Звукоредактор»: лента с дорожками, на которой
+ученик монтирует настоящие записи, и встроенные уроки с проверкой каждого шага. Он заменит REAPER
+в этом курсе. Сейчас готов каркас; уроков в нём ещё нет.
+
+Что уже работает:
+
+- импорт WAV (16, 24 и 32 бита, любая частота) кнопкой или перетаскиванием в окно, каждая запись
+  на свою дорожку; волна строится в фоне;
+- воспроизведение через устройство вывода Windows, курсор и звучащее место на ленте; правки
+  слышны сразу, звук при них не прерывается;
+- разрез по курсору, удаление и удаление с подтягиванием, маркеры, заглушение, соло и громкость
+  дорожек;
+- отмена и возврат любого шага, сохранение и открытие проекта (файл `.mixproj`, сами записи
+  редактор не меняет никогда);
+- экспорт проекта в WAV (стерео, 24 бита). Куски записи, которые не трогали, попадают в готовый
+  файл без пересчёта, бит в бит.
+
+Чего пока нет: подрезки, перетаскивания и фейдов мышью, имён маркеров, измерения громкости,
+импорта mp3 и flac, эффектов, записи со входов, уроков.
+
+Клавиши: пробел — пуск и стоп, Shift+пробел — стоп с возвратом, S — разрезать, Delete — удалить,
+Shift+Delete — удалить с подтягиванием, M — маркер, Home и End — в начало и в конец, плюс и
+минус — масштаб, Ctrl+0 — весь проект, Ctrl+Z и Ctrl+Shift+Z — отмена и возврат. Колесо мыши
+над лентой меняет масштаб.
+
+```
+cargo run --release -p mixpilot-editor                # пустой проект
+cargo run --release -p mixpilot-editor -- запись.wav  # сразу с записью на ленте
+```
+
+Готовый `mixpilot-editor.exe` собирает GitHub Actions (артефакт `mixpilot-editor-windows`); там
+же лежат снимки окна (артефакт `mixpilot-editor-screens`).
+
 ## Сборка
 
 Нужен [Rust](https://rustup.rs); нужная версия записана в `rust-toolchain.toml` и ставится сама.
 
 ```
 cargo test --workspace            # тесты, звуковая карта не нужна, идут на любой системе
-cargo build --release             # Windows: плеер и проба с WASAPI и картой null
+cargo build --release             # Windows: плеер и проба с WASAPI и картой null, редактор
 ```
+
+Окно редактора проверяют те же тесты: кадры считаются в памяти, щелчки и клавиши приходят в них
+как от мыши и клавиатуры. Видеокарта нужна только снимкам окна, поэтому они запускаются
+отдельно (в Linux без видеокарты их рисует lavapipe из пакета `mesa-vulkan-drivers`) и ложатся в
+`target/tmp/editor/render/`:
+
+```
+cargo test -p mixpilot-editor --test render -- --ignored
+```
+
+`mixpilot-editor --smoke` проверяет готовую сборку: настоящее окно само проходит короткий
+сценарий (импорт, пуск, разрез, маркер, экспорт, сохранение) и закрывается с кодом 0.
 
 Сборка с ASIO (нужна на стенде) идёт только в Windows:
 
@@ -117,6 +166,9 @@ cargo build --release -p mixpilot-audio -p mixpilot-probe --features mixpilot-au
 | `crates/player` | Программа `mixpilot-audio`: протокол, управление, звуковые карты (cpal и `null`) |
 | `crates/probe` | Программа `mixpilot-probe` |
 | `docs/protocol.md` | Описание протокола |
+| `crates/editor-core` | Редактор: проект (записи, дорожки, элементы, маркеры), правки как действия, отмена, журнал, файл проекта. Не знает ни о звуке, ни об экране |
+| `crates/editor-audio` | Редактор: чтение и запись WAV, волна, сведение (одно и то же для воспроизведения и экспорта), пересчёт частоты, воспроизведение |
+| `crates/editor` | Программа `mixpilot-editor`: окно (egui), команды, работа с файлами |
 
 Звуковой обработчик (`Engine::render`) ничего не ждёт, не выделяет память и не трогает диск.
 Команды приходят к нему через очередь без блокировок, состояние он публикует атомарными числами.
@@ -134,3 +186,7 @@ ASIO is a trademark and software of Steinberg Media Technologies GmbH.
 
 Звуковые карты подключаются через библиотеку [cpal](https://github.com/RustAudio/cpal)
 (Apache-2.0).
+
+Окно редактора рисует библиотека [egui](https://github.com/emilk/egui) (MIT или Apache-2.0).
+В редактор вшит шрифт [Inter](https://github.com/rsms/inter) (SIL Open Font License 1.1, текст в
+`crates/editor/assets/fonts/OFL.txt`).

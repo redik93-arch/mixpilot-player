@@ -1,0 +1,637 @@
+//! Редактор без окна: всё, что умеет программа, проверяется командами, как их вызывает экран.
+
+mod common;
+
+use common::{editor, scratch, secs, tone, wait, RATE};
+use mixpilot_editor::editor::{NoticeKind, Saved, DEFAULT_RATE};
+use mixpilot_editor::media::Wave;
+use mixpilot_editor_audio::WavFile;
+use mixpilot_editor_core::{file, Action, Time};
+use std::fs;
+
+fn notice_of(editor: &mixpilot_editor::editor::Editor) -> (NoticeKind, String) {
+    let notice = editor.notice().expect("редактор что-то сообщил");
+    (notice.kind, notice.text.clone())
+}
+
+#[test]
+fn a_new_editor_holds_an_empty_unsaved_project() {
+    let (editor, _card) = editor();
+    assert!(editor.project().is_empty());
+    assert_eq!(editor.project().sample_rate, DEFAULT_RATE);
+    assert_eq!(editor.title(), "Новый проект — Редактор MixPilot");
+    assert_eq!(editor.summary(), "48 кГц · 0:00.000");
+    assert!(!editor.session().is_dirty());
+    assert!(!editor.playing() && !editor.busy());
+    assert_eq!(editor.cursor(), Time::ZERO);
+}
+
+#[test]
+fn the_first_recording_lands_on_a_new_track_and_brings_its_rate() {
+    let dir = scratch("import-first");
+    let path = dir.join("голос.wav");
+    tone(&path, 44_100, 1, 1.5);
+    let (mut editor, _card) = editor();
+
+    assert_eq!(editor.import_files(std::slice::from_ref(&path)), 1);
+
+    let project = editor.project();
+    assert_eq!(project.sample_rate, 44_100, "проект взял частоту первой записи");
+    assert_eq!(project.tracks.len(), 1);
+    let item = &project.tracks[0].items[0];
+    assert_eq!((item.pos, item.len), (Time::ZERO, secs(1.5)));
+    assert_eq!(item.name, "голос");
+    assert!(editor.is_selected(item.id), "новый элемент выделен");
+    assert!(editor.fit_pending, "проект покажется целиком");
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Импортировано: голос.wav (44,1 кГц, моно, 0:01.500)".into()
+        )
+    );
+    assert_eq!(editor.title(), "Новый проект* — Редактор MixPilot");
+
+    // запись и частота пришли одним шагом истории
+    assert_eq!(editor.session().undo_label(), Some("Импорт записи"));
+    editor.undo();
+    assert!(editor.project().tracks.is_empty());
+    assert_eq!(editor.project().sample_rate, DEFAULT_RATE);
+    assert!(editor.selection().is_empty());
+    assert!(!editor.session().can_undo());
+    editor.redo();
+    assert_eq!(editor.project().item_count(), 1);
+    assert_eq!(editor.project().sample_rate, 44_100);
+}
+
+#[test]
+fn later_recordings_go_to_the_cursor_and_keep_the_project_rate() {
+    let dir = scratch("import-later");
+    let (first, second, third) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("c.wav"));
+    tone(&first, 44_100, 2, 1.0);
+    tone(&second, 48_000, 2, 0.5);
+    tone(&third, 48_000, 1, 0.25);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[first]);
+    editor.set_cursor(secs(2.0));
+
+    assert_eq!(editor.import_files(&[second, third]), 2);
+
+    let project = editor.project();
+    assert_eq!(project.sample_rate, 44_100);
+    assert_eq!(project.tracks.len(), 3, "каждая запись на своей дорожке");
+    assert_eq!(project.tracks[1].items[0].pos, secs(2.0));
+    assert_eq!(project.tracks[2].items[0].pos, secs(2.0));
+    assert_eq!(
+        editor.selection().len(),
+        2,
+        "выделены только что пришедшие элементы"
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Импортировано записей: 2".into())
+    );
+    // две записи разом — один шаг истории
+    editor.undo();
+    assert_eq!(editor.project().tracks.len(), 1);
+}
+
+#[test]
+fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
+    let dir = scratch("import-bad");
+    let bad = dir.join("письмо.wav");
+    fs::write(&bad, "это не звук").unwrap();
+    let good = dir.join("звук.wav");
+    tone(&good, RATE, 2, 0.5);
+    let (mut editor, _card) = editor();
+
+    assert_eq!(editor.import_files(std::slice::from_ref(&bad)), 0);
+    let (kind, text) = notice_of(&editor);
+    assert_eq!(kind, NoticeKind::Error);
+    assert!(text.starts_with("Не открылось: письмо.wav: "), "{text}");
+    assert!(editor.project().is_empty());
+    assert!(!editor.session().is_dirty() && !editor.session().can_undo());
+
+    // плохой файл не мешает хорошему рядом, и о плохом всё равно сказано
+    assert_eq!(editor.import_files(&[bad.clone(), good]), 1);
+    let (kind, text) = notice_of(&editor);
+    assert_eq!(kind, NoticeKind::Error);
+    assert!(text.starts_with("Импортировано: звук.wav"), "{text}");
+    assert!(text.contains("Не открылось: письмо.wav"), "{text}");
+    assert_eq!(editor.project().item_count(), 1);
+
+    // файл поправили: он открывается без перезапуска редактора
+    tone(&bad, RATE, 1, 0.5);
+    assert_eq!(editor.import_files(&[bad]), 1);
+}
+
+#[test]
+fn the_waveform_is_built_in_the_background() {
+    let dir = scratch("wave");
+    let path = dir.join("a.wav");
+    tone(&path, RATE, 2, 3.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[path]);
+    let source = editor.project().sources[0].id;
+
+    assert!(editor.wave_of(source).is_some(), "волна заказана сразу");
+    wait(&mut editor, "волна записи", |e| {
+        matches!(e.wave_of(source), Some(Wave::Ready(_)))
+    });
+    let Some(Wave::Ready(peaks)) = editor.wave_of(source) else {
+        unreachable!()
+    };
+    assert_eq!((peaks.channels(), peaks.frames()), (2, 3 * RATE as u64));
+    assert!(!editor.busy());
+    assert!(editor.file_of(source).is_some());
+    assert!(editor.missing(source).is_none());
+}
+
+#[test]
+fn split_cuts_at_the_cursor() {
+    let dir = scratch("split");
+    let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+    tone(&a, RATE, 2, 2.0);
+    tone(&b, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[a, b]);
+    let top = editor.project().tracks[0].items[0].id;
+    let bottom = editor.project().tracks[1].items[0].id;
+
+    // выделен только верхний элемент: режется он один
+    editor.click_item(top, false);
+    editor.set_cursor(secs(0.5));
+    editor.split();
+    let project = editor.project();
+    assert_eq!(project.tracks[0].items.len(), 2);
+    assert_eq!(project.tracks[1].items.len(), 1);
+    let right = project.tracks[0].items[1].id;
+    assert_eq!(project.tracks[0].items[0].end(), secs(0.5));
+    assert_eq!(project.tracks[0].items[1].pos, secs(0.5));
+    assert!(
+        editor.is_selected(top) && editor.is_selected(right),
+        "выделены обе половины"
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Разрезано на 0:00.500".into())
+    );
+
+    // ничего не выделено: режется всё, что под курсором
+    editor.clear_selection();
+    editor.set_cursor(secs(1.25));
+    editor.split();
+    let project = editor.project();
+    assert_eq!(
+        (project.tracks[0].items.len(), project.tracks[1].items.len()),
+        (3, 2)
+    );
+    assert!(
+        editor.selection().is_empty(),
+        "невыделенное после разреза не выделяется"
+    );
+    assert!(project.item(bottom).is_some());
+
+    // выделенный элемент не под курсором: режется то, что под курсором
+    editor.click_item(top, false);
+    editor.set_cursor(secs(1.75));
+    editor.split();
+    assert_eq!(editor.project().item_count(), 7);
+
+    // на стыке и в пустоте резать нечего: проект и история не меняются
+    let steps = editor.session().serial();
+    for at in [1.25, 2.0, 5.0] {
+        editor.set_cursor(secs(at));
+        editor.split();
+        assert_eq!(
+            notice_of(&editor),
+            (
+                NoticeKind::Info,
+                "Под курсором нет элемента, который можно разрезать".into()
+            )
+        );
+    }
+    assert_eq!(editor.project().item_count(), 7);
+    assert_eq!(editor.session().serial(), steps);
+}
+
+#[test]
+fn delete_removes_the_selection_with_or_without_closing_the_gap() {
+    let dir = scratch("delete");
+    let path = dir.join("a.wav");
+    tone(&path, RATE, 2, 3.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[path]);
+    editor.clear_selection();
+    for at in [1.0, 2.0] {
+        editor.set_cursor(secs(at));
+        editor.split();
+    }
+    let ids: Vec<_> = editor.project().tracks[0].items.iter().map(|i| i.id).collect();
+
+    editor.delete(false);
+    assert_eq!(editor.project().item_count(), 3, "без выделения удалять нечего");
+    assert_eq!(notice_of(&editor).0, NoticeKind::Info);
+
+    editor.click_item(ids[1], false);
+    editor.delete(false);
+    let items = &editor.project().tracks[0].items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].pos, secs(2.0), "правая часть осталась на месте");
+    assert!(editor.selection().is_empty());
+    assert_eq!(notice_of(&editor).1, "Элемент удалён");
+
+    editor.undo();
+    assert_eq!(notice_of(&editor).1, "Отменено: Удалить");
+    editor.click_item(ids[1], false);
+    editor.delete(true);
+    let items = &editor.project().tracks[0].items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].pos, secs(1.0), "правая часть подтянута к левой");
+    assert_eq!(editor.project().end(), secs(2.0));
+    assert_eq!(notice_of(&editor).1, "Элемент удалён, правая часть подтянута");
+
+    editor.select_all();
+    assert_eq!(editor.selection().len(), 2);
+    editor.delete(false);
+    assert_eq!(editor.project().item_count(), 0);
+    assert_eq!(notice_of(&editor).1, "Удалено элементов: 2");
+}
+
+#[test]
+fn the_cursor_and_markers_stand_on_the_sample_grid() {
+    let dir = scratch("markers");
+    let path = dir.join("a.wav");
+    tone(&path, 44_100, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[path]);
+
+    // момент между кадрами: курсор встаёт на ближайший кадр частоты проекта
+    editor.set_cursor(Time::from_secs_f64(1.000_007));
+    assert_eq!(editor.cursor(), Time::from_frames(44_100, 44_100));
+    editor.set_cursor(secs(-3.0));
+    assert_eq!(editor.cursor(), Time::ZERO, "левее начала курсор не уходит");
+
+    editor.set_cursor(secs(0.75));
+    editor.add_marker();
+    editor.set_cursor(secs(0.25));
+    editor.add_marker();
+    let markers = &editor.project().markers;
+    assert_eq!(markers.len(), 2);
+    assert_eq!(
+        (markers[0].pos, markers[1].pos),
+        (secs(0.25), secs(0.75)),
+        "маркеры идут по порядку на ленте"
+    );
+    assert_eq!(notice_of(&editor).1, "Маркер на 0:00.250");
+    editor.undo();
+    assert_eq!(editor.project().markers.len(), 1);
+}
+
+#[test]
+fn the_project_is_saved_and_opened_again() {
+    let dir = scratch("save");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    editor.set_cursor(secs(1.0));
+    editor.split();
+    editor.add_marker();
+    let track = editor.project().tracks[0].id;
+    editor.set_track_mute(track, true);
+    let saved = editor.project().clone();
+
+    assert_eq!(editor.save(), Saved::NeedsPath, "у нового проекта ещё нет файла");
+    // имя без расширения получает расширение проекта
+    assert!(editor.save_as(&dir.join("мой проект")));
+    let path = dir.join(format!("мой проект.{}", file::EXTENSION));
+    assert!(path.is_file());
+    assert_eq!(editor.title(), "мой проект — Редактор MixPilot");
+    assert!(!editor.session().is_dirty());
+    assert_eq!(
+        notice_of(&editor).1,
+        format!("Сохранено: мой проект.{}", file::EXTENSION)
+    );
+
+    editor.set_track_solo(track, true);
+    assert_eq!(editor.title(), "мой проект* — Редактор MixPilot");
+    assert_eq!(editor.save(), Saved::Done);
+    assert!(!editor.session().is_dirty());
+    let resaved = editor.project().clone();
+    assert_ne!(saved, resaved);
+
+    // другой редактор открывает тот же файл
+    let (mut other, _other_card) = common::editor();
+    assert!(other.open_project(&path));
+    assert_eq!(*other.project(), resaved);
+    assert!(!other.session().is_dirty() && !other.session().can_undo());
+    assert_eq!(other.cursor(), Time::ZERO);
+    assert!(other.fit_pending);
+    assert_eq!(
+        notice_of(&other),
+        (NoticeKind::Info, "Открыт проект «мой проект»".into())
+    );
+    assert!(other.missing(resaved.sources[0].id).is_none());
+
+    // новый проект начинается с чистого листа
+    other.new_project();
+    assert!(other.project().is_empty() && !other.session().is_dirty());
+    assert_eq!(other.title(), "Новый проект — Редактор MixPilot");
+}
+
+#[test]
+fn a_project_whose_recording_is_gone_still_opens() {
+    let dir = scratch("missing");
+    let wav = dir.join("пропажа.wav");
+    tone(&wav, RATE, 2, 1.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(std::slice::from_ref(&wav));
+    let path = dir.join(format!("p.{}", file::EXTENSION));
+    assert!(editor.save_as(&path));
+    drop(editor);
+    fs::remove_file(&wav).unwrap();
+
+    let (mut editor, _card) = common::editor();
+    assert!(editor.open_project(&path));
+    let (kind, text) = notice_of(&editor);
+    assert_eq!(kind, NoticeKind::Warning);
+    assert!(text.starts_with("Не открылись записи: пропажа.wav."), "{text}");
+    let source = editor.project().sources[0].id;
+    assert!(editor.missing(source).is_some());
+    assert_eq!(editor.project().item_count(), 1, "элемент остался на ленте");
+
+    // файл, которого нет вовсе, и файл с мусором — понятная ошибка, проект остаётся прежним
+    assert!(!editor.open_project(&dir.join("нет такого.mixproj")));
+    assert_eq!(notice_of(&editor).0, NoticeKind::Error);
+    let junk = dir.join("мусор.mixproj");
+    fs::write(&junk, "{").unwrap();
+    assert!(!editor.open_project(&junk));
+    assert!(notice_of(&editor).1.starts_with("Проект не открылся. "));
+    assert_eq!(editor.project().item_count(), 1);
+}
+
+#[test]
+fn export_writes_the_whole_project_to_a_wav_file() {
+    let dir = scratch("export");
+    let wav = dir.join("a.wav");
+    tone(&wav, 44_100, 1, 2.0);
+    let (mut editor, _card) = editor();
+
+    editor.export_wav(&dir.join("пусто.wav"));
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Warning,
+            "Экспортировать нечего: на ленте нет ни одной записи".into()
+        )
+    );
+    assert!(editor.export_progress().is_none());
+
+    editor.import_files(std::slice::from_ref(&wav));
+    // исходную запись готовым файлом не затереть
+    let before = fs::metadata(&wav).unwrap().len();
+    editor.export_wav(&wav);
+    assert_eq!(notice_of(&editor).0, NoticeKind::Error);
+    assert!(editor.export_progress().is_none());
+    assert_eq!(fs::metadata(&wav).unwrap().len(), before);
+
+    // вырезаем середину с подтягиванием: готовый файл станет короче
+    editor.clear_selection();
+    for at in [0.5, 1.0] {
+        editor.set_cursor(secs(at));
+        editor.split();
+    }
+    let middle = editor.project().tracks[0].items[1].id;
+    editor.click_item(middle, false);
+    editor.delete(true);
+
+    editor.export_wav(&dir.join("готово"));
+    assert!(editor.export_progress().is_some() && editor.busy());
+    editor.export_wav(&dir.join("ещё раз.wav"));
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Warning, "Экспорт уже идёт".into())
+    );
+    wait(&mut editor, "конец экспорта", |e| {
+        e.export_progress().is_none()
+    });
+
+    let (kind, text) = notice_of(&editor);
+    assert_eq!(kind, NoticeKind::Info, "{text}");
+    assert!(text.starts_with("Готово: готово.wav, 0:01.500, пик "), "{text}");
+    let info = WavFile::open(&dir.join("готово.wav")).unwrap().info();
+    assert_eq!((info.sample_rate, info.channels, info.bits()), (44_100, 2, 24));
+    assert_eq!(info.frames, 66_150);
+    assert!(!dir.join("ещё раз.wav").exists());
+    assert!(
+        !editor.session().is_dirty() || editor.session().can_undo(),
+        "экспорт сам проект не меняет"
+    );
+}
+
+#[test]
+fn sound_starts_stops_and_remembers_where_it_was() {
+    let dir = scratch("transport");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, mut card) = editor();
+    editor.import_files(&[wav]);
+    assert_eq!(editor.playhead(), None);
+
+    editor.toggle_play();
+    assert!(editor.playing() && editor.busy());
+    assert_eq!(card.play(editor.player(), 24_000), 24_000);
+    assert_eq!(editor.playhead(), Some(secs(0.5)));
+    assert_eq!(editor.now(), secs(0.5));
+    assert_eq!(editor.cursor(), Time::ZERO, "пока звук идёт, курсор стоит");
+
+    // стоп: курсор остаётся там, где звук прервался, и следующий пуск продолжает оттуда
+    editor.toggle_play();
+    assert!(!editor.playing());
+    assert_eq!(editor.cursor(), secs(0.5));
+    editor.toggle_play();
+    card.play(editor.player(), 4_800);
+    assert_eq!(editor.playhead(), Some(secs(0.6)));
+
+    // щелчок по ленте во время звука: звук перескакивает
+    editor.set_cursor(secs(1.0));
+    assert!(editor.playing());
+    card.play(editor.player(), 480);
+    assert_eq!(editor.playhead(), Some(secs(1.01)));
+
+    // стоп с возвратом: курсор там, откуда начали слушать в последний раз
+    card.play(editor.player(), 9_600);
+    editor.stop_and_return();
+    assert!(!editor.playing());
+    assert_eq!(editor.cursor(), secs(1.0));
+    editor.stop_and_return();
+    assert_eq!(editor.cursor(), secs(1.0), "без звука команда ничего не делает");
+
+    assert_eq!(editor.player().state().underruns, 0);
+}
+
+#[test]
+fn sound_stops_by_itself_at_the_end_of_the_project() {
+    let dir = scratch("transport-end");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 1.0);
+    let (mut editor, mut card) = editor();
+    editor.import_files(&[wav]);
+    editor.set_cursor(secs(0.5));
+
+    editor.toggle_play();
+    let played = card.play(editor.player(), 10 * RATE as usize);
+    assert!(
+        (24_000..24_000 + 2048).contains(&played),
+        "звук кончился вместе с проектом: {played}"
+    );
+    editor.tick();
+    assert!(!editor.playing(), "редактор сам остановил звук");
+    assert_eq!(editor.cursor(), secs(1.0));
+
+    // пуск у конца проекта начинает с начала
+    editor.toggle_play();
+    assert!(editor.playing());
+    card.play(editor.player(), 480);
+    assert_eq!(editor.playhead(), Some(secs(0.01)));
+    editor.toggle_play();
+
+    // «в конец» и «в начало» двигают курсор
+    editor.go_end();
+    assert_eq!(editor.cursor(), secs(1.0));
+    editor.go_start();
+    assert_eq!(editor.cursor(), Time::ZERO);
+}
+
+#[test]
+fn split_and_marker_follow_the_sound_while_it_plays() {
+    let dir = scratch("live-edit");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, mut card) = editor();
+    editor.import_files(&[wav]);
+    editor.clear_selection();
+
+    editor.toggle_play();
+    card.play(editor.player(), 36_000);
+    editor.split();
+    editor.add_marker();
+    assert!(editor.playing(), "правки звук не прерывают");
+    let project = editor.project();
+    assert_eq!(project.tracks[0].items[1].pos, secs(0.75));
+    assert_eq!(project.markers[0].pos, secs(0.75));
+
+    // звук идёт дальше с того же места, без перескока
+    card.play(editor.player(), 480);
+    assert_eq!(editor.playhead(), Some(secs(0.76)));
+    assert_eq!(editor.player().state().underruns, 0);
+}
+
+#[test]
+fn an_unfinished_gesture_is_shown_but_not_recorded() {
+    let dir = scratch("preview");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 1.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    let track = editor.project().tracks[0].id;
+    let steps = editor.session().serial();
+
+    // ручку громкости тянут: на экране и в звуке уже новое значение, в истории ещё старое
+    for gain_db in [-1.0, -2.5, -6.0] {
+        editor.preview(&Action::SetTrackGain { track, gain_db });
+    }
+    assert_eq!(editor.shown().tracks[0].gain_db, -6.0);
+    assert_eq!(editor.shown_snapshot().tracks[0].gain_db, -6.0);
+    assert_eq!(editor.project().tracks[0].gain_db, 0.0);
+    assert_eq!(editor.session().serial(), steps);
+
+    // жест вернулся в исходное положение: показывать нечего
+    editor.preview(&Action::SetTrackGain { track, gain_db: 0.0 });
+    assert_eq!(editor.shown().tracks[0].gain_db, 0.0);
+
+    // жест брошен
+    editor.preview(&Action::SetTrackGain { track, gain_db: -3.0 });
+    editor.end_preview();
+    assert_eq!(editor.shown().tracks[0].gain_db, 0.0);
+
+    // жест закончен: в истории один шаг, сколько бы ручку ни двигали
+    editor.preview(&Action::SetTrackGain { track, gain_db: -4.0 });
+    editor.apply(Action::SetTrackGain { track, gain_db: -4.5 });
+    assert_eq!(editor.project().tracks[0].gain_db, -4.5);
+    assert_eq!(editor.shown().tracks[0].gain_db, -4.5);
+    assert_eq!(editor.session().undo_label(), Some("Громкость дорожки"));
+    editor.undo();
+    assert_eq!(editor.project().tracks[0].gain_db, 0.0);
+    assert_eq!(editor.session().undo_label(), Some("Импорт записи"));
+}
+
+#[test]
+fn a_command_that_cannot_be_done_explains_itself() {
+    let dir = scratch("errors");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 1.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    let track = editor.project().tracks[0].id;
+    let steps = editor.session().serial();
+
+    // то же значение ещё раз: не ошибка, а спокойное сообщение, и в истории ничего нового
+    assert!(editor
+        .apply(Action::SetTrackMute { track, mute: false })
+        .is_none());
+    assert_eq!(notice_of(&editor).0, NoticeKind::Info);
+    assert_eq!(editor.session().serial(), steps);
+
+    // того, к чему обращаются, нет
+    assert!(editor
+        .apply(Action::SetTrackMute {
+            track: mixpilot_editor_core::TrackId(999),
+            mute: true
+        })
+        .is_none());
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Error, "Дорожки с номером 999 нет".into())
+    );
+
+    editor.undo();
+    editor.undo();
+    assert_eq!(notice_of(&editor).1, "Отменять нечего");
+    editor.redo();
+    editor.redo();
+    assert_eq!(notice_of(&editor).1, "Возвращать нечего");
+}
+
+#[test]
+fn zoom_keeps_the_cursor_in_place() {
+    let dir = scratch("zoom");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 10.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    editor.lane_width = 1000.0;
+    editor.zoom_fit();
+    assert!(!editor.fit_pending);
+    // проект виден целиком, с небольшим запасом справа
+    let end = editor.view.x_of(secs(10.0));
+    assert!((900.0..=1000.0).contains(&end), "{end}");
+    assert_eq!(editor.view.left, 0.0);
+
+    editor.set_cursor(secs(4.0));
+    let before = editor.view.x_of(editor.cursor());
+    editor.zoom(1.5);
+    editor.zoom(1.5);
+    let after = editor.view.x_of(editor.cursor());
+    assert!(
+        (before - after).abs() < 1e-6,
+        "курсор остался под той же точкой экрана"
+    );
+
+    editor.go_end();
+    let x = editor.view.x_of(editor.cursor());
+    assert!((0.0..=1000.0).contains(&x), "конец проекта виден: {x}");
+    editor.go_start();
+    assert_eq!(editor.view.left, 0.0);
+}

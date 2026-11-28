@@ -134,6 +134,50 @@ impl Session {
             error,
         });
         let (next, outcome) = result?;
+        self.commit(next, code, label);
+        Ok(outcome)
+    }
+
+    /// Несколько действий одним шагом: выполняются либо все, либо ни одно, а «Отменить»
+    /// возвращает проект к состоянию до первого из них. Шаг называется по первому действию.
+    /// В журнал каждое действие идёт своей записью; если одно не выполнилось, записано только оно
+    /// со своей ошибкой.
+    pub fn apply_all(&mut self, actions: Vec<Action>) -> Result<Vec<Outcome>, ActionError> {
+        let Some(first) = actions.first() else {
+            return Ok(Vec::new());
+        };
+        let (code, label) = (first.code(), first.label());
+        let mut project = (*self.project).clone();
+        let mut outcomes = Vec::with_capacity(actions.len());
+        for action in &actions {
+            match project.applied(action) {
+                Ok((next, outcome)) => {
+                    project = next;
+                    outcomes.push(outcome);
+                }
+                Err(error) => {
+                    self.push_journal(JournalEvent::Do {
+                        code: action.code().into(),
+                        action: action.clone(),
+                        error: Some(error.to_string()),
+                    });
+                    return Err(error);
+                }
+            }
+        }
+        for action in actions {
+            self.push_journal(JournalEvent::Do {
+                code: action.code().into(),
+                action,
+                error: None,
+            });
+        }
+        self.commit(project, code, label);
+        Ok(outcomes)
+    }
+
+    /// Новое состояние проекта становится текущим, прежнее уходит в историю отмены.
+    fn commit(&mut self, next: Project, code: &'static str, label: &'static str) {
         let before = std::mem::replace(&mut self.project, Arc::new(next));
         self.undo.push(Step {
             project: before,
@@ -147,7 +191,6 @@ impl Session {
         self.redo.clear();
         self.serial = self.next_serial;
         self.next_serial += 1;
-        Ok(outcome)
     }
 
     pub fn can_undo(&self) -> bool {

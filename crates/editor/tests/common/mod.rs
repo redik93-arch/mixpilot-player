@@ -1,0 +1,125 @@
+//! Общие заготовки тестов редактора: папка на диске, записи с известным звуком, редактор со
+//! звуковой картой, роль которой играет сам тест.
+#![allow(dead_code)]
+
+use mixpilot_editor::editor::Editor;
+use mixpilot_editor_audio::playback::AudioCallback;
+use mixpilot_editor_audio::{Player, SampleFormat, WavWriter};
+use mixpilot_editor_core::Time;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Частота звуковой карты в тестах.
+pub const RATE: u32 = 48_000;
+/// Блок звуковой карты: 10 мс.
+const CARD_BLOCK: usize = 480;
+
+/// Пустая папка для одного теста.
+pub fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("editor").join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+/// Записать файл WAV: тон длиной `seconds` секунд.
+pub fn tone(path: &Path, rate: u32, channels: u16, seconds: f64) {
+    let frames = (rate as f64 * seconds).round() as usize;
+    let mut samples = Vec::with_capacity(frames * channels as usize);
+    for n in 0..frames {
+        let t = n as f64 / rate as f64;
+        // громкость ходит, чтобы на снимках волна была видна как волна
+        let sample =
+            0.6 * (2.0 * std::f64::consts::PI * 220.0 * t).sin() * (0.3 + 0.7 * (t * 3.0).sin().abs());
+        for channel in 0..channels {
+            samples.push(if channel == 0 {
+                sample as f32
+            } else {
+                (sample * 0.7) as f32
+            });
+        }
+    }
+    let mut writer = WavWriter::create(path, rate, channels, SampleFormat::Pcm16).unwrap();
+    writer.write(&samples).unwrap();
+    assert_eq!(writer.finish().unwrap(), frames as u64);
+}
+
+/// Звуковая карта теста: забирает звук у плеера тогда и столько, сколько скажет тест. Поэтому
+/// место воспроизведения в тестах известно точно, до кадра.
+pub struct Card {
+    callback: AudioCallback,
+}
+
+impl Card {
+    /// Дождаться, пока последняя команда плееру (пуск, стоп, перескок) дойдёт до карты.
+    pub fn settle(&mut self, player: &Player) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.callback.fill(&mut [], 2);
+            if player.settled() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "команда не дошла до карты за 10 секунд"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// «Проиграть» `frames` кадров. Возвращает, сколько их пришло на самом деле: меньше, если
+    /// проект кончился раньше.
+    pub fn play(&mut self, player: &Player, frames: usize) -> usize {
+        self.settle(player);
+        let mut block = vec![0.0f32; CARD_BLOCK * 2];
+        let mut got = 0;
+        let mut last = Instant::now();
+        while got < frames {
+            let want = (frames - got).min(CARD_BLOCK);
+            let ready = self.callback.queued().min(want);
+            if ready < want && last.elapsed() < Duration::from_millis(400) {
+                // поток сведения ещё готовит звук; настоящая карта получила бы здесь тишину
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if ready == 0 {
+                // звука нет уже давно: проект кончился
+                break;
+            }
+            got += self.callback.fill(&mut block[..ready * 2], 2);
+            last = Instant::now();
+        }
+        // пустой блок: карта сообщает, до какого кадра она дошла
+        self.callback.fill(&mut [], 2);
+        got
+    }
+}
+
+/// Редактор с пустым проектом и карта, в которую он играет.
+pub fn editor() -> (Editor, Card) {
+    let (player, callback) = Player::new(RATE);
+    (Editor::new(player), Card { callback })
+}
+
+/// Плеер для тестов окна, где звук никто не слушает: карта просто не приходит за звуком.
+pub fn deaf_player() -> Player {
+    Player::new(RATE).0
+}
+
+/// Вызывать `tick`, как это делает экран, пока условие не выполнится.
+pub fn wait(editor: &mut Editor, what: &str, mut done: impl FnMut(&Editor) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        editor.tick();
+        if done(editor) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "не дождались: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

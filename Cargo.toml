@@ -6,6 +6,7 @@ members = [
     "crates/probe",
     "crates/editor-core",
     "crates/editor-audio",
+    "crates/editor",
 ]
 
 [workspace.package]

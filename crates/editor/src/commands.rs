@@ -1,0 +1,238 @@
+//! Команды редактора: у каждой одно название и одни клавиши и в меню, и на панели, и в подсказке.
+
+use egui::{Key, KeyboardShortcut, Modifiers};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Import,
+    Export,
+    Quit,
+    Undo,
+    Redo,
+    Split,
+    Delete,
+    RippleDelete,
+    SelectAll,
+    Marker,
+    PlayStop,
+    StopReturn,
+    GoStart,
+    GoEnd,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+}
+
+const CTRL: Modifiers = Modifiers::COMMAND;
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const CTRL_SHIFT: Modifiers = Modifiers {
+    alt: false,
+    ctrl: false,
+    shift: true,
+    mac_cmd: false,
+    command: true,
+};
+const NONE: Modifiers = Modifiers::NONE;
+
+const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
+    KeyboardShortcut {
+        modifiers,
+        logical_key,
+    }
+}
+
+impl Command {
+    /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
+    /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
+    pub const ALL: [Command; 21] = [
+        Command::SaveAs,
+        Command::Save,
+        Command::New,
+        Command::Open,
+        Command::Import,
+        Command::Export,
+        Command::Quit,
+        Command::Redo,
+        Command::Undo,
+        Command::RippleDelete,
+        Command::Delete,
+        Command::SelectAll,
+        Command::Split,
+        Command::Marker,
+        Command::StopReturn,
+        Command::PlayStop,
+        Command::GoStart,
+        Command::GoEnd,
+        Command::ZoomIn,
+        Command::ZoomOut,
+        Command::ZoomFit,
+    ];
+
+    /// Название в меню.
+    pub fn label(self) -> &'static str {
+        match self {
+            Command::New => "Новый проект",
+            Command::Open => "Открыть…",
+            Command::Save => "Сохранить",
+            Command::SaveAs => "Сохранить как…",
+            Command::Import => "Импорт записи…",
+            Command::Export => "Экспорт в WAV…",
+            Command::Quit => "Выход",
+            Command::Undo => "Отменить",
+            Command::Redo => "Вернуть",
+            Command::Split => "Разрезать по курсору",
+            Command::Delete => "Удалить",
+            Command::RippleDelete => "Удалить с подтягиванием",
+            Command::SelectAll => "Выделить всё",
+            Command::Marker => "Поставить маркер",
+            Command::PlayStop => "Пуск / стоп",
+            Command::StopReturn => "Стоп с возвратом",
+            Command::GoStart => "В начало",
+            Command::GoEnd => "В конец",
+            Command::ZoomIn => "Крупнее",
+            Command::ZoomOut => "Мельче",
+            Command::ZoomFit => "Весь проект",
+        }
+    }
+
+    /// Клавиши команды. Первое сочетание показывается в меню, остальные работают наравне.
+    pub fn shortcuts(self) -> &'static [KeyboardShortcut] {
+        const NEW: [KeyboardShortcut; 1] = [key(CTRL, Key::N)];
+        const OPEN: [KeyboardShortcut; 1] = [key(CTRL, Key::O)];
+        const SAVE: [KeyboardShortcut; 1] = [key(CTRL, Key::S)];
+        const SAVE_AS: [KeyboardShortcut; 1] = [key(CTRL_SHIFT, Key::S)];
+        const IMPORT: [KeyboardShortcut; 1] = [key(CTRL, Key::I)];
+        const EXPORT: [KeyboardShortcut; 1] = [key(CTRL, Key::E)];
+        const UNDO: [KeyboardShortcut; 1] = [key(CTRL, Key::Z)];
+        const REDO: [KeyboardShortcut; 2] = [key(CTRL_SHIFT, Key::Z), key(CTRL, Key::Y)];
+        const SPLIT: [KeyboardShortcut; 1] = [key(NONE, Key::S)];
+        const DELETE: [KeyboardShortcut; 2] = [key(NONE, Key::Delete), key(NONE, Key::Backspace)];
+        const RIPPLE: [KeyboardShortcut; 2] = [key(SHIFT, Key::Delete), key(SHIFT, Key::Backspace)];
+        const SELECT_ALL: [KeyboardShortcut; 1] = [key(CTRL, Key::A)];
+        const MARKER: [KeyboardShortcut; 1] = [key(NONE, Key::M)];
+        const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
+        const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
+        const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
+        const END: [KeyboardShortcut; 1] = [key(NONE, Key::End)];
+        const ZOOM_IN: [KeyboardShortcut; 2] = [key(NONE, Key::Plus), key(NONE, Key::Equals)];
+        const ZOOM_OUT: [KeyboardShortcut; 1] = [key(NONE, Key::Minus)];
+        const ZOOM_FIT: [KeyboardShortcut; 1] = [key(CTRL, Key::Num0)];
+        match self {
+            Command::New => &NEW,
+            Command::Open => &OPEN,
+            Command::Save => &SAVE,
+            Command::SaveAs => &SAVE_AS,
+            Command::Import => &IMPORT,
+            Command::Export => &EXPORT,
+            Command::Quit => &[],
+            Command::Undo => &UNDO,
+            Command::Redo => &REDO,
+            Command::Split => &SPLIT,
+            Command::Delete => &DELETE,
+            Command::RippleDelete => &RIPPLE,
+            Command::SelectAll => &SELECT_ALL,
+            Command::Marker => &MARKER,
+            Command::PlayStop => &PLAY,
+            Command::StopReturn => &STOP_RETURN,
+            Command::GoStart => &START,
+            Command::GoEnd => &END,
+            Command::ZoomIn => &ZOOM_IN,
+            Command::ZoomOut => &ZOOM_OUT,
+            Command::ZoomFit => &ZOOM_FIT,
+        }
+    }
+
+    /// Клавиши словами, как они пишутся в меню: «Ctrl+Shift+Z», «Пробел».
+    pub fn shortcut_text(self) -> Option<String> {
+        let shortcut = self.shortcuts().first()?;
+        let mut text = String::new();
+        if shortcut.modifiers.command || shortcut.modifiers.ctrl {
+            text.push_str("Ctrl+");
+        }
+        if shortcut.modifiers.shift {
+            text.push_str("Shift+");
+        }
+        if shortcut.modifiers.alt {
+            text.push_str("Alt+");
+        }
+        text.push_str(match shortcut.logical_key {
+            Key::Space => "Пробел",
+            Key::Plus => "+",
+            Key::Minus => "−",
+            Key::Num0 => "0",
+            other => other.name(),
+        });
+        Some(text)
+    }
+
+    /// Команда срабатывает от одной клавиши без Ctrl: пока человек печатает имя или число,
+    /// такие клавиши — просто буквы.
+    pub fn is_plain_key(self) -> bool {
+        self.shortcuts()
+            .iter()
+            .any(|s| !s.modifiers.command && !s.modifiers.ctrl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_is_listed_once() {
+        for (i, a) in Command::ALL.iter().enumerate() {
+            assert!(!a.label().is_empty());
+            for b in &Command::ALL[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn no_two_commands_share_a_shortcut() {
+        let mut seen: Vec<(KeyboardShortcut, Command)> = Vec::new();
+        for command in Command::ALL {
+            for shortcut in command.shortcuts() {
+                if let Some((_, other)) = seen.iter().find(|(s, _)| s == shortcut) {
+                    panic!("{command:?} и {other:?} на одной клавише");
+                }
+                seen.push((*shortcut, command));
+            }
+        }
+    }
+
+    #[test]
+    fn a_shortcut_with_shift_is_checked_before_the_same_without() {
+        // egui считает, что «Ctrl+Z» подходит и к нажатому «Ctrl+Shift+Z»
+        let position = |wanted: Command| Command::ALL.iter().position(|c| *c == wanted).unwrap();
+        for (with_shift, without) in [
+            (Command::SaveAs, Command::Save),
+            (Command::Redo, Command::Undo),
+            (Command::RippleDelete, Command::Delete),
+            (Command::StopReturn, Command::PlayStop),
+        ] {
+            assert!(
+                position(with_shift) < position(without),
+                "{with_shift:?} и {without:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_written_for_people() {
+        assert_eq!(Command::Redo.shortcut_text().as_deref(), Some("Ctrl+Shift+Z"));
+        assert_eq!(Command::PlayStop.shortcut_text().as_deref(), Some("Пробел"));
+        assert_eq!(
+            Command::StopReturn.shortcut_text().as_deref(),
+            Some("Shift+Пробел")
+        );
+        assert_eq!(Command::Split.shortcut_text().as_deref(), Some("S"));
+        assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
+        assert_eq!(Command::Quit.shortcut_text(), None);
+        assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());
+    }
+}

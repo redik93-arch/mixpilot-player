@@ -217,3 +217,69 @@ fn history_is_limited() {
     assert_eq!(undone, UNDO_DEPTH);
     assert_eq!(session.project().markers.len(), 50);
 }
+
+#[test]
+fn several_actions_can_be_one_step() {
+    let mut session = Session::new(Project::new(48_000));
+    let empty = session.project().clone();
+    // первая запись задаёт частоту проекта: смена частоты и импорт отменяются вместе
+    let outcomes = session
+        .apply_all(vec![import(), import(), Action::SetSampleRate { rate: 44_100 }])
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[1].items.len(), 1);
+    assert_eq!(session.project().sample_rate, 44_100);
+    assert_eq!(session.project().item_count(), 2);
+    assert_eq!(session.serial(), 1);
+    // шаг называется по первому действию
+    assert_eq!(session.undo_label(), Some("Импорт записи"));
+    // в журнале каждое действие записано отдельно
+    let codes: Vec<&str> = session
+        .journal()
+        .iter()
+        .map(|entry| match &entry.event {
+            JournalEvent::Do {
+                code, error: None, ..
+            } => code.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(codes, ["import", "import", "sample-rate"]);
+
+    assert!(session.undo());
+    assert_eq!(*session.project(), empty);
+    assert!(!session.can_undo());
+    assert!(session.redo());
+    assert_eq!(session.project().item_count(), 2);
+
+    // пустой список ничего не делает
+    assert!(session.apply_all(Vec::new()).unwrap().is_empty());
+    assert_eq!(session.serial(), 1);
+}
+
+#[test]
+fn a_step_of_several_actions_is_all_or_nothing() {
+    let (mut session, item) = session_with_recording();
+    let before = session.project().clone();
+    let journal = session.journal().len();
+    let result = session.apply_all(vec![
+        Action::Split {
+            items: vec![item],
+            at: secs(10.0),
+        },
+        Action::SetItemMute {
+            item: ItemId(9999),
+            mute: true,
+        },
+    ]);
+    assert_eq!(result, Err(ActionError::NoItem(ItemId(9999))));
+    assert_eq!(*session.project(), before);
+    assert_eq!(session.serial(), 1);
+    assert_eq!(session.undo_label(), Some("Импорт записи"));
+    // записано только то действие, которое не выполнилось
+    assert_eq!(session.journal().len(), journal + 1);
+    assert!(matches!(
+        &session.journal().last().unwrap().event,
+        JournalEvent::Do { code, error: Some(_), .. } if code == "item-mute"
+    ));
+}

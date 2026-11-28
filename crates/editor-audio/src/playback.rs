@@ -332,6 +332,10 @@ impl Drop for Player {
         self.output = None;
         if let Ok(mut control) = self.shared.control.lock() {
             control.quit = true;
+            // записи закрываются вместе с плеером, даже если обработчик карты его пережил:
+            // в Windows открытый файл нельзя ни заменить, ни убрать вместе с папкой
+            control.project = Arc::new(Project::default());
+            control.bank = SourceBank::default();
         }
         self.shared.wake.notify_all();
         if let Some(worker) = self.worker.take() {
@@ -370,8 +374,10 @@ fn run(shared: Arc<Shared>, mut producer: Producer<f32>, rate: u32) {
                     revision = control.revision;
                     let old_project = std::mem::replace(&mut project, control.project.clone());
                     let old_bank = std::mem::replace(&mut bank, control.bank.clone());
-                    // несколько правок между блоками: переход идёт от того, что звучало
-                    previous.get_or_insert((old_project, old_bank));
+                    if playing {
+                        // несколько правок между блоками: переход идёт от того, что звучало
+                        previous.get_or_insert((old_project, old_bank));
+                    }
                     end = project.end().to_frames_ceil(rate);
                 }
                 if control.epoch != epoch {

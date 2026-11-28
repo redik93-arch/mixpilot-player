@@ -1,0 +1,16 @@
+//! Редактор звука MixPilot: окно с лентой дорожек, команды монтажа, работа с файлами.
+//!
+//! Устройство: [`editor::Editor`] хранит открытый проект и умеет всё, что умеет программа, без
+//! единого окна — на нём держатся тесты. [`app::EditorApp`] рисует окно и переводит мышь, клавиши
+//! и меню в команды [`commands::Command`]. Звук читает, сводит и играет `mixpilot-editor-audio`,
+//! сам проект с отменой и сохранением живёт в `mixpilot-editor-core`.
+
+pub mod app;
+pub mod commands;
+pub mod dialogs;
+pub mod editor;
+pub mod media;
+pub mod smoke;
+pub mod theme;
+pub mod timeline;
+pub mod view;

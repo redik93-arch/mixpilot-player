@@ -1,0 +1,898 @@
+//! Редактор без окна: открытый проект, курсор, выделение, звук и команды над ними.
+//!
+//! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
+//! проверяется тестами без единой нарисованной точки.
+
+use crate::media::{Media, Wave};
+use crate::view::TimeView;
+use mixpilot_editor_audio::{
+    render_to_file, Library, Player, RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
+};
+use mixpilot_editor_core::{
+    file, format_clock, Action, ActionError, ItemId, Outcome, Project, Session, SourceId, Time, TrackId,
+};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Частота нового проекта, пока в нём нет записей. Первая запись приносит свою.
+pub const DEFAULT_RATE: u32 = 48_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Сообщение в строке состояния: чем кончилась последняя команда.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
+/// Чем кончилась команда «Сохранить».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    Done,
+    /// У проекта ещё нет файла: нужно спросить, куда сохранять.
+    NeedsPath,
+    Failed,
+}
+
+struct Export {
+    path: PathBuf,
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    done: Receiver<Result<Option<RenderReport>, String>>,
+}
+
+pub struct Editor {
+    session: Session,
+    library: Library,
+    bank: SourceBank,
+    /// Записи проекта, которые не открылись, и почему.
+    missing: Vec<(SourceId, String)>,
+    media: Media,
+    player: Player,
+    /// Состояние проекта во время незаконченного жеста (тянут ручку громкости, край элемента):
+    /// его видно и слышно, но в историю оно попадёт только с концом жеста.
+    preview: Option<Arc<Project>>,
+    cursor: Time,
+    selection: BTreeSet<ItemId>,
+    /// Место, с которого начато прослушивание: к нему возвращает «стоп с возвратом».
+    played_from: Time,
+    pub view: TimeView,
+    /// Ширина ленты в точках. Её сообщает экран; нужна, чтобы показать проект целиком.
+    pub lane_width: f64,
+    /// Показать проект целиком, как только экран сообщит ширину ленты.
+    pub fit_pending: bool,
+    notice: Option<Notice>,
+    export: Option<Export>,
+    started: Instant,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Децибелы для показа: один знак после запятой, запятая и настоящий минус.
+pub fn db_text(db: f32) -> String {
+    if !db.is_finite() {
+        return "−∞".into();
+    }
+    let rounded = (db * 10.0).round() / 10.0;
+    let sign = if rounded < 0.0 {
+        "−"
+    } else if rounded > 0.0 {
+        "+"
+    } else {
+        ""
+    };
+    format!("{sign}{:.1}", rounded.abs()).replace('.', ",")
+}
+
+fn rate_text(rate: u32) -> String {
+    let khz = rate as f64 / 1000.0;
+    if rate.is_multiple_of(1000) {
+        format!("{khz:.0} кГц")
+    } else {
+        format!("{khz:.1} кГц").replace('.', ",")
+    }
+}
+
+impl Editor {
+    /// Редактор с пустым проектом. `player` — уже открытый выход на звуковую карту.
+    pub fn new(player: Player) -> Editor {
+        let mut editor = Editor {
+            session: Session::new(Project::new(DEFAULT_RATE)),
+            library: Library::default(),
+            bank: SourceBank::default(),
+            missing: Vec::new(),
+            media: Media::default(),
+            player,
+            preview: None,
+            cursor: Time::ZERO,
+            selection: BTreeSet::new(),
+            played_from: Time::ZERO,
+            view: TimeView::default(),
+            lane_width: 1000.0,
+            fit_pending: false,
+            notice: None,
+            export: None,
+            started: Instant::now(),
+        };
+        if let Some(problem) = editor.player.output_problem() {
+            editor.warn(format!("Звука не будет: {problem}"));
+        }
+        editor
+    }
+
+    // ---- что показывать ----
+
+    /// Проект как он записан в истории.
+    pub fn project(&self) -> &Project {
+        self.session.project()
+    }
+
+    /// Проект, который сейчас видно и слышно: во время незаконченного жеста он уже изменён.
+    pub fn shown(&self) -> &Project {
+        self.preview.as_deref().unwrap_or(self.session.project())
+    }
+
+    /// Снимок того же проекта: с ним экран рисует кадр, пока редактор выполняет команды.
+    pub fn shown_snapshot(&self) -> Arc<Project> {
+        self.preview.clone().unwrap_or_else(|| self.session.snapshot())
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn cursor(&self) -> Time {
+        self.cursor
+    }
+
+    pub fn selection(&self) -> &BTreeSet<ItemId> {
+        &self.selection
+    }
+
+    pub fn is_selected(&self, item: ItemId) -> bool {
+        self.selection.contains(&item)
+    }
+
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    pub fn player(&self) -> &Player {
+        &self.player
+    }
+
+    pub fn playing(&self) -> bool {
+        self.player.state().playing
+    }
+
+    /// Место, которое сейчас звучит. Пока звук стоит, его нет.
+    pub fn playhead(&self) -> Option<Time> {
+        let state = self.player.state();
+        state.playing.then_some(state.position)
+    }
+
+    /// Место, к которому относятся команды «разрезать» и «маркер»: то, что звучит, а когда звук
+    /// стоит — курсор.
+    pub fn now(&self) -> Time {
+        self.playhead().map(|t| self.on_grid(t)).unwrap_or(self.cursor)
+    }
+
+    /// Открытая запись: из неё лента читает сэмплы на крупном масштабе.
+    pub fn file_of(&self, source: SourceId) -> Option<&Arc<WavFile>> {
+        self.bank.get(source)
+    }
+
+    /// Волна записи для ленты.
+    pub fn wave_of(&self, source: SourceId) -> Option<&Wave> {
+        let source = self.shown().source(source)?;
+        self.media.wave(&source.path)
+    }
+
+    /// Почему запись не открылась.
+    pub fn missing(&self, source: SourceId) -> Option<&str> {
+        self.missing
+            .iter()
+            .find(|(id, _)| *id == source)
+            .map(|(_, why)| why.as_str())
+    }
+
+    /// Имя проекта: имя его файла, а у несохранённого — «Новый проект».
+    pub fn project_name(&self) -> String {
+        match self.session.file() {
+            Some(path) => path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_name(path)),
+            None => "Новый проект".into(),
+        }
+    }
+
+    /// Заголовок окна. Звёздочка — есть несохранённые правки.
+    pub fn title(&self) -> String {
+        let mark = if self.session.is_dirty() { "*" } else { "" };
+        format!("{}{mark} — Редактор MixPilot", self.project_name())
+    }
+
+    /// Частота проекта и его длина: строка для угла окна.
+    pub fn summary(&self) -> String {
+        let project = self.shown();
+        format!(
+            "{} · {}",
+            rate_text(project.sample_rate),
+            format_clock(project.end())
+        )
+    }
+
+    /// Идёт фоновая работа: экрану стоит перерисовываться, даже если мышь не двигается.
+    pub fn busy(&self) -> bool {
+        self.playing() || self.media.building() || self.export.is_some()
+    }
+
+    /// Чем будить экран, когда фоновая работа закончилась.
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.media.set_wake(wake);
+    }
+
+    // ---- сообщения ----
+
+    /// Показать сообщение в строке состояния.
+    pub fn notify(&mut self, kind: NoticeKind, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind: NoticeKind::Info,
+            text: text.into(),
+        });
+    }
+
+    fn warn(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind: NoticeKind::Warning,
+            text: text.into(),
+        });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind: NoticeKind::Error,
+            text: text.into(),
+        });
+    }
+
+    // ---- каждый кадр ----
+
+    /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны, замечает конец
+    /// проекта и конец экспорта.
+    pub fn tick(&mut self) {
+        self.session.now_ms = self.started.elapsed().as_millis() as u64;
+        self.media.poll();
+        let state = self.player.state();
+        if state.playing && state.at_end {
+            self.player.stop();
+            self.cursor = self.on_grid(self.project().end());
+            self.session.note("stop-at-end");
+        }
+        self.poll_export();
+    }
+
+    /// Ближайшая граница сэмпла на частоте проекта: курсор и все правки стоят на этой сетке,
+    /// поэтому нетронутые куски записи проходят в готовый файл без пересчёта.
+    fn on_grid(&self, time: Time) -> Time {
+        time.max(Time::ZERO)
+            .snap_to_frames(self.session.project().sample_rate)
+    }
+
+    /// Привести звук, волны и выделение в согласие с проектом после любой его перемены.
+    fn sync(&mut self) {
+        self.preview = None;
+        let project = self.session.snapshot();
+        let (bank, missing) = self.library.bank(&project);
+        for source in &project.sources {
+            if let Some(file) = bank.get(source.id) {
+                self.media.request(&source.path, file);
+            }
+        }
+        self.player.set_project(project.clone(), bank.clone());
+        self.bank = bank;
+        self.missing = missing;
+        self.selection.retain(|id| project.find_item(*id).is_some());
+    }
+
+    // ---- проект ----
+
+    /// Новый пустой проект. Несохранённое в прежнем пропадает: спросить об этом — дело экрана.
+    pub fn new_project(&mut self) {
+        self.replace_session(Session::new(Project::new(DEFAULT_RATE)));
+        self.view = TimeView::default();
+        self.info("Новый проект");
+    }
+
+    fn replace_session(&mut self, session: Session) {
+        self.player.stop();
+        self.cancel_export();
+        self.session = session;
+        self.session.now_ms = self.started.elapsed().as_millis() as u64;
+        self.cursor = Time::ZERO;
+        self.played_from = Time::ZERO;
+        self.selection.clear();
+        // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
+        // откроют снова, файлы прочитаются с диска заново
+        self.library = Library::default();
+        self.media.clear();
+        self.sync();
+    }
+
+    /// Открыть проект из файла. Возвращает `false`, если не получилось (причина в сообщении).
+    pub fn open_project(&mut self, path: &Path) -> bool {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        match file::load(&path) {
+            Ok(project) => {
+                self.replace_session(Session::opened(project, path.clone()));
+                self.fit_pending = true;
+                if self.missing.is_empty() {
+                    self.info(format!("Открыт проект «{}»", self.project_name()));
+                } else {
+                    let names: Vec<String> = self
+                        .missing
+                        .iter()
+                        .filter_map(|(id, _)| self.project().source(*id))
+                        .map(|source| file_name(Path::new(&source.path)))
+                        .collect();
+                    self.warn(format!(
+                        "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
+                        names.join(", ")
+                    ));
+                }
+                true
+            }
+            Err(e) => {
+                self.error(format!("Проект не открылся. {e}"));
+                false
+            }
+        }
+    }
+
+    /// Сохранить проект в его файл.
+    pub fn save(&mut self) -> Saved {
+        match self.session.file().map(Path::to_path_buf) {
+            Some(path) => {
+                if self.save_as(&path) {
+                    Saved::Done
+                } else {
+                    Saved::Failed
+                }
+            }
+            None => Saved::NeedsPath,
+        }
+    }
+
+    /// Сохранить проект в файл `path`; дальше «Сохранить» пишет в него же.
+    pub fn save_as(&mut self, path: &Path) -> bool {
+        let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if path.extension().is_none() {
+            path.set_extension(file::EXTENSION);
+        }
+        match file::save(&path, self.session.project()) {
+            Ok(()) => {
+                self.session.mark_saved(path.clone());
+                self.info(format!("Сохранено: {}", file_name(&path)));
+                true
+            }
+            Err(e) => {
+                self.error(format!("Проект не сохранился. {e}"));
+                false
+            }
+        }
+    }
+
+    /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Возвращает,
+    /// сколько записей легло.
+    pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
+        let pristine = self.project().sources.is_empty();
+        let pos = self.cursor;
+        let mut actions = Vec::new();
+        let mut failed = Vec::new();
+        let mut first: Option<(u32, String)> = None;
+        for path in paths {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            let text = absolute.to_string_lossy().into_owned();
+            match self.library.open(&text) {
+                Ok(file) => {
+                    let info = file.info();
+                    if first.is_none() {
+                        let channels = match info.channels {
+                            1 => "моно".to_string(),
+                            2 => "стерео".to_string(),
+                            n => format!("{n} каналов"),
+                        };
+                        let length = Time::from_frames(info.frames as i64, info.sample_rate);
+                        first = Some((
+                            info.sample_rate,
+                            format!(
+                                "{} ({}, {channels}, {})",
+                                file_name(&absolute),
+                                rate_text(info.sample_rate),
+                                format_clock(length)
+                            ),
+                        ));
+                    }
+                    actions.push(Action::ImportFile {
+                        path: text,
+                        sample_rate: info.sample_rate,
+                        channels: info.channels,
+                        frames: info.frames,
+                        track: None,
+                        pos,
+                    });
+                }
+                Err(why) => {
+                    // неудачу не запоминаем: файл могут поправить и попробовать ещё раз
+                    self.library.forget(&text);
+                    failed.push(format!("{}: {why}", file_name(&absolute)));
+                }
+            }
+        }
+        let count = actions.len();
+        if let Some((rate, _)) = &first {
+            // первая запись задаёт частоту проекта: тогда её сэмплы идут в готовый файл как есть
+            if pristine && *rate != self.project().sample_rate {
+                actions.push(Action::SetSampleRate { rate: *rate });
+            }
+        }
+        let mut imported = 0;
+        if count > 0 {
+            match self.session.apply_all(actions) {
+                Ok(outcomes) => {
+                    imported = count;
+                    self.sync();
+                    self.selection = outcomes.iter().flat_map(|o| o.items.iter().copied()).collect();
+                    if pristine {
+                        self.fit_pending = true;
+                    }
+                }
+                Err(e) => failed.push(e.to_string()),
+            }
+        }
+        let done = match (&first, imported) {
+            (Some((_, text)), 1) => format!("Импортировано: {text}"),
+            (_, n) if n > 1 => format!("Импортировано записей: {n}"),
+            _ => String::new(),
+        };
+        if failed.is_empty() {
+            if !done.is_empty() {
+                self.info(done);
+            }
+        } else {
+            let prefix = if done.is_empty() {
+                String::new()
+            } else {
+                format!("{done}. ")
+            };
+            self.error(format!("{prefix}Не открылось: {}", failed.join("; ")));
+        }
+        imported
+    }
+
+    // ---- экспорт ----
+
+    /// Записать проект целиком в файл WAV: стерео, 24 бита, частота проекта. Работа идёт в фоне.
+    pub fn export_wav(&mut self, path: &Path) {
+        if self.export.is_some() {
+            self.warn("Экспорт уже идёт");
+            return;
+        }
+        let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if path.extension().is_none() {
+            path.set_extension("wav");
+        }
+        let project = self.session.snapshot();
+        if project.end().is_zero() {
+            self.warn("Экспортировать нечего: на ленте нет ни одной записи");
+            return;
+        }
+        // запись, из которой собран проект, перезаписать нельзя: она нужна, чтобы его собрать
+        let target = path.to_string_lossy();
+        if project.sources.iter().any(|s| same_file(&s.path, &target)) {
+            self.error(format!(
+                "Файл {} — исходная запись проекта. Выберите для готового файла другое имя.",
+                file_name(&path)
+            ));
+            return;
+        }
+        let bank = self.bank.clone();
+        let spec = RenderSpec {
+            format: SampleFormat::Pcm24,
+            ..RenderSpec::whole_project(&project, path.clone())
+        };
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, done) = channel();
+        let (thread_progress, thread_cancel) = (progress.clone(), cancel.clone());
+        let spawned = std::thread::Builder::new()
+            .name("mixpilot-editor-export".into())
+            .spawn(move || {
+                let result = render_to_file(&project, &bank, &spec, &thread_progress, &thread_cancel)
+                    .map_err(|e| e.to_string());
+                let _ = sender.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.session.note("export");
+                self.export = Some(Export {
+                    path,
+                    progress,
+                    cancel,
+                    done,
+                });
+            }
+            Err(e) => self.error(format!("Экспорт не начался: {e}")),
+        }
+    }
+
+    /// Готовая доля экспорта от 0 до 1, пока он идёт.
+    pub fn export_progress(&self) -> Option<f32> {
+        self.export
+            .as_ref()
+            .map(|e| e.progress.load(Relaxed) as f32 / 1000.0)
+    }
+
+    pub fn cancel_export(&mut self) {
+        if let Some(export) = self.export.take() {
+            export.cancel.store(true, Relaxed);
+            self.info("Экспорт отменён");
+        }
+    }
+
+    fn poll_export(&mut self) {
+        let Some(export) = &self.export else {
+            return;
+        };
+        let result = match export.done.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("поток экспорта оборвался".into()),
+        };
+        let name = file_name(&export.path);
+        self.export = None;
+        match result {
+            Ok(Some(report)) => {
+                let rate = self.project().sample_rate;
+                let length = format_clock(Time::from_frames(report.frames as i64, rate));
+                let peak = db_text(20.0 * report.peak.max(1e-10).log10());
+                if report.over > 0 {
+                    self.warn(format!(
+                        "Готово: {name}, {length}. Пик {peak} дБ: звук громче полной шкалы, срезано сэмплов: {}. \
+                         Убавьте громкость и экспортируйте ещё раз.",
+                        report.over
+                    ));
+                } else {
+                    self.info(format!("Готово: {name}, {length}, пик {peak} дБ"));
+                }
+            }
+            Ok(None) => self.info("Экспорт отменён"),
+            Err(e) => self.error(format!("Экспорт не удался. {e}")),
+        }
+    }
+
+    // ---- правки ----
+
+    /// Выполнить действие над проектом. Ошибка уходит в строку состояния.
+    pub fn apply(&mut self, action: Action) -> Option<Outcome> {
+        match self.session.apply(action) {
+            Ok(outcome) => {
+                self.sync();
+                Some(outcome)
+            }
+            Err(e) => {
+                self.preview = None;
+                self.report(e);
+                None
+            }
+        }
+    }
+
+    fn report(&mut self, error: ActionError) {
+        match error {
+            // «ничего не изменилось» — не ошибка: команда просто не нашла, что делать
+            ActionError::Nothing(why) => self.info(capitalize(why)),
+            other => self.error(capitalize(&other.to_string())),
+        }
+    }
+
+    /// Показать и дать услышать действие, не записывая его в историю: жест ещё не закончен.
+    pub fn preview(&mut self, action: &Action) {
+        match self.session.project().applied(action) {
+            Ok((project, _)) => {
+                let project = Arc::new(project);
+                self.player.set_project(project.clone(), self.bank.clone());
+                self.preview = Some(project);
+            }
+            // жест вернулся к исходному состоянию
+            Err(ActionError::Nothing(_)) => self.end_preview(),
+            Err(_) => {}
+        }
+    }
+
+    /// Жест отменён: вернуть на экран и в звук записанное состояние.
+    pub fn end_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.player
+                .set_project(self.session.snapshot(), self.bank.clone());
+        }
+    }
+
+    pub fn undo(&mut self) {
+        match self.session.undo_label() {
+            Some(label) => {
+                self.session.undo();
+                self.sync();
+                self.info(format!("Отменено: {label}"));
+            }
+            None => self.info("Отменять нечего"),
+        }
+    }
+
+    pub fn redo(&mut self) {
+        match self.session.redo_label() {
+            Some(label) => {
+                self.session.redo();
+                self.sync();
+                self.info(format!("Возвращено: {label}"));
+            }
+            None => self.info("Возвращать нечего"),
+        }
+    }
+
+    /// Разрезать по курсору (а во время звука — по тому месту, которое звучит). Режутся
+    /// выделенные элементы под курсором; если таких нет — все элементы под курсором.
+    pub fn split(&mut self) {
+        let at = self.now();
+        let project = self.project();
+        let inside = |id: ItemId| {
+            project
+                .item(id)
+                .is_some_and(|item| item.pos < at && at < item.end())
+        };
+        let mut targets: Vec<ItemId> = self.selection.iter().copied().filter(|id| inside(*id)).collect();
+        if targets.is_empty() {
+            targets = project
+                .tracks
+                .iter()
+                .flat_map(|track| track.items.iter())
+                .filter(|item| inside(item.id))
+                .map(|item| item.id)
+                .collect();
+        }
+        if targets.is_empty() {
+            self.info("Под курсором нет элемента, который можно разрезать");
+            return;
+        }
+        let selected: Vec<bool> = targets.iter().map(|id| self.selection.contains(id)).collect();
+        let action = Action::Split { items: targets, at };
+        if let Some(outcome) = self.apply(action) {
+            // у выделенного элемента выделенными остаются обе половины
+            for (right, was_selected) in outcome.items.iter().zip(selected) {
+                if was_selected {
+                    self.selection.insert(*right);
+                }
+            }
+            self.info(format!("Разрезано на {}", format_clock(at)));
+        }
+    }
+
+    /// Удалить выделенные элементы. С `ripple` всё, что правее на той же дорожке, подтягивается.
+    pub fn delete(&mut self, ripple: bool) {
+        if self.selection.is_empty() {
+            self.info("Ничего не выделено: щёлкните по элементу, который нужно удалить");
+            return;
+        }
+        let items: Vec<ItemId> = self.selection.iter().copied().collect();
+        let count = items.len();
+        if self.apply(Action::Delete { items, ripple }).is_some() {
+            self.selection.clear();
+            self.info(match (count, ripple) {
+                (1, false) => "Элемент удалён".to_string(),
+                (1, true) => "Элемент удалён, правая часть подтянута".to_string(),
+                (n, false) => format!("Удалено элементов: {n}"),
+                (n, true) => format!("Удалено элементов: {n}, правая часть подтянута"),
+            });
+        }
+    }
+
+    /// Поставить маркер туда, где сейчас звук или курсор.
+    pub fn add_marker(&mut self) {
+        let pos = self.now();
+        if self
+            .apply(Action::AddMarker {
+                pos,
+                name: String::new(),
+            })
+            .is_some()
+        {
+            self.info(format!("Маркер на {}", format_clock(pos)));
+        }
+    }
+
+    pub fn set_track_mute(&mut self, track: TrackId, mute: bool) {
+        self.apply(Action::SetTrackMute { track, mute });
+    }
+
+    pub fn set_track_solo(&mut self, track: TrackId, solo: bool) {
+        self.apply(Action::SetTrackSolo { track, solo });
+    }
+
+    // ---- курсор и выделение ----
+
+    /// Поставить курсор. Если звук идёт, он перескакивает на это место.
+    pub fn set_cursor(&mut self, time: Time) {
+        let time = self.on_grid(time);
+        self.cursor = time;
+        if self.playing() {
+            self.played_from = time;
+            self.player.play(time);
+            self.session.note("seek");
+        } else {
+            self.session.note("cursor");
+        }
+    }
+
+    /// Щелчок по элементу: выделить его одного, а с `add` — добавить к выделению или убрать.
+    pub fn click_item(&mut self, item: ItemId, add: bool) {
+        if add {
+            if !self.selection.remove(&item) {
+                self.selection.insert(item);
+            }
+        } else {
+            self.selection.clear();
+            self.selection.insert(item);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| track.items.iter().map(|item| item.id))
+            .collect();
+    }
+
+    // ---- звук ----
+
+    /// Пуск, а если звук идёт — стоп. Курсор остаётся там, где звук остановили: следующий пуск
+    /// продолжает с этого места. У конца проекта пуск начинает с начала.
+    pub fn toggle_play(&mut self) {
+        if self.playing() {
+            let position = self.player.state().position;
+            self.player.stop();
+            self.cursor = self.on_grid(position);
+            self.session.note("stop");
+        } else {
+            let end = self.project().end();
+            if !end.is_zero() && self.cursor >= end {
+                self.cursor = Time::ZERO;
+            }
+            self.played_from = self.cursor;
+            self.player.play(self.cursor);
+            self.session.note("play");
+        }
+    }
+
+    /// Стоп с возвратом курсора туда, откуда начали слушать.
+    pub fn stop_and_return(&mut self) {
+        if self.playing() {
+            self.player.stop();
+            self.cursor = self.played_from;
+            self.session.note("stop");
+        }
+    }
+
+    pub fn go_start(&mut self) {
+        self.set_cursor(Time::ZERO);
+        self.view.left = 0.0;
+    }
+
+    pub fn go_end(&mut self) {
+        let end = self.project().end();
+        self.set_cursor(end);
+        self.view.reveal(end, self.lane_width);
+    }
+
+    // ---- вид ----
+
+    /// Изменить масштаб в `factor` раз вокруг курсора, а если его не видно — вокруг середины.
+    pub fn zoom(&mut self, factor: f64) {
+        let x = self.view.x_of(self.now());
+        let anchor = if (0.0..=self.lane_width).contains(&x) {
+            x
+        } else {
+            self.lane_width / 2.0
+        };
+        self.view.zoom_around(anchor, factor);
+    }
+
+    /// Показать проект целиком.
+    pub fn zoom_fit(&mut self) {
+        self.view.fit(self.shown().end(), self.lane_width);
+        self.fit_pending = false;
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Some(export) = &self.export {
+            export.cancel.store(true, Relaxed);
+        }
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Один и тот же файл, записанный по-разному: в Windows регистр букв и вид черты не важны.
+fn same_file(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        let p = p.replace('\\', "/");
+        if cfg!(windows) {
+            p.to_lowercase()
+        } else {
+            p
+        }
+    };
+    norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decibels_read_naturally() {
+        assert_eq!(db_text(0.0), "0,0");
+        assert_eq!(db_text(-0.04), "0,0");
+        assert_eq!(db_text(-3.25), "−3,3");
+        assert_eq!(db_text(2.0), "+2,0");
+        assert_eq!(db_text(f32::NEG_INFINITY), "−∞");
+    }
+
+    #[test]
+    fn rates_read_naturally() {
+        assert_eq!(rate_text(48_000), "48 кГц");
+        assert_eq!(rate_text(44_100), "44,1 кГц");
+    }
+
+    #[test]
+    fn the_same_file_is_recognised() {
+        assert!(same_file("C:/a/b.wav", "C:\\a\\b.wav"));
+        assert!(!same_file("/a/b.wav", "/a/c.wav"));
+        assert_eq!(capitalize("ничего не изменилось"), "Ничего не изменилось");
+    }
+}
