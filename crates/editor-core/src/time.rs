@@ -55,6 +55,14 @@ impl Time {
         (self.0 as i128 * rate as i128).div_euclid(TICKS_PER_SECOND as i128) as i64
     }
 
+    /// Номер первого кадра на частоте `rate`, который начинается не раньше этого момента
+    /// (округление вверх). Элемент ленты звучит на кадрах от `pos.to_frames_ceil()` до
+    /// `end.to_frames_ceil()`, не включая последний: соседние элементы встают встык.
+    pub fn to_frames_ceil(self, rate: u32) -> i64 {
+        let scaled = self.0 as i128 * rate as i128;
+        (-(-scaled).div_euclid(TICKS_PER_SECOND as i128)) as i64
+    }
+
     /// Номер ближайшего кадра на частоте `rate`.
     pub fn to_frames_round(self, rate: u32) -> i64 {
         div_round(self.0 as i128 * rate as i128, TICKS_PER_SECOND as i128) as i64
@@ -187,6 +195,22 @@ mod tests {
         assert_eq!(Time(-one.0).to_frames(48_000), -1);
         assert_eq!(Time(one.0 / 2).to_frames_round(48_000), 1);
         assert_eq!(Time(one.0 / 2 - 1).to_frames_round(48_000), 0);
+    }
+
+    #[test]
+    fn to_frames_ceil_takes_the_first_frame_not_before_the_moment() {
+        let one = Time::from_frames(1, 48_000);
+        assert_eq!(Time::ZERO.to_frames_ceil(48_000), 0);
+        assert_eq!(Time(1).to_frames_ceil(48_000), 1);
+        assert_eq!(one.to_frames_ceil(48_000), 1);
+        assert_eq!(Time(one.0 + 1).to_frames_ceil(48_000), 2);
+        assert_eq!(Time(-1).to_frames_ceil(48_000), 0);
+        assert_eq!(Time(-one.0).to_frames_ceil(48_000), -1);
+        assert_eq!(Time(-one.0 - 1).to_frames_ceil(48_000), -1);
+        // на границе кадра все три округления совпадают
+        let t = Time::from_frames(12_345, 44_100);
+        assert_eq!(t.to_frames_ceil(44_100), 12_345);
+        assert_eq!(t.to_frames(44_100), 12_345);
     }
 
     #[test]

@@ -413,6 +413,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mixpilot-editor-audio"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cpal",
+ "mixpilot-editor-core",
+ "rtrb",
+]
+
+[[package]]
 name = "mixpilot-editor-core"
 version = "0.1.0-alpha.1"
 dependencies = [

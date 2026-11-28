@@ -1,0 +1,26 @@
+//! Звук редактора MixPilot.
+//!
+//! - `wav` — записи на диске: чтение с любого места без загрузки в память, запись готового файла;
+//! - `peaks` — волна записи для ленты;
+//! - `resample` — пересчёт частоты дискретизации;
+//! - `mix` — сведение проекта в стерео: одно и то же для воспроизведения и для файла;
+//! - `render` — готовый файл;
+//! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
+//!   забирает готовое;
+//! - `output` — выход на звуковую карту.
+//!
+//! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
+
+pub mod mix;
+pub mod output;
+pub mod peaks;
+pub mod playback;
+pub mod render;
+pub mod resample;
+pub mod wav;
+
+pub use mix::{db_to_gain, Library, Mixer, SourceBank};
+pub use peaks::{MinMax, Peaks};
+pub use playback::{Output, Player, PlayerState};
+pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};
+pub use wav::{SampleFormat, WavError, WavFile, WavInfo, WavWriter};
