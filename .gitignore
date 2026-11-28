@@ -1,0 +1,5 @@
+/target
+/dist
+*.wav
+!crates/**/fixtures/*.wav
+mixpilot-probe-report.txt
