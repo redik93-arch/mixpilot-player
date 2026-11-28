@@ -1,0 +1,275 @@
+//! Файл проекта: что в нём написано, как он сохраняется и что не открывается.
+
+use mixpilot_editor_core::file::{self, FileError};
+use mixpilot_editor_core::{Action, FadeShape, Project, Time};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Пустая папка для одного теста.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("editor-core-file")
+        .join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Проект с записью по пути `media`, разрезом, фейдом, маркером и областью.
+fn sample_project(media: &Path) -> Project {
+    let mut project = Project::new(48_000);
+    let run = |project: &mut Project, action: Action| {
+        let (next, outcome) = project.applied(&action).unwrap();
+        *project = next;
+        outcome
+    };
+    let outcome = run(
+        &mut project,
+        Action::ImportFile {
+            path: path_text(media),
+            sample_rate: 44_100,
+            channels: 2,
+            frames: 44_100 * 90,
+            track: None,
+            pos: Time::ZERO,
+        },
+    );
+    let item = outcome.items[0];
+    run(
+        &mut project,
+        Action::Split {
+            items: vec![item],
+            at: secs(30.0),
+        },
+    );
+    run(
+        &mut project,
+        Action::SetFadeIn {
+            item,
+            len: secs(0.5),
+            shape: FadeShape::Smooth,
+        },
+    );
+    run(
+        &mut project,
+        Action::SetTrackGain {
+            track: outcome.track.unwrap(),
+            gain_db: -3.5,
+        },
+    );
+    run(
+        &mut project,
+        Action::AddMarker {
+            pos: secs(4.25),
+            name: "начало".into(),
+        },
+    );
+    run(
+        &mut project,
+        Action::AddRegion {
+            from: secs(40.0),
+            to: secs(50.0),
+            name: "молитва".into(),
+        },
+    );
+    project
+}
+
+#[test]
+fn saved_project_opens_the_same() {
+    let dir = scratch("round-trip");
+    let project = sample_project(Path::new("/записи/вне проекта/проповедь.wav"));
+    let path = dir.join("урок.mixproj");
+    file::save(&path, &project).unwrap();
+    assert_eq!(file::load(&path).unwrap(), project);
+}
+
+#[test]
+fn recordings_inside_the_project_folder_move_with_it() {
+    let dir = scratch("portable");
+    let old = dir.join("проект");
+    fs::create_dir_all(old.join("media")).unwrap();
+    let project = sample_project(&old.join("media").join("проповедь.wav"));
+    file::save(&old.join("урок.mixproj"), &project).unwrap();
+
+    let text = fs::read_to_string(old.join("урок.mixproj")).unwrap();
+    assert!(
+        text.contains(r#""path": "media/проповедь.wav""#),
+        "путь в файле относительный:\n{text}"
+    );
+
+    let new = dir.join("перенесли");
+    fs::rename(&old, &new).unwrap();
+    let opened = file::load(&new.join("урок.mixproj")).unwrap();
+    assert_eq!(
+        opened.sources[0].path,
+        path_text(&new.join("media").join("проповедь.wav"))
+    );
+    assert_eq!(opened.tracks, project.tracks);
+}
+
+#[test]
+fn saving_again_keeps_the_previous_file_as_backup() {
+    let dir = scratch("backup");
+    let path = dir.join("урок.mixproj");
+    let first = sample_project(Path::new("/записи/проповедь.wav"));
+    file::save(&path, &first).unwrap();
+    assert!(
+        !dir.join("урок.mixproj.bak").exists(),
+        "у первого сохранения копии нет"
+    );
+
+    let (second, _) = first
+        .applied(&Action::AddMarker {
+            pos: secs(60.0),
+            name: "конец".into(),
+        })
+        .unwrap();
+    file::save(&path, &second).unwrap();
+    assert_eq!(file::load(&path).unwrap(), second);
+    assert_eq!(file::load(&dir.join("урок.mixproj.bak")).unwrap(), first);
+    assert!(
+        !dir.join("урок.mixproj.tmp").exists(),
+        "временный файл не остаётся"
+    );
+}
+
+#[test]
+fn the_file_is_readable_text_with_a_stable_shape() {
+    let mut project = Project::new(48_000);
+    let (next, outcome) = project
+        .applied(&Action::ImportFile {
+            path: "/записи/а.wav".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            frames: 48_000,
+            track: None,
+            pos: Time::ZERO,
+        })
+        .unwrap();
+    project = next;
+    let (next, _) = project
+        .applied(&Action::SetFadeOut {
+            item: outcome.items[0],
+            len: Time::from_millis(250),
+            shape: FadeShape::EqualPower,
+        })
+        .unwrap();
+    project = next;
+    let text = file::to_text(&project, Path::new("/проекты"));
+    // формат версии 1: меняется только вместе с номером версии и чтением старых файлов
+    let expected = r#"{
+  "format": "mixpilot-project",
+  "version": 1,
+  "ticksPerSecond": 705600000,
+  "project": {
+    "sampleRate": 48000,
+    "sources": [
+      {
+        "id": 1,
+        "path": "/записи/а.wav",
+        "sampleRate": 48000,
+        "channels": 1,
+        "frames": 48000
+      }
+    ],
+    "tracks": [
+      {
+        "id": 2,
+        "name": "а",
+        "gainDb": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false,
+        "items": [
+          {
+            "id": 3,
+            "source": 1,
+            "name": "а",
+            "pos": 0,
+            "len": 705600000,
+            "offset": 0,
+            "gainDb": 0.0,
+            "mute": false,
+            "fadeIn": {
+              "len": 0,
+              "shape": "linear"
+            },
+            "fadeOut": {
+              "len": 176400000,
+              "shape": "equal-power"
+            }
+          }
+        ]
+      }
+    ],
+    "markers": [],
+    "nextId": 4
+  }
+}
+"#;
+    assert_eq!(text, expected);
+    assert_eq!(file::from_text(&text, Path::new("/проекты")).unwrap(), project);
+}
+
+#[test]
+fn files_that_are_not_projects_are_refused_with_a_reason() {
+    let dir = Path::new("/проекты");
+    let reason = |text: &str| match file::from_text(text, dir) {
+        Err(FileError::Format(why)) => why,
+        other => panic!("ожидался отказ, а получилось {other:?}"),
+    };
+    assert!(reason("это не json").contains("не читается"));
+    assert!(reason(r#"{"format":"other","version":1}"#).contains("не проект редактора"));
+    assert!(
+        reason(r#"{"format":"mixpilot-project","version":7,"ticksPerSecond":705600000,"project":{}}"#)
+            .contains("более новой версией")
+    );
+    assert!(
+        reason(r#"{"format":"mixpilot-project","version":1,"ticksPerSecond":1000,"project":{}}"#)
+            .contains("единица времени")
+    );
+
+    // элемент ссылается на запись, которой нет
+    let good = file::to_text(&sample_project(Path::new("/записи/проповедь.wav")), dir);
+    let broken = good.replacen(r#""source": 1"#, r#""source": 77"#, 1);
+    assert_ne!(good, broken);
+    assert!(
+        reason(&broken).contains("на запись, которой нет"),
+        "{}",
+        reason(&broken)
+    );
+
+    let missing = file::load(Path::new("/нет/такого/файла.mixproj"));
+    assert!(matches!(missing, Err(FileError::Io(..))));
+}
+
+#[test]
+fn defaults_fill_in_fields_a_hand_written_file_leaves_out() {
+    let text = r#"{
+      "format": "mixpilot-project", "version": 1, "ticksPerSecond": 705600000,
+      "project": {
+        "sampleRate": 44100,
+        "sources": [{"id": 1, "path": "media/a.wav", "sampleRate": 44100, "channels": 2, "frames": 441000}],
+        "tracks": [{"id": 2, "name": "A", "items": [
+          {"id": 3, "source": 1, "name": "a", "pos": 0, "len": 7056000000, "offset": 0}
+        ]}],
+        "nextId": 4
+      }
+    }"#;
+    let project = file::from_text(text, Path::new("/проекты/урок")).unwrap();
+    let item = &project.tracks[0].items[0];
+    assert_eq!(item.len, secs(10.0));
+    assert_eq!(item.fade_in.len, Time::ZERO);
+    assert_eq!(project.tracks[0].gain_db, 0.0);
+    assert!(project.markers.is_empty());
+    assert!(project.sources[0].path.ends_with("a.wav") && project.sources[0].path.contains("урок"));
+}

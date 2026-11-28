@@ -1,0 +1,762 @@
+//! Правки проекта.
+//!
+//! Каждая правка описана как действие ученика целиком: «разрезать», «удалить с подтягиванием»,
+//! «подрезать начало». Экран не меняет проект сам, а только называет действие; ядро выполняет его
+//! и отвечает, что получилось. Поэтому одно и то же действие одинаково работает с мыши, с клавиши
+//! и из автотеста, попадает в журнал под своим именем и отменяется одним шагом.
+
+use crate::model::{
+    Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track, TrackId, MIN_ITEM_LEN,
+};
+use crate::time::Time;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+/// Пределы громкости дорожки и элемента, дБ.
+pub const GAIN_MIN_DB: f32 = -150.0;
+pub const GAIN_MAX_DB: f32 = 24.0;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "kebab-case", rename_all_fields = "camelCase")]
+pub enum Action {
+    /// Положить запись на ленту целиком. Без дорожки создаётся новая.
+    ImportFile {
+        path: String,
+        sample_rate: u32,
+        channels: u16,
+        frames: u64,
+        track: Option<TrackId>,
+        pos: Time,
+    },
+    /// Новая дорожка. Без места встаёт последней, без имени получает имя по номеру.
+    AddTrack {
+        name: String,
+        index: Option<usize>,
+    },
+    RemoveTrack {
+        track: TrackId,
+    },
+    RenameTrack {
+        track: TrackId,
+        name: String,
+    },
+    SetTrackGain {
+        track: TrackId,
+        gain_db: f32,
+    },
+    SetTrackPan {
+        track: TrackId,
+        pan: f32,
+    },
+    SetTrackMute {
+        track: TrackId,
+        mute: bool,
+    },
+    SetTrackSolo {
+        track: TrackId,
+        solo: bool,
+    },
+    /// Разрезать перечисленные элементы в момент `at`. Элементы, в которые момент не попадает,
+    /// остаются как были.
+    Split {
+        items: Vec<ItemId>,
+        at: Time,
+    },
+    /// Передвинуть левый край элемента в момент `to`: звук остаётся на месте, меняется начало.
+    TrimStart {
+        item: ItemId,
+        to: Time,
+    },
+    /// Передвинуть правый край элемента в момент `to`.
+    TrimEnd {
+        item: ItemId,
+        to: Time,
+    },
+    /// Передвинуть элементы по времени и по дорожкам, все вместе.
+    Move {
+        items: Vec<ItemId>,
+        delta: Time,
+        track_delta: i32,
+    },
+    /// Удалить элементы. С подтягиванием всё, что на дорожке правее, сдвигается влево на
+    /// освободившееся место.
+    Delete {
+        items: Vec<ItemId>,
+        ripple: bool,
+    },
+    /// Вырезать отрезок времени. Пустой список дорожек значит «на всех»; тогда при подтягивании
+    /// сдвигаются и маркеры.
+    DeleteRange {
+        from: Time,
+        to: Time,
+        tracks: Vec<TrackId>,
+        ripple: bool,
+    },
+    SetItemGain {
+        item: ItemId,
+        gain_db: f32,
+    },
+    SetItemMute {
+        item: ItemId,
+        mute: bool,
+    },
+    RenameItem {
+        item: ItemId,
+        name: String,
+    },
+    /// Фейд в начале элемента.
+    SetFadeIn {
+        item: ItemId,
+        len: Time,
+        shape: FadeShape,
+    },
+    /// Фейд в конце элемента.
+    SetFadeOut {
+        item: ItemId,
+        len: Time,
+        shape: FadeShape,
+    },
+    AddMarker {
+        pos: Time,
+        name: String,
+    },
+    AddRegion {
+        from: Time,
+        to: Time,
+        name: String,
+    },
+    RenameMarker {
+        marker: MarkerId,
+        name: String,
+    },
+    /// Передвинуть маркер. Область едет целиком, длина сохраняется.
+    MoveMarker {
+        marker: MarkerId,
+        pos: Time,
+    },
+    RemoveMarker {
+        marker: MarkerId,
+    },
+    SetSampleRate {
+        rate: u32,
+    },
+}
+
+impl Action {
+    /// Короткое постоянное имя действия: по нему действие узнают журнал и проверки уроков.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Action::ImportFile { .. } => "import",
+            Action::AddTrack { .. } => "add-track",
+            Action::RemoveTrack { .. } => "remove-track",
+            Action::RenameTrack { .. } => "rename-track",
+            Action::SetTrackGain { .. } => "track-gain",
+            Action::SetTrackPan { .. } => "track-pan",
+            Action::SetTrackMute { .. } => "track-mute",
+            Action::SetTrackSolo { .. } => "track-solo",
+            Action::Split { .. } => "split",
+            Action::TrimStart { .. } => "trim-start",
+            Action::TrimEnd { .. } => "trim-end",
+            Action::Move { .. } => "move",
+            Action::Delete { ripple: false, .. } => "delete",
+            Action::Delete { ripple: true, .. } => "delete-ripple",
+            Action::DeleteRange { ripple: false, .. } => "delete-range",
+            Action::DeleteRange { ripple: true, .. } => "delete-range-ripple",
+            Action::SetItemGain { .. } => "item-gain",
+            Action::SetItemMute { .. } => "item-mute",
+            Action::RenameItem { .. } => "rename-item",
+            Action::SetFadeIn { .. } => "fade-in",
+            Action::SetFadeOut { .. } => "fade-out",
+            Action::AddMarker { .. } => "add-marker",
+            Action::AddRegion { .. } => "add-region",
+            Action::RenameMarker { .. } => "rename-marker",
+            Action::MoveMarker { .. } => "move-marker",
+            Action::RemoveMarker { .. } => "remove-marker",
+            Action::SetSampleRate { .. } => "sample-rate",
+        }
+    }
+
+    /// Название для меню «Отменить …» и для строки состояния.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Action::ImportFile { .. } => "Импорт записи",
+            Action::AddTrack { .. } => "Новая дорожка",
+            Action::RemoveTrack { .. } => "Удалить дорожку",
+            Action::RenameTrack { .. } => "Переименовать дорожку",
+            Action::SetTrackGain { .. } => "Громкость дорожки",
+            Action::SetTrackPan { .. } => "Панорама дорожки",
+            Action::SetTrackMute { mute: true, .. } => "Заглушить дорожку",
+            Action::SetTrackMute { mute: false, .. } => "Включить дорожку",
+            Action::SetTrackSolo { solo: true, .. } => "Соло дорожки",
+            Action::SetTrackSolo { solo: false, .. } => "Снять соло",
+            Action::Split { .. } => "Разрезать",
+            Action::TrimStart { .. } => "Подрезать начало",
+            Action::TrimEnd { .. } => "Подрезать конец",
+            Action::Move { .. } => "Передвинуть",
+            Action::Delete { ripple: false, .. } => "Удалить",
+            Action::Delete { ripple: true, .. } => "Удалить с подтягиванием",
+            Action::DeleteRange { ripple: false, .. } => "Вырезать время",
+            Action::DeleteRange { ripple: true, .. } => "Вырезать время с подтягиванием",
+            Action::SetItemGain { .. } => "Громкость элемента",
+            Action::SetItemMute { mute: true, .. } => "Заглушить элемент",
+            Action::SetItemMute { mute: false, .. } => "Включить элемент",
+            Action::RenameItem { .. } => "Переименовать элемент",
+            Action::SetFadeIn { .. } => "Фейд в начале",
+            Action::SetFadeOut { .. } => "Фейд в конце",
+            Action::AddMarker { .. } => "Поставить маркер",
+            Action::AddRegion { .. } => "Создать область",
+            Action::RenameMarker { .. } => "Переименовать маркер",
+            Action::MoveMarker { .. } => "Передвинуть маркер",
+            Action::RemoveMarker { .. } => "Удалить маркер",
+            Action::SetSampleRate { .. } => "Частота проекта",
+        }
+    }
+}
+
+/// Что появилось в проекте после действия: экран выделяет новое, уроки видят точный результат.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub source: Option<SourceId>,
+    pub track: Option<TrackId>,
+    pub items: Vec<ItemId>,
+    pub marker: Option<MarkerId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionError {
+    NoTrack(TrackId),
+    NoItem(ItemId),
+    NoSource(SourceId),
+    NoMarker(MarkerId),
+    /// Действие выполнимо, но ничего не меняет. Текст говорит почему.
+    Nothing(&'static str),
+    Invalid(String),
+}
+
+impl fmt::Display for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActionError::NoTrack(id) => write!(f, "дорожки с номером {} нет", id.0),
+            ActionError::NoItem(id) => write!(f, "элемента с номером {} нет", id.0),
+            ActionError::NoSource(id) => write!(f, "записи с номером {} нет", id.0),
+            ActionError::NoMarker(id) => write!(f, "маркера с номером {} нет", id.0),
+            ActionError::Nothing(why) => f.write_str(why),
+            ActionError::Invalid(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ActionError {}
+
+fn invalid(text: impl Into<String>) -> ActionError {
+    ActionError::Invalid(text.into())
+}
+
+fn clamp_gain(gain_db: f32) -> Result<f32, ActionError> {
+    if gain_db.is_nan() {
+        return Err(invalid("громкость должна быть числом"));
+    }
+    Ok(gain_db.clamp(GAIN_MIN_DB, GAIN_MAX_DB))
+}
+
+impl Project {
+    /// Выполнить действие. Проект не меняется: возвращается новый проект и то, что в нём появилось.
+    /// Действие, которое ничего не изменило бы, даёт ошибку `Nothing` — так в истории отмены
+    /// не появляются пустые шаги.
+    pub fn applied(&self, action: &Action) -> Result<(Project, Outcome), ActionError> {
+        let mut next = self.clone();
+        let outcome = next.apply_in_place(action)?;
+        if next == *self {
+            return Err(ActionError::Nothing("ничего не изменилось"));
+        }
+        debug_assert_eq!(next.validate(), Ok(()), "после «{}»", action.code());
+        Ok((next, outcome))
+    }
+
+    fn track_mut(&mut self, id: TrackId) -> Result<&mut Track, ActionError> {
+        let index = self.track_index(id).ok_or(ActionError::NoTrack(id))?;
+        Ok(Arc::make_mut(&mut self.tracks[index]))
+    }
+
+    /// Найти элемент и дать его дорожку на запись.
+    fn item_mut(&mut self, id: ItemId) -> Result<(&mut Track, usize), ActionError> {
+        let (t, i) = self.find_item(id).ok_or(ActionError::NoItem(id))?;
+        Ok((Arc::make_mut(&mut self.tracks[t]), i))
+    }
+
+    fn marker_mut(&mut self, id: MarkerId) -> Result<&mut Marker, ActionError> {
+        self.markers
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or(ActionError::NoMarker(id))
+    }
+
+    fn apply_in_place(&mut self, action: &Action) -> Result<Outcome, ActionError> {
+        let mut outcome = Outcome::default();
+        match action {
+            Action::ImportFile {
+                path,
+                sample_rate,
+                channels,
+                frames,
+                track,
+                pos,
+            } => {
+                if path.is_empty() {
+                    return Err(invalid("у записи нет пути к файлу"));
+                }
+                if *sample_rate == 0 || *channels == 0 || *frames == 0 {
+                    return Err(invalid("в записи нет звука: пустая длина, частота или каналы"));
+                }
+                if *pos < Time::ZERO {
+                    return Err(invalid("запись нельзя поставить раньше начала проекта"));
+                }
+                if let Some(id) = track {
+                    self.track_index(*id).ok_or(ActionError::NoTrack(*id))?;
+                }
+                let known = self.sources.iter().find(|s| {
+                    s.path == *path
+                        && s.sample_rate == *sample_rate
+                        && s.channels == *channels
+                        && s.frames == *frames
+                });
+                let source = match known {
+                    Some(source) => source.clone(),
+                    None => {
+                        let source = Source {
+                            id: SourceId(self.alloc_id()),
+                            path: path.clone(),
+                            sample_rate: *sample_rate,
+                            channels: *channels,
+                            frames: *frames,
+                        };
+                        self.sources.push(source.clone());
+                        source
+                    }
+                };
+                let track_id = match track {
+                    Some(id) => *id,
+                    None => {
+                        let id = TrackId(self.alloc_id());
+                        self.tracks.push(Arc::new(Track {
+                            id,
+                            name: source.stem(),
+                            gain_db: 0.0,
+                            pan: 0.0,
+                            mute: false,
+                            solo: false,
+                            items: Vec::new(),
+                        }));
+                        id
+                    }
+                };
+                let item_id = ItemId(self.alloc_id());
+                let item = Item {
+                    id: item_id,
+                    source: source.id,
+                    name: source.stem(),
+                    pos: *pos,
+                    len: source.duration(),
+                    offset: Time::ZERO,
+                    gain_db: 0.0,
+                    mute: false,
+                    fade_in: Fade::default(),
+                    fade_out: Fade::default(),
+                };
+                let target = self.track_mut(track_id)?;
+                target.items.push(item);
+                target.sort_items();
+                outcome.source = Some(source.id);
+                outcome.track = Some(track_id);
+                outcome.items.push(item_id);
+            }
+
+            Action::AddTrack { name, index } => {
+                let index = index.unwrap_or(self.tracks.len()).min(self.tracks.len());
+                let id = TrackId(self.alloc_id());
+                let name = if name.trim().is_empty() {
+                    format!("Дорожка {}", self.tracks.len() + 1)
+                } else {
+                    name.trim().to_string()
+                };
+                self.tracks.insert(
+                    index,
+                    Arc::new(Track {
+                        id,
+                        name,
+                        gain_db: 0.0,
+                        pan: 0.0,
+                        mute: false,
+                        solo: false,
+                        items: Vec::new(),
+                    }),
+                );
+                outcome.track = Some(id);
+            }
+
+            Action::RemoveTrack { track } => {
+                let index = self.track_index(*track).ok_or(ActionError::NoTrack(*track))?;
+                self.tracks.remove(index);
+            }
+
+            Action::RenameTrack { track, name } => self.track_mut(*track)?.name = name.trim().to_string(),
+
+            Action::SetTrackGain { track, gain_db } => {
+                self.track_mut(*track)?.gain_db = clamp_gain(*gain_db)?
+            }
+
+            Action::SetTrackPan { track, pan } => {
+                if pan.is_nan() {
+                    return Err(invalid("панорама должна быть числом"));
+                }
+                self.track_mut(*track)?.pan = pan.clamp(-1.0, 1.0);
+            }
+
+            Action::SetTrackMute { track, mute } => self.track_mut(*track)?.mute = *mute,
+
+            Action::SetTrackSolo { track, solo } => self.track_mut(*track)?.solo = *solo,
+
+            Action::Split { items, at } => {
+                let ids: BTreeSet<ItemId> = items.iter().copied().collect();
+                for &id in &ids {
+                    let (t, i) = self.find_item(id).ok_or(ActionError::NoItem(id))?;
+                    let item = &self.tracks[t].items[i];
+                    if *at < item.pos + MIN_ITEM_LEN || *at > item.end() - MIN_ITEM_LEN {
+                        continue;
+                    }
+                    let new_id = ItemId(self.alloc_id());
+                    let track = Arc::make_mut(&mut self.tracks[t]);
+                    let left = &mut track.items[i];
+                    let left_len = *at - left.pos;
+                    let mut right = left.clone();
+                    right.id = new_id;
+                    right.pos = *at;
+                    right.offset = left.offset + left_len;
+                    right.len = left.len - left_len;
+                    // на месте разреза фейдов нет: нарастание остаётся левой половине, затухание правой
+                    right.fade_in.len = Time::ZERO;
+                    left.len = left_len;
+                    left.fade_out.len = Time::ZERO;
+                    left.clamp_fades();
+                    right.clamp_fades();
+                    track.items.push(right);
+                    track.sort_items();
+                    outcome.items.push(new_id);
+                }
+                if outcome.items.is_empty() {
+                    return Err(ActionError::Nothing(
+                        "в этом месте нет элемента, который можно разрезать",
+                    ));
+                }
+            }
+
+            Action::TrimStart { item, to } => {
+                let (track, i) = self.item_mut(*item)?;
+                let it = &mut track.items[i];
+                // левее начала записи и левее начала проекта край не уходит
+                let earliest = (it.pos - it.offset).max(Time::ZERO);
+                let latest = it.end() - MIN_ITEM_LEN;
+                let new_pos = (*to).clamp(earliest, latest);
+                let delta = new_pos - it.pos;
+                it.pos = new_pos;
+                it.offset += delta;
+                it.len -= delta;
+                it.clamp_fades();
+                track.sort_items();
+            }
+
+            Action::TrimEnd { item, to } => {
+                let (t, i) = self.find_item(*item).ok_or(ActionError::NoItem(*item))?;
+                let it = &self.tracks[t].items[i];
+                let source = self.source(it.source).ok_or(ActionError::NoSource(it.source))?;
+                // правее конца записи край не уходит
+                let latest = it.pos + (source.duration() - it.offset).max(MIN_ITEM_LEN);
+                let new_end = (*to).clamp(it.pos + MIN_ITEM_LEN, latest);
+                let it = &mut Arc::make_mut(&mut self.tracks[t]).items[i];
+                it.len = new_end - it.pos;
+                it.clamp_fades();
+            }
+
+            Action::Move {
+                items,
+                delta,
+                track_delta,
+            } => {
+                let ids: BTreeSet<ItemId> = items.iter().copied().collect();
+                if ids.is_empty() {
+                    return Err(ActionError::Nothing("не выбран ни один элемент"));
+                }
+                let mut places = Vec::new();
+                for &id in &ids {
+                    places.push(self.find_item(id).ok_or(ActionError::NoItem(id))?);
+                }
+                // группа едет целиком: упёрся один элемент, остановились все
+                let earliest = places
+                    .iter()
+                    .map(|&(t, i)| self.tracks[t].items[i].pos)
+                    .min()
+                    .unwrap_or(Time::ZERO);
+                let delta = (*delta).max(-earliest);
+                let (top, bottom) = places
+                    .iter()
+                    .fold((usize::MAX, 0), |(lo, hi), &(t, _)| (lo.min(t), hi.max(t)));
+                let last = self.tracks.len() as i64 - 1;
+                let track_delta = (*track_delta as i64).clamp(-(top as i64), last - bottom as i64);
+
+                let mut moved: Vec<(usize, Item)> = Vec::new();
+                for t in 0..self.tracks.len() {
+                    if !self.tracks[t].items.iter().any(|it| ids.contains(&it.id)) {
+                        continue;
+                    }
+                    let track = Arc::make_mut(&mut self.tracks[t]);
+                    let (go, stay): (Vec<Item>, Vec<Item>) =
+                        track.items.drain(..).partition(|it| ids.contains(&it.id));
+                    track.items = stay;
+                    moved.extend(go.into_iter().map(|it| (t, it)));
+                }
+                for (t, mut item) in moved {
+                    item.pos += delta;
+                    let target = (t as i64 + track_delta) as usize;
+                    Arc::make_mut(&mut self.tracks[target]).items.push(item);
+                }
+                for track in &mut self.tracks {
+                    if track
+                        .items
+                        .windows(2)
+                        .any(|w| (w[0].pos, w[0].id) > (w[1].pos, w[1].id))
+                    {
+                        Arc::make_mut(track).sort_items();
+                    }
+                }
+            }
+
+            Action::Delete { items, ripple } => {
+                let ids: BTreeSet<ItemId> = items.iter().copied().collect();
+                if ids.is_empty() {
+                    return Err(ActionError::Nothing("не выбран ни один элемент"));
+                }
+                for &id in &ids {
+                    self.find_item(id).ok_or(ActionError::NoItem(id))?;
+                }
+                for track in &mut self.tracks {
+                    if !track.items.iter().any(|it| ids.contains(&it.id)) {
+                        continue;
+                    }
+                    let track = Arc::make_mut(track);
+                    let mut holes: Vec<(Time, Time)> = track
+                        .items
+                        .iter()
+                        .filter(|it| ids.contains(&it.id))
+                        .map(|it| (it.pos, it.end()))
+                        .collect();
+                    track.items.retain(|it| !ids.contains(&it.id));
+                    if *ripple {
+                        merge_spans(&mut holes);
+                        for it in &mut track.items {
+                            it.pos -= closed_before(&holes, it.pos);
+                        }
+                        track.sort_items();
+                    }
+                }
+            }
+
+            Action::DeleteRange {
+                from,
+                to,
+                tracks,
+                ripple,
+            } => {
+                let (from, to) = (*from, *to);
+                if from < Time::ZERO || to <= from {
+                    return Err(invalid("отрезок времени задан неверно"));
+                }
+                for id in tracks {
+                    self.track_index(*id).ok_or(ActionError::NoTrack(*id))?;
+                }
+                let everywhere = tracks.is_empty();
+                let gap = to - from;
+                for t in 0..self.tracks.len() {
+                    if !everywhere && !tracks.contains(&self.tracks[t].id) {
+                        continue;
+                    }
+                    let touched = self.tracks[t]
+                        .items
+                        .iter()
+                        .any(|it| it.end() > from && (*ripple || it.pos < to));
+                    if !touched {
+                        continue;
+                    }
+                    let old = std::mem::take(&mut Arc::make_mut(&mut self.tracks[t]).items);
+                    let mut new = Vec::with_capacity(old.len() + 1);
+                    for item in old {
+                        if item.end() <= from {
+                            new.push(item);
+                            continue;
+                        }
+                        if item.pos >= to {
+                            let mut item = item;
+                            if *ripple {
+                                item.pos -= gap;
+                            }
+                            new.push(item);
+                            continue;
+                        }
+                        // элемент задет отрезком: от него остаётся кусок слева, кусок справа, оба или ничего
+                        let left_len = from - item.pos;
+                        let right_len = item.end() - to;
+                        let keep_left = left_len >= MIN_ITEM_LEN;
+                        if keep_left {
+                            let mut left = item.clone();
+                            left.len = left_len;
+                            left.fade_out.len = Time::ZERO;
+                            left.clamp_fades();
+                            new.push(left);
+                        }
+                        if right_len >= MIN_ITEM_LEN {
+                            let mut right = item.clone();
+                            if keep_left {
+                                right.id = ItemId(self.alloc_id());
+                                outcome.items.push(right.id);
+                            }
+                            right.offset = item.offset + (to - item.pos);
+                            right.len = right_len;
+                            right.pos = if *ripple { from } else { to };
+                            right.fade_in.len = Time::ZERO;
+                            right.clamp_fades();
+                            new.push(right);
+                        }
+                    }
+                    let track = Arc::make_mut(&mut self.tracks[t]);
+                    track.items = new;
+                    track.sort_items();
+                }
+                if *ripple && everywhere {
+                    let shift = |time: Time| {
+                        if time >= to {
+                            time - gap
+                        } else {
+                            time.min(from)
+                        }
+                    };
+                    for marker in &mut self.markers {
+                        marker.pos = shift(marker.pos);
+                        // область, целиком попавшая в вырезанное, остаётся маркером на его месте
+                        marker.end = marker.end.map(shift).filter(|end| *end > marker.pos);
+                    }
+                    self.sort_markers();
+                }
+            }
+
+            Action::SetItemGain { item, gain_db } => {
+                let gain = clamp_gain(*gain_db)?;
+                let (track, i) = self.item_mut(*item)?;
+                track.items[i].gain_db = gain;
+            }
+
+            Action::SetItemMute { item, mute } => {
+                let (track, i) = self.item_mut(*item)?;
+                track.items[i].mute = *mute;
+            }
+
+            Action::RenameItem { item, name } => {
+                let (track, i) = self.item_mut(*item)?;
+                track.items[i].name = name.trim().to_string();
+            }
+
+            Action::SetFadeIn { item, len, shape } => {
+                let (track, i) = self.item_mut(*item)?;
+                let it = &mut track.items[i];
+                it.fade_in = Fade {
+                    len: (*len).clamp(Time::ZERO, it.len - it.fade_out.len),
+                    shape: *shape,
+                };
+            }
+
+            Action::SetFadeOut { item, len, shape } => {
+                let (track, i) = self.item_mut(*item)?;
+                let it = &mut track.items[i];
+                it.fade_out = Fade {
+                    len: (*len).clamp(Time::ZERO, it.len - it.fade_in.len),
+                    shape: *shape,
+                };
+            }
+
+            Action::AddMarker { pos, name } => {
+                let id = MarkerId(self.alloc_id());
+                self.markers.push(Marker {
+                    id,
+                    name: name.trim().to_string(),
+                    pos: (*pos).max(Time::ZERO),
+                    end: None,
+                });
+                self.sort_markers();
+                outcome.marker = Some(id);
+            }
+
+            Action::AddRegion { from, to, name } => {
+                let (from, to) = ((*from).max(Time::ZERO), *to);
+                if to <= from {
+                    return Err(invalid("у области конец должен быть правее начала"));
+                }
+                let id = MarkerId(self.alloc_id());
+                self.markers.push(Marker {
+                    id,
+                    name: name.trim().to_string(),
+                    pos: from,
+                    end: Some(to),
+                });
+                self.sort_markers();
+                outcome.marker = Some(id);
+            }
+
+            Action::RenameMarker { marker, name } => self.marker_mut(*marker)?.name = name.trim().to_string(),
+
+            Action::MoveMarker { marker, pos } => {
+                let m = self.marker_mut(*marker)?;
+                let pos = (*pos).max(Time::ZERO);
+                m.end = m.end.map(|end| pos + (end - m.pos));
+                m.pos = pos;
+                self.sort_markers();
+            }
+
+            Action::RemoveMarker { marker } => {
+                let before = self.markers.len();
+                self.markers.retain(|m| m.id != *marker);
+                if self.markers.len() == before {
+                    return Err(ActionError::NoMarker(*marker));
+                }
+            }
+
+            Action::SetSampleRate { rate } => {
+                if !(8_000..=384_000).contains(rate) {
+                    return Err(invalid(format!("частота {rate} Гц не годится")));
+                }
+                self.sample_rate = *rate;
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+/// Склеить отрезки, которые касаются или перекрываются. На выходе они идут по порядку.
+fn merge_spans(spans: &mut Vec<(Time, Time)>) {
+    spans.sort();
+    let mut merged: Vec<(Time, Time)> = Vec::with_capacity(spans.len());
+    for &(start, end) in spans.iter() {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    *spans = merged;
+}
+
+/// Сколько вырезанного времени лежит левее момента `time`.
+fn closed_before(holes: &[(Time, Time)], time: Time) -> Time {
+    holes
+        .iter()
+        .map(|&(start, end)| (end.min(time) - start).max(Time::ZERO))
+        .fold(Time::ZERO, |sum, len| sum + len)
+}

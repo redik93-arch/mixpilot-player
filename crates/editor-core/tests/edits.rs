@@ -1,0 +1,866 @@
+//! Правки проекта: что именно делает каждое действие и где оно останавливается.
+
+use mixpilot_editor_core::{
+    Action, ActionError, Fade, FadeShape, ItemId, Project, Time, TrackId, MIN_ITEM_LEN,
+};
+
+const RATE: u32 = 48_000;
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+fn apply(project: &mut Project, action: Action) -> mixpilot_editor_core::Outcome {
+    let (next, outcome) = project
+        .applied(&action)
+        .unwrap_or_else(|e| panic!("действие {action:?} не выполнилось: {e}"));
+    *project = next;
+    outcome
+}
+
+fn import(
+    project: &mut Project,
+    name: &str,
+    seconds: u64,
+    track: Option<TrackId>,
+    pos: Time,
+) -> (TrackId, ItemId) {
+    let outcome = apply(
+        project,
+        Action::ImportFile {
+            path: format!("/записи/{name}.wav"),
+            sample_rate: RATE,
+            channels: 2,
+            frames: seconds * RATE as u64,
+            track,
+            pos,
+        },
+    );
+    (outcome.track.unwrap(), outcome.items[0])
+}
+
+/// Проект с одной записью в минуту длиной на одной дорожке.
+fn one_minute() -> (Project, TrackId, ItemId) {
+    let mut project = Project::new(RATE);
+    let (track, item) = import(&mut project, "проповедь", 60, None, Time::ZERO);
+    (project, track, item)
+}
+
+/// Элементы дорожки как (начало, длина, место в записи) в секундах.
+fn layout(project: &Project, track: TrackId) -> Vec<(f64, f64, f64)> {
+    project
+        .track(track)
+        .unwrap()
+        .items
+        .iter()
+        .map(|it| {
+            (
+                it.pos.as_secs_f64(),
+                it.len.as_secs_f64(),
+                it.offset.as_secs_f64(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn import_puts_the_whole_file_on_a_new_track() {
+    let (project, track, item) = one_minute();
+    assert_eq!(project.sources.len(), 1);
+    assert_eq!(project.tracks.len(), 1);
+    let t = project.track(track).unwrap();
+    assert_eq!(t.name, "проповедь");
+    let it = project.item(item).unwrap();
+    assert_eq!((it.pos, it.len, it.offset), (Time::ZERO, secs(60.0), Time::ZERO));
+    assert_eq!(it.name, "проповедь");
+    assert_eq!(project.end(), secs(60.0));
+    assert_eq!(project.validate(), Ok(()));
+}
+
+#[test]
+fn importing_the_same_file_again_reuses_the_source() {
+    let (mut project, track, _) = one_minute();
+    import(&mut project, "проповедь", 60, Some(track), secs(70.0));
+    assert_eq!(project.sources.len(), 1, "запись в проекте одна");
+    assert_eq!(project.tracks.len(), 1, "новая дорожка не создаётся");
+    assert_eq!(layout(&project, track), vec![(0.0, 60.0, 0.0), (70.0, 60.0, 0.0)]);
+    import(&mut project, "музыка", 10, None, Time::ZERO);
+    assert_eq!(project.sources.len(), 2);
+    assert_eq!(project.tracks.len(), 2);
+}
+
+#[test]
+fn import_rejects_empty_files_and_unknown_tracks() {
+    let project = Project::new(RATE);
+    let empty = Action::ImportFile {
+        path: "/a.wav".into(),
+        sample_rate: RATE,
+        channels: 2,
+        frames: 0,
+        track: None,
+        pos: Time::ZERO,
+    };
+    assert!(matches!(project.applied(&empty), Err(ActionError::Invalid(_))));
+    let nowhere = Action::ImportFile {
+        path: "/a.wav".into(),
+        sample_rate: RATE,
+        channels: 2,
+        frames: 100,
+        track: Some(TrackId(99)),
+        pos: Time::ZERO,
+    };
+    assert_eq!(
+        project.applied(&nowhere).unwrap_err(),
+        ActionError::NoTrack(TrackId(99))
+    );
+}
+
+#[test]
+fn split_makes_two_items_that_play_the_same_sound() {
+    let (mut project, track, item) = one_minute();
+    let outcome = apply(
+        &mut project,
+        Action::Split {
+            items: vec![item],
+            at: secs(12.5),
+        },
+    );
+    assert_eq!(
+        outcome.items.len(),
+        1,
+        "появился один новый элемент: правая половина"
+    );
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 12.5, 0.0), (12.5, 47.5, 12.5)]
+    );
+    let right = project.item(outcome.items[0]).unwrap();
+    assert_eq!(right.pos, secs(12.5));
+    assert_eq!(
+        project.item(item).unwrap().pos,
+        Time::ZERO,
+        "левая половина сохраняет номер"
+    );
+}
+
+#[test]
+fn split_keeps_outer_fades_and_adds_none_at_the_cut() {
+    let (mut project, _, item) = one_minute();
+    apply(
+        &mut project,
+        Action::SetFadeIn {
+            item,
+            len: secs(2.0),
+            shape: FadeShape::Slow,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetFadeOut {
+            item,
+            len: secs(3.0),
+            shape: FadeShape::EqualPower,
+        },
+    );
+    let outcome = apply(
+        &mut project,
+        Action::Split {
+            items: vec![item],
+            at: secs(30.0),
+        },
+    );
+    let left = project.item(item).unwrap();
+    let right = project.item(outcome.items[0]).unwrap();
+    assert_eq!(
+        left.fade_in,
+        Fade {
+            len: secs(2.0),
+            shape: FadeShape::Slow
+        }
+    );
+    assert_eq!(left.fade_out.len, Time::ZERO);
+    assert_eq!(right.fade_in.len, Time::ZERO);
+    assert_eq!(
+        right.fade_out,
+        Fade {
+            len: secs(3.0),
+            shape: FadeShape::EqualPower
+        }
+    );
+}
+
+#[test]
+fn split_outside_an_item_changes_nothing() {
+    let (project, _, item) = one_minute();
+    for at in [secs(-1.0), Time::ZERO, secs(60.0), secs(75.0)] {
+        let result = project.applied(&Action::Split {
+            items: vec![item],
+            at,
+        });
+        assert!(matches!(result, Err(ActionError::Nothing(_))), "разрез в {at:?}");
+    }
+    // обрезок короче самого короткого элемента не получается
+    let sliver = Action::Split {
+        items: vec![item],
+        at: Time(MIN_ITEM_LEN.0 - 1),
+    };
+    assert!(matches!(project.applied(&sliver), Err(ActionError::Nothing(_))));
+}
+
+#[test]
+fn split_cuts_only_the_listed_items_under_the_cursor() {
+    let (mut project, track, first) = one_minute();
+    let (_, second) = import(&mut project, "музыка", 30, None, secs(10.0));
+    let outcome = apply(
+        &mut project,
+        Action::Split {
+            items: vec![first, second],
+            at: secs(20.0),
+        },
+    );
+    assert_eq!(outcome.items.len(), 2);
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 20.0, 0.0), (20.0, 40.0, 20.0)]
+    );
+    // момент попадает только в первый элемент: второй остаётся целым
+    let outcome = apply(
+        &mut project,
+        Action::Split {
+            items: vec![first, second],
+            at: secs(5.0),
+        },
+    );
+    assert_eq!(outcome.items.len(), 1);
+    assert_eq!(project.item_count(), 5);
+}
+
+#[test]
+fn trim_start_moves_the_edge_and_keeps_the_sound_in_place() {
+    let (mut project, track, item) = one_minute();
+    apply(&mut project, Action::TrimStart { item, to: secs(8.0) });
+    assert_eq!(layout(&project, track), vec![(8.0, 52.0, 8.0)]);
+    // край возвращается обратно: запись не изменилась
+    apply(&mut project, Action::TrimStart { item, to: secs(3.0) });
+    assert_eq!(layout(&project, track), vec![(3.0, 57.0, 3.0)]);
+    // дальше начала записи край не уходит
+    apply(&mut project, Action::TrimStart { item, to: secs(-5.0) });
+    assert_eq!(layout(&project, track), vec![(0.0, 60.0, 0.0)]);
+    // и не заходит за правый край
+    apply(&mut project, Action::TrimStart { item, to: secs(90.0) });
+    let it = project.item(item).unwrap();
+    assert_eq!(it.len, MIN_ITEM_LEN);
+    assert_eq!(it.end(), secs(60.0));
+}
+
+#[test]
+fn trim_start_stops_at_the_project_start() {
+    let (mut project, track, item) = one_minute();
+    apply(&mut project, Action::TrimStart { item, to: secs(10.0) });
+    apply(
+        &mut project,
+        Action::Move {
+            items: vec![item],
+            delta: secs(-10.0),
+            track_delta: 0,
+        },
+    );
+    assert_eq!(layout(&project, track), vec![(0.0, 50.0, 10.0)]);
+    // в записи слева есть ещё 10 секунд, но на ленте места нет
+    let result = project.applied(&Action::TrimStart { item, to: secs(-4.0) });
+    assert!(matches!(result, Err(ActionError::Nothing(_))));
+}
+
+#[test]
+fn trim_end_stops_at_the_end_of_the_recording() {
+    let (mut project, track, item) = one_minute();
+    apply(&mut project, Action::TrimEnd { item, to: secs(45.0) });
+    assert_eq!(layout(&project, track), vec![(0.0, 45.0, 0.0)]);
+    apply(
+        &mut project,
+        Action::TrimEnd {
+            item,
+            to: secs(500.0),
+        },
+    );
+    assert_eq!(layout(&project, track), vec![(0.0, 60.0, 0.0)]);
+    apply(&mut project, Action::TrimEnd { item, to: secs(-3.0) });
+    assert_eq!(project.item(item).unwrap().len, MIN_ITEM_LEN);
+}
+
+#[test]
+fn trimming_shortens_fades_that_no_longer_fit() {
+    let (mut project, _, item) = one_minute();
+    apply(
+        &mut project,
+        Action::SetFadeIn {
+            item,
+            len: secs(4.0),
+            shape: FadeShape::Linear,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetFadeOut {
+            item,
+            len: secs(6.0),
+            shape: FadeShape::Linear,
+        },
+    );
+    apply(&mut project, Action::TrimEnd { item, to: secs(7.0) });
+    let it = project.item(item).unwrap();
+    assert_eq!((it.fade_in.len, it.fade_out.len), (secs(4.0), secs(3.0)));
+    apply(&mut project, Action::TrimEnd { item, to: secs(2.0) });
+    let it = project.item(item).unwrap();
+    assert_eq!((it.fade_in.len, it.fade_out.len), (secs(2.0), Time::ZERO));
+}
+
+#[test]
+fn fades_cannot_overlap() {
+    let (mut project, _, item) = one_minute();
+    apply(
+        &mut project,
+        Action::SetFadeOut {
+            item,
+            len: secs(20.0),
+            shape: FadeShape::Smooth,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetFadeIn {
+            item,
+            len: secs(55.0),
+            shape: FadeShape::Fast,
+        },
+    );
+    let it = project.item(item).unwrap();
+    assert_eq!(it.fade_in.len, secs(40.0));
+    assert_eq!(it.fade_in.len + it.fade_out.len, it.len);
+}
+
+#[test]
+fn move_stops_the_whole_group_at_the_project_start() {
+    let (mut project, track, first) = one_minute();
+    let (_, second) = import(&mut project, "музыка", 10, Some(track), secs(100.0));
+    apply(
+        &mut project,
+        Action::TrimStart {
+            item: first,
+            to: secs(5.0),
+        },
+    );
+    apply(
+        &mut project,
+        Action::Move {
+            items: vec![first, second],
+            delta: secs(-30.0),
+            track_delta: 0,
+        },
+    );
+    // первый упёрся в ноль через 5 секунд, второй сдвинулся на столько же
+    assert_eq!(layout(&project, track), vec![(0.0, 55.0, 5.0), (95.0, 10.0, 0.0)]);
+}
+
+#[test]
+fn move_between_tracks_stays_inside_the_project() {
+    let (mut project, upper, item) = one_minute();
+    let lower = apply(
+        &mut project,
+        Action::AddTrack {
+            name: String::new(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    assert_eq!(project.track(lower).unwrap().name, "Дорожка 2");
+    apply(
+        &mut project,
+        Action::Move {
+            items: vec![item],
+            delta: secs(2.0),
+            track_delta: 5,
+        },
+    );
+    assert!(project.track(upper).unwrap().items.is_empty());
+    assert_eq!(layout(&project, lower), vec![(2.0, 60.0, 0.0)]);
+    // ниже последней дорожки и выше первой ехать некуда
+    let down = Action::Move {
+        items: vec![item],
+        delta: Time::ZERO,
+        track_delta: 1,
+    };
+    assert!(matches!(project.applied(&down), Err(ActionError::Nothing(_))));
+    apply(
+        &mut project,
+        Action::Move {
+            items: vec![item],
+            delta: Time::ZERO,
+            track_delta: -7,
+        },
+    );
+    assert_eq!(layout(&project, upper), vec![(2.0, 60.0, 0.0)]);
+}
+
+/// Дорожка из трёх кусков по 10 секунд с промежутками: 0–10, 20–30, 40–50.
+fn three_pieces() -> (Project, TrackId, Vec<ItemId>) {
+    let mut project = Project::new(RATE);
+    let (track, a) = import(&mut project, "а", 10, None, Time::ZERO);
+    let (_, b) = import(&mut project, "б", 10, Some(track), secs(20.0));
+    let (_, c) = import(&mut project, "в", 10, Some(track), secs(40.0));
+    (project, track, vec![a, b, c])
+}
+
+#[test]
+fn delete_leaves_a_gap_and_ripple_delete_closes_it() {
+    let (mut project, track, ids) = three_pieces();
+    let mut plain = project.clone();
+    apply(
+        &mut plain,
+        Action::Delete {
+            items: vec![ids[1]],
+            ripple: false,
+        },
+    );
+    assert_eq!(layout(&plain, track), vec![(0.0, 10.0, 0.0), (40.0, 10.0, 0.0)]);
+
+    apply(
+        &mut project,
+        Action::Delete {
+            items: vec![ids[1]],
+            ripple: true,
+        },
+    );
+    // всё, что правее, сдвинулось на длину удалённого; то, что левее, осталось на месте
+    assert_eq!(layout(&project, track), vec![(0.0, 10.0, 0.0), (30.0, 10.0, 0.0)]);
+}
+
+#[test]
+fn ripple_delete_of_several_items_adds_up_their_lengths() {
+    let (mut project, track, ids) = three_pieces();
+    apply(
+        &mut project,
+        Action::Delete {
+            items: vec![ids[0], ids[1]],
+            ripple: true,
+        },
+    );
+    assert_eq!(layout(&project, track), vec![(20.0, 10.0, 0.0)]);
+}
+
+#[test]
+fn ripple_delete_moves_only_its_own_track() {
+    let (mut project, track, ids) = three_pieces();
+    let (other, _) = import(&mut project, "музыка", 60, None, secs(15.0));
+    apply(
+        &mut project,
+        Action::Delete {
+            items: vec![ids[0]],
+            ripple: true,
+        },
+    );
+    assert_eq!(
+        layout(&project, track),
+        vec![(10.0, 10.0, 0.0), (30.0, 10.0, 0.0)]
+    );
+    assert_eq!(layout(&project, other), vec![(15.0, 60.0, 0.0)]);
+}
+
+#[test]
+fn delete_range_cuts_a_piece_out_of_the_middle() {
+    let (mut project, track, item) = one_minute();
+    let outcome = apply(
+        &mut project,
+        Action::DeleteRange {
+            from: secs(12.0),
+            to: secs(14.0),
+            tracks: vec![],
+            ripple: false,
+        },
+    );
+    assert_eq!(outcome.items.len(), 1, "правая часть получает новый номер");
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 12.0, 0.0), (14.0, 46.0, 14.0)]
+    );
+    assert_eq!(project.item(item).unwrap().len, secs(12.0));
+}
+
+#[test]
+fn delete_range_with_ripple_pulls_the_rest_and_the_markers() {
+    let (mut project, track, _) = one_minute();
+    for (pos, name) in [(5.0, "начало"), (13.0, "кашель"), (50.0, "конец")] {
+        apply(
+            &mut project,
+            Action::AddMarker {
+                pos: secs(pos),
+                name: name.into(),
+            },
+        );
+    }
+    apply(
+        &mut project,
+        Action::AddRegion {
+            from: secs(12.5),
+            to: secs(13.5),
+            name: "внутри".into(),
+        },
+    );
+    apply(
+        &mut project,
+        Action::DeleteRange {
+            from: secs(12.0),
+            to: secs(14.0),
+            tracks: vec![],
+            ripple: true,
+        },
+    );
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 12.0, 0.0), (12.0, 46.0, 14.0)]
+    );
+    assert_eq!(project.end(), secs(58.0));
+    let markers: Vec<(&str, f64, bool)> = project
+        .markers
+        .iter()
+        .map(|m| (m.name.as_str(), m.pos.as_secs_f64(), m.is_region()))
+        .collect();
+    assert_eq!(
+        markers,
+        vec![
+            ("начало", 5.0, false),
+            ("кашель", 12.0, false),
+            ("внутри", 12.0, false),
+            ("конец", 48.0, false)
+        ]
+    );
+}
+
+#[test]
+fn delete_range_trims_items_at_its_edges() {
+    let (mut project, track, _) = three_pieces();
+    apply(
+        &mut project,
+        Action::DeleteRange {
+            from: secs(5.0),
+            to: secs(45.0),
+            tracks: vec![],
+            ripple: false,
+        },
+    );
+    assert_eq!(layout(&project, track), vec![(0.0, 5.0, 0.0), (45.0, 5.0, 5.0)]);
+}
+
+#[test]
+fn delete_range_on_one_track_leaves_the_others_and_the_markers() {
+    let (mut project, track, _) = one_minute();
+    let (other, _) = import(&mut project, "музыка", 60, None, Time::ZERO);
+    apply(
+        &mut project,
+        Action::AddMarker {
+            pos: secs(30.0),
+            name: "середина".into(),
+        },
+    );
+    apply(
+        &mut project,
+        Action::DeleteRange {
+            from: secs(10.0),
+            to: secs(20.0),
+            tracks: vec![track],
+            ripple: true,
+        },
+    );
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 10.0, 0.0), (10.0, 40.0, 20.0)]
+    );
+    assert_eq!(layout(&project, other), vec![(0.0, 60.0, 0.0)]);
+    assert_eq!(project.markers[0].pos, secs(30.0));
+}
+
+#[test]
+fn delete_range_over_empty_time_changes_nothing() {
+    let (project, _, _) = three_pieces();
+    let hole = Action::DeleteRange {
+        from: secs(12.0),
+        to: secs(18.0),
+        tracks: vec![],
+        ripple: false,
+    };
+    assert!(matches!(project.applied(&hole), Err(ActionError::Nothing(_))));
+    let backwards = Action::DeleteRange {
+        from: secs(18.0),
+        to: secs(12.0),
+        tracks: vec![],
+        ripple: false,
+    };
+    assert!(matches!(
+        project.applied(&backwards),
+        Err(ActionError::Invalid(_))
+    ));
+}
+
+#[test]
+fn markers_stay_sorted_and_regions_move_whole() {
+    let mut project = Project::new(RATE);
+    let end = apply(
+        &mut project,
+        Action::AddMarker {
+            pos: secs(50.0),
+            name: " конец ".into(),
+        },
+    )
+    .marker
+    .unwrap();
+    apply(
+        &mut project,
+        Action::AddMarker {
+            pos: secs(5.0),
+            name: "начало".into(),
+        },
+    );
+    let region = apply(
+        &mut project,
+        Action::AddRegion {
+            from: secs(10.0),
+            to: secs(20.0),
+            name: "куплет".into(),
+        },
+    )
+    .marker
+    .unwrap();
+    let names: Vec<&str> = project.markers.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["начало", "куплет", "конец"],
+        "имя без пробелов по краям, порядок по ленте"
+    );
+
+    apply(
+        &mut project,
+        Action::MoveMarker {
+            marker: region,
+            pos: secs(60.0),
+        },
+    );
+    let moved = project.marker(region).unwrap();
+    assert_eq!((moved.pos, moved.end), (secs(60.0), Some(secs(70.0))));
+    assert_eq!(project.markers.last().unwrap().id, region);
+
+    apply(
+        &mut project,
+        Action::RenameMarker {
+            marker: end,
+            name: "финал".into(),
+        },
+    );
+    assert_eq!(project.marker(end).unwrap().name, "финал");
+    apply(&mut project, Action::RemoveMarker { marker: end });
+    assert!(project.marker(end).is_none());
+    assert_eq!(
+        project
+            .applied(&Action::RemoveMarker { marker: end })
+            .unwrap_err(),
+        ActionError::NoMarker(end)
+    );
+}
+
+#[test]
+fn track_settings_are_clamped() {
+    let (mut project, track, item) = one_minute();
+    apply(
+        &mut project,
+        Action::SetTrackGain {
+            track,
+            gain_db: 100.0,
+        },
+    );
+    apply(&mut project, Action::SetTrackPan { track, pan: -3.0 });
+    apply(&mut project, Action::SetTrackMute { track, mute: true });
+    apply(&mut project, Action::SetTrackSolo { track, solo: true });
+    apply(&mut project, Action::SetItemGain { item, gain_db: -6.0 });
+    let t = project.track(track).unwrap();
+    assert_eq!((t.gain_db, t.pan, t.mute, t.solo), (24.0, -1.0, true, true));
+    assert_eq!(project.item(item).unwrap().gain_db, -6.0);
+    let nan = Action::SetTrackGain {
+        track,
+        gain_db: f32::NAN,
+    };
+    assert!(matches!(project.applied(&nan), Err(ActionError::Invalid(_))));
+}
+
+#[test]
+fn an_action_that_changes_nothing_is_reported() {
+    let (project, track, item) = one_minute();
+    for action in [
+        Action::TrimStart { item, to: Time::ZERO },
+        Action::TrimEnd { item, to: secs(60.0) },
+        Action::Move {
+            items: vec![item],
+            delta: Time::ZERO,
+            track_delta: 0,
+        },
+        Action::SetTrackMute { track, mute: false },
+        Action::RenameTrack {
+            track,
+            name: "проповедь".into(),
+        },
+        Action::SetSampleRate { rate: RATE },
+    ] {
+        assert!(
+            matches!(project.applied(&action), Err(ActionError::Nothing(_))),
+            "{action:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_numbers_are_errors_and_the_project_is_untouched() {
+    let (project, _, _) = one_minute();
+    let ghost = ItemId(999);
+    for action in [
+        Action::Split {
+            items: vec![ghost],
+            at: secs(1.0),
+        },
+        Action::TrimStart {
+            item: ghost,
+            to: secs(1.0),
+        },
+        Action::TrimEnd {
+            item: ghost,
+            to: secs(1.0),
+        },
+        Action::Delete {
+            items: vec![ghost],
+            ripple: true,
+        },
+        Action::Move {
+            items: vec![ghost],
+            delta: secs(1.0),
+            track_delta: 0,
+        },
+    ] {
+        assert_eq!(
+            project.applied(&action).unwrap_err(),
+            ActionError::NoItem(ghost),
+            "{action:?}"
+        );
+    }
+}
+
+/// Случайные правки подряд: после каждой проект остаётся целым.
+#[test]
+fn random_edits_keep_the_project_valid() {
+    // простой генератор с постоянным зерном: тест каждый раз идёт одним и тем же путём
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move |limit: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % limit.max(1)
+    };
+    let mut project = Project::new(RATE);
+    let (first_track, _) = import(&mut project, "проповедь", 120, None, Time::ZERO);
+    import(&mut project, "музыка", 45, None, secs(3.0));
+    let mut done = 0;
+    for step in 0..3000 {
+        let items: Vec<ItemId> = project
+            .tracks
+            .iter()
+            .flat_map(|t| t.items.iter().map(|it| it.id))
+            .collect();
+        let pick = |n: u64| items[n as usize % items.len().max(1)];
+        let time = Time::from_frames(next(150 * RATE as u64) as i64, RATE);
+        let action = if items.is_empty() {
+            Action::ImportFile {
+                path: "/записи/ещё.wav".into(),
+                sample_rate: 44_100,
+                channels: 1,
+                frames: 44_100 * 20,
+                track: Some(first_track),
+                pos: time,
+            }
+        } else {
+            match next(11) {
+                0 | 1 => Action::Split {
+                    items: items.clone(),
+                    at: time,
+                },
+                2 => Action::TrimStart {
+                    item: pick(next(1000)),
+                    to: time,
+                },
+                3 => Action::TrimEnd {
+                    item: pick(next(1000)),
+                    to: time,
+                },
+                4 => Action::Move {
+                    items: vec![pick(next(1000)), pick(next(1000))],
+                    delta: Time::from_frames(next(40 * RATE as u64) as i64 - 20 * RATE as i64, RATE),
+                    track_delta: next(3) as i32 - 1,
+                },
+                5 => Action::Delete {
+                    items: vec![pick(next(1000))],
+                    ripple: next(2) == 0,
+                },
+                6 => {
+                    let len = Time::from_frames(next(8 * RATE as u64) as i64 + 1, RATE);
+                    Action::DeleteRange {
+                        from: time,
+                        to: time + len,
+                        tracks: if next(2) == 0 { vec![] } else { vec![first_track] },
+                        ripple: next(2) == 0,
+                    }
+                }
+                7 => Action::SetFadeIn {
+                    item: pick(next(1000)),
+                    len: Time::from_millis(next(9000) as i64),
+                    shape: FadeShape::ALL[next(5) as usize],
+                },
+                8 => Action::SetFadeOut {
+                    item: pick(next(1000)),
+                    len: Time::from_millis(next(9000) as i64),
+                    shape: FadeShape::ALL[next(5) as usize],
+                },
+                9 => Action::AddMarker {
+                    pos: time,
+                    name: format!("м{step}"),
+                },
+                _ => Action::AddRegion {
+                    from: time,
+                    to: time + Time::from_millis(next(5000) as i64 + 1),
+                    name: format!("о{step}"),
+                },
+            }
+        };
+        match project.applied(&action) {
+            Ok((changed, _)) => {
+                project = changed;
+                done += 1;
+            }
+            Err(ActionError::Nothing(_)) => continue,
+            Err(other) => panic!("шаг {step}, {action:?}: {other}"),
+        }
+        assert_eq!(project.validate(), Ok(()), "шаг {step}, {action:?}");
+        for track in &project.tracks {
+            assert!(
+                track.items.windows(2).all(|w| w[0].pos <= w[1].pos),
+                "шаг {step}: элементы идут не по порядку"
+            );
+            for item in &track.items {
+                assert!(item.len >= MIN_ITEM_LEN, "шаг {step}: слишком короткий элемент");
+            }
+        }
+        assert!(
+            project.markers.windows(2).all(|w| w[0].pos <= w[1].pos),
+            "шаг {step}: маркеры идут не по порядку"
+        );
+    }
+    assert!(
+        done > 1500,
+        "выполнилось только {done} правок: тест проверяет слишком мало"
+    );
+}

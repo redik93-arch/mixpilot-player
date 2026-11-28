@@ -1,0 +1,219 @@
+//! История отмены, отметка «сохранено» и журнал действий.
+
+use mixpilot_editor_core::session::UNDO_DEPTH;
+use mixpilot_editor_core::{Action, ActionError, ItemId, JournalEvent, Project, Session, Time};
+use std::path::PathBuf;
+
+fn secs(s: f64) -> Time {
+    Time::from_secs_f64(s)
+}
+
+fn import() -> Action {
+    Action::ImportFile {
+        path: "/записи/проповедь.wav".into(),
+        sample_rate: 48_000,
+        channels: 2,
+        frames: 48_000 * 60,
+        track: None,
+        pos: Time::ZERO,
+    }
+}
+
+fn session_with_recording() -> (Session, ItemId) {
+    let mut session = Session::new(Project::new(48_000));
+    let item = session.apply(import()).unwrap().items[0];
+    (session, item)
+}
+
+#[test]
+fn undo_and_redo_restore_the_project_exactly() {
+    let (mut session, item) = session_with_recording();
+    let imported = session.project().clone();
+    session
+        .apply(Action::Split {
+            items: vec![item],
+            at: secs(20.0),
+        })
+        .unwrap();
+    let split = session.project().clone();
+    session.apply(Action::TrimStart { item, to: secs(4.0) }).unwrap();
+    let trimmed = session.project().clone();
+
+    assert_eq!(session.undo_label(), Some("Подрезать начало"));
+    assert!(session.undo());
+    assert_eq!(*session.project(), split);
+    assert_eq!(session.undo_label(), Some("Разрезать"));
+    assert_eq!(session.redo_label(), Some("Подрезать начало"));
+    assert!(session.undo());
+    assert_eq!(*session.project(), imported);
+    assert!(session.undo());
+    assert!(session.project().is_empty());
+    assert!(!session.undo(), "отменять больше нечего");
+    assert!(!session.can_undo());
+
+    assert!(session.redo());
+    assert!(session.redo());
+    assert!(session.redo());
+    assert_eq!(*session.project(), trimmed);
+    assert!(!session.redo());
+}
+
+#[test]
+fn a_new_action_drops_the_redo_branch() {
+    let (mut session, item) = session_with_recording();
+    session
+        .apply(Action::Split {
+            items: vec![item],
+            at: secs(20.0),
+        })
+        .unwrap();
+    session.undo();
+    assert!(session.can_redo());
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    assert!(!session.can_redo());
+    assert_eq!(session.project().item_count(), 1);
+}
+
+#[test]
+fn every_state_has_its_own_serial_and_undo_brings_the_old_one_back() {
+    let (mut session, item) = session_with_recording();
+    let after_import = session.serial();
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    let after_trim = session.serial();
+    assert_ne!(after_import, after_trim);
+    session.undo();
+    assert_eq!(session.serial(), after_import);
+    session.redo();
+    assert_eq!(session.serial(), after_trim);
+    session.undo();
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    assert_ne!(
+        session.serial(),
+        after_trim,
+        "повторённая правка всё равно новое состояние"
+    );
+}
+
+#[test]
+fn dirty_flag_follows_the_saved_state() {
+    let mut session = Session::new(Project::new(48_000));
+    assert!(!session.is_dirty(), "пустой новый проект сохранять незачем");
+    let item = session.apply(import()).unwrap().items[0];
+    assert!(session.is_dirty());
+    session.mark_saved(PathBuf::from("/проекты/урок.mixproj"));
+    assert!(!session.is_dirty());
+    assert_eq!(
+        session.file(),
+        Some(PathBuf::from("/проекты/урок.mixproj").as_path())
+    );
+
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    assert!(session.is_dirty());
+    session.undo();
+    assert!(!session.is_dirty(), "отмена вернула сохранённое состояние");
+    session.undo();
+    assert!(
+        session.is_dirty(),
+        "состояние до сохранённого тоже отличается от файла"
+    );
+    session.redo();
+    assert!(!session.is_dirty());
+}
+
+#[test]
+fn a_failed_action_changes_nothing_but_is_written_down() {
+    let (mut session, item) = session_with_recording();
+    let before = session.project().clone();
+    let serial = session.serial();
+    let result = session.apply(Action::Split {
+        items: vec![item],
+        at: secs(300.0),
+    });
+    assert!(matches!(result, Err(ActionError::Nothing(_))));
+    assert_eq!(*session.project(), before);
+    assert_eq!(session.serial(), serial);
+    assert_eq!(
+        session.undo_label(),
+        Some("Импорт записи"),
+        "в истории отмены пустого шага нет"
+    );
+    let last = session.journal().last().unwrap();
+    match &last.event {
+        JournalEvent::Do { code, action, error } => {
+            assert_eq!(code, "split");
+            assert_eq!(action.code(), "split");
+            assert!(error.as_deref().unwrap().contains("нет элемента"));
+        }
+        other => panic!("в журнале {other:?}"),
+    }
+}
+
+#[test]
+fn journal_lists_everything_in_order_and_survives_json() {
+    let (mut session, item) = session_with_recording();
+    session.now_ms = 1500;
+    session
+        .apply(Action::Delete {
+            items: vec![item],
+            ripple: true,
+        })
+        .unwrap();
+    session.now_ms = 2000;
+    session.undo();
+    session.redo();
+    session.note("play");
+
+    let codes: Vec<String> = session
+        .journal()
+        .iter()
+        .map(|entry| match &entry.event {
+            JournalEvent::Do { code, .. } => format!("do {code}"),
+            JournalEvent::Undo { code } => format!("undo {code}"),
+            JournalEvent::Redo { code } => format!("redo {code}"),
+            JournalEvent::Note { code } => format!("note {code}"),
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "do import",
+            "do delete-ripple",
+            "undo delete-ripple",
+            "redo delete-ripple",
+            "note play"
+        ]
+    );
+    let seqs: Vec<u64> = session.journal().iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, [1, 2, 3, 4, 5]);
+    assert_eq!(session.journal()[1].ms, 1500);
+    assert_eq!(session.journal()[3].ms, 2000);
+
+    let text = serde_json::to_string(session.journal()).unwrap();
+    assert!(
+        text.contains(
+            r#""event":"do","code":"delete-ripple","action":{"do":"delete","items":[3],"ripple":true}"#
+        ),
+        "{text}"
+    );
+    let back: Vec<mixpilot_editor_core::JournalEntry> = serde_json::from_str(&text).unwrap();
+    assert_eq!(back, session.journal());
+}
+
+#[test]
+fn history_is_limited() {
+    let mut session = Session::new(Project::new(48_000));
+    for i in 0..UNDO_DEPTH + 50 {
+        session
+            .apply(Action::AddMarker {
+                pos: secs(i as f64),
+                name: String::new(),
+            })
+            .unwrap();
+    }
+    let mut undone = 0;
+    while session.undo() {
+        undone += 1;
+    }
+    assert_eq!(undone, UNDO_DEPTH);
+    assert_eq!(session.project().markers.len(), 50);
+}
