@@ -8,6 +8,7 @@
 pub mod app;
 pub mod commands;
 pub mod dialogs;
+pub mod drag;
 pub mod editor;
 pub mod media;
 pub mod smoke;

@@ -1,17 +1,18 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
 
+use crate::drag::Grip;
 use crate::editor::{db_text, Editor};
 use crate::media::Wave;
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, DragValue, FontId, Label, Layout, Mesh,
-    Painter, PointerButton, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, Ui, UiBuilder, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, Label,
+    LayerId, Layout, Mesh, Order, Painter, PointerButton, Pos2, Rect, Response, RichText, Role, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
 };
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
-use mixpilot_editor_core::{Action, Item, Project, SourceId, Time, Track, TrackId};
+use mixpilot_editor_core::{Action, Item, ItemId, Project, SourceId, Time, Track, TrackId};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +31,14 @@ const TITLE_HEIGHT: f32 = 17.0;
 const SAMPLES_BELOW: f64 = 64.0;
 /// Громкость дорожки в заголовке: от тишины до +24 дБ.
 const GAIN_RANGE: std::ops::RangeInclusive<f32> = -60.0..=24.0;
+/// Ширина полосы у края элемента, за которую его подрезают.
+const EDGE_PX: f32 = 6.0;
+/// На каком расстоянии от ручки фейда указатель её берёт.
+const HANDLE_PX: f32 = 7.0;
+/// Ручка фейда не подходит к краю элемента ближе этого: её видно целиком, даже когда фейда нет.
+const HANDLE_INSET: f32 = 7.0;
+/// Насколько указатель должен уйти от места нажатия, чтобы щелчок стал протяжкой.
+const DRAG_START_PX: f32 = 6.0;
 
 /// Кусок записи в памяти: по нему рисуется волна на крупном масштабе.
 struct SampleWindow {
@@ -69,6 +78,45 @@ pub struct Timeline {
     gain_drag: Option<(TrackId, f32)>,
     /// В прошлом кадре звучащее место было видно: тогда лента перелистывается вслед за ним.
     playhead_was_visible: bool,
+    /// На элемент нажали: за что его взяли. Жест начнётся, когда указатель сдвинется.
+    grab: Option<Grab>,
+}
+
+/// Нажатие на элемент, которое может стать жестом.
+struct Grab {
+    /// Лента, на которой нажали: она ведёт жест, куда бы ни ушёл указатель.
+    track: TrackId,
+    item: ItemId,
+    grip: Grip,
+    /// Момент под указателем при нажатии.
+    at: Time,
+    /// Точка экрана, где нажали.
+    origin: Pos2,
+    /// Где эта лента стояла на экране, когда её рисовали в последний раз.
+    lane: Rect,
+    state: GrabState,
+    /// Элемент был выделен вместе с другими: щелчок без протяжки оставит выделенным его одного.
+    collapse: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrabState {
+    /// Кнопка нажата, указатель ещё на месте.
+    Pressed,
+    /// Элемент тянут.
+    Dragging,
+    /// Жест бросили клавишей Escape: до отпускания кнопки ничего не происходит.
+    Cancelled,
+}
+
+/// Как подсветить элемент на ленте.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    /// Указатель над элементом: видно, за что он его возьмёт.
+    Hover(Grip),
+    /// Элемент тянут за это место.
+    Held(Grip),
 }
 
 /// Место на экране для момента времени. Далёкие значения прижаты, чтобы не терять точность.
@@ -76,10 +124,72 @@ fn screen_x(rect: Rect, view: &TimeView, time: Time) -> f32 {
     rect.left() + view.x_of(time).clamp(-1.0e6, 1.0e6) as f32
 }
 
+/// Момент под точкой экрана. В отличие от `TimeView::time_at`, левее начала проекта время
+/// отрицательное: жесту важно, на сколько указатель ушёл, а не где он остановился.
+fn time_under(rect: Rect, view: &TimeView, pos: Pos2) -> Time {
+    Time::from_secs_f64(view.secs_at((pos.x - rect.left()) as f64))
+}
+
+/// Где элемент на ленте, целиком: и то, что ушло за её края.
+fn item_rect(view: &TimeView, item: &Item, lane: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(screen_x(lane, view, item.pos), lane.top() + 5.0),
+        pos2(screen_x(lane, view, item.end()), lane.bottom() - 6.0),
+    )
+}
+
+/// Ручки фейдов элемента: в начале и в конце. Каждая стоит там, где её фейд кончается, в полосе
+/// имени; у элемента без фейда — в его верхнем углу.
+fn fade_handles(view: &TimeView, item: &Item, lane: Rect) -> (Pos2, Pos2) {
+    let rect = item_rect(view, item, lane);
+    let y = rect.top() + TITLE_HEIGHT / 2.0;
+    // у совсем узкого элемента обе ручки сходятся в его середине
+    let inset = HANDLE_INSET.min(rect.width() / 2.0);
+    let fade_in = screen_x(lane, view, item.pos + item.fade_in.len).max(rect.left() + inset);
+    let fade_out = screen_x(lane, view, item.end() - item.fade_out.len).min(rect.right() - inset);
+    (pos2(fade_in, y), pos2(fade_out, y))
+}
+
+/// За что указатель возьмёт элемент, если нажать в точке `pos`: за ручку фейда (в полосе
+/// имени), за край или за середину.
+fn grip_at(view: &TimeView, item: &Item, lane: Rect, pos: Pos2) -> Option<Grip> {
+    let rect = item_rect(view, item, lane);
+    if !rect.contains(pos) {
+        return None;
+    }
+    // у узкого элемента полосы уже, чтобы осталось место и середине
+    let third = rect.width() / 3.0;
+    if pos.y <= rect.top() + TITLE_HEIGHT {
+        let (fade_in, fade_out) = fade_handles(view, item, lane);
+        let (to_in, to_out) = ((pos.x - fade_in.x).abs(), (pos.x - fade_out.x).abs());
+        let reach = HANDLE_PX.min(third);
+        if to_in <= reach && to_in <= to_out {
+            return Some(Grip::FadeIn);
+        }
+        if to_out <= reach {
+            return Some(Grip::FadeOut);
+        }
+    }
+    let edge = EDGE_PX.min(third);
+    Some(if pos.x <= rect.left() + edge {
+        Grip::Start
+    } else if pos.x >= rect.right() - edge {
+        Grip::End
+    } else {
+        Grip::Body
+    })
+}
+
+/// Кнопку мыши нажали над этим местом экрана. Быстрый щелчок (касание сенсорной панели)
+/// приходит нажатием и отпусканием в одном кадре: кнопка в нём уже не нажата, но щелчок засчитан.
+fn pressed_on(response: &Response, ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.primary_pressed()) && (response.is_pointer_button_down_on() || response.clicked())
+}
+
 /// Нажатие или протяжка по линейке либо ленте: куда поставить курсор.
 fn press_or_scrub(response: &Response, ui: &Ui, playing: bool) -> Option<Pos2> {
-    let (pressed, moved) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.delta() != egui::Vec2::ZERO));
-    let press = pressed && response.is_pointer_button_down_on();
+    let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+    let press = pressed_on(response, ui);
     // во время звука курсор за мышью не тащим: каждый шаг был бы перескоком звука
     let scrub = !playing && moved && response.dragged_by(PointerButton::Primary);
     if press || scrub {
@@ -109,6 +219,16 @@ impl Timeline {
         }
         self.follow(editor);
         self.wheel(ui, editor, Rect::from_min_max(ruler.min, bar.max));
+        // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
+        if self.grab.is_some() {
+            if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+                self.gesture(ui, editor, false);
+            } else {
+                // кнопку отпустили там, где лента этого не увидела (окно потеряло мышь): жест брошен
+                self.grab = None;
+                editor.cancel_drag();
+            }
+        }
 
         let project = editor.shown_snapshot();
         self.tracks(ui, editor, &project, body);
@@ -136,6 +256,33 @@ impl Timeline {
         );
 
         self.samples.retain(|id, _| project.source(*id).is_some());
+        self.readout(ui, editor, full);
+    }
+
+    /// Подпись возле указателя, пока идёт жест: где сейчас край и какой выходит длина.
+    fn readout(&self, ui: &Ui, editor: &Editor, area: Rect) {
+        let (Some(text), Some(pointer)) = (editor.drag_readout(), ui.input(|i| i.pointer.latest_pos()))
+        else {
+            return;
+        };
+        let painter = ui
+            .ctx()
+            .layer_painter(LayerId::new(Order::Tooltip, ui.scope_id().with("readout")));
+        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::TEXT);
+        let size = galley.size() + vec2(14.0, 8.0);
+        // подпись не уходит за край окна и не закрывает место под указателем
+        let left = (pointer.x + 14.0)
+            .min(area.right() - size.x - 4.0)
+            .max(area.left() + 4.0);
+        let top = if pointer.y + 20.0 + size.y > area.bottom() {
+            pointer.y - 12.0 - size.y
+        } else {
+            pointer.y + 20.0
+        };
+        let rect = Rect::from_min_size(pos2(left, top), size);
+        painter.rect_filled(rect, 4.0, theme::PANEL);
+        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::PANEL_EDGE), StrokeKind::Inside);
+        painter.galley(rect.min + vec2(7.0, 4.0), galley, theme::TEXT);
     }
 
     /// Во время звука лента перелистывается, когда звучащее место уходит за правый край.
@@ -317,7 +464,7 @@ impl Timeline {
                 if rest.height() > 1.0 && rest.width() > 1.0 {
                     let response = ui.interact(rest, ui.scope_id().with("below"), Sense::click_and_drag());
                     if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
-                        if ui.input(|i| i.pointer.primary_pressed()) {
+                        if pressed_on(&response, ui) {
                             editor.clear_selection();
                         }
                         editor.set_cursor(editor.view.time_at((pos.x - rest.left()) as f64));
@@ -418,12 +565,14 @@ impl Timeline {
             if finished {
                 if let Some((id, value)) = self.gain_drag.filter(|(id, _)| *id == track.id) {
                     self.gain_drag = None;
-                    editor.end_preview();
                     if value != editor.project().track(id).map(|t| t.gain_db).unwrap_or(value) {
+                        // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
                         editor.apply(Action::SetTrackGain {
                             track: id,
                             gain_db: value,
                         });
+                    } else {
+                        editor.end_preview();
                     }
                 }
             }
@@ -446,24 +595,73 @@ impl Timeline {
         );
         response
             .widget_info(|| WidgetInfo::labeled(Role::Group, true, format!("Лента дорожки {}", index + 1)));
-        if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
-            let time = editor.view.time_at((pos.x - rect.left()) as f64);
-            let (pressed, add) = ui.input(|i| {
-                (
-                    i.pointer.primary_pressed(),
-                    i.modifiers.command || i.modifiers.shift,
-                )
-            });
-            if pressed {
-                // верхний из элементов под указателем: при наложении он нарисован последним
-                match track.items.iter().rev().find(|item| item.contains(time)) {
-                    Some(item) => editor.click_item(item.id, add),
-                    None if !add => editor.clear_selection(),
-                    None => {}
+        let view = editor.view;
+        // верхний из элементов под указателем (при наложении он нарисован последним) и то, за
+        // что указатель его возьмёт
+        let hit = |pos: Pos2| {
+            track
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| grip_at(&view, item, rect, pos).map(|grip| (item.id, grip)))
+        };
+        let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+
+        // нажатие: на элементе — выделить его и приготовиться тянуть, мимо — снять выделение.
+        // Берётся точка, где кнопку нажали: к этому кадру указатель мог уже уйти дальше
+        let press = pressed_on(&response, ui)
+            .then(|| {
+                ui.input(|i| i.pointer.press_origin())
+                    .or(response.interact_pointer_pos())
+            })
+            .flatten();
+        let mut on_item = false;
+        if let Some(pos) = press {
+            match hit(pos) {
+                Some((item, grip)) if !add => {
+                    on_item = true;
+                    let collapse = editor.is_selected(item);
+                    if !collapse {
+                        editor.click_item(item, false);
+                    }
+                    self.grab = Some(Grab {
+                        track: track.id,
+                        item,
+                        grip,
+                        at: time_under(rect, &view, pos),
+                        origin: pos,
+                        lane: rect,
+                        state: GrabState::Pressed,
+                        collapse,
+                    });
+                    // отпустить могли в том же кадре: тогда это щелчок, и он уже весь здесь
+                    self.gesture(ui, editor, true);
+                }
+                Some((item, _)) => editor.click_item(item, true),
+                None if !add => editor.clear_selection(),
+                None => {}
+            }
+        }
+
+        let mut hovered = None;
+        match self.grab.as_mut() {
+            // лента могла сдвинуться (дорожки прокрутили): жест считает от того места, где она сейчас
+            Some(grab) if grab.track == track.id => grab.lane = rect,
+            Some(_) => {}
+            None if on_item => {}
+            None => {
+                // мимо элементов (или с клавишей выделения) курсор встаёт под указатель и ходит за ним
+                if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
+                    editor.set_cursor(view.time_at((pos.x - rect.left()) as f64));
+                }
+                // под указателем край или ручка: видно, за что он возьмёт
+                hovered = response.hover_pos().and_then(hit);
+                if matches!(hovered, Some((_, grip)) if grip != Grip::Body) {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
             }
-            editor.set_cursor(time);
         }
+        let held = editor.drag().map(|drag| (drag.item(), drag.grip()));
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::LANE);
@@ -472,10 +670,85 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::LANE_LINE),
         );
-        for item in &track.items {
-            self.item(&painter, editor, project, track, item, rect);
+        // элемент, который тянут, рисуется последним: его края и ручки не закрыты соседями
+        let in_hand = |item: &&Item| held.is_some_and(|(id, _)| id == item.id);
+        let below = track.items.iter().filter(|item| !in_hand(item));
+        for item in below.chain(track.items.iter().filter(in_hand)) {
+            let mark = match (held, hovered) {
+                (Some((id, grip)), _) if id == item.id => Mark::Held(grip),
+                (None, Some((id, grip))) if id == item.id => Mark::Hover(grip),
+                _ => Mark::None,
+            };
+            self.item(&painter, editor, project, track, item, rect, mark);
         }
         self.lines(&painter, editor, project, rect);
+    }
+
+    /// Жест над элементом, на который нажали: протяжка, отпускание, отмена.
+    ///
+    /// Где щелчок, а где протяжка, лента решает сама, по пути указателя: так медленный щелчок
+    /// остаётся щелчком, а быстрый рывок, который уложился в один кадр, не теряется.
+    ///
+    /// `fresh` — нажали в этом же кадре.
+    fn gesture(&mut self, ui: &Ui, editor: &mut Editor, fresh: bool) {
+        let Some(grab) = self.grab.as_mut() else {
+            return;
+        };
+        let (pointer, down, released, free, escape) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.modifiers.alt,
+                i.key_pressed(Key::Escape),
+            )
+        });
+        // в кадр нажатия могло попасть и отпускание прежнего нажатия (двойной щелчок, пока окно
+        // было занято): если кнопка к концу кадра нажата, это нажатие ещё не отпускали
+        let released = released && !(fresh && down);
+        let pointer = pointer.unwrap_or(grab.origin);
+        let lane = grab.lane;
+        if grab.state == GrabState::Pressed && (pointer - grab.origin).length() > DRAG_START_PX {
+            grab.state = if editor.begin_drag(grab.item, grab.grip, grab.at) {
+                GrabState::Dragging
+            } else {
+                GrabState::Cancelled
+            };
+        }
+        if grab.state == GrabState::Dragging {
+            if escape {
+                editor.cancel_drag();
+            }
+            if editor.drag().is_none() {
+                // жест бросили клавишей, или проект переменился под ним (отмена, разрез)
+                grab.state = GrabState::Cancelled;
+            } else {
+                // на сколько лент указатель ушёл вниз от той, на которой нажали
+                let lanes = match grab.grip {
+                    Grip::Body => ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32,
+                    _ => 0,
+                };
+                editor.drag_to(time_under(lane, &editor.view, pointer), lanes, !free);
+                ui.ctx().set_cursor_icon(match grab.grip {
+                    Grip::Body => CursorIcon::Grabbing,
+                    _ => CursorIcon::ResizeHorizontal,
+                });
+            }
+        }
+        if released {
+            match grab.state {
+                // щелчок без протяжки: выделенным остаётся этот элемент, курсор встаёт под указатель
+                GrabState::Pressed => {
+                    if grab.collapse {
+                        editor.click_item(grab.item, false);
+                    }
+                    editor.set_cursor(editor.view.time_at((pointer.x - lane.left()) as f64));
+                }
+                GrabState::Dragging => editor.end_drag(),
+                GrabState::Cancelled => {}
+            }
+            self.grab = None;
+        }
     }
 
     /// Вертикальные линии поверх дорожки: маркеры, курсор, звучащее место.
@@ -496,6 +769,13 @@ impl Timeline {
         if visible(x) {
             painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::CURSOR));
         }
+        // место, к которому прилип край, который сейчас тянут
+        if let Some(snapped) = editor.drag().and_then(|drag| drag.snapped()) {
+            let x = screen_x(rect, &view, snapped);
+            if visible(x) {
+                painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::ACCENT));
+            }
+        }
         if let Some(playhead) = editor.playhead() {
             let x = screen_x(rect, &view, playhead);
             if visible(x) {
@@ -504,6 +784,8 @@ impl Timeline {
         }
     }
 
+    /// `mark` — за что элемент сейчас держат или возьмут: это место подсвечено.
+    #[allow(clippy::too_many_arguments)]
     fn item(
         &mut self,
         painter: &Painter,
@@ -512,6 +794,7 @@ impl Timeline {
         track: &Track,
         item: &Item,
         lane: Rect,
+        mark: Mark,
     ) {
         let view = editor.view;
         let width = lane.width() as f64;
@@ -569,6 +852,49 @@ impl Timeline {
         self.fades(painter, &view, item, area, lane);
         let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, edge);
         painter.rect_stroke(rect, 4.0, stroke, StrokeKind::Inside);
+
+        let (grip, held) = match mark {
+            Mark::None => return,
+            Mark::Hover(grip) => (grip, false),
+            Mark::Held(grip) => (grip, true),
+        };
+        let bright = Stroke::new(2.5, theme::TEXT);
+        match grip {
+            // край, за который возьмут или уже тянут
+            Grip::Start => {
+                painter.vline(rect.left() + 1.0, rect.y_range(), bright);
+            }
+            Grip::End => {
+                painter.vline(rect.right() - 1.0, rect.y_range(), bright);
+            }
+            // элемент несут: видно, который
+            Grip::Body if held => {
+                painter.rect_stroke(rect, 4.0, Stroke::new(2.0, theme::TEXT), StrokeKind::Inside);
+            }
+            _ => {}
+        }
+        // ручки фейдов видны под указателем и пока тянут одну из них; узкому элементу они ни к чему
+        let fading = matches!(grip, Grip::FadeIn | Grip::FadeOut);
+        if (held && !fading) || rect.width() < 4.0 * HANDLE_INSET {
+            return;
+        }
+        // ручка — язычок под верхним краем элемента: имя элемента он не закрывает
+        let (fade_in, fade_out) = fade_handles(&view, item, lane);
+        for (center, handle) in [(fade_in, Grip::FadeIn), (fade_out, Grip::FadeOut)] {
+            let (size, fill) = if grip == handle {
+                (vec2(12.0, 6.0), theme::TEXT)
+            } else {
+                (vec2(10.0, 5.0), theme::TEXT_DIM)
+            };
+            let tab = Rect::from_min_size(pos2(center.x - size.x / 2.0, rect.top()), size);
+            let corners = CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 2,
+                se: 2,
+            };
+            painter.rect_filled(tab, corners, fill);
+        }
     }
 
     /// Затемнение над кривой фейда: видно, где и как звук нарастает и затухает.

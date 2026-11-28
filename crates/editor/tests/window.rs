@@ -1,94 +1,17 @@
-//! Окно редактора: кнопки, меню, клавиши, мышь на ленте, вопрос о несохранённых правках.
+//! Окно редактора: кнопки, меню, клавиши, вопрос о несохранённых правках. Мышь на ленте
+//! проверяется отдельно, в `mouse.rs`.
 //!
 //! Настоящего окна здесь нет: кадры считаются в памяти, а щелчки и клавиши приходят в них так
 //! же, как пришли бы от мыши и клавиатуры. Видеокарта этим тестам не нужна.
 
 mod common;
 
-use common::{deaf_player, scratch, secs, tone, RATE};
-use egui::{accesskit::Role, Key, Modifiers, PointerButton, Pos2, Vec2};
+use common::window::{click, items, key, settle, window, window_with_recording, CTRL};
+use common::{scratch, secs, tone, RATE};
+use egui::{accesskit::Role, Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
-use egui_kittest::Harness;
-use mixpilot_editor::app::EditorApp;
-use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::editor::NoticeKind;
 use mixpilot_editor_core::{file, Time};
-use std::cell::RefCell;
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
-type Window = Harness<'static, EditorApp>;
-type Asked = Rc<RefCell<Vec<String>>>;
-
-const CTRL: Modifiers = Modifiers::COMMAND;
-
-/// Окно редактора и список того, что оно спросило у окон выбора файла. `answers` — что в этих
-/// окнах «выбрали», по порядку; когда ответы кончились, в окне «нажали „Отмена“».
-fn window(answers: Vec<PathBuf>) -> (Window, Asked) {
-    let dialogs = Scripted::new(answers);
-    let asked = dialogs.asked.clone();
-    let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 760.0))
-        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
-    harness.run_steps(2);
-    (harness, asked)
-}
-
-/// Окно с одной записью на ленте длиной `seconds`.
-fn window_with_recording(name: &str, seconds: f64, answers: Vec<PathBuf>) -> (Window, Asked) {
-    let dir = scratch(name);
-    let wav = dir.join("запись.wav");
-    tone(&wav, RATE, 2, seconds);
-    let (mut harness, asked) = window(answers);
-    assert_eq!(harness.state_mut().editor.import_files(&[wav]), 1);
-    settle(&mut harness);
-    (harness, asked)
-}
-
-/// Дать окну дорисоваться: пока строится волна, оно перерисовывается само.
-fn settle(harness: &mut Window) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        harness.run_steps(2);
-        if !harness.state().editor.busy() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "окно не успокоилось за 30 секунд");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    harness.run_steps(2);
-}
-
-fn click(harness: &mut Window, label: &str) {
-    harness.get_by_label(label).click();
-    harness.run_steps(3);
-}
-
-fn key(harness: &mut Window, modifiers: Modifiers, key: Key) {
-    harness.key_press_modifiers(modifiers, key);
-    harness.run_steps(2);
-}
-
-/// Нажать и отпустить левую кнопку мыши в точке окна.
-fn press(harness: &mut Window, pos: Pos2, modifiers: Modifiers) {
-    let button = |pressed| egui::Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers,
-    };
-    harness.event(egui::Event::PointerMoved(pos));
-    harness.event(egui::Event::ModifiersChanged(modifiers));
-    harness.event(button(true));
-    harness.event(button(false));
-    harness.event(egui::Event::ModifiersChanged(Modifiers::NONE));
-    harness.run_steps(2);
-}
-
-fn items(harness: &Window) -> usize {
-    harness.state().editor.project().item_count()
-}
 
 #[test]
 fn every_control_is_in_place_and_has_a_name() {
@@ -304,84 +227,6 @@ fn the_edit_menu_says_what_will_be_undone() {
     harness.get_by_label("Отменить: Импорт записи Ctrl+Z");
     click(&mut harness, "Вернуть: Разрезать Ctrl+Shift+Z");
     assert_eq!(items(&harness), 2);
-}
-
-#[test]
-fn the_mouse_on_the_tape_moves_the_cursor_and_selects() {
-    let (mut harness, _) = window_with_recording("window-mouse", 2.0, vec![]);
-    harness.state_mut().editor.set_cursor(secs(1.0));
-    click(&mut harness, "Разрезать");
-    harness.state_mut().editor.clear_selection();
-    let ids: Vec<_> = harness.state().editor.project().tracks[0]
-        .items
-        .iter()
-        .map(|i| i.id)
-        .collect();
-    let lane = harness.get_by_label("Лента дорожки 1").rect();
-    let ruler = harness.get_by_label("Линейка времени").rect();
-    assert_eq!(
-        lane.left(),
-        ruler.left(),
-        "лента и линейка начинаются на одной вертикали"
-    );
-    let time_at = |harness: &Window, x: f32| {
-        let editor = &harness.state().editor;
-        editor
-            .view
-            .time_at((x - lane.left()) as f64)
-            .snap_to_frames(editor.project().sample_rate)
-    };
-    let x_of = |harness: &Window, time: Time| lane.left() + harness.state().editor.view.x_of(time) as f32;
-
-    // щелчок по левому элементу: курсор под указателем, элемент выделен
-    let at = Pos2::new(x_of(&harness, secs(0.3)), lane.center().y);
-    press(&mut harness, at, Modifiers::NONE);
-    let editor = &harness.state().editor;
-    assert_eq!(editor.cursor(), time_at(&harness, at.x));
-    assert!((editor.cursor().as_secs_f64() - 0.3).abs() < 0.01);
-    assert_eq!(editor.selection().iter().copied().collect::<Vec<_>>(), [ids[0]]);
-
-    // щелчок по правому: выделение переходит на него
-    let at = Pos2::new(x_of(&harness, secs(1.6)), lane.center().y);
-    press(&mut harness, at, Modifiers::NONE);
-    assert_eq!(
-        harness
-            .state()
-            .editor
-            .selection()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        [ids[1]]
-    );
-
-    // щелчок с Shift добавляет элемент к выделению, второй такой же убирает
-    let at = Pos2::new(x_of(&harness, secs(0.6)), lane.center().y);
-    press(&mut harness, at, Modifiers::SHIFT);
-    assert_eq!(harness.state().editor.selection().len(), 2);
-    press(&mut harness, at, Modifiers::SHIFT);
-    assert_eq!(
-        harness
-            .state()
-            .editor
-            .selection()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        [ids[1]]
-    );
-
-    // щелчок по линейке двигает курсор, а выделение не трогает
-    let at = Pos2::new(x_of(&harness, secs(0.9)), ruler.center().y);
-    press(&mut harness, at, Modifiers::NONE);
-    assert_eq!(harness.state().editor.cursor(), time_at(&harness, at.x));
-    assert_eq!(harness.state().editor.selection().len(), 1);
-
-    // щелчок по пустому месту под дорожкой снимает выделение
-    let at = Pos2::new(x_of(&harness, secs(0.4)), lane.bottom() + 60.0);
-    press(&mut harness, at, Modifiers::NONE);
-    assert!(harness.state().editor.selection().is_empty());
-    assert_eq!(harness.state().editor.cursor(), time_at(&harness, at.x));
 }
 
 #[test]

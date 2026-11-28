@@ -3,6 +3,7 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+use crate::drag::Drag;
 use crate::media::{Media, Wave};
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
@@ -73,6 +74,8 @@ pub struct Editor {
     /// Состояние проекта во время незаконченного жеста (тянут ручку громкости, край элемента):
     /// его видно и слышно, но в историю оно попадёт только с концом жеста.
     preview: Option<Arc<Project>>,
+    /// Жест мышью на ленте, который сейчас идёт: тянут край, элемент или ручку фейда.
+    pub(crate) drag: Option<Drag>,
     cursor: Time,
     selection: BTreeSet<ItemId>,
     /// Место, с которого начато прослушивание: к нему возвращает «стоп с возвратом».
@@ -129,6 +132,7 @@ impl Editor {
             media: Media::default(),
             player,
             preview: None,
+            drag: None,
             cursor: Time::ZERO,
             selection: BTreeSet::new(),
             played_from: Time::ZERO,
@@ -268,7 +272,7 @@ impl Editor {
         });
     }
 
-    fn info(&mut self, text: impl Into<String>) {
+    pub(crate) fn info(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             kind: NoticeKind::Info,
             text: text.into(),
@@ -315,6 +319,8 @@ impl Editor {
     /// Привести звук, волны и выделение в согласие с проектом после любой его перемены.
     fn sync(&mut self) {
         self.preview = None;
+        // проект переменился: жест, начатый над прежним, продолжать не с чего
+        self.drag = None;
         let project = self.session.snapshot();
         let (bank, missing) = self.library.bank(&project);
         for source in &project.sources {
@@ -620,7 +626,8 @@ impl Editor {
                 Some(outcome)
             }
             Err(e) => {
-                self.preview = None;
+                // незаконченный жест не записался: на экране и в звуке снова записанное состояние
+                self.end_preview();
                 self.report(e);
                 None
             }
@@ -636,16 +643,23 @@ impl Editor {
     }
 
     /// Показать и дать услышать действие, не записывая его в историю: жест ещё не закончен.
-    pub fn preview(&mut self, action: &Action) {
+    /// Возвращает, показано ли оно. Действие, которое ничего не меняет или невыполнимо, не
+    /// показывается: на экране и в звуке остаётся записанное состояние.
+    pub fn preview(&mut self, action: &Action) -> bool {
         match self.session.project().applied(action) {
             Ok((project, _)) => {
-                let project = Arc::new(project);
-                self.player.set_project(project.clone(), self.bank.clone());
-                self.preview = Some(project);
+                // тот же результат, что уже показан: звук не трогаем
+                if self.preview.as_deref() != Some(&project) {
+                    let project = Arc::new(project);
+                    self.player.set_project(project.clone(), self.bank.clone());
+                    self.preview = Some(project);
+                }
+                true
             }
-            // жест вернулся к исходному состоянию
-            Err(ActionError::Nothing(_)) => self.end_preview(),
-            Err(_) => {}
+            Err(_) => {
+                self.end_preview();
+                false
+            }
         }
     }
 

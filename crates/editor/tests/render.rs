@@ -12,18 +12,16 @@
 
 mod common;
 
+use common::window::{down, move_to, settle, up, Window};
 use common::{deaf_player, scratch, secs, tone, RATE};
-use egui::{Key, Modifiers, Vec2};
+use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::smoke::looks_right;
-use mixpilot_editor_core::{Action, FadeShape};
+use mixpilot_editor_core::{Action, FadeShape, Time};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-type Window = Harness<'static, EditorApp>;
 
 fn window(scale: f32) -> Window {
     let mut harness = Harness::builder()
@@ -32,19 +30,6 @@ fn window(scale: f32) -> Window {
         .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default())));
     harness.run_steps(2);
     harness
-}
-
-fn settle(harness: &mut Window) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        harness.run_steps(2);
-        if !harness.state().editor.busy() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "окно не успокоилось за 30 секунд");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    harness.run_steps(2);
 }
 
 /// Куда ложатся снимки.
@@ -192,4 +177,63 @@ fn the_menu_and_the_unsaved_question() {
     harness.run_steps(3);
     assert!(harness.state().asking());
     shoot(&mut harness, "08-вопрос-о-несохранённом.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn gestures_show_what_they_do() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-gestures");
+    settle(&mut harness);
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let x_of = |harness: &Window, time: Time| {
+        lane(harness, 1).left() + harness.state().editor.view.x_of(time) as f32
+    };
+    let (top, bottom) = (lane(&harness, 1), lane(&harness, 2));
+    let title = top.top() + 5.0 + 8.5;
+
+    // указатель над ручкой фейда: видно, за что он возьмёт
+    harness.event(egui::Event::PointerMoved(Pos2::new(
+        x_of(&harness, secs(0.8)),
+        title,
+    )));
+    harness.run_steps(2);
+    shoot(&mut harness, "09-указатель-над-ручкой-фейда.png");
+
+    // правый край левого элемента тянут к маркеру: край прилип, рядом подпись
+    let grab = Pos2::new(x_of(&harness, secs(2.5)) - 2.0, top.center().y);
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab - egui::vec2(120.0, 0.0));
+    let near_marker = Pos2::new(x_of(&harness, secs(1.0)) + 4.0, top.center().y);
+    move_to(&mut harness, near_marker);
+    assert_eq!(harness.state().editor.drag().unwrap().snapped(), Some(secs(1.0)));
+    shoot(&mut harness, "10-край-прилип-к-маркеру.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    up(&mut harness, near_marker);
+
+    // правую половину верхней дорожки несут на нижнюю. После разреза выделены обе половины:
+    // выделение снято, чтобы ехала одна
+    harness.state_mut().editor.clear_selection();
+    let grab = Pos2::new(x_of(&harness, secs(4.5)), top.center().y);
+    let over = Pos2::new(grab.x + 60.0, bottom.center().y);
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab + egui::vec2(30.0, 40.0));
+    move_to(&mut harness, over);
+    shoot(&mut harness, "11-элемент-несут-на-другую-дорожку.png");
+    up(&mut harness, over);
+    assert_eq!(harness.state().editor.project().tracks[1].items.len(), 2);
+
+    // фейд в конце нижнего элемента делают длиннее
+    let item = harness.state().editor.project().tracks[1].items[0].clone();
+    let handle = Pos2::new(
+        x_of(&harness, item.end() - item.fade_out.len),
+        bottom.top() + 5.0 + 8.5,
+    );
+    down(&mut harness, handle, Modifiers::NONE);
+    move_to(&mut harness, handle - egui::vec2(40.0, 0.0));
+    move_to(&mut harness, handle - egui::vec2(90.0, 0.0));
+    shoot(&mut harness, "12-фейд-тянут-за-ручку.png");
+    up(&mut harness, handle - egui::vec2(90.0, 0.0));
 }

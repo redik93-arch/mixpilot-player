@@ -2,6 +2,8 @@
 //! звуковой картой, роль которой играет сам тест.
 #![allow(dead_code)]
 
+pub mod window;
+
 use mixpilot_editor::editor::Editor;
 use mixpilot_editor_audio::playback::AudioCallback;
 use mixpilot_editor_audio::{Player, SampleFormat, WavWriter};
