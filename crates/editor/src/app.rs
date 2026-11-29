@@ -279,6 +279,9 @@ impl EditorApp {
         match command {
             Command::Save => editor.session().is_dirty() || editor.session().file().is_none(),
             Command::Export => !editor.project().end().is_zero() && editor.export_progress().is_none(),
+            Command::CollectMedia => {
+                !editor.project().sources.is_empty() && editor.collect_progress().is_none()
+            }
             Command::Results => editor.last_export().is_some(),
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
@@ -315,6 +318,12 @@ impl EditorApp {
             }
             Command::SaveAs => {
                 self.save_as();
+            }
+            Command::CollectMedia => {
+                // записи собираются в папку проекта: проект без файла сначала сохраняют
+                if self.editor.session().file().is_some() || self.save_as() {
+                    self.editor.collect_media();
+                }
             }
             Command::Import => {
                 let paths = self.dialogs.import_audio();
@@ -869,7 +878,13 @@ impl EditorApp {
     fn menu(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Файл", |ui| {
-                for command in [Command::New, Command::Open, Command::Save, Command::SaveAs] {
+                for command in [
+                    Command::New,
+                    Command::Open,
+                    Command::Save,
+                    Command::SaveAs,
+                    Command::CollectMedia,
+                ] {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
@@ -1170,6 +1185,20 @@ impl EditorApp {
                         egui::ProgressBar::new(progress)
                             .desired_width(160.0)
                             .text(format!("{stage}: {:.0}%", progress * 100.0)),
+                    );
+                }
+                if let Some(progress) = self.editor.collect_progress() {
+                    if ui
+                        .button("Отмена")
+                        .on_hover_text("Остановить копирование записей")
+                        .clicked()
+                    {
+                        self.editor.cancel_collect();
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(160.0)
+                            .text(format!("Копирование: {:.0}%", progress * 100.0)),
                     );
                 }
                 // сообщение занимает всё место, что осталось между часами и правым краем

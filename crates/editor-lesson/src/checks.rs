@@ -766,6 +766,23 @@ fn comparable(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+/// Имя файла проекта, каким его называет урок для REAPER: `беседа.mixproj` → `беседа.rpp`.
+/// Урок, написанный для REAPER, ждёт окончание `.rpp`, а тот же проект у редактора — `.mixproj`.
+fn reaper_name(name: &str) -> Option<String> {
+    let at = name.len().checked_sub(".mixproj".len())?;
+    let (stem, extension) = (name.get(..at)?, name.get(at..)?);
+    extension
+        .eq_ignore_ascii_case(".mixproj")
+        .then(|| format!("{stem}.rpp"))
+}
+
+/// Имена записей для ответа ученику: две первые и многоточие, если их больше.
+fn some_names(paths: &[&str]) -> String {
+    let names: Vec<&str> = paths.iter().take(2).map(|path| file_name(path)).collect();
+    let more = if paths.len() > 2 { "…" } else { "" };
+    format!("{}{more}", names.join(", "))
+}
+
 fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
     let project = ctx.project;
     let file = ctx.file.map(|path| path.to_string_lossy().into_owned());
@@ -790,7 +807,8 @@ fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
         }
         ProjectProp::File => match &file {
             Some(path) => Verdict::new(
-                holds_text(file_name(path), cond),
+                holds_text(file_name(path), cond)
+                    || reaper_name(file_name(path)).is_some_and(|name| holds_text(&name, cond)),
                 file_name(path),
                 describe_cond(cond, Unit::Number, None),
             ),
@@ -839,6 +857,41 @@ fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
                     folder
                 },
                 detail,
+            )
+        }
+        ProjectProp::MediaInside => {
+            // записи всех элементов лежат в папке проекта: один проект — одна папка
+            let folder = file
+                .as_deref()
+                .map(|path| format!("{}/", comparable(folder_of(path))));
+            let mut paths: Vec<&str> = project
+                .tracks
+                .iter()
+                .flat_map(|track| track.items.iter())
+                .filter_map(|item| project.source(item.source))
+                .map(|source| source.path.as_str())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let (inside, outside): (Vec<&str>, Vec<&str>) = paths.iter().partition(|path| {
+                folder
+                    .as_deref()
+                    .is_some_and(|folder| comparable(path).starts_with(folder))
+            });
+            let ok = file.is_some() && !paths.is_empty() && outside.is_empty();
+            let value = if file.is_none() {
+                "проект не сохранён".to_string()
+            } else if paths.is_empty() {
+                "элементов нет".to_string()
+            } else if ok {
+                format!("в папке проекта: {}", some_names(&inside))
+            } else {
+                format!("вне папки проекта: {}", some_names(&outside))
+            };
+            Verdict::new(
+                holds_flag(ok, cond),
+                value,
+                "записи элементов лежат в папке проекта: Файл → Собрать записи в папку проекта",
             )
         }
         ProjectProp::Length => judge(

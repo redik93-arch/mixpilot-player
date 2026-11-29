@@ -3,6 +3,7 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
 use crate::media::{Media, Wave};
 use crate::view::TimeView;
@@ -139,6 +140,14 @@ fn measure_written(
     measure_file(&file, progress, cancel).map_err(|e| e.to_string())
 }
 
+/// Сбор записей в папку проекта, который идёт сейчас. Открыли другой проект — сбор
+/// останавливается.
+struct Collect {
+    job: Collecting,
+    /// Записи, которых нет на диске: их не скопировать.
+    missing: Vec<String>,
+}
+
 pub struct Editor {
     session: Session,
     library: Library,
@@ -188,6 +197,7 @@ pub struct Editor {
     /// Экспорт, который кончился последним, и сколько их кончилось всего, чем бы ни кончились.
     ended: Option<ExportEnded>,
     export_ends: u64,
+    collect: Option<Collect>,
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
@@ -257,6 +267,7 @@ impl Editor {
             export_count: 0,
             ended: None,
             export_ends: 0,
+            collect: None,
             epoch: 1,
             started: Instant::now(),
         };
@@ -386,7 +397,7 @@ impl Editor {
 
     /// Идёт фоновая работа: экрану стоит перерисовываться, даже если мышь не двигается.
     pub fn busy(&self) -> bool {
-        self.playing() || self.media.building() || self.export.is_some()
+        self.playing() || self.media.building() || self.export.is_some() || self.collect.is_some()
     }
 
     /// Чем будить экран, когда фоновая работа закончилась.
@@ -441,6 +452,7 @@ impl Editor {
             self.session.note("stop-at-end");
         }
         self.poll_export();
+        self.poll_collect();
     }
 
     /// Звуковая карта не работает: открыть выход заново. Сломавшуюся карту меняем сразу, а потом
@@ -528,6 +540,10 @@ impl Editor {
     fn replace_session(&mut self, session: Session) {
         self.player.stop();
         self.cancel_export();
+        // записи прежнего проекта новому не нужны: то, что уже скопировано, остаётся в его папке
+        if let Some(collect) = self.collect.take() {
+            let _ = collect.job.stop();
+        }
         // готовый файл прежнего проекта к новому не относится
         self.exported = None;
         self.session = session;
@@ -695,6 +711,143 @@ impl Editor {
             self.error(format!("{prefix}Не открылось: {}", failed.join("; ")));
         }
         imported
+    }
+
+    // ---- записи в папке проекта ----
+
+    /// Собрать записи в папку проекта: те, что лежат вне её, копируются туда в фоне, потом проект
+    /// берёт копии и сохраняется. Проект должен быть уже сохранён: папка — это его папка.
+    /// Возвращает, начался ли сбор; если нет, причина в сообщении.
+    pub fn collect_media(&mut self) -> bool {
+        if self.collect.is_some() {
+            self.warn("Записи уже копируются в папку проекта");
+            return false;
+        }
+        let Some(folder) = self.session.file().and_then(Path::parent).map(Path::to_path_buf) else {
+            self.warn("Сначала сохраните проект: записи собираются в его папку");
+            return false;
+        };
+        let mut sources = Vec::new();
+        let mut missing = Vec::new();
+        for source in &self.session.project().sources {
+            let path = PathBuf::from(&source.path);
+            if collect::inside(&folder, &path) {
+                continue;
+            }
+            if self.bank.get(source.id).is_some() {
+                sources.push((source.id, path));
+            } else {
+                missing.push(file_name(&path));
+            }
+        }
+        if sources.is_empty() {
+            if missing.is_empty() {
+                self.info("Все записи проекта уже лежат в его папке");
+            } else {
+                self.warn(format!(
+                    "Не найдены записи: {}. Копировать нечего",
+                    missing.join(", ")
+                ));
+            }
+            return false;
+        }
+        match Collecting::start(sources, folder) {
+            Ok(job) => {
+                self.collect = Some(Collect { job, missing });
+                self.info("Записи копируются в папку проекта");
+                true
+            }
+            Err(e) => {
+                self.error(format!("Копирование не началось: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Готовая доля сбора записей от 0 до 1, пока он идёт.
+    pub fn collect_progress(&self) -> Option<f32> {
+        self.collect.as_ref().map(|collect| collect.job.progress())
+    }
+
+    /// Остановить сбор записей. Недокопированный файл убирается, скопированные целиком остаются
+    /// в папке проекта, а проект берёт записи с прежних мест.
+    pub fn cancel_collect(&mut self) {
+        if let Some(collect) = self.collect.take() {
+            let outcome = collect.job.stop();
+            self.finish_collect(collect.missing, outcome.map(|_| None));
+        }
+    }
+
+    fn poll_collect(&mut self) {
+        // жест мышью доводят до конца: проект возьмёт копии сразу после него
+        if self.drag.is_some() || self.preview.is_some() {
+            return;
+        }
+        let Some(collect) = &mut self.collect else {
+            return;
+        };
+        let Some(outcome) = collect.job.finished() else {
+            return;
+        };
+        if let Some(collect) = self.collect.take() {
+            let _ = collect.job.join();
+            self.finish_collect(collect.missing, outcome);
+        }
+    }
+
+    /// Сбор кончился: проект берёт копии и сохраняется, а сообщение говорит, что вышло.
+    fn finish_collect(&mut self, mut missing: Vec<String>, outcome: collect::Outcome) {
+        let Collected {
+            placed,
+            missing: lost,
+        } = match outcome {
+            Ok(Some(collected)) => collected,
+            Ok(None) => {
+                return self.info("Копирование остановлено: проект берёт записи с прежних мест");
+            }
+            Err(e) => return self.error(format!("Записи не скопировались. {e}")),
+        };
+        missing.extend(lost);
+        if placed.is_empty() {
+            return self.warn(format!(
+                "Не найдены записи: {}. Копировать нечего",
+                missing.join(", ")
+            ));
+        }
+        let folder = placed.first().and_then(|(_, place)| place.path().parent());
+        if self.session.file().and_then(Path::parent) != folder {
+            return self
+                .warn("Проект сохранили в другую папку, пока шло копирование. Соберите записи ещё раз");
+        }
+        // записи, которых в проекте уже нет (их импорт отменили), проекту не нужны
+        let placed: Vec<(SourceId, Placed)> = placed
+            .into_iter()
+            .filter(|(id, _)| self.project().source(*id).is_some())
+            .collect();
+        let copied = placed
+            .iter()
+            .filter(|(_, place)| matches!(place, Placed::Copied(_)))
+            .count();
+        let paths: Vec<(SourceId, String)> = placed
+            .into_iter()
+            .map(|(id, place)| (id, place.path().to_string_lossy().into_owned()))
+            .collect();
+        match self.session.apply(Action::CollectMedia { paths }) {
+            Ok(_) => self.sync(),
+            Err(ActionError::Nothing(_)) => {}
+            Err(e) => return self.error(format!("Проект не взял копии записей: {e}")),
+        }
+        if self.save() != Saved::Done {
+            // почему не сохранилось, уже сказано
+            return;
+        }
+        let mut text = format!("Записи собраны в папку проекта (скопировано: {copied}), проект сохранён");
+        if missing.is_empty() {
+            self.info(text);
+        } else {
+            text += &format!(". Не найдены: {}", missing.join(", "));
+            self.warn(text);
+        }
     }
 
     // ---- экспорт ----

@@ -441,9 +441,6 @@ impl Check {
             },
             CheckKind::Project { prop } => match prop {
                 ProjectProp::Tabs => Some("в редакторе открыт один проект, вкладок нет".to_string()),
-                ProjectProp::MediaInside => {
-                    Some("копирования записей в папку проекта в редакторе пока нет".to_string())
-                }
                 _ => None,
             },
             CheckKind::Seen { what, track } => match what {

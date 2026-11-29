@@ -8,6 +8,8 @@ pub enum Command {
     Open,
     Save,
     SaveAs,
+    /// Скопировать записи, что лежат вне папки проекта, в неё, и сохранить проект с копиями.
+    CollectMedia,
     Import,
     Export,
     Quit,
@@ -64,11 +66,12 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 29] = [
+    pub const ALL: [Command; 30] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
         Command::Open,
+        Command::CollectMedia,
         Command::Import,
         Command::Export,
         Command::Quit,
@@ -103,6 +106,7 @@ impl Command {
             Command::Open => "Открыть…",
             Command::Save => "Сохранить",
             Command::SaveAs => "Сохранить как…",
+            Command::CollectMedia => "Собрать записи в папку проекта",
             Command::Import => "Импорт записи…",
             Command::Export => "Экспорт в WAV…",
             Command::Quit => "Выход",
@@ -165,6 +169,7 @@ impl Command {
             Command::Open => &OPEN,
             Command::Save => &SAVE,
             Command::SaveAs => &SAVE_AS,
+            Command::CollectMedia => &[],
             Command::Import => &IMPORT,
             Command::Export => &EXPORT,
             Command::Quit => &[],

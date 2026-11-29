@@ -1,7 +1,7 @@
 //! Правки проекта: что именно делает каждое действие и где оно останавливается.
 
 use mixpilot_editor_core::{
-    Action, ActionError, Fade, FadeShape, ItemId, Project, Time, TrackId, MIN_ITEM_LEN,
+    Action, ActionError, Fade, FadeShape, ItemId, Project, SourceId, Time, TrackId, MIN_ITEM_LEN,
 };
 
 const RATE: u32 = 48_000;
@@ -1105,5 +1105,49 @@ fn random_edits_keep_the_project_valid() {
     assert!(
         done > 1500,
         "выполнилось только {done} правок: тест проверяет слишком мало"
+    );
+}
+
+#[test]
+fn collected_recordings_are_taken_from_their_new_place() {
+    let (mut project, _, _) = one_minute();
+    let before = project.clone();
+    let source = project.sources[0].id;
+    let copy = "/проекты/урок/проповедь.wav".to_string();
+    let step = apply(
+        &mut project,
+        Action::CollectMedia {
+            paths: vec![(source, copy.clone())],
+        },
+    );
+    assert_eq!(step, mixpilot_editor_core::Outcome::default());
+    assert_eq!(project.sources[0].path, copy);
+    // звук тот же: частота и длина записи и элементы на ленте не меняются
+    let (now, was) = (&project.sources[0], &before.sources[0]);
+    assert_eq!(
+        (now.id, now.sample_rate, now.channels, now.frames),
+        (was.id, was.sample_rate, was.channels, was.frames)
+    );
+    assert_eq!(project.tracks, before.tracks);
+
+    let collect = |source: SourceId, path: &str| Action::CollectMedia {
+        paths: vec![(source, path.to_string())],
+    };
+    assert!(matches!(
+        project.applied(&collect(source, &copy)),
+        Err(ActionError::Nothing(_))
+    ));
+    assert!(matches!(
+        project.applied(&collect(SourceId(999), "/проекты/урок/b.wav")),
+        Err(ActionError::NoSource(SourceId(999)))
+    ));
+    assert!(matches!(
+        project.applied(&collect(source, "  ")),
+        Err(ActionError::Invalid(_))
+    ));
+    let action = collect(source, &copy);
+    assert_eq!(
+        (action.code(), action.label()),
+        ("collect-media", "Собрать записи в папку проекта")
     );
 }

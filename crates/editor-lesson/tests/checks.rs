@@ -1119,7 +1119,6 @@ fn checks_the_editor_cannot_count_say_so() {
         "type: track, track: master, prop: pan, max: 0",
         "type: item, track: 1, prop: chanMode, equals: 2",
         "type: project, prop: tabs, equals: 1",
-        "type: project, prop: mediaInside, equals: true",
         "type: seen, what: paused",
         "type: render, prop: format, equals: wav",
     ] {
@@ -1261,6 +1260,96 @@ fn the_master_has_its_volume_and_mute_button() {
                 "редактор пока не проверяет: у мастера в редакторе только громкость и заглушение"
             ),
             "{fields}"
+        );
+    }
+}
+
+#[test]
+fn the_recordings_of_the_items_lie_in_the_project_folder() {
+    let inside = "type: project, prop: mediaInside, equals: true";
+    let mut desk = Desk::new();
+    assert_eq!(desk.see(inside), no("проект не сохранён"));
+    desk.session
+        .mark_saved(PathBuf::from("/students/ivan/урок/Беседа.mixproj"));
+    assert_eq!(desk.see(inside), no("элементов нет"));
+    let talk = desk.import("/lessons/media/talk.wav", 60.0, None);
+    let verdict = desk.verdict(inside);
+    assert_eq!(
+        (verdict.ok, verdict.value.as_str()),
+        (Some(false), "вне папки проекта: talk.wav")
+    );
+    assert_eq!(
+        verdict.detail,
+        "записи элементов лежат в папке проекта: Файл → Собрать записи в папку проекта"
+    );
+    assert_eq!(
+        desk.see("type: project, prop: mediaInside, equals: false"),
+        yes("вне папки проекта: talk.wav")
+    );
+
+    // записи собраны: проект берёт копии из своей папки; косая черта и буквы не важны
+    let source = desk.project().sources[0].id;
+    desk.apply(Action::CollectMedia {
+        paths: vec![(source, r"\Students\Ivan\Урок\talk.wav".into())],
+    });
+    assert_eq!(desk.see(inside), yes("в папке проекта: talk.wav"));
+    // подпапка проекта — тоже его папка
+    desk.import("/students/ivan/урок/записи/music.wav", 30.0, None);
+    assert_eq!(desk.see(inside), yes("в папке проекта: music.wav, talk.wav"));
+    // соседняя папка с похожим именем — уже не папка проекта
+    let near = desk.import("/students/ivan/урок-2/b.wav", 30.0, None);
+    desk.import("/other/c.wav", 30.0, None);
+    assert_eq!(desk.see(inside), no("вне папки проекта: c.wav, b.wav"));
+    desk.import("/other/d.wav", 30.0, None);
+    assert_eq!(desk.see(inside), no("вне папки проекта: c.wav, d.wav…"));
+
+    // в счёт идут записи элементов на ленте: запись, от которой элементов не осталось, может
+    // лежать где угодно
+    let others: Vec<_> = (3..5).map(|track| desk.items(track)[0]).collect();
+    desk.apply(Action::Delete {
+        items: [vec![near], others].concat(),
+        ripple: false,
+    });
+    assert_eq!(desk.project().sources.len(), 5);
+    assert_eq!(desk.see(inside), yes("в папке проекта: music.wav, talk.wav"));
+    let _ = talk;
+}
+
+#[test]
+fn a_lesson_for_reaper_knows_the_editors_project_by_its_name() {
+    let mut desk = Desk::new();
+    desk.session
+        .mark_saved(PathBuf::from("/students/ivan/урок/Беседа.mixproj"));
+    // урок для REAPER ждёт «.rpp», у редактора тот же проект — «.mixproj»
+    assert_eq!(
+        desk.see(r"type: project, prop: file, matches: '^беседа.*\.rpp$'"),
+        yes("Беседа.mixproj")
+    );
+    assert_eq!(
+        desk.see("type: project, prop: file, equals: беседа.rpp"),
+        yes("Беседа.mixproj")
+    );
+    assert_eq!(
+        desk.see("type: project, prop: file, equals: другое.rpp"),
+        no("Беседа.mixproj")
+    );
+    desk.session
+        .mark_saved(PathBuf::from("/students/ivan/урок/Беседа.MIXPROJ"));
+    assert_eq!(
+        desk.see("type: project, prop: file, equals: беседа.rpp"),
+        yes("Беседа.MIXPROJ")
+    );
+    // любое имя сверяется и само по себе, какими бы буквами оно ни было написано
+    for name in ["аааа.wav1", "x"] {
+        desk.session
+            .mark_saved(PathBuf::from(format!("/students/ivan/урок/{name}")));
+        assert_eq!(
+            desk.see(&format!("type: project, prop: file, equals: '{name}'")),
+            yes(name)
+        );
+        assert_eq!(
+            desk.see("type: project, prop: file, equals: беседа.rpp"),
+            no(name)
         );
     }
 }

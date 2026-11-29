@@ -153,6 +153,11 @@ pub enum Action {
     SetSampleRate {
         rate: u32,
     },
+    /// Записи собраны в папку проекта: проект берёт их копии. Каждой названной записи — новый
+    /// путь к файлу с тем же звуком.
+    CollectMedia {
+        paths: Vec<(SourceId, String)>,
+    },
 }
 
 impl Action {
@@ -188,6 +193,7 @@ impl Action {
             Action::MoveMarker { .. } => "move-marker",
             Action::RemoveMarker { .. } => "remove-marker",
             Action::SetSampleRate { .. } => "sample-rate",
+            Action::CollectMedia { .. } => "collect-media",
         }
     }
 
@@ -227,6 +233,7 @@ impl Action {
             Action::MoveMarker { .. } => "Передвинуть маркер",
             Action::RemoveMarker { .. } => "Удалить маркер",
             Action::SetSampleRate { .. } => "Частота проекта",
+            Action::CollectMedia { .. } => "Собрать записи в папку проекта",
         }
     }
 
@@ -819,6 +826,20 @@ impl Project {
                     return Err(invalid(format!("частота {rate} Гц не годится")));
                 }
                 self.sample_rate = *rate;
+            }
+
+            Action::CollectMedia { paths } => {
+                for (id, path) in paths {
+                    if path.trim().is_empty() {
+                        return Err(invalid("у записи пустой путь"));
+                    }
+                    let source = self
+                        .sources
+                        .iter_mut()
+                        .find(|source| source.id == *id)
+                        .ok_or(ActionError::NoSource(*id))?;
+                    source.path = path.clone();
+                }
             }
         }
         Ok(outcome)
