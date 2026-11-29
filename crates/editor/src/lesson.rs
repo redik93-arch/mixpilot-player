@@ -651,6 +651,35 @@ impl LessonRun {
         hint
     }
 
+    /// «Показать решение»: решение преподавателя появляется на ленте. С `force` его показывает
+    /// преподаватель, не дожидаясь неудачных проверок. Возвращает, показано ли оно.
+    pub fn show_solution(&mut self, editor: &Editor, force: bool) -> bool {
+        let now = (self.clock.now_ms)();
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        let shown = live.session.show_solution(&world(editor, now), force);
+        live.answered(shown)
+    }
+
+    /// Убрать решение преподавателя с ленты.
+    pub fn hide_solution(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.session.hide_solution();
+        }
+    }
+
+    /// Решение преподавателя, которое сейчас показано на ленте. Над чужим проектом его нет:
+    /// рисовать его можно только поверх проекта урока.
+    pub fn solution(&self, editor: &Editor) -> Option<&Project> {
+        let session = &self.live.as_ref()?.session;
+        if session.solution_shown() && project_open(session, editor) {
+            session.reference()
+        } else {
+            None
+        }
+    }
+
     /// «Дальше»; с `force` — пропуск шага преподавателем. Возвращает, перешли ли. С последнего
     /// шага «Дальше» заканчивает урок.
     pub fn next(&mut self, editor: &mut Editor, force: bool) -> bool {

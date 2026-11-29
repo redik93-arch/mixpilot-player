@@ -28,6 +28,8 @@ pub const CURSOR: Color32 = Color32::from_rgb(240, 243, 246);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(63, 185, 80);
 pub const MARKER: Color32 = Color32::from_rgb(227, 179, 65);
 pub const ACCENT: Color32 = Color32::from_rgb(76, 154, 255);
+/// Решение преподавателя на ленте ученика.
+pub const GHOST: Color32 = Color32::from_rgb(255, 121, 198);
 
 pub const OK: Color32 = Color32::from_rgb(63, 185, 80);
 pub const WARNING: Color32 = Color32::from_rgb(227, 179, 65);

@@ -10,15 +10,15 @@ use common::window::{
     click, key, lesson_window, lesson_window_in, settle, settle_lesson, stroke, type_text, LessonWindow,
     Window,
 };
-use common::{scratch, secs};
+use common::{scratch, secs, write_solution};
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_editor::editor::NoticeKind;
+use mixpilot_editor::editor::{NoticeKind, Saved};
 use mixpilot_editor::lesson::{Stage, REFERENCE_BUSY};
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
-use mixpilot_editor_core::{file, Action, Time};
+use mixpilot_editor_core::{file, Action, FadeShape, Time};
 use mixpilot_editor_lesson::session::{Regime, Status};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,32 @@ const SIZE: Vec2 = Vec2::new(1500.0, 820.0);
 
 fn open(name: &str, regime: Option<Regime>) -> LessonWindow {
     lesson_window(name, regime, SIZE, 1.0)
+}
+
+/// Окно с пробным уроком, для которого преподаватель уже записал решение: от записи оставлено
+/// с 0,6 по 3,2 с. `pin` — PIN преподавателя, если он задан в MixPilot.
+fn open_with_solution(name: &str, regime: Regime, pin: Option<&str>) -> LessonWindow {
+    let dir = scratch(name);
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    write_solution(&lesson_dir, 0.6, 3.2);
+    let data = pin.map(|pin| {
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("config.json"),
+            format!(r#"{{ "teacherPin": "{pin}" }}"#),
+        )
+        .unwrap();
+        data
+    });
+    lesson_window_in(&dir, &lesson_dir, Some(regime), data, SIZE, 1.0)
+}
+
+/// Где на ленте стоит первый элемент решения преподавателя: начало и длина в секундах.
+fn solution_at(harness: &Window) -> Option<(f64, f64)> {
+    let ghost = harness.state().solution_on_tape()?;
+    let item = ghost.items.first()?;
+    Some((item.pos.as_secs_f64(), item.len.as_secs_f64()))
 }
 
 fn stage(harness: &Window) -> Stage {
@@ -501,6 +527,7 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
         "Открыть папку ученика",
         "Преподавателю: записать решение…",
         "Преподавателю: пропустить шаг",
+        "Преподавателю: показать решение",
         "Закончить урок…",
     ] {
         assert!(!enabled(harness, label), "{label}");
@@ -511,6 +538,10 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
     // пропуск шага — действие преподавателя: сначала PIN
     click(harness, "Урок");
     assert!(!enabled(harness, "Открыть отчёт"), "отчёта нет, пока урок идёт");
+    assert!(
+        !enabled(harness, "Преподавателю: показать решение"),
+        "решение ещё не записано"
+    );
     click(harness, "Преподавателю: пропустить шаг");
     assert!(harness.state().lesson_asking());
     harness.get_by_label("PIN преподавателя");
@@ -568,6 +599,26 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
     assert!(!window_open(harness, "Готовый файл"));
     assert!(harness.state().lesson().unwrap().has_reference());
     assert_eq!(file::load(&project).unwrap().tracks[0].items[0].offset, secs(0.6));
+
+    // записанное решение преподаватель показывает на ленте из того же меню; PIN уже назван
+    assert_eq!(solution_at(harness), None);
+    click(harness, "Урок");
+    click(harness, "Преподавателю: показать решение");
+    assert!(!harness.state().lesson_asking());
+    assert_eq!(solution_at(harness), Some((0.0, 3.4)));
+    let notice = harness
+        .state()
+        .editor
+        .notice()
+        .expect("редактор сказал о решении");
+    assert_eq!(
+        (notice.kind, notice.text.as_str()),
+        (NoticeKind::Info, "Решение преподавателя показано на ленте")
+    );
+    // показанное второй раз не показывают
+    click(harness, "Урок");
+    assert!(!enabled(harness, "Преподавателю: показать решение"));
+    click(harness, "Урок");
 
     // решение уже есть: перед заменой вопрос
     trim_start(harness, 0.3);
@@ -730,6 +781,158 @@ fn a_lesson_that_needs_the_solution_says_so_and_waits_for_the_teacher() {
     settle_lesson(harness);
     assert_eq!(status(harness, "like-teacher"), Status::Ok);
     assert!(enabled(harness, "Дальше"));
+}
+
+#[test]
+fn the_solution_opens_after_two_failed_checks_and_is_drawn_on_the_tape() {
+    let mut window = open_with_solution("pane-solution", Regime::Learn, None);
+    let harness = &mut window.harness;
+    assert!(!shown(harness, "Показать решение"), "урок ещё не начат");
+    start(harness);
+
+    // решение записано, но ученик ещё не пробовал сам: кнопка есть и закрыта, рядом написано,
+    // когда она откроется
+    assert!(!enabled(harness, "Показать решение"));
+    harness.get_by_label("после 2 неудачных проверок");
+    assert_eq!(solution_at(harness), None);
+    // и мимо кнопки решение раньше времени не показать
+    let ctx = harness.ctx.clone();
+    harness.state_mut().act(PaneAction::Solution(true), &ctx);
+    harness.run_steps(2);
+    assert_eq!(solution_at(harness), None);
+    harness.get_by_label("Решение откроется после 2 неудачных проверок шага, пока неудачных 0");
+    click(harness, "Проверить");
+    assert!(!enabled(harness, "Показать решение"));
+    click(harness, "Проверить");
+    assert!(enabled(harness, "Показать решение"));
+    assert!(!shown(harness, "после 2 неудачных проверок"));
+
+    // «Показать решение»: оно на ленте и словами на панели
+    click(harness, "Показать решение");
+    for label in [
+        "Решение преподавателя",
+        "Из записи взято с 0:00,6 по 0:03,2. На ленте стоит с 0:00,0. Фейд в начале 200 мс, в конце 500 мс (форма «Плавная»).",
+        "Маркер «начало» на 0:01,0.",
+    ] {
+        harness.get_by_label(label);
+    }
+    harness.get_by_label_contains("нарисовано пунктиром");
+    assert!(!shown(harness, "Показать решение") && enabled(harness, "Скрыть решение"));
+    harness.check_accessibility();
+    // панель сама доехала до описания решения: его последняя строка стоит над кнопками шага
+    harness.run_steps(3);
+    let last = harness.get_by_label("Маркер «начало» на 0:01,0.").rect();
+    let footer = harness.get_by_label_contains("Пока не всё").rect();
+    assert!(
+        last.bottom() <= footer.top(),
+        "описание решения кончается на {}, кнопки шага начинаются с {}",
+        last.bottom(),
+        footer.top()
+    );
+    // ученик ещё не резал: решение стоит там, где в его записи лежит кусок преподавателя
+    assert_eq!(solution_at(harness), Some((0.6, 2.6)));
+    let ghost = harness.state().solution_on_tape().expect("решение на ленте");
+    let item = &ghost.items[0];
+    assert_eq!((ghost.items.len(), item.track, item.mapped), (1, 0, true));
+    assert_eq!(
+        (item.fade_in.len, item.fade_out.len, item.fade_out.shape),
+        (secs(0.2), secs(0.5), FadeShape::Smooth)
+    );
+    let marks: Vec<(&str, Time)> = ghost
+        .markers
+        .iter()
+        .map(|marker| (marker.name.as_str(), marker.pos))
+        .collect();
+    assert_eq!(marks, [("начало", secs(1.0))]);
+
+    // край подрезан и элемент подвинут к началу: решение едет вместе с записью
+    trim_start(harness, 0.3);
+    assert_eq!(solution_at(harness), Some((0.3, 2.6)));
+
+    // «Скрыть решение» убирает его с ленты и с панели; показать можно снова
+    click(harness, "Скрыть решение");
+    assert_eq!(solution_at(harness), None);
+    assert!(!shown(harness, "Решение преподавателя") && !shown(harness, "Скрыть решение"));
+    click(harness, "Показать решение");
+    assert_eq!(solution_at(harness), Some((0.3, 2.6)));
+
+    // открыт другой проект: над ним решения нет; проект урока вернулся — и оно вернулось
+    assert_eq!(harness.state_mut().editor.save(), Saved::Done);
+    harness.state_mut().editor.new_project();
+    harness.run_steps(2);
+    assert_eq!(solution_at(harness), None);
+    click(harness, "Урок");
+    assert!(
+        !enabled(harness, "Преподавателю: показать решение"),
+        "над чужим проектом решение не показывают"
+    );
+    click(harness, "Урок");
+    click(harness, "Открыть проект урока");
+    settle(harness);
+    assert_eq!(solution_at(harness), Some((0.3, 2.6)));
+
+    // следующий шаг: решения на ленте нет, и кнопка снова закрыта
+    pass_first_step(harness);
+    assert_eq!(solution_at(harness), None);
+    assert!(!shown(harness, "Решение преподавателя"));
+    assert!(!enabled(harness, "Показать решение"));
+
+    // урок закончен: решения больше не показать ни ученику, ни преподавателю
+    click(harness, "Закончить раньше…");
+    click(harness, "Закончить урок");
+    assert_eq!(stage(harness), Stage::Finished);
+    assert!(!shown(harness, "Показать решение"));
+    click(harness, "Урок");
+    assert!(!enabled(harness, "Преподавателю: показать решение"));
+}
+
+#[test]
+fn the_exam_has_no_solution_button_and_the_teacher_shows_it_behind_the_pin() {
+    let mut window = open_with_solution("pane-solution-exam", Regime::Exam, Some("2580"));
+    let harness = &mut window.harness;
+    start(harness);
+    // на экзамене кнопки нет, сколько бы проверок ни было неудачных
+    for _ in 0..3 {
+        click(harness, "Проверить");
+    }
+    assert_eq!(status(harness, "m-start"), Status::Fail);
+    assert!(!shown(harness, "Показать решение"));
+    let ctx = harness.ctx.clone();
+    harness.state_mut().act(PaneAction::Solution(true), &ctx);
+    harness.run_steps(2);
+    assert_eq!(solution_at(harness), None);
+    harness.get_by_label("На экзамене решение не показывается");
+
+    // преподаватель показывает решение из меню: сначала PIN
+    click(harness, "Урок");
+    click(harness, "Преподавателю: показать решение");
+    assert!(harness.state().lesson_asking());
+    assert_eq!(solution_at(harness), None);
+    type_text(harness, "2580");
+    key(harness, Modifiers::NONE, Key::Enter);
+    assert!(!harness.state().lesson_asking());
+    assert_eq!(solution_at(harness), Some((0.6, 2.6)));
+    harness.get_by_label("Решение преподавателя");
+    // убрать его с ленты может и ученик, а показать снова на экзамене — только преподаватель
+    click(harness, "Скрыть решение");
+    assert_eq!(solution_at(harness), None);
+    assert!(!shown(harness, "Показать решение"));
+    click(harness, "Урок");
+    assert!(enabled(harness, "Преподавателю: показать решение"));
+}
+
+#[test]
+fn a_lesson_without_a_solution_does_not_offer_it() {
+    let mut window = open("pane-no-solution", Some(Regime::Learn));
+    let harness = &mut window.harness;
+    start(harness);
+    for _ in 0..3 {
+        click(harness, "Проверить");
+    }
+    assert!(!shown(harness, "Показать решение"));
+    assert_eq!(solution_at(harness), None);
+    click(harness, "Урок");
+    assert!(!enabled(harness, "Преподавателю: показать решение"));
 }
 
 #[test]

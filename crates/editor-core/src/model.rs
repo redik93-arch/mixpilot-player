@@ -91,6 +91,17 @@ impl FadeShape {
         FadeShape::Smooth,
     ];
 
+    /// Имя формы, как оно стоит в меню фейда.
+    pub fn title(self) -> &'static str {
+        match self {
+            FadeShape::Linear => "Прямая",
+            FadeShape::EqualPower => "Равная мощность",
+            FadeShape::Slow => "Медленная",
+            FadeShape::Fast => "Быстрая",
+            FadeShape::Smooth => "Плавная",
+        }
+    }
+
     /// Усиление в точке `x` нарастания, `x` от 0 до 1. Затухание берёт `gain(1 - x)`.
     pub fn gain(self, x: f64) -> f64 {
         let x = x.clamp(0.0, 1.0);

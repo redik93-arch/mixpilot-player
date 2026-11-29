@@ -181,7 +181,7 @@ impl Unit {
 
 // ---------------------------------------------------------------- условие
 
-fn same_text(a: &str, b: &str) -> bool {
+pub(crate) fn same_text(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
@@ -420,7 +420,7 @@ fn sorted_items(track: &Track) -> Vec<&Item> {
 }
 
 /// Имя файла без папок: пути Windows и других систем читаются одинаково.
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 

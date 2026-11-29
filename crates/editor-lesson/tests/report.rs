@@ -271,6 +271,49 @@ fn a_lesson_counts_as_done_only_when_every_step_was_reached_and_tried() {
 }
 
 #[test]
+fn the_report_says_that_the_solution_was_looked_at() {
+    let mut class = Class::new(Regime::Learn);
+    class.answer_step(&[Some(0)]).unwrap();
+    class.next().unwrap();
+    class.run.set_reference(Some(teacher_project()), None);
+    for _ in 0..3 {
+        class.check(None);
+    }
+    assert_eq!(report::summary(&class.run)["solutionShown"], false);
+    class.show_solution(false).unwrap();
+    assert_eq!(report::summary(&class.run)["solutionShown"], true);
+
+    // решение убрали с ленты, шаг доделали и ушли дальше: в отчёте оно остаётся
+    class.run.hide_solution();
+    class.solve_cut();
+    class.check(None);
+    class.pass(60.0);
+    class.next().unwrap();
+    class.finish("урок закрыт");
+    let summary = report::summary(&class.run);
+    assert_eq!(summary["solutionShown"], true);
+    // шаги сводки те же, что у приложения MixPilot: своей отметки о решении у шага нет
+    let mut keys: Vec<&str> = summary["steps"][1]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["attempts", "failures", "forced", "hints", "id", "passed", "seconds", "title"]
+    );
+
+    // на странице преподавателя видно, на каком шаге решение смотрели
+    let html = page(&class, &|_| String::new());
+    assert!(html.contains(
+        "<h2>2. Убери лишнее <span class=\"muted\">зачтён · нажатий «Проверить»: 4 (неудачных 3) · смотрел решение преподавателя · 1 мин 0 с</span></h2>"
+    ));
+    assert_eq!(html.matches("смотрел решение преподавателя").count(), 1);
+}
+
+#[test]
 fn the_page_shows_what_to_go_over() {
     let class = passed();
     let html = page(&class, &|_| String::new());

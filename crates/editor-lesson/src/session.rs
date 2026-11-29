@@ -229,6 +229,8 @@ pub struct StepState {
     pub failures: u32,
     pub hints_total: usize,
     pub hints_shown: Vec<String>,
+    /// На этом шаге смотрели решение преподавателя.
+    pub solution: bool,
     /// Шаг зачтён: при переходе дальше все жёсткие проверки были выполнены.
     pub passed: bool,
     /// Шаг пропущен преподавателем.
@@ -320,6 +322,15 @@ const STALE: &str = "после сборки готового файла про�
 const OTHER_PROJECT: &str =
     "в редакторе открыт другой проект: открой проект урока и нажми «Проверить» ещё раз";
 
+/// «2 неудачных проверок», «1 неудачной проверки»: после стольких решение открывается.
+pub fn failed_checks(count: u32) -> String {
+    if count % 10 == 1 && count % 100 != 11 {
+        format!("{count} неудачной проверки")
+    } else {
+        format!("{count} неудачных проверок")
+    }
+}
+
 /// Отпечаток мира: пока он тот же, живые проверки пересчитывать незачем.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Mark {
@@ -395,6 +406,8 @@ pub struct LessonSession {
     reference: Option<Project>,
     reference_measure: Option<Measure>,
     material_measure: Option<Measure>,
+    /// Решение преподавателя сейчас показано на ленте.
+    solution_shown: bool,
 
     epoch: u64,
     /// Номер последней прочитанной записи журнала.
@@ -437,6 +450,7 @@ impl LessonSession {
                 failures: 0,
                 hints_total: step.hints.len(),
                 hints_shown: Vec::new(),
+                solution: false,
                 passed: false,
                 forced: false,
                 seconds: 0,
@@ -507,6 +521,7 @@ impl LessonSession {
             reference: None,
             reference_measure: None,
             material_measure: None,
+            solution_shown: false,
             epoch: 0,
             journal_seen: 0,
             mark: None,
@@ -615,6 +630,23 @@ impl LessonSession {
         self.reference_measure.as_ref()
     }
 
+    /// Решение преподавателя ученику есть что предложить: оно записано, и идёт не экзамен.
+    /// Открывается оно не сразу, см. `can_show_solution`.
+    pub fn solution_offered(&self) -> bool {
+        self.phase == Phase::Running && self.regime != Regime::Exam && self.reference.is_some()
+    }
+
+    /// Ученик может посмотреть решение: на шаге набралось столько неудачных проверок, сколько
+    /// просит урок.
+    pub fn can_show_solution(&self) -> bool {
+        self.solution_offered() && self.steps[self.active].failures >= self.lesson.solution_after
+    }
+
+    /// Решение преподавателя сейчас показано на ленте.
+    pub fn solution_shown(&self) -> bool {
+        self.solution_shown
+    }
+
     /// Все события занятия по порядку: из них пишется лог.
     pub fn events(&self) -> &[Value] {
         &self.events
@@ -631,6 +663,7 @@ impl LessonSession {
     pub fn set_reference(&mut self, project: Option<Project>, measure: Option<Measure>) {
         self.reference = project;
         self.reference_measure = measure;
+        self.solution_shown &= self.reference.is_some();
         self.mark = None;
     }
 
@@ -1092,6 +1125,10 @@ impl LessonSession {
                 .find_map(|check| check.theory.clone());
             match failing.or_else(|| step.theory.clone()) {
                 Some(file) => Hint::Theory(file),
+                None if self.can_show_solution() => Hint::Nothing(
+                    "Подсказок больше нет. Можно посмотреть решение преподавателя: кнопка «Показать решение»."
+                        .into(),
+                ),
                 None => Hint::Nothing(
                     "Подсказок больше нет. Нажми «Проверить»: невыполненные строки скажут, что именно не так."
                         .into(),
@@ -1112,6 +1149,45 @@ impl LessonSession {
             json!({ "step": id, "kind": kind, "index": index, "theory": theory }),
         );
         Ok(hint)
+    }
+
+    /// «Показать решение»: решение преподавателя появляется на ленте. `force` — его показывает
+    /// преподаватель: не дожидаясь неудачных проверок и на экзамене тоже.
+    pub fn show_solution(&mut self, world: &World, force: bool) -> Result<(), String> {
+        self.running()?;
+        if self.reference.is_none() {
+            return Err("решение преподавателя для этого урока ещё не записано".into());
+        }
+        if !force {
+            if self.regime == Regime::Exam {
+                return Err("на экзамене решение не показывается".into());
+            }
+            let (failures, after) = (self.steps[self.active].failures, self.lesson.solution_after);
+            if failures < after {
+                return Err(format!(
+                    "решение откроется после {} шага, пока неудачных {failures}",
+                    failed_checks(after)
+                ));
+            }
+        }
+        if !self.solution_shown {
+            self.solution_shown = true;
+            let step = &mut self.steps[self.active];
+            step.solution = true;
+            let (attempts, id) = (step.attempts, step.id.clone());
+            self.log(
+                world,
+                attempts,
+                "solution",
+                json!({ "step": id, "forced": force }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Убрать решение преподавателя с ленты.
+    pub fn hide_solution(&mut self) {
+        self.solution_shown = false;
     }
 
     /// «Дальше». `force` — преподаватель пропускает шаг, не глядя на проверки и мини-тест.
@@ -1144,6 +1220,8 @@ impl LessonSession {
         self.render_at = None;
         self.result = None;
         self.last_message.clear();
+        // решение показывали к прошлому шагу: к новому его просят заново
+        self.solution_shown = false;
         self.step_started_ms = world.now_ms;
         let step = self.steps[self.active].id.clone();
         self.log(world, 1, "step_start", json!({ "step": step }));
@@ -1229,6 +1307,7 @@ impl LessonSession {
         }
         self.phase = Phase::Finished;
         self.can_advance = false;
+        self.solution_shown = false;
         self.finished_ms = world.now_ms;
         self.log(world, 1, "session_end", json!({ "reason": reason }));
     }

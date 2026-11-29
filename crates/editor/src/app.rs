@@ -13,6 +13,7 @@ use egui::{
 };
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_core::{format_clock, MarkerId, Time};
+use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,6 +37,8 @@ enum Teacher {
     SaveReference,
     /// Пустить ученика на следующий шаг без проверок.
     Skip,
+    /// Показать решение на ленте, не дожидаясь неудачных проверок.
+    Solution,
 }
 
 /// Вопрос урока, который ждёт ответа.
@@ -237,9 +240,13 @@ impl EditorApp {
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        let solution = self
+            .lesson
+            .as_ref()
+            .and_then(|lesson| lesson.solution(&self.editor));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.timeline.show(ui, &mut self.editor));
+            .show(ui, |ui| self.timeline.show(ui, &mut self.editor, solution));
         self.results(&ctx);
         self.pane.windows(&ctx);
         self.ask(&ctx);
@@ -428,6 +435,10 @@ impl EditorApp {
                     self.pane.open_theory(lesson, &file);
                 }
             }
+            PaneAction::Solution(true) => {
+                lesson.show_solution(&self.editor, false);
+            }
+            PaneAction::Solution(false) => lesson.hide_solution(),
             PaneAction::Next => {
                 lesson.next(&mut self.editor, false);
             }
@@ -490,6 +501,12 @@ impl EditorApp {
             Teacher::SaveReference => self.save_reference(),
             Teacher::Skip => {
                 lesson.next(&mut self.editor, true);
+            }
+            Teacher::Solution => {
+                if lesson.show_solution(&self.editor, true) {
+                    self.editor
+                        .notify(NoticeKind::Info, "Решение преподавателя показано на ленте");
+                }
             }
         }
     }
@@ -640,6 +657,9 @@ impl EditorApp {
         let exporting = lesson.awaiting().is_some() || self.editor.export_progress().is_some();
         let in_project = lesson.in_project(&self.editor);
         let (has_report, started) = (lesson.report().is_some(), lesson.places().is_some());
+        // решение показывают поверх проекта урока, и второй раз показывать показанное незачем
+        let can_show =
+            running && in_project && lesson.has_reference() && lesson.solution(&self.editor).is_none();
         let ctx = ui.ctx().clone();
         if ui.add_enabled(has_report, Button::new("Открыть отчёт")).clicked() {
             ui.close();
@@ -673,6 +693,14 @@ impl EditorApp {
             ui.close();
             self.teacher(Teacher::Skip);
         }
+        if ui
+            .add_enabled(can_show, Button::new("Преподавателю: показать решение"))
+            .on_hover_text("Решение появится на ленте ученика сразу, сколько бы проверок он ни сделал.")
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::Solution);
+        }
         ui.separator();
         if ui.add_enabled(running, Button::new("Закончить урок…")).clicked() {
             ui.close();
@@ -688,6 +716,11 @@ impl EditorApp {
     /// Имя какого маркера сейчас набирают на линейке.
     pub fn naming_marker(&self) -> Option<MarkerId> {
         self.timeline.naming()
+    }
+
+    /// Решение преподавателя, как оно сейчас нарисовано на ленте.
+    pub fn solution_on_tape(&self) -> Option<&Ghost> {
+        self.timeline.ghost()
     }
 
     fn ask(&mut self, ctx: &egui::Context) {

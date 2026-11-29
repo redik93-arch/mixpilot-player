@@ -7,14 +7,16 @@ use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, Label,
-    LayerId, Layout, Mesh, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response,
-    RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    LayerId, Layout, Mesh, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
+    Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
+    WidgetInfo,
 };
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
 use mixpilot_editor_core::{
     Action, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId,
 };
+use mixpilot_editor_lesson::ghost::{self, Ghost};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -50,6 +52,9 @@ const NAME_FIELD_WIDTH: f32 = 170.0;
 const NAME_LIMIT: usize = 40;
 /// Сколько знаков имени помещается на флажке: имя длиннее обрезается многоточием.
 const FLAG_CHARS: usize = 24;
+/// Штрих и промежуток пунктира, которым на ленте нарисовано решение преподавателя.
+const GHOST_DASH: f32 = 6.0;
+const GHOST_GAP: f32 = 4.0;
 
 /// Кусок записи в памяти: по нему рисуется волна на крупном масштабе.
 struct SampleWindow {
@@ -102,6 +107,8 @@ pub struct Timeline {
     grab: Option<Grab>,
     /// Имя маркера набирают прямо на линейке.
     naming: Option<Naming>,
+    /// Решение преподавателя, как оно нарисовано в этом кадре поверх ленты ученика.
+    ghost: Option<Ghost>,
 }
 
 /// Нажатие на элемент или на флажок маркера, которое может стать жестом.
@@ -163,15 +170,22 @@ enum Wish {
     Remove(MarkerId),
 }
 
+/// Имя маркера, как оно помещается на флажке: длинное обрезано многоточием.
+fn short_name(name: &str) -> String {
+    if name.chars().count() > FLAG_CHARS {
+        let short: String = name.chars().take(FLAG_CHARS - 1).collect();
+        format!("{short}…")
+    } else {
+        name.to_string()
+    }
+}
+
 /// Что написано на флажке маркера: его имя, а у маркера без имени — номер по порядку на ленте.
 fn flag_text(marker: &Marker, number: usize) -> String {
     if marker.name.is_empty() {
         format!("{}", number + 1)
-    } else if marker.name.chars().count() > FLAG_CHARS {
-        let short: String = marker.name.chars().take(FLAG_CHARS - 1).collect();
-        format!("{short}…")
     } else {
-        marker.name.clone()
+        short_name(&marker.name)
     }
 }
 
@@ -194,14 +208,14 @@ impl MenuOn {
     }
 }
 
-/// Формы фейда в том порядке, в каком они стоят в меню: имя и общепринятое английское название
-/// для подсказки.
-const FADE_SHAPES: [(FadeShape, &str, &str); 5] = [
-    (FadeShape::Linear, "Прямая", "Linear"),
-    (FadeShape::Smooth, "Плавная", "S-curve"),
-    (FadeShape::Slow, "Медленная", "Slow start"),
-    (FadeShape::Fast, "Быстрая", "Fast start"),
-    (FadeShape::EqualPower, "Равная мощность", "Equal power"),
+/// Формы фейда в том порядке, в каком они стоят в меню, и общепринятое английское название
+/// каждой для подсказки.
+const FADE_SHAPES: [(FadeShape, &str); 5] = [
+    (FadeShape::Linear, "Linear"),
+    (FadeShape::Smooth, "S-curve"),
+    (FadeShape::Slow, "Slow start"),
+    (FadeShape::Fast, "Fast start"),
+    (FadeShape::EqualPower, "Equal power"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,6 +251,34 @@ fn parse_db(text: &str) -> Option<f64> {
 /// Место на экране для момента времени. Далёкие значения прижаты, чтобы не терять точность.
 fn screen_x(rect: Rect, view: &TimeView, time: Time) -> f32 {
     rect.left() + view.x_of(time).clamp(-1.0e6, 1.0e6) as f32
+}
+
+/// Полоса ленты, в которой у элемента рисуется волна и кривые фейдов: под полосой его имени.
+fn wave_band(lane: Rect) -> Rangef {
+    Rangef::new(lane.top() + 5.0 + TITLE_HEIGHT + 1.0, lane.bottom() - 7.0)
+}
+
+/// Пунктир по горизонтали от `from` до `to`. Штрихи отсчитываются от `from`, а рисуются только
+/// те, что попали в `seen`: на крупном масштабе линия бывает длиной в миллион точек.
+fn dashes(painter: &Painter, y: f32, from: f32, to: f32, seen: Rangef, stroke: Stroke) {
+    let period = GHOST_DASH + GHOST_GAP;
+    let skipped = ((seen.min - from - GHOST_DASH) / period).floor().max(0.0);
+    let mut start = from + skipped * period;
+    let stop = to.min(seen.max);
+    while start < stop {
+        painter.hline(Rangef::new(start, (start + GHOST_DASH).min(to)), y, stroke);
+        start += period;
+    }
+}
+
+/// Пунктир по вертикали в точке `x`.
+fn dashed_vline(painter: &Painter, x: f32, y: Rangef, stroke: Stroke) {
+    painter.extend(Shape::dashed_line(
+        &[pos2(x, y.min), pos2(x, y.max)],
+        stroke,
+        GHOST_DASH,
+        GHOST_GAP,
+    ));
 }
 
 /// Момент под точкой экрана. В отличие от `TimeView::time_at`, левее начала проекта время
@@ -341,8 +383,9 @@ fn press_or_scrub(response: &Response, ui: &Ui, playing: bool) -> Option<Pos2> {
 }
 
 impl Timeline {
-    /// Нарисовать ленту на всё свободное место.
-    pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor) {
+    /// Нарисовать ленту на всё свободное место. `solution` — проект с решением преподавателя,
+    /// когда урок его показывает: оно рисуется пунктиром поверх ленты ученика.
+    pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, solution: Option<&Project>) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let ruler = Rect::from_min_max(
@@ -372,6 +415,8 @@ impl Timeline {
         }
 
         let project = editor.shown_snapshot();
+        // решение считается от того, что сейчас на экране: пока элемент несут, оно едет с ним
+        self.ghost = solution.map(|reference| ghost::ghost(&project, reference));
         self.menu_shown = false;
         self.tracks(ui, editor, &project, body);
         if !self.menu_shown {
@@ -404,6 +449,11 @@ impl Timeline {
 
         self.samples.retain(|id, _| project.source(*id).is_some());
         self.readout(ui, editor, full);
+    }
+
+    /// Решение преподавателя, как оно сейчас нарисовано на ленте.
+    pub fn ghost(&self) -> Option<&Ghost> {
+        self.ghost.as_ref()
     }
 
     /// Подпись возле указателя, пока идёт жест: где сейчас край и какой выходит длина.
@@ -512,6 +562,58 @@ impl Timeline {
                 }
             }
             k += 1;
+        }
+
+        // решение преподавателя: его маркеры и области, пунктиром
+        if let Some(ghost) = &self.ghost {
+            let stroke = Stroke::new(1.0, theme::GHOST);
+            let seen = Rangef::new(rect.left() - 1.0, rect.right() + 1.0);
+            for marker in &ghost.markers {
+                let x = screen_x(rect, &view, marker.pos);
+                let x_end = marker.end.map(|end| screen_x(rect, &view, end));
+                if let Some(x_end) = x_end {
+                    // область: пунктирная полоса во всю её длину
+                    dashes(&painter, band.top() + 2.5, x, x_end, seen, stroke);
+                    dashes(&painter, band.bottom() - 1.5, x, x_end, seen, stroke);
+                    if seen.contains(x_end) {
+                        dashed_vline(&painter, x_end, rect.y_range(), stroke);
+                    }
+                }
+                if seen.contains(x) {
+                    dashed_vline(&painter, x, rect.y_range(), stroke);
+                }
+                // флажок преподавателя стоит слева от линии маркера, а у области — слева от её
+                // конца, внутри неё. Флажок ученика стоит справа от своей линии: когда маркеры
+                // совпали, видны оба
+                let anchor = x_end.unwrap_or(x);
+                if x > seen.max || anchor < seen.min {
+                    continue;
+                }
+                let name = if marker.name.is_empty() {
+                    "решение".to_string()
+                } else {
+                    short_name(&marker.name)
+                };
+                let galley = painter.layout_no_wrap(name, FontId::proportional(10.5), theme::GHOST);
+                let width = galley.size().x + 8.0;
+                // флажок не уходит за края линейки: у начала ленты слева ему нет места, а конец
+                // области бывает правее окна
+                let left = (anchor.min(rect.right()) - width).max(rect.left());
+                let flag = Rect::from_min_size(pos2(left, band.top() + 2.0), vec2(width, MARKER_BAND - 3.0));
+                let corners = CornerRadius {
+                    nw: 3,
+                    ne: 0,
+                    sw: 3,
+                    se: 0,
+                };
+                painter.rect_filled(flag, corners, theme::WINDOW);
+                painter.rect_stroke(flag, corners, stroke, StrokeKind::Inside);
+                painter.galley(
+                    pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0),
+                    galley,
+                    theme::GHOST,
+                );
+            }
         }
 
         // маркеры и области. Флажок — ручка маркера: за него тянут, по нему щёлкают
@@ -1031,7 +1133,87 @@ impl Timeline {
             };
             self.item(&painter, editor, project, track, item, rect, mark);
         }
+        self.solution(&painter, &view, index, rect);
         self.lines(&painter, editor, project, rect);
+    }
+
+    /// Решение преподавателя на ленте дорожки: пунктиром рамки его элементов и кривые его
+    /// фейдов. Рамка чуть выше элемента ученика: её видно и там, где края совпали.
+    fn solution(&self, painter: &Painter, view: &TimeView, track: usize, lane: Rect) {
+        let Some(ghost) = &self.ghost else {
+            return;
+        };
+        let stroke = Stroke::new(1.5, theme::GHOST);
+        let seen = Rangef::new(lane.left() - 8.0, lane.right() + 8.0);
+        let frame = Rangef::new(lane.top() + 2.5, lane.bottom() - 3.5);
+        // кривые фейдов идут там же, где у элемента ученика: их можно сравнить глазами
+        let band = wave_band(lane);
+        for item in ghost.items.iter().filter(|item| item.track == track) {
+            let (xa, xb) = (screen_x(lane, view, item.pos), screen_x(lane, view, item.end()));
+            if xb < seen.min || xa > seen.max {
+                continue;
+            }
+            dashes(painter, frame.min, xa, xb, seen, stroke);
+            dashes(painter, frame.max, xa, xb, seen, stroke);
+            for x in [xa, xb] {
+                if seen.contains(x) {
+                    dashed_vline(painter, x, frame, stroke);
+                }
+            }
+            let curve = |from: Time, to: Time, rising: bool, shape: FadeShape| {
+                // в точках от левого края ленты и без прижатия: по ним считается ход кривой
+                let (fa, fb) = (view.x_of(from), view.x_of(to));
+                let (sa, sb) = (
+                    f64::from(seen.min - lane.left()),
+                    f64::from(seen.max - lane.left()),
+                );
+                if fb - fa < 1.5 || fb < sa || fa > sb {
+                    return;
+                }
+                // только видимая часть: на крупном масштабе фейд шире экрана во много раз
+                let (va, vb) = (fa.max(sa), fb.min(sb));
+                let steps = (((vb - va) / 4.0) as usize).clamp(2, 64);
+                let points: Vec<Pos2> = (0..=steps)
+                    .map(|k| {
+                        let x = va + (vb - va) * k as f64 / steps as f64;
+                        let u = (x - fa) / (fb - fa);
+                        let gain = shape.gain(if rising { u } else { 1.0 - u }) as f32;
+                        pos2(lane.left() + x as f32, band.max - gain * band.span())
+                    })
+                    .collect();
+                painter.extend(Shape::dashed_line(&points, stroke, GHOST_DASH, GHOST_GAP));
+            };
+            if !item.fade_in.len.is_zero() {
+                curve(item.pos, item.pos + item.fade_in.len, true, item.fade_in.shape);
+            }
+            if !item.fade_out.len.is_zero() {
+                curve(
+                    item.end() - item.fade_out.len,
+                    item.end(),
+                    false,
+                    item.fade_out.shape,
+                );
+            }
+            // подпись в полосе имени, посередине видимой части: имя элемента ученика стоит слева
+            let (la, lb) = (xa.max(lane.left()), xb.min(lane.right()));
+            let texts: &[&str] = if item.mapped {
+                &["решение"]
+            } else {
+                &["решение: этой части записи на дорожке нет", "решение"]
+            };
+            for text in texts {
+                let galley =
+                    painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), theme::GHOST);
+                if lb - la < galley.size().x + 16.0 {
+                    continue;
+                }
+                let center = pos2((la + lb) / 2.0, lane.top() + 5.0 + TITLE_HEIGHT / 2.0);
+                let tag = Rect::from_center_size(center, galley.size() + vec2(8.0, 2.0));
+                painter.rect_filled(tag, 3.0, theme::WINDOW.gamma_multiply(0.85));
+                painter.galley(tag.min + vec2(4.0, 1.0), galley, theme::GHOST);
+                break;
+            }
+        }
     }
 
     /// Меню элемента или его фейда.
@@ -1062,9 +1244,9 @@ impl Timeline {
             .size(11.5)
             .color(theme::TEXT_DIM),
         );
-        for (shape, name, english) in FADE_SHAPES {
+        for (shape, english) in FADE_SHAPES {
             if ui
-                .radio(fade.shape == shape, name)
+                .radio(fade.shape == shape, shape.title())
                 .on_hover_text(english)
                 .clicked()
             {
@@ -1259,6 +1441,20 @@ impl Timeline {
                 );
             }
         }
+        // решение преподавателя: его маркеры и концы его областей
+        if let Some(ghost) = &self.ghost {
+            let stroke = Stroke::new(1.0, theme::GHOST.gamma_multiply(0.8));
+            let times = ghost
+                .markers
+                .iter()
+                .flat_map(|marker| std::iter::once(marker.pos).chain(marker.end));
+            for time in times {
+                let x = screen_x(rect, &view, time);
+                if visible(x) {
+                    dashed_vline(painter, x, rect.y_range(), stroke);
+                }
+            }
+        }
         let x = screen_x(rect, &view, editor.cursor());
         if visible(x) {
             painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::CURSOR));
@@ -1343,10 +1539,7 @@ impl Timeline {
                 if silent { theme::TEXT_DIM } else { theme::TEXT },
             );
         }
-        let area = Rect::from_min_max(
-            pos2(rect.left(), title.bottom() + 1.0),
-            pos2(rect.right(), rect.bottom() - 1.0),
-        );
+        let area = Rect::from_x_y_ranges(rect.x_range(), wave_band(lane));
         let color = if silent { theme::WAVE_MUTED } else { theme::WAVE };
         self.wave(painter, editor, project, item, area, lane, color);
         self.fades(painter, &view, item, area, lane);

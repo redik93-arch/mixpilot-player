@@ -11,11 +11,11 @@ use egui::{
     TextureOptions, Ui, WidgetInfo,
 };
 use mixpilot_editor_core::{format_clock, Time};
-use mixpilot_editor_lesson::fmt;
 use mixpilot_editor_lesson::session::{
-    CheckState, LessonSession, QuizState, Regime, ResultState, Status, StepState,
+    failed_checks, CheckState, LessonSession, QuizState, Regime, ResultState, Status, StepState,
 };
 use mixpilot_editor_lesson::Severity;
+use mixpilot_editor_lesson::{fmt, ghost};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,8 @@ pub enum PaneAction {
     Start,
     Check,
     Hint,
+    /// Показать решение преподавателя на ленте или убрать его.
+    Solution(bool),
     Next,
     AnswerStepQuiz(Vec<Option<usize>>),
     AnswerQuiz(Vec<Option<usize>>),
@@ -62,6 +64,9 @@ pub struct Pane {
     quiz_fresh: bool,
     /// Сколько подсказок шага уже показано: к новой панель прокручивается.
     hints_seen: usize,
+    /// Решение преподавателя было показано в прошлом кадре: к только что показанному панель
+    /// прокручивается.
+    solution_seen: bool,
     /// Открытая теория: заголовок окна и текст.
     theory: Option<(String, String)>,
     /// Схема, открытая в полный размер.
@@ -605,6 +610,15 @@ impl Pane {
             self.hints_seen = step.hints_shown.len();
             ui.scroll_to_cursor(Some(Align::BOTTOM));
         }
+        let solution = session.solution_shown();
+        if solution {
+            solution_block(ui, session);
+        }
+        if solution && !self.solution_seen {
+            // решение только что показали: его описание должно быть видно без прокрутки руками
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+        self.solution_seen = solution;
 
         if let Some(quiz) = &step.quiz {
             if quiz.answered || self.quiz_open {
@@ -717,6 +731,7 @@ impl Pane {
                 }
             });
         });
+        solution_button(ui, session, actions);
         ui.horizontal(|ui| {
             ui.label(small(format!("Ученик: {}", session.student())));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -836,6 +851,51 @@ impl Pane {
             }
         });
         ui.add_space(8.0);
+    }
+}
+
+/// Решение преподавателя словами и числами: то же, что на ленте нарисовано пунктиром.
+fn solution_block(ui: &mut Ui, session: &LessonSession) {
+    caption(ui, "Решение преподавателя");
+    ui.label(small(
+        "На ленте оно нарисовано пунктиром: края и фейды элементов преподавателя и его маркеры.",
+    ));
+    for line in session.reference().map(ghost::describe).unwrap_or_default() {
+        ui.horizontal_top(|ui| {
+            ui.label(dim("•"));
+            ui.vertical(|ui| ui.label(RichText::new(line).size(13.5)));
+        });
+    }
+}
+
+/// Кнопка решения преподавателя под кнопками шага: «Показать решение», а когда оно показано —
+/// «Скрыть решение». Пока решение закрыто, кнопка видна и рядом написано, когда оно откроется.
+fn solution_button(ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneAction>) {
+    if session.solution_shown() {
+        let hide = ui
+            .button("Скрыть решение")
+            .on_hover_text("Убрать решение преподавателя с ленты.");
+        if hide.clicked() {
+            actions.push(PaneAction::Solution(false));
+        }
+    } else if session.solution_offered() {
+        let after = failed_checks(session.lesson().solution_after);
+        let open = session.can_show_solution();
+        ui.horizontal_wrapped(|ui| {
+            let show = ui
+                .add_enabled(open, Button::new("Показать решение"))
+                .on_hover_text("Показать на ленте, как это сделал преподаватель.")
+                .on_disabled_hover_text(format!(
+                    "Решение преподавателя откроется после {after} шага. Пока неудачных: {}.",
+                    session.step().failures
+                ));
+            if show.clicked() {
+                actions.push(PaneAction::Solution(true));
+            }
+            if !open {
+                ui.label(small(format!("после {after}")));
+            }
+        });
     }
 }
 

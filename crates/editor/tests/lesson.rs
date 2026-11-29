@@ -574,6 +574,94 @@ fn the_teacher_records_the_solution_and_students_are_compared_with_it() {
 }
 
 #[test]
+fn the_solution_is_shown_after_failed_checks_and_only_over_the_lesson_project() {
+    let mut teacher = class("lesson-solution", Regime::Practice);
+    let lesson_dir = teacher.lesson_dir.clone();
+    // урок не начат: показывать нечего и не над чем
+    assert!(!teacher.run.show_solution(&teacher.editor, true));
+    assert!(teacher.run.solution(&teacher.editor).is_none());
+    teacher.start();
+    // решение ещё не записано: и преподавателю показать нечего
+    assert!(!teacher.run.show_solution(&teacher.editor, true));
+    assert_eq!(
+        teacher.run.flash(),
+        Some("Решение преподавателя для этого урока ещё не записано")
+    );
+    teacher.trim(0.6);
+    teacher.run.save_reference(&mut teacher.editor).unwrap();
+    teacher.wait_export();
+    // записано: преподаватель видит его на ленте, не делая ни одной проверки
+    assert!(teacher.run.show_solution(&teacher.editor, true));
+    assert_eq!(teacher.run.flash(), None);
+    let shown = teacher.run.solution(&teacher.editor).expect("решение показано");
+    assert_eq!(shown.tracks[0].items[0].offset, secs(0.6));
+
+    let mut student = class_in(&teacher.dir, &lesson_dir, Regime::Learn, "Анна");
+    student.start();
+    student.wait_measures();
+    // ученику решение открывается после двух неудачных проверок шага: до них ему отвечают словами
+    assert!(student.run.solution(&student.editor).is_none());
+    assert!(!student.run.show_solution(&student.editor, false));
+    assert_eq!(
+        student.run.flash(),
+        Some("Решение откроется после 2 неудачных проверок шага, пока неудачных 0")
+    );
+    student.run.check(&mut student.editor);
+    assert!(!student.run.show_solution(&student.editor, false));
+    assert!(student.run.solution(&student.editor).is_none());
+    student.run.check(&mut student.editor);
+    assert!(student.run.show_solution(&student.editor, false));
+    assert_eq!(student.run.flash(), None);
+    let shown = student.run.solution(&student.editor).expect("решение показано");
+    assert_eq!(shown.tracks[0].items[0].offset, secs(0.6));
+
+    // открыт другой проект: решение рисуют только поверх проекта урока
+    let own = student.editor.session().file().unwrap().to_path_buf();
+    student.editor.new_project();
+    student.tick();
+    assert!(student.run.solution(&student.editor).is_none());
+    assert!(student.editor.open_project(&own));
+    student.tick();
+    assert!(student.run.solution(&student.editor).is_some());
+
+    // «Скрыть решение» убирает его с ленты, показать можно снова
+    student.run.hide_solution();
+    assert!(student.run.solution(&student.editor).is_none());
+    assert!(student.run.show_solution(&student.editor, false));
+
+    // шаг сделан, открыт следующий: решения на ленте нет, и неудачных проверок у шага ещё нет
+    student.editor.set_cursor(secs(1.0));
+    let marker = student.editor.add_marker().unwrap();
+    student.editor.rename_marker(marker, "начало");
+    student.tick();
+    assert!(student.run.answer_step_quiz(&student.editor, &[Some(0)]));
+    assert!(student.run.next(&mut student.editor, false));
+    assert_eq!(student.step(), 1);
+    assert!(student.run.solution(&student.editor).is_none());
+    assert!(!student.run.show_solution(&student.editor, false));
+
+    // в логе занятия оба показа, в сводке для MChat отметка
+    student.run.finish(&mut student.editor, "урок закрыт");
+    assert!(student.run.solution(&student.editor).is_none());
+    let places = student.run.places().unwrap().clone();
+    let log = std::fs::read_to_string(places.log()).unwrap();
+    let shown: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["type"] == "solution")
+        .collect();
+    assert_eq!(shown.len(), 2, "{log}");
+    assert_eq!(
+        (shown[0]["step"].as_str(), shown[0]["forced"].as_bool()),
+        (Some("mark"), Some(false))
+    );
+    let summary: Value = serde_json::from_str(&std::fs::read_to_string(places.summary()).unwrap()).unwrap();
+    assert_eq!(summary["solutionShown"], true);
+    let page = std::fs::read_to_string(student.run.report().unwrap()).unwrap();
+    assert!(page.contains("смотрел решение преподавателя"), "{page}");
+}
+
+#[test]
 fn after_the_lesson_the_solution_is_recorded_only_from_its_project() {
     let mut teacher = class("lesson-reference-after", Regime::Practice);
     let project = teacher.lesson_dir.join("reference.mixproj");

@@ -12,16 +12,21 @@
 
 mod common;
 
-use common::window::{click, down, lesson_window, move_to, right_click, settle, settle_lesson, up, Window};
-use common::{deaf_player, scratch, secs, steady_tone, tone, RATE};
+use common::window::{
+    click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up, Window,
+};
+use common::{deaf_player, scratch, secs, steady_tone, tone, write_solution, RATE};
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::pane::PaneAction;
+use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
-use mixpilot_editor_core::{Action, FadeShape, Time};
+use mixpilot_editor::view::TimeView;
+use mixpilot_editor_core::{file, Action, FadeShape, Session, Time};
+use mixpilot_editor_lesson::session::Regime;
 use std::path::{Path, PathBuf};
 
 fn window(scale: f32) -> Window {
@@ -356,6 +361,288 @@ fn the_item_menu_and_the_fade_shapes() {
     right_click(&mut harness, at);
     harness.get_by_label("Форма фейда в начале");
     shoot(&mut harness, "27-меню-формы-фейда.png");
+}
+
+/// Точка нарисована цветом решения преподавателя, хотя бы вполсилы: розовым поверх тёмного. Так
+/// видны и бледные линии его маркеров, а других розовых цветов в окне нет.
+fn pink(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r >= 100 && r - g >= 50 && b - g >= 30
+}
+
+/// Сколько точек снимка внутри `area` нарисовано цветом решения преподавателя. Столбцы ближе
+/// трёх точек к одному из `skip` не считаются: так в счёт не попадают линии его маркеров.
+fn solution_pixels_except(image: &egui::ColorImage, area: egui::Rect, skip: &[f32]) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, _)| skip.iter().all(|column| (*x as f32 - column).abs() > 3.0))
+        .filter(|(x, y)| pink(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+fn solution_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    solution_pixels_except(image, area, &[])
+}
+
+/// Где на снимке окна лента первой дорожки, линейка и место под дорожками, и где на них
+/// момент времени.
+struct Tape {
+    lane: egui::Rect,
+    ruler: egui::Rect,
+    below: egui::Rect,
+    view: TimeView,
+}
+
+impl Tape {
+    fn of(harness: &Window) -> Tape {
+        let lane = harness.get_by_label("Лента дорожки 1").rect();
+        let ruler = harness.get_by_label("Линейка времени").rect();
+        let bar = harness.get_by_label("Прокрутка ленты").rect();
+        let below = egui::Rect::from_min_max(
+            Pos2::new(lane.left(), lane.bottom() + 4.0),
+            Pos2::new(lane.right(), bar.top() - 4.0),
+        );
+        Tape {
+            lane,
+            ruler,
+            below,
+            view: harness.state().editor.view,
+        }
+    }
+
+    fn x(&self, seconds: f64) -> f32 {
+        self.lane.left() + self.view.x_of(secs(seconds)) as f32
+    }
+
+    /// Часть `area` между точками `from` и `to` по горизонтали.
+    fn cut(area: egui::Rect, from: f32, to: f32) -> egui::Rect {
+        egui::Rect::from_min_max(
+            Pos2::new(from.max(area.left()), area.top()),
+            Pos2::new(to.min(area.right()), area.bottom()),
+        )
+    }
+
+    /// Столбец `area` шириной в пять точек вокруг момента `at`.
+    fn column(&self, area: egui::Rect, at: f64) -> egui::Rect {
+        let x = self.x(at);
+        Tape::cut(area, x - 2.5, x + 2.5)
+    }
+
+    /// Полоса имени элемента на ленте.
+    fn titles(&self) -> egui::Rect {
+        let lane = self.lane;
+        egui::Rect::from_x_y_ranges(lane.x_range(), lane.top() + 6.0..=lane.top() + 21.0)
+    }
+
+    /// Полоса ленты, где у элемента волна и кривые фейдов, и её верхняя половина: в ней край
+    /// рамки не задевает кривая фейда, которая у края у самого низа.
+    fn waves(&self) -> (egui::Rect, egui::Rect) {
+        let lane = self.lane;
+        let band = egui::Rect::from_x_y_ranges(lane.x_range(), lane.top() + 23.0..=lane.bottom() - 7.0);
+        let upper = egui::Rect::from_x_y_ranges(lane.x_range(), band.top()..=band.center().y);
+        (band, upper)
+    }
+
+    /// Полоса имён маркеров на линейке, без её краёв, и линейка под ней.
+    fn flags(&self) -> (egui::Rect, egui::Rect) {
+        let ruler = self.ruler;
+        (
+            egui::Rect::from_x_y_ranges(ruler.x_range(), ruler.top() + 5.0..=ruler.top() + 14.0),
+            egui::Rect::from_x_y_ranges(ruler.x_range(), ruler.top() + 19.0..=ruler.bottom() - 2.0),
+        )
+    }
+}
+
+/// Решение преподавателя: кнопка под кнопками шага, пунктир на ленте и описание на панели.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_teachers_solution_on_the_tape() {
+    let dir = scratch("render-solution");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    // в решении, кроме обрезки с фейдами и маркера, есть область
+    let mut solution = Session::new(write_solution(&lesson_dir, 0.6, 3.2));
+    solution
+        .apply(Action::AddRegion {
+            from: secs(1.6),
+            to: secs(2.3),
+            name: "фраза".into(),
+        })
+        .unwrap();
+    file::save(&lesson_dir.join("reference.mixproj"), solution.project()).unwrap();
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    let tape = |harness: &Window| harness.get_by_label("Лента дорожки 1").rect();
+    // нигде в окне, кроме того, что рисует решение: на ленте, на линейке и под дорожками
+    let nowhere = |image: &egui::ColorImage, at: &Tape| {
+        let seen = [at.lane, at.ruler, at.below].map(|area| solution_pixels(image, area));
+        assert_eq!(seen, [0, 0, 0], "цветом решения нарисовано точек: {seen:?}");
+    };
+
+    // решение записано, но ученик ещё не пробовал сам: кнопка закрыта, на ленте только его запись
+    let image = shoot(harness, "28-урок-решение-закрыто.png");
+    nowhere(&image, &Tape::of(harness));
+
+    click(harness, "Проверить");
+    click(harness, "Проверить");
+    click(harness, "Показать решение");
+    // панель доезжает до описания решения
+    harness.run_steps(3);
+    let image = shoot(harness, "29-урок-решение-на-ленте.png");
+    looks_right(&image).unwrap();
+    // пунктир решения на ленте: рамка элемента преподавателя, его фейды и линия его маркера
+    let drawn = solution_pixels(&image, tape(harness));
+    assert!(drawn > 300, "цветом решения на ленте нарисовано точек: {drawn}");
+
+    // и по частям. Элемент преподавателя взял запись с 0,6 по 3,2 с, у ученика она лежит с нуля:
+    // рамка стоит с 0,6 по 3,2 с, левее и правее на ленте решения нет
+    let at = Tape::of(harness);
+    let count = |area: egui::Rect| solution_pixels(&image, area);
+    let (lane, (band, upper)) = (at.lane, at.waves());
+    let edges = [count(at.column(upper, 0.6)), count(at.column(upper, 3.2))];
+    let outside = [
+        count(Tape::cut(lane, lane.left(), at.x(0.6) - 4.0)),
+        count(Tape::cut(lane, at.x(3.2) + 4.0, lane.right())),
+    ];
+    // кривые фейдов в полосе волны: прямой 0,2 с в начале и плавный 0,5 с в конце
+    let fades = [
+        count(Tape::cut(band, at.x(0.6) + 6.0, at.x(0.8) - 6.0)),
+        count(Tape::cut(band, at.x(2.7) + 6.0, at.x(3.2) - 6.0)),
+    ];
+    // и идут в нужную сторону: в начале кривая поднимается от низа полосы, в конце опускается
+    // от её верха
+    let (low, high) = (
+        egui::Rect::from_x_y_ranges(band.x_range(), band.center().y..=band.bottom()),
+        egui::Rect::from_x_y_ranges(band.x_range(), band.top()..=band.center().y - 1.0),
+    );
+    let rising = [
+        count(Tape::cut(low, at.x(0.6) + 6.0, at.x(0.7) - 3.0)),
+        count(Tape::cut(high, at.x(0.6) + 6.0, at.x(0.7) - 3.0)),
+    ];
+    let falling = [
+        count(Tape::cut(high, at.x(2.7) + 6.0, at.x(2.9))),
+        count(Tape::cut(low, at.x(2.7) + 6.0, at.x(2.9))),
+    ];
+    // подпись «решение» в полосе имени; линии маркеров преподавателя идут и через неё
+    let lines = [at.x(1.0), at.x(1.6), at.x(2.3)];
+    let titles = Tape::cut(at.titles(), at.x(0.6) + 4.0, at.x(3.2) - 4.0);
+    let tag = solution_pixels_except(&image, titles, &lines);
+    // верх и низ рамки: пунктир во всю длину элемента преподавателя, чуть выше элемента ученика
+    let rows = |y: f32| egui::Rect::from_x_y_ranges(at.x(0.6) + 4.0..=at.x(3.2) - 4.0, y - 1.5..=y + 1.5);
+    let frame = [
+        solution_pixels_except(&image, rows(lane.top() + 2.5), &lines),
+        solution_pixels_except(&image, rows(lane.bottom() - 3.5), &lines),
+    ];
+    // флажки преподавателя слева от линии маркера «начало» и от конца области «фраза»; левее
+    // первого и правее конца области на линейке ничего
+    let (names, under) = at.flags();
+    let flags = [
+        count(Tape::cut(names, at.x(1.0) - 40.0, at.x(1.0) - 4.0)),
+        count(Tape::cut(names, at.x(2.3) - 30.0, at.x(2.3) - 4.0)),
+    ];
+    // область «фраза» на линейке — пунктирная полоса с 1,6 по 2,3 с; левее её флажка только полоса
+    let edge_rows =
+        egui::Rect::from_x_y_ranges(at.ruler.x_range(), at.ruler.top() + 1.0..=at.ruler.top() + 4.0);
+    let region = count(Tape::cut(edge_rows, at.x(1.6) + 4.0, at.x(2.0)));
+    let ruler_outside = [
+        count(Tape::cut(at.ruler, at.ruler.left(), at.x(1.0) - 70.0)),
+        count(Tape::cut(at.ruler, at.x(2.3) + 4.0, at.ruler.right())),
+    ];
+    // линии маркера и обоих концов области идут через линейку и под дорожками, а больше
+    // под дорожками ничего нет
+    let marker_lines = [
+        count(at.column(under, 1.0)),
+        count(at.column(at.below, 1.0)),
+        count(at.column(at.below, 1.6)),
+        count(at.column(at.below, 2.3)),
+    ];
+    let below_between = [count(at.column(at.below, 0.6)), count(at.column(at.below, 1.3))];
+    // пороги взяты с запасом: в Linux с программной отрисовкой точек примерно втрое больше
+    assert!(edges.iter().all(|&n| n > 30), "края рамки: {edges:?}");
+    assert!(frame.iter().all(|&n| n > 100), "верх и низ рамки: {frame:?}");
+    assert_eq!(outside, [0, 0], "решение вне рамки элемента преподавателя");
+    assert!(fades.iter().all(|&n| n > 30), "кривые фейдов: {fades:?}");
+    assert!(
+        rising[0] > 10 && rising[1] == 0,
+        "фейд в начале поднимается: {rising:?}"
+    );
+    assert!(
+        falling[0] > 10 && falling[1] == 0,
+        "фейд в конце опускается: {falling:?}"
+    );
+    assert!(tag > 60, "подпись «решение»: {tag}");
+    assert!(flags.iter().all(|&n| n > 40), "флажки преподавателя: {flags:?}");
+    assert!(region > 10, "полоса области на линейке: {region}");
+    assert_eq!(ruler_outside, [0, 0], "на линейке вне решения");
+    let enough = marker_lines
+        .iter()
+        .zip([6, 100, 100, 100])
+        .all(|(&n, least)| n > least);
+    assert!(enough, "линии маркеров: {marker_lines:?}");
+    assert_eq!(below_between, [0, 0], "под дорожками вне линий маркеров");
+
+    // ученик режет по-своему и ставит свой маркер: видно, насколько его края разошлись с решением
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.9) });
+        editor.apply(Action::TrimEnd { item, to: secs(3.5) });
+        editor.apply(Action::SetFadeIn {
+            item,
+            len: secs(0.5),
+            shape: FadeShape::Linear,
+        });
+        editor.set_cursor(secs(1.3));
+        let marker = editor.add_marker().unwrap();
+        editor.rename_marker(marker, "начало");
+        editor.set_cursor(secs(2.0));
+    }
+    harness.run_steps(2);
+    let image = shoot(harness, "30-урок-решение-и-своя-обрезка.png");
+    assert!(solution_pixels(&image, tape(harness)) > 300);
+    // кусок записи у ученика остался на месте: и рамка решения стоит там же
+    let at = Tape::of(harness);
+    let (_, upper) = at.waves();
+    let edges = [0.6, 3.2].map(|edge| solution_pixels(&image, at.column(upper, edge)));
+    assert!(edges.iter().all(|&n| n > 30), "края рамки: {edges:?}");
+
+    // от записи ученика остался конец, которого у преподавателя нет: решение стоит там, где оно
+    // стоит у преподавателя, и на нём это написано
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::SetFadeIn {
+            item,
+            len: Time::ZERO,
+            shape: FadeShape::Linear,
+        });
+        editor.apply(Action::TrimStart { item, to: secs(3.3) });
+    }
+    harness.run_steps(2);
+    let image = shoot(harness, "31-урок-решение-без-своего-куска.png");
+    assert!(solution_pixels(&image, tape(harness)) > 300);
+    let at = Tape::of(harness);
+    let (lane, upper) = (at.lane, at.waves().1);
+    let edge = solution_pixels(&image, at.column(upper, 2.6));
+    let right = solution_pixels(&image, Tape::cut(lane, at.x(2.6) + 4.0, lane.right()));
+    let titles = Tape::cut(at.titles(), at.x(0.0) + 4.0, at.x(2.6) - 4.0);
+    let long = solution_pixels_except(&image, titles, &[at.x(1.0), at.x(1.6), at.x(2.3)]);
+    assert!(edge > 30, "правый край рамки на 2,6 с: {edge}");
+    assert_eq!(right, 0, "правее рамки решения");
+    assert!(
+        long * 2 > tag * 5,
+        "подпись про кусок записи, которого нет, длиннее «решение»: {long} против {tag}"
+    );
+
+    // «Скрыть решение»: лента снова без пунктира
+    click(harness, "Скрыть решение");
+    let image = shoot(harness, "32-урок-решение-скрыто.png");
+    nowhere(&image, &Tape::of(harness));
 }
 
 /// Панель урока на всех её экранах: первый экран, шаг со схемой и подсказкой, мини-тест, шаг с

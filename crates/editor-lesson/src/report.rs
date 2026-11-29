@@ -164,7 +164,7 @@ pub fn summary(session: &LessonSession) -> Value {
         "result": result,
         "reference": session.reference_measure().map(measure_summary),
         "target": target,
-        "solutionShown": false,
+        "solutionShown": session.steps().iter().any(|step| step.solution),
         "checks": check_list,
         "quiz": session.quiz().map(quiz_summary),
         "stepQuiz": step_quiz,
@@ -401,6 +401,9 @@ pub fn html(session: &LessonSession, info: &ReportInfo, theory: &dyn Fn(&str) ->
             }
             if !step.hints_shown.is_empty() {
                 meta.push(format!("подсказок {}", step.hints_shown.len()));
+            }
+            if step.solution {
+                meta.push("смотрел решение преподавателя".to_string());
             }
             if step.seconds > 0 {
                 meta.push(fmt::minutes(step.seconds));

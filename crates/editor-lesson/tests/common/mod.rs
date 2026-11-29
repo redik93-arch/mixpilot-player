@@ -596,6 +596,12 @@ impl Class {
         self.run.hint(&world)
     }
 
+    /// «Показать решение»; с `force` его показывает преподаватель.
+    pub fn show_solution(&mut self, force: bool) -> Result<(), String> {
+        let world = self.desk.world();
+        self.run.show_solution(&world, force)
+    }
+
     /// Ответы на мини-тест шага.
     pub fn answer_step(&mut self, answers: &[Option<usize>]) -> Result<QuizState, String> {
         let world = self.desk.world();

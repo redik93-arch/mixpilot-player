@@ -5,9 +5,10 @@
 pub mod window;
 
 use mixpilot_editor::editor::Editor;
+use mixpilot_editor::probe;
 use mixpilot_editor_audio::playback::AudioCallback;
 use mixpilot_editor_audio::{Output, Player, SampleFormat, WavWriter};
-use mixpilot_editor_core::Time;
+use mixpilot_editor_core::{file, Action, FadeShape, Project, Session, Time};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -67,6 +68,51 @@ pub fn steady_tone(path: &Path, rate: u32, seconds: f64, freq: f64, peak_db: f64
     let mut writer = WavWriter::create(path, rate, 2, SampleFormat::Float32).unwrap();
     writer.write(&samples).unwrap();
     assert_eq!(writer.finish().unwrap(), frames as u64);
+}
+
+/// Записать в папку пробного урока решение преподавателя, мимо окна: от записи оставлено с
+/// `from` по `to` секунд, элемент подвинут к началу проекта, в начале фейд 0,2 с, в конце плавный
+/// 0,5 с, на первой секунде маркер «начало». Возвращает проект решения.
+pub fn write_solution(lesson_dir: &Path, from: f64, to: f64) -> Project {
+    let mut session = Session::new(Project::new(probe::RATE));
+    let mut apply = |action: Action| {
+        let text = format!("{action:?}");
+        session.apply(action).unwrap_or_else(|e| panic!("{text}: {e}"))
+    };
+    let material = lesson_dir.join("media").join("talk.wav");
+    let item = apply(Action::ImportFile {
+        path: material.to_string_lossy().into_owned(),
+        sample_rate: probe::RATE,
+        channels: 2,
+        frames: u64::from(probe::RATE * probe::SECONDS),
+        track: None,
+        pos: Time::ZERO,
+    })
+    .items[0];
+    apply(Action::TrimStart { item, to: secs(from) });
+    apply(Action::TrimEnd { item, to: secs(to) });
+    apply(Action::Move {
+        items: vec![item],
+        delta: secs(-from),
+        track_delta: 0,
+    });
+    apply(Action::SetFadeIn {
+        item,
+        len: secs(0.2),
+        shape: FadeShape::Linear,
+    });
+    apply(Action::SetFadeOut {
+        item,
+        len: secs(0.5),
+        shape: FadeShape::Smooth,
+    });
+    apply(Action::AddMarker {
+        pos: secs(1.0),
+        name: "начало".into(),
+    });
+    let project = session.project().clone();
+    file::save(&lesson_dir.join("reference.mixproj"), &project).unwrap();
+    project
 }
 
 /// Звуковая карта теста: забирает звук у плеера тогда и столько, сколько скажет тест. Поэтому
