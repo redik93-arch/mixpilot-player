@@ -271,7 +271,7 @@ impl EditorApp {
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
-            Command::DeleteTimeSelection => editor.time_selection().is_some(),
+            Command::DeleteTimeSelection | Command::Region => editor.time_selection().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -336,6 +336,9 @@ impl EditorApp {
                 if let Some(marker) = self.editor.add_marker() {
                     self.timeline.name_marker(&mut self.editor, marker);
                 }
+            }
+            Command::Region => {
+                self.editor.add_region();
             }
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
@@ -810,6 +813,9 @@ impl EditorApp {
             });
             if (pressed || (held && command.repeats())) && self.enabled(command) {
                 self.run(command, ctx);
+            } else if pressed && matches!(command, Command::DeleteTimeSelection | Command::Region) {
+                // клавиша есть, а выделения времени нет: редактор подскажет, как его сделать
+                self.run(command, ctx);
             }
         }
     }
@@ -860,6 +866,7 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::Marker);
                 self.menu_item(ui, Command::NamedMarker);
+                self.menu_item(ui, Command::Region);
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {

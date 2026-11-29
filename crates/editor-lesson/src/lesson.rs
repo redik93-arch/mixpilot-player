@@ -318,7 +318,7 @@ pub enum CheckKind {
         track: TrackRef,
         name: String,
     },
-    /// Маркер, а с `region` — область.
+    /// Маркер, а с `region` — регион.
     Marker {
         region: bool,
         name: Option<String>,

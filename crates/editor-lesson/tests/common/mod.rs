@@ -161,7 +161,7 @@ steps:
         name: вступление
         prop: length
         min: 2
-        message: Область «вступление» не короче двух секунд
+        message: Регион «вступление» не короче двух секунд
       - type: track
         prop: count
         equals: 1
@@ -631,7 +631,7 @@ impl Class {
         self.run.next(&world, true).expect("преподаватель пропускает шаг");
     }
 
-    /// Шаг «Убери лишнее» сделан как надо: монтаж, маркер, область, кнопка M, сохранение.
+    /// Шаг «Убери лишнее» сделан как надо: монтаж, маркер, регион, кнопка M, сохранение.
     pub fn solve_cut(&mut self) {
         cut(&mut self.desk, self.talk, 1.6, (10.1, 12.0), 20.4);
         self.desk.apply(Action::AddMarker {

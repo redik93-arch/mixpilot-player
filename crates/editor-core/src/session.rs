@@ -126,7 +126,7 @@ impl Session {
 
     pub fn apply(&mut self, action: Action) -> Result<Outcome, ActionError> {
         let result = self.project.applied(&action);
-        let (code, label) = (action.code(), action.label());
+        let (code, label) = (action.code(), action.label_in(&self.project));
         let error = result.as_ref().err().map(|e| e.to_string());
         self.push_journal(JournalEvent::Do {
             code: code.into(),
@@ -146,7 +146,7 @@ impl Session {
         let Some(first) = actions.first() else {
             return Ok(Vec::new());
         };
-        let (code, label) = (first.code(), first.label());
+        let (code, label) = (first.code(), first.label_in(&self.project));
         let mut project = (*self.project).clone();
         let mut outcomes = Vec::with_capacity(actions.len());
         for action in &actions {

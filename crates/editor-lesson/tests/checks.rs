@@ -370,16 +370,16 @@ fn markers_and_regions_are_found_by_name() {
     // у маркера нет конца и длины
     assert_eq!(desk.see("type: marker, name: конец, prop: end, min: 1"), no("—"));
 
-    // область — не маркер, маркер — не область
+    // регион — не маркер, маркер — не регион
     assert_eq!(desk.see("type: marker, name: вступление"), no("нет"));
     assert_eq!(desk.see("type: region, name: начало"), no("нет"));
     assert_eq!(
         desk.verdict("type: region, name: начало").detail,
-        "нужна область «начало»"
+        "нужен регион «начало»"
     );
     assert_eq!(
         desk.see("type: region, name: вступление"),
-        yes("область «Вступление» 0:05,0–0:12,5")
+        yes("регион «Вступление» 0:05,0–0:12,5")
     );
     assert_eq!(
         desk.see("type: region, name: вступление, prop: length, min: 2"),
@@ -393,7 +393,7 @@ fn markers_and_regions_are_found_by_name() {
     assert_eq!(
         desk.verdict("type: region, name: вступление, equals: false")
             .detail,
-        "области «вступление» быть не должно"
+        "региона «вступление» быть не должно"
     );
 
     // рядом с маркером преподавателя
@@ -1152,8 +1152,8 @@ fn every_check_names_what_it_looks_at() {
         ("type: envelope, track: 1", "огибающая Volume, дорожка 1"),
         ("type: marker, name: начало", "маркер «начало»"),
         ("type: marker, max: 4", "маркеры"),
-        ("type: region, name: вступление", "область «вступление»"),
-        ("type: region, max: 4", "области"),
+        ("type: region, name: вступление", "регион «вступление»"),
+        ("type: region, max: 4", "регионы"),
         ("type: track, prop: count, equals: 1", "дорожки проекта"),
         ("type: track, track: 2, prop: mute", "дорожка 2"),
         ("type: project, prop: saved", "проект"),

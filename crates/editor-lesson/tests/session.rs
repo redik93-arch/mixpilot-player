@@ -205,7 +205,7 @@ fn unmet_checks_wait_for_the_first_press_and_then_count_as_errors() {
     let report = class.check(None);
     assert_eq!(
         report.message,
-        "Пока не всё: выполнено 11 из 19. Область «вступление» не короче двух секунд: нет (и ещё 5)"
+        "Пока не всё: выполнено 11 из 19. Регион «вступление» не короче двух секунд: нет (и ещё 5)"
     );
     assert_eq!((class.run.step().attempts, class.run.step().failures), (2, 2));
 }

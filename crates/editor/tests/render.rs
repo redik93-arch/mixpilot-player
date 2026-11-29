@@ -333,6 +333,59 @@ fn markers_are_named_and_carried_by_their_flags() {
     shoot(&mut harness, "17-меню-флажка.png");
 }
 
+/// Регион из выделения времени: Shift+R кладёт его полосу на линейку, у региона своё меню.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_region_is_made_from_the_selected_time() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-regions");
+    settle(&mut harness);
+    let tape = Tape::of(&harness);
+    let (flags, _) = tape.flags();
+    // полоса будущего региона правее его флажка с номером
+    let band = Tape::cut(flags, tape.x(6.0) + 20.0, tape.x(7.0) - 3.0);
+    let area = (band.width() * band.height()) as usize;
+    let image = harness.render().expect("окно нарисовалось");
+    let before = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    assert_eq!(amber_pixels(&before, band), 0, "до региона полосы нет");
+    let chorus = Tape::cut(flags, tape.x(4.0) + 60.0, tape.x(5.5) - 3.0);
+    assert!(
+        amber_pixels(&before, chorus) * 2 > (chorus.width() * chorus.height()) as usize,
+        "полоса региона «припев»: {}",
+        amber_pixels(&before, chorus)
+    );
+
+    harness.state_mut().editor.select_time(secs(6.0), secs(7.0));
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Регион 3").is_some());
+    let image = shoot(&mut harness, "37-регион-из-выделения.png");
+    assert!(
+        amber_pixels(&image, band) * 2 > area,
+        "полоса нового региона: {} из {area}",
+        amber_pixels(&image, band)
+    );
+    // выделение осталось: его полоса ниже, под полосой регионов, и регион она не закрашивает
+    let (_, under_flags) = tape.flags();
+    let selected = Tape::cut(under_flags, tape.x(6.0) + 3.0, tape.x(7.0) - 3.0);
+    assert!(
+        turquoise_pixels(&image, selected) * 2 > (selected.width() * selected.height()) as usize,
+        "выделение на линейке: {}",
+        turquoise_pixels(&image, selected)
+    );
+    assert_eq!(turquoise_pixels(&image, band), 0, "полоса региона своим цветом");
+
+    // меню региона по правой кнопке
+    harness.get_by_label("Регион припев").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Курсор в конец региона");
+    shoot(&mut harness, "38-меню-региона.png");
+}
+
 /// Меню правой кнопки: у элемента — громкость, заглушение, разрез и удаление, у фейда — форма.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
@@ -377,6 +430,23 @@ fn turquoise_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
     );
     ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
         .filter(|(x, y)| turquoise(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована цветом маркеров вполсилы, как полоса региона: жёлтым поверх тёмного, у
+/// которого красного и зелёного заметно больше, чем синего.
+fn amber(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r - b >= 25 && g - b >= 15
+}
+
+fn amber_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| amber(image.pixels[y * image.size[0] + x]))
         .count()
 }
 
@@ -631,7 +701,7 @@ impl Tape {
 fn the_teachers_solution_on_the_tape() {
     let dir = scratch("render-solution");
     let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
-    // в решении, кроме обрезки с фейдами и маркера, есть область
+    // в решении, кроме обрезки с фейдами и маркера, есть регион
     let mut solution = Session::new(write_solution(&lesson_dir, 0.6, 3.2));
     solution
         .apply(Action::AddRegion {
@@ -707,14 +777,14 @@ fn the_teachers_solution_on_the_tape() {
         solution_pixels_except(&image, rows(lane.top() + 2.5), &lines),
         solution_pixels_except(&image, rows(lane.bottom() - 3.5), &lines),
     ];
-    // флажки преподавателя слева от линии маркера «начало» и от конца области «фраза»; левее
-    // первого и правее конца области на линейке ничего
+    // флажки преподавателя слева от линии маркера «начало» и от конца региона «фраза»; левее
+    // первого и правее конца региона на линейке ничего
     let (names, under) = at.flags();
     let flags = [
         count(Tape::cut(names, at.x(1.0) - 40.0, at.x(1.0) - 4.0)),
         count(Tape::cut(names, at.x(2.3) - 30.0, at.x(2.3) - 4.0)),
     ];
-    // область «фраза» на линейке — пунктирная полоса с 1,6 по 2,3 с; левее её флажка только полоса
+    // регион «фраза» на линейке — пунктирная полоса с 1,6 по 2,3 с; левее его флажка только полоса
     let edge_rows =
         egui::Rect::from_x_y_ranges(at.ruler.x_range(), at.ruler.top() + 1.0..=at.ruler.top() + 4.0);
     let region = count(Tape::cut(edge_rows, at.x(1.6) + 4.0, at.x(2.0)));
@@ -722,7 +792,7 @@ fn the_teachers_solution_on_the_tape() {
         count(Tape::cut(at.ruler, at.ruler.left(), at.x(1.0) - 70.0)),
         count(Tape::cut(at.ruler, at.x(2.3) + 4.0, at.ruler.right())),
     ];
-    // линии маркера и обоих концов области идут через линейку и под дорожками, а больше
+    // линии маркера и обоих концов региона идут через линейку и под дорожками, а больше
     // под дорожками ничего нет
     let marker_lines = [
         count(at.column(under, 1.0)),
@@ -746,7 +816,7 @@ fn the_teachers_solution_on_the_tape() {
     );
     assert!(tag > 60, "подпись «решение»: {tag}");
     assert!(flags.iter().all(|&n| n > 40), "флажки преподавателя: {flags:?}");
-    assert!(region > 10, "полоса области на линейке: {region}");
+    assert!(region > 10, "полоса региона на линейке: {region}");
     assert_eq!(ruler_outside, [0, 0], "на линейке вне решения");
     let enough = marker_lines
         .iter()

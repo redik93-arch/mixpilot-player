@@ -29,7 +29,7 @@ id_type!(
     ItemId
 );
 id_type!(
-    /// Номер маркера или области.
+    /// Номер маркера или региона.
     MarkerId
 );
 
@@ -196,7 +196,7 @@ impl Track {
     }
 }
 
-/// Маркер (точка) или область (отрезок, когда задан `end`).
+/// Маркер (точка) или регион (отрезок, когда задан `end`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Marker {
@@ -224,7 +224,7 @@ pub struct Project {
     /// дорожки, которые в нём не менялись.
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
-    /// Маркеры и области по порядку на ленте.
+    /// Маркеры и регионы по порядку на ленте.
     #[serde(default)]
     pub markers: Vec<Marker>,
     /// Следующий свободный номер: один счётчик на записи, дорожки, элементы и маркеры.

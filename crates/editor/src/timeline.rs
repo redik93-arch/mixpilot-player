@@ -125,8 +125,9 @@ struct Span {
     origin: Pos2,
     /// Указатель ушёл от места нажатия: это выделение, а не щелчок. За край тянут сразу.
     dragging: bool,
-    /// Взяли за край готового выделения.
-    edge: bool,
+    /// Курсор стоит на месте: взяли за край готового выделения или нажали с Shift, и выделение
+    /// идёт от курсора.
+    keeps_cursor: bool,
     /// Место, к которому прилип край, который тянут.
     snapped: Option<Time>,
     /// Выделение до нажатия: Escape возвращает его.
@@ -188,10 +189,18 @@ fn drop_repeats(events: &mut Vec<egui::Event>, held: &HashSet<Key>) {
     });
 }
 
-/// Что попросили сделать с маркером на линейке.
+/// Что попросили сделать с маркером или регионом на линейке.
 enum Wish {
     Name(MarkerId),
     Remove(MarkerId),
+    /// Курсор в начало региона.
+    Start(MarkerId),
+    /// Курсор в конец региона.
+    End(MarkerId),
+    /// Выделить время региона.
+    Select(MarkerId),
+    /// Выделить время от курсора до маркера (Shift+щелчок).
+    SelectTo(MarkerId),
 }
 
 /// Имя маркера, как оно помещается на флажке: длинное обрезано многоточием.
@@ -541,9 +550,9 @@ impl Timeline {
         self.popup_was_open = Popup::is_any_open(ui.ctx());
     }
 
-    /// Нажатие на линейку ставит курсор, протяжка выделяет время. За край готового выделения
-    /// его растягивают и сужают. Края прилипают к маркерам, краям элементов, курсору и началу
-    /// проекта; с Alt не прилипают.
+    /// Нажатие на линейку ставит курсор, протяжка выделяет время, с Shift — от курсора. За край
+    /// готового выделения его растягивают и сужают. Курсор и края прилипают к маркерам, краям
+    /// регионов и элементов, курсору и началу проекта; с Alt не прилипают.
     fn span_gesture(&mut self, ui: &Ui, editor: &mut Editor, response: &Response, rect: Rect) {
         let time_at = |editor: &Editor, x: f32| editor.view.time_at((x - rect.left()) as f64);
         if pressed_on(response, ui) {
@@ -551,33 +560,27 @@ impl Timeline {
                 .input(|i| i.pointer.press_origin())
                 .or(response.interact_pointer_pos())
                 .unwrap_or(rect.center());
-            let free = ui.input(|i| i.modifiers.alt);
+            let (free, shift) = ui.input(|i| (i.modifiers.alt, i.modifiers.shift));
             let before = editor.time_selection();
+            let span = |anchor: Time, dragging: bool, keeps_cursor: bool| Span {
+                anchor,
+                origin: pos,
+                dragging,
+                keeps_cursor,
+                snapped: None,
+                before,
+                cancelled: false,
+            };
             self.span = Some(match edge_under(editor, rect, pos.x) {
                 // за край: другой край стоит на месте, курсор тоже
-                Some(anchor) => Span {
-                    anchor,
-                    origin: pos,
-                    dragging: true,
-                    edge: true,
-                    snapped: None,
-                    before,
-                    cancelled: false,
-                },
+                Some(anchor) => span(anchor, true, true),
+                // с Shift выделение идёт от курсора до указателя
+                None if shift => span(editor.cursor(), true, true),
                 None => {
-                    let at = time_at(editor, pos.x);
-                    // начало выделения прилипает, как и его конец; курсор встаёт точно под указатель
-                    let anchor = editor.snap_time(at, !free).0;
-                    editor.set_cursor(at);
-                    Span {
-                        anchor,
-                        origin: pos,
-                        dragging: false,
-                        edge: false,
-                        snapped: None,
-                        before,
-                        cancelled: false,
-                    }
+                    // щелчок ставит курсор, и он прилипает так же, как начало выделения
+                    let anchor = editor.snap_time(time_at(editor, pos.x), !free).0;
+                    editor.set_cursor(anchor);
+                    span(anchor, false, false)
                 }
             });
         }
@@ -621,7 +624,7 @@ impl Timeline {
         if !down {
             // новое выделение: курсор встаёт в его начало, оттуда пойдёт звук. Во время звука
             // курсор не трогаем: звук перескочил бы
-            if span.dragging && !span.edge && !editor.playing() {
+            if span.dragging && !span.keeps_cursor && !editor.playing() {
                 if let Some((from, _)) = editor.time_selection() {
                     editor.set_cursor(from);
                 }
@@ -764,12 +767,16 @@ impl Timeline {
             k += 1;
         }
 
-        // выделение времени: полоса во всю высоту линейки, края — линии
+        // выделение времени: полоса под полосой маркеров (регион на выделенном времени виден
+        // своим цветом), края — линии во всю высоту линейки
         if let Some((from, to)) = editor.time_selection() {
             let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));
             if x1 >= rect.left() && x0 <= rect.right() {
-                let band = Rect::from_x_y_ranges(x0.max(rect.left())..=x1.min(rect.right()), rect.y_range());
-                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.3));
+                let fill = Rect::from_x_y_ranges(
+                    x0.max(rect.left())..=x1.min(rect.right()),
+                    band.bottom()..=rect.bottom(),
+                );
+                painter.rect_filled(fill, 0.0, theme::TIME_SEL.gamma_multiply(0.3));
                 for x in [x0, x1] {
                     if (rect.left() - 1.0..=rect.right() + 1.0).contains(&x) {
                         painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::TIME_SEL));
@@ -787,6 +794,14 @@ impl Timeline {
         }
         response.context_menu(|ui| {
             let some = editor.time_selection().is_some();
+            let region = ui
+                .add_enabled(some, Button::new("Создать регион из выделения"))
+                .on_hover_text("Регион ложится на выделенное время; имя ему даёт двойной щелчок")
+                .on_disabled_hover_text("Сначала выделите время: протяните мышью по линейке");
+            if region.clicked() {
+                editor.add_region();
+                ui.close();
+            }
             let delete = ui
                 .add_enabled(some, Button::new("Удалить выделенную область"))
                 .on_hover_text("Выделенное время уходит, всё правее подтягивается к его началу")
@@ -801,7 +816,7 @@ impl Timeline {
             }
         });
 
-        // решение преподавателя: его маркеры и области, пунктиром
+        // решение преподавателя: его маркеры и регионы, пунктиром
         if let Some(ghost) = &self.ghost {
             let stroke = Stroke::new(1.0, theme::GHOST);
             let seen = Rangef::new(rect.left() - 1.0, rect.right() + 1.0);
@@ -809,7 +824,7 @@ impl Timeline {
                 let x = screen_x(rect, &view, marker.pos);
                 let x_end = marker.end.map(|end| screen_x(rect, &view, end));
                 if let Some(x_end) = x_end {
-                    // область: пунктирная полоса во всю её длину
+                    // регион: пунктирная полоса во всю его длину
                     dashes(&painter, band.top() + 2.5, x, x_end, seen, stroke);
                     dashes(&painter, band.bottom() - 1.5, x, x_end, seen, stroke);
                     if seen.contains(x_end) {
@@ -819,7 +834,7 @@ impl Timeline {
                 if seen.contains(x) {
                     dashed_vline(&painter, x, rect.y_range(), stroke);
                 }
-                // флажок преподавателя стоит слева от линии маркера, а у области — слева от её
+                // флажок преподавателя стоит слева от линии маркера, а у региона — слева от его
                 // конца, внутри неё. Флажок ученика стоит справа от своей линии: когда маркеры
                 // совпали, видны оба
                 let anchor = x_end.unwrap_or(x);
@@ -834,7 +849,7 @@ impl Timeline {
                 let galley = painter.layout_no_wrap(name, FontId::proportional(10.5), theme::GHOST);
                 let width = galley.size().x + 8.0;
                 // флажок не уходит за края линейки: у начала ленты слева ему нет места, а конец
-                // области бывает правее окна
+                // региона бывает правее окна
                 let left = (anchor.min(rect.right()) - width).max(rect.left());
                 let flag = Rect::from_min_size(pos2(left, band.top() + 2.0), vec2(width, MARKER_BAND - 3.0));
                 let corners = CornerRadius {
@@ -853,7 +868,7 @@ impl Timeline {
             }
         }
 
-        // маркеры и области. Флажок — ручка маркера: за него тянут, по нему щёлкают
+        // маркеры и регионы. Флажок — ручка маркера: за него тянут, по нему щёлкают
         if let Some(grab) = self
             .grab
             .as_mut()
@@ -870,7 +885,7 @@ impl Timeline {
         for (number, marker) in project.markers.iter().enumerate() {
             let x = screen_x(rect, &view, marker.pos);
             if let Some(end) = marker.end {
-                // область: полоса во всю свою длину
+                // регион: полоса во всю свою длину
                 let x_end = screen_x(rect, &view, end);
                 let span = Rect::from_min_max(pos2(x, band.top() + 2.0), pos2(x_end, band.bottom() - 1.0));
                 painter.rect_filled(span, 0.0, theme::MARKER.gamma_multiply(0.3));
@@ -893,19 +908,31 @@ impl Timeline {
                 pos2(x, band.top() + 2.0),
                 vec2(galley.size().x + 8.0, MARKER_BAND - 3.0),
             );
-            if flag.right() < rect.left() {
+            // у региона ручка — вся его полоса вместе с флажком
+            let region = marker.is_region();
+            let grip = match marker.end {
+                Some(end) => flag.union(Rect::from_min_max(
+                    pos2(x, flag.top()),
+                    pos2(screen_x(rect, &view, end), flag.bottom()),
+                )),
+                None => flag,
+            };
+            if grip.right() < rect.left() {
                 continue;
             }
             let mut handle = ui.interact(
-                flag.intersect(rect),
+                grip.intersect(rect),
                 ui.scope_id().with(("marker", marker.id.0)),
                 Sense::click_and_drag(),
             );
             // пока что-то держат мышью, подсказки нет: она закрыла бы подпись жеста
             if self.grab.is_none() {
-                handle = handle.on_hover_text(
-                    "Потяните, чтобы передвинуть.\nДвойной щелчок — имя, правая кнопка — меню.",
-                );
+                handle = handle.on_hover_text(if region {
+                    "Щелчок — курсор в начало региона, двойной щелчок — имя, правая кнопка — меню.\n\
+                     Потяните, чтобы передвинуть."
+                } else {
+                    "Потяните, чтобы передвинуть.\nДвойной щелчок — имя, правая кнопка — меню."
+                });
             }
             handle.widget_info(|| {
                 // тому, кто читает экран на слух, имя называется целиком, даже если на флажке
@@ -915,9 +942,13 @@ impl Timeline {
                 } else {
                     marker.name.clone()
                 };
-                WidgetInfo::labeled(Role::Button, true, format!("Маркер {name}"))
+                let what = if region { "Регион" } else { "Маркер" };
+                WidgetInfo::labeled(Role::Button, true, format!("{what} {name}"))
             });
-            if pressed_on(&handle, ui) {
+            if pressed_on(&handle, ui) && ui.input(|i| i.modifiers.shift) {
+                // Shift+щелчок выделяет время от курсора до маркера, а маркер не берёт
+                wish = Some(Wish::SelectTo(marker.id));
+            } else if pressed_on(&handle, ui) {
                 let pos = ui
                     .input(|i| i.pointer.press_origin())
                     .or(handle.interact_pointer_pos())
@@ -936,11 +967,31 @@ impl Timeline {
                 wish = Some(Wish::Name(marker.id));
             }
             handle.context_menu(|ui| {
+                if region {
+                    for (label, chosen) in [
+                        ("Курсор в начало региона", Wish::Start(marker.id)),
+                        ("Курсор в конец региона", Wish::End(marker.id)),
+                        ("Выделить время региона", Wish::Select(marker.id)),
+                    ] {
+                        if ui.button(label).clicked() {
+                            wish = Some(chosen);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                }
                 if ui.button("Переименовать").clicked() {
                     wish = Some(Wish::Name(marker.id));
                     ui.close();
                 }
-                if ui.button("Удалить маркер").clicked() {
+                if ui
+                    .button(if region {
+                        "Удалить регион"
+                    } else {
+                        "Удалить маркер"
+                    })
+                    .clicked()
+                {
                     wish = Some(Wish::Remove(marker.id));
                     ui.close();
                 }
@@ -980,6 +1031,14 @@ impl Timeline {
         match wish {
             Some(Wish::Name(marker)) => self.name_marker(editor, marker),
             Some(Wish::Remove(marker)) => editor.remove_marker(marker),
+            Some(Wish::Start(region)) => editor.go_to_marker(region),
+            Some(Wish::End(region)) => editor.go_to_region_end(region),
+            Some(Wish::Select(region)) => editor.select_region(region),
+            Some(Wish::SelectTo(marker)) => {
+                if let Some(pos) = editor.project().marker(marker).map(|marker| marker.pos) {
+                    editor.select_time(editor.cursor(), pos);
+                }
+            }
             None => {}
         }
 
@@ -1032,7 +1091,11 @@ impl Timeline {
             return;
         };
         // маркера могло не стать (отмена, новый проект): набирать имя больше нечему
-        let Some(pos) = editor.project().marker(naming.marker).map(|marker| marker.pos) else {
+        let Some((pos, region)) = editor
+            .project()
+            .marker(naming.marker)
+            .map(|marker| (marker.pos, marker.is_region()))
+        else {
             self.naming = None;
             return;
         };
@@ -1050,7 +1113,11 @@ impl Timeline {
             .scope_builder(UiBuilder::new().max_rect(field), |ui| {
                 egui::TextEdit::singleline(&mut naming.text)
                     .font(FontId::proportional(12.0))
-                    .hint_text("имя маркера")
+                    .hint_text(if region {
+                        "имя региона"
+                    } else {
+                        "имя маркера"
+                    })
                     .char_limit(NAME_LIMIT)
                     .desired_width(width)
                     .margin(vec2(4.0, 2.0))
@@ -1707,7 +1774,7 @@ impl Timeline {
                 );
             }
         }
-        // решение преподавателя: его маркеры и концы его областей
+        // решение преподавателя: его маркеры и концы его регионов
         if let Some(ghost) = &self.ghost {
             let stroke = Stroke::new(1.0, theme::GHOST.gamma_multiply(0.8));
             let times = ghost

@@ -601,11 +601,8 @@ fn eval_marker(region: bool, name: Option<&str>, prop: MarkerProp, cond: &Cond, 
         return judge(list.len() as f64, cond, Unit::Whole, reference);
     }
     let name = name.unwrap_or_default();
-    let needed = if region {
-        format!("нужна область «{name}»")
-    } else {
-        format!("нужен маркер «{name}»")
-    };
+    let kind = if region { "регион" } else { "маркер" };
+    let needed = format!("нужен {kind} «{name}»");
     let found = list.first();
     if prop == MarkerProp::Exists {
         let value = match found {
@@ -615,8 +612,7 @@ fn eval_marker(region: bool, name: Option<&str>, prop: MarkerProp, cond: &Cond, 
                     .map(|end| format!("–{}", fmt::position(end.as_secs_f64())))
                     .unwrap_or_default();
                 format!(
-                    "{} «{}» {}{end}",
-                    if region { "область" } else { "маркер" },
+                    "{kind} «{}» {}{end}",
                     marker.name,
                     fmt::position(marker.pos.as_secs_f64())
                 )
@@ -624,14 +620,7 @@ fn eval_marker(region: bool, name: Option<&str>, prop: MarkerProp, cond: &Cond, 
             None => "нет".into(),
         };
         let detail = if wants_absent(cond) {
-            format!(
-                "{} «{name}» быть не должно",
-                if region {
-                    "области"
-                } else {
-                    "маркера"
-                }
-            )
+            format!("{kind}а «{name}» быть не должно")
         } else {
             needed
         };
@@ -1404,8 +1393,8 @@ pub fn describe_target(check: &Check) -> String {
         CheckKind::Marker { region, name, .. } => match (region, name) {
             (false, Some(name)) => format!("маркер «{name}»"),
             (false, None) => "маркеры".into(),
-            (true, Some(name)) => format!("область «{name}»"),
-            (true, None) => "области".into(),
+            (true, Some(name)) => format!("регион «{name}»"),
+            (true, None) => "регионы".into(),
         },
         CheckKind::Track { track, prop, .. } => match track {
             Some(track) if *prop != TrackProp::Count => track_label(track),

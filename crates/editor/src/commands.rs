@@ -24,6 +24,8 @@ pub enum Command {
     Marker,
     /// Поставить маркер и сразу набрать его имя.
     NamedMarker,
+    /// Регион на месте выделения времени.
+    Region,
     PlayStop,
     StopReturn,
     GoStart,
@@ -56,7 +58,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 25] = [
+    pub const ALL: [Command; 26] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -74,6 +76,7 @@ impl Command {
         Command::MoveToCursor,
         Command::NamedMarker,
         Command::Marker,
+        Command::Region,
         Command::StopReturn,
         Command::PlayStop,
         Command::GoStart,
@@ -104,6 +107,7 @@ impl Command {
             Command::SelectAll => "Выделить всё",
             Command::Marker => "Поставить маркер",
             Command::NamedMarker => "Маркер с именем…",
+            Command::Region => "Создать регион из выделения",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
             Command::GoStart => "В начало",
@@ -132,6 +136,7 @@ impl Command {
         const SELECT_ALL: [KeyboardShortcut; 1] = [key(CTRL, Key::A)];
         const MARKER: [KeyboardShortcut; 1] = [key(NONE, Key::M)];
         const NAMED_MARKER: [KeyboardShortcut; 1] = [key(SHIFT, Key::M)];
+        const REGION: [KeyboardShortcut; 1] = [key(SHIFT, Key::R)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
         const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
@@ -157,6 +162,7 @@ impl Command {
             Command::SelectAll => &SELECT_ALL,
             Command::Marker => &MARKER,
             Command::NamedMarker => &NAMED_MARKER,
+            Command::Region => &REGION,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
             Command::GoStart => &START,
@@ -267,6 +273,7 @@ mod tests {
             Command::DeleteTimeSelection.shortcut_text().as_deref(),
             Some("Ctrl+Delete")
         );
+        assert_eq!(Command::Region.shortcut_text().as_deref(), Some("Shift+R"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());

@@ -11,8 +11,8 @@ use mixpilot_editor_audio::{
     SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, Action, ActionError, ItemId, MarkerId, Outcome, Project, Session, SourceId, Time,
-    TrackId,
+    file, format_clock, Action, ActionError, ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId,
+    Time, TrackId,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1156,13 +1156,35 @@ impl Editor {
         outcome.marker
     }
 
-    /// Назвать маркер или область; пустое имя убирает прежнее. Пробелы по краям не в счёт.
+    /// Создать регион из выделения времени (Shift+R). Выделение остаётся. Возвращает регион.
+    pub fn add_region(&mut self) -> Option<MarkerId> {
+        let Some((from, to)) = self.time_sel else {
+            self.info("Выделения времени нет: протяните мышью по линейке, потом Shift+R");
+            return None;
+        };
+        let outcome = self.apply(Action::AddRegion {
+            from,
+            to,
+            name: String::new(),
+        })?;
+        self.info(format!(
+            "Регион {}–{}: имя даёт двойной щелчок по нему на линейке",
+            format_clock(from),
+            format_clock(to)
+        ));
+        outcome.marker
+    }
+
+    /// Назвать маркер или регион; пустое имя убирает прежнее. Пробелы по краям не в счёт.
     /// Возвращает, изменилось ли имя: то же самое имя не оставляет ни шага отмены, ни сообщения.
     pub fn rename_marker(&mut self, marker: MarkerId, name: &str) -> bool {
         let name = name.trim();
-        if self.project().marker(marker).is_some_and(|m| m.name == name) {
+        let found = self.project().marker(marker);
+        if found.is_some_and(|m| m.name == name) {
             return false;
         }
+        // маркера нет — об этом скажет само действие
+        let region = found.is_some_and(Marker::is_region);
         let renamed = self
             .apply(Action::RenameMarker {
                 marker,
@@ -1170,25 +1192,45 @@ impl Editor {
             })
             .is_some();
         if renamed {
-            self.info(if name.is_empty() {
-                "Имя маркера убрано".to_string()
-            } else {
-                format!("Маркер назван «{name}»")
+            self.info(match (region, name.is_empty()) {
+                (false, true) => "Имя маркера убрано".to_string(),
+                (true, true) => "Имя региона убрано".to_string(),
+                (false, false) => format!("Маркер назван «{name}»"),
+                (true, false) => format!("Регион назван «{name}»"),
             });
         }
         renamed
     }
 
     pub fn remove_marker(&mut self, marker: MarkerId) {
+        let region = self.project().marker(marker).is_some_and(Marker::is_region);
         if self.apply(Action::RemoveMarker { marker }).is_some() {
-            self.info("Маркер удалён");
+            self.info(if region {
+                "Регион удалён"
+            } else {
+                "Маркер удалён"
+            });
         }
     }
 
-    /// Поставить курсор на маркер.
+    /// Поставить курсор на маркер, а у региона — в его начало.
     pub fn go_to_marker(&mut self, marker: MarkerId) {
         if let Some(pos) = self.project().marker(marker).map(|m| m.pos) {
             self.set_cursor(pos);
+        }
+    }
+
+    /// Поставить курсор в конец региона.
+    pub fn go_to_region_end(&mut self, region: MarkerId) {
+        if let Some(end) = self.project().marker(region).and_then(|m| m.end) {
+            self.set_cursor(end);
+        }
+    }
+
+    /// Выделить время региона.
+    pub fn select_region(&mut self, region: MarkerId) {
+        if let Some((pos, Some(end))) = self.project().marker(region).map(|m| (m.pos, m.end)) {
+            self.select_time(pos, end);
         }
     }
 

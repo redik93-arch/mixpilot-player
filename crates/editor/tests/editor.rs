@@ -607,6 +607,102 @@ fn a_marker_is_named_renamed_and_removed() {
 }
 
 #[test]
+fn a_region_is_made_from_the_selected_time() {
+    let dir = scratch("regions");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    editor.set_cursor(secs(0.1));
+    let steps = editor.session().serial();
+
+    // без выделения времени региону не на что лечь: редактор подсказывает, как его выделить
+    assert_eq!(editor.add_region(), None);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Выделения времени нет: протяните мышью по линейке, потом Shift+R".into()
+        )
+    );
+    assert_eq!(editor.session().serial(), steps);
+
+    editor.select_time(secs(1.25), secs(0.5));
+    let region = editor.add_region().expect("регион встал");
+    let made = editor.project().marker(region).expect("регион в проекте").clone();
+    assert_eq!(
+        (made.pos, made.end, made.name.as_str()),
+        (secs(0.5), Some(secs(1.25)), "")
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Регион 0:00.500–0:01.250: имя даёт двойной щелчок по нему на линейке".into()
+        )
+    );
+    assert_eq!(editor.session().undo_label(), Some("Создать регион"));
+    assert_eq!(editor.session().serial(), steps + 1);
+    // выделение остаётся: его тут же слушают или вырезают. Курсор стоит, где стоял
+    assert_eq!(editor.time_selection(), Some((secs(0.5), secs(1.25))));
+    assert_eq!(editor.cursor(), secs(0.1));
+
+    // имя и удаление говорят о регионе, а не о маркере
+    assert!(editor.rename_marker(region, " куплет "));
+    assert_eq!(notice_of(&editor).1, "Регион назван «куплет»");
+    assert_eq!(editor.session().undo_label(), Some("Переименовать регион"));
+    assert!(editor.rename_marker(region, ""));
+    assert_eq!(notice_of(&editor).1, "Имя региона убрано");
+    editor.undo();
+    assert_eq!(notice_of(&editor).1, "Отменено: Переименовать регион");
+
+    // курсор в начало и в конец региона; его время выделяется целиком
+    editor.clear_time_selection();
+    editor.go_to_marker(region);
+    assert_eq!(editor.cursor(), secs(0.5));
+    editor.go_to_region_end(region);
+    assert_eq!(editor.cursor(), secs(1.25));
+    editor.select_region(region);
+    assert_eq!(editor.time_selection(), Some((secs(0.5), secs(1.25))));
+
+    // у простого маркера конца нет: курсор и выделение остаются, как были
+    editor.set_cursor(secs(1.75));
+    let marker = editor.add_marker().expect("маркер встал");
+    editor.set_cursor(secs(0.1));
+    editor.clear_time_selection();
+    editor.go_to_region_end(marker);
+    editor.select_region(marker);
+    assert_eq!(editor.cursor(), secs(0.1));
+    assert_eq!(editor.time_selection(), None);
+    // и номера, которого нет, тоже ничего не двигает
+    editor.go_to_region_end(MarkerId(9_999));
+    editor.select_region(MarkerId(9_999));
+    assert_eq!(editor.cursor(), secs(0.1));
+    assert_eq!(editor.time_selection(), None);
+
+    // регион записывается в файл проекта вместе с концом
+    assert!(editor.save_as(&dir.join("регион")));
+    let (mut other, _other_card) = common::editor();
+    assert!(other.open_project(&dir.join(format!("регион.{}", file::EXTENSION))));
+    let opened = other.project().marker(region).expect("регион в открытом проекте");
+    assert_eq!(
+        (opened.pos, opened.end, opened.name.as_str()),
+        (secs(0.5), Some(secs(1.25)), "куплет")
+    );
+
+    editor.remove_marker(region);
+    assert!(editor.project().marker(region).is_none());
+    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Регион удалён".into()));
+    assert_eq!(editor.session().undo_label(), Some("Удалить регион"));
+    editor.remove_marker(marker);
+    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Маркер удалён".into()));
+    editor.undo();
+    editor.undo();
+    let back = editor.project().marker(region).expect("отмена вернула регион");
+    assert_eq!((back.end, back.name.as_str()), (Some(secs(1.25)), "куплет"));
+}
+
+#[test]
 fn the_project_is_saved_and_opened_again() {
     let dir = scratch("save");
     let wav = dir.join("a.wav");

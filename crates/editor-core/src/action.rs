@@ -134,7 +134,7 @@ pub enum Action {
         marker: MarkerId,
         name: String,
     },
-    /// Передвинуть маркер. Область едет целиком, длина сохраняется.
+    /// Передвинуть маркер. Регион едет целиком, длина сохраняется.
     MoveMarker {
         marker: MarkerId,
         pos: Time,
@@ -209,11 +209,23 @@ impl Action {
             Action::SetFadeIn { .. } => "Фейд в начале",
             Action::SetFadeOut { .. } => "Фейд в конце",
             Action::AddMarker { .. } => "Поставить маркер",
-            Action::AddRegion { .. } => "Создать область",
+            Action::AddRegion { .. } => "Создать регион",
             Action::RenameMarker { .. } => "Переименовать маркер",
             Action::MoveMarker { .. } => "Передвинуть маркер",
             Action::RemoveMarker { .. } => "Удалить маркер",
             Action::SetSampleRate { .. } => "Частота проекта",
+        }
+    }
+
+    /// Название шага отмены в том проекте, к которому действие применяют: у региона в нём
+    /// «регион», а не «маркер».
+    pub fn label_in(&self, project: &Project) -> &'static str {
+        let region = |marker: &MarkerId| project.marker(*marker).is_some_and(Marker::is_region);
+        match self {
+            Action::RenameMarker { marker, .. } if region(marker) => "Переименовать регион",
+            Action::MoveMarker { marker, .. } if region(marker) => "Передвинуть регион",
+            Action::RemoveMarker { marker } if region(marker) => "Удалить регион",
+            other => other.label(),
         }
     }
 }
@@ -698,7 +710,7 @@ impl Project {
                     };
                     for marker in &mut self.markers {
                         marker.pos = shift(marker.pos);
-                        // область, целиком попавшая в вырезанное, остаётся маркером на его месте
+                        // регион, целиком попавший в вырезанное, остаётся маркером на его месте
                         marker.end = marker.end.map(shift).filter(|end| *end > marker.pos);
                     }
                     self.sort_markers();
@@ -754,7 +766,7 @@ impl Project {
             Action::AddRegion { from, to, name } => {
                 let (from, to) = ((*from).max(Time::ZERO), *to);
                 if to <= from {
-                    return Err(invalid("у области конец должен быть правее начала"));
+                    return Err(invalid("у региона конец должен быть правее начала"));
                 }
                 let id = MarkerId(self.alloc_id());
                 self.markers.push(Marker {

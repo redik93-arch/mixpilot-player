@@ -23,7 +23,7 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Проект с записью по пути `media`, разрезом, фейдом, маркером и областью.
+/// Проект с записью по пути `media`, разрезом, фейдом, маркером и регионом.
 fn sample_project(media: &Path) -> Project {
     let mut project = Project::new(48_000);
     let run = |project: &mut Project, action: Action| {

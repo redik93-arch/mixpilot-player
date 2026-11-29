@@ -148,14 +148,17 @@ fn a_click_on_a_flag_puts_the_cursor_on_the_marker() {
     assert_eq!(recorded(&harness, marker).pos, secs(0.8));
     assert_eq!(harness.state().naming_marker(), None);
 
-    // щелчок по линейке под флажком, там, где подписи времени: курсор встаёт под указатель
-    let below = Pos2::new(flag_rect.center().x, ruler.bottom() - 6.0);
-    press(&mut harness, below, Modifiers::NONE);
+    // щелчок по линейке ниже флажков, там, где подписи времени: курсор встаёт под указатель, а
+    // рядом с маркером прилипает к нему. С Alt не прилипает
+    let x = x_of(&harness, secs(0.8));
+    let below = |dx: f32| Pos2::new(x + dx, ruler.bottom() - 6.0);
+    press(&mut harness, below(20.0), Modifiers::NONE);
+    assert_near(cursor(&harness), secs(0.8) + px(&harness, 20.0));
+    press(&mut harness, below(5.0), Modifiers::NONE);
+    assert_eq!(cursor(&harness), secs(0.8));
+    press(&mut harness, below(5.0), Modifiers::ALT);
     assert_ne!(cursor(&harness), secs(0.8));
-    assert_near(
-        cursor(&harness),
-        secs(0.8) + px(&harness, flag_rect.width() / 2.0),
-    );
+    assert_near(cursor(&harness), secs(0.8) + px(&harness, 5.0));
 
     assert_eq!(steps(&harness), before, "щелчки проект не меняют");
     assert!(harness.state().editor.drag().is_none());

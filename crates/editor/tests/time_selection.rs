@@ -294,10 +294,19 @@ fn the_ruler_menu_cuts_or_drops_the_selection() {
 fn ctrl_delete_the_toolbar_and_the_edit_menu_cut_the_selection() {
     let mut harness = tape("span-keys");
     let xfade_start = secs(1.0) - Time::from_millis(5);
+    let before = harness.state().editor.session().serial();
 
-    // Ctrl+Delete без выделения ничего не делает
+    // Ctrl+Delete без выделения ничего не режет, а подсказывает, как выделить время
     key(&mut harness, CTRL, Key::Delete);
     assert_eq!(starts(&harness), vec![Time::ZERO]);
+    assert_eq!(
+        notice(&harness),
+        (
+            NoticeKind::Info,
+            "Выделения времени нет: протяните мышью по линейке над дорожками".into()
+        )
+    );
+    assert_eq!(harness.state().editor.session().serial(), before);
 
     harness.state_mut().editor.select_time(secs(1.0), secs(2.0));
     key(&mut harness, CTRL, Key::Delete);

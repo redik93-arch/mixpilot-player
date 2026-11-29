@@ -283,3 +283,65 @@ fn a_step_of_several_actions_is_all_or_nothing() {
         JournalEvent::Do { code, error: Some(_), .. } if code == "item-mute"
     ));
 }
+
+#[test]
+fn a_step_on_a_region_is_named_after_the_region() {
+    let mut session = Session::new(Project::new(48_000));
+    let region = session
+        .apply(Action::AddRegion {
+            from: secs(1.0),
+            to: secs(2.0),
+            name: String::new(),
+        })
+        .unwrap()
+        .marker
+        .unwrap();
+    assert_eq!(session.undo_label(), Some("Создать регион"));
+    let marker = session
+        .apply(Action::AddMarker {
+            pos: secs(3.0),
+            name: String::new(),
+        })
+        .unwrap()
+        .marker
+        .unwrap();
+
+    let rename = |marker| Action::RenameMarker {
+        marker,
+        name: "куплет".into(),
+    };
+    let shift = |marker| Action::MoveMarker {
+        marker,
+        pos: secs(4.0),
+    };
+    for (action, label) in [
+        (rename(region), "Переименовать регион"),
+        (rename(marker), "Переименовать маркер"),
+        (shift(region), "Передвинуть регион"),
+        (shift(marker), "Передвинуть маркер"),
+    ] {
+        session.apply(action).unwrap();
+        assert_eq!(session.undo_label(), Some(label));
+    }
+    // в журнал действие идёт под прежним кодом: проверки уроков узнают его по нему
+    assert!(matches!(
+        &session.journal().last().unwrap().event,
+        JournalEvent::Do { code, error: None, .. } if code == "move-marker"
+    ));
+
+    // и регион удаляется под своим именем: название шага берётся, пока регион ещё есть
+    session.apply(Action::RemoveMarker { marker: region }).unwrap();
+    assert_eq!(session.undo_label(), Some("Удалить регион"));
+    session.undo();
+    assert_eq!(session.redo_label(), Some("Удалить регион"));
+    session
+        .apply_all(vec![
+            Action::RemoveMarker { marker: region },
+            Action::RemoveMarker { marker },
+        ])
+        .unwrap();
+    assert_eq!(session.undo_label(), Some("Удалить регион"));
+    session.undo();
+    session.apply(Action::RemoveMarker { marker }).unwrap();
+    assert_eq!(session.undo_label(), Some("Удалить маркер"));
+}

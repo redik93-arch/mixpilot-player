@@ -35,7 +35,7 @@ impl GhostItem {
     }
 }
 
-/// Маркер или область преподавателя.
+/// Маркер или регион преподавателя.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GhostMarker {
     pub name: String,
@@ -218,7 +218,7 @@ pub fn describe(reference: &Project) -> Vec<String> {
         };
         lines.push(match marker.end {
             None => format!("Маркер {name} на {}.", clock(marker.pos)),
-            Some(end) => format!("Область {name} с {} по {}.", clock(marker.pos), clock(end)),
+            Some(end) => format!("Регион {name} с {} по {}.", clock(marker.pos), clock(end)),
         });
     }
     lines

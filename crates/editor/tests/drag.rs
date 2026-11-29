@@ -497,7 +497,7 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     editor.cancel_drag();
     assert_eq!(editor.session().serial(), steps);
 
-    // область едет целиком и прилипает своим началом; подпись зовёт её областью
+    // регион едет целиком и прилипает своим началом; подпись зовёт его регионом
     let region = editor
         .apply(Action::AddRegion {
             from: secs(6.5),
@@ -505,15 +505,15 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
             name: "припев".into(),
         })
         .and_then(|outcome| outcome.marker)
-        .expect("область встала");
+        .expect("регион встал");
     assert!(editor.begin_marker_drag(region, secs(6.7)));
     editor.drag_to(secs(6.21), 0, true);
     let moved = editor.shown().marker(region).unwrap();
     assert_eq!((moved.pos, moved.end), (secs(6.0), Some(secs(7.0))));
     assert_eq!(snapped(&editor), Some(secs(6.0)));
-    assert_eq!(editor.drag_readout().unwrap(), "Область «припев»: 0:06.000");
+    assert_eq!(editor.drag_readout().unwrap(), "Регион «припев»: 0:06.000");
     editor.cancel_drag();
-    // к концу области маркер прилипает так же, как к её началу
+    // к концу региона маркер прилипает так же, как к его началу
     assert!(editor.begin_marker_drag(marker, secs(2.5)));
     editor.drag_to(secs(7.54), 0, true);
     assert_eq!(place(&editor), secs(7.5));
