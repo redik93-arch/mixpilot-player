@@ -2,7 +2,7 @@
 
 use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
-use crate::media::Wave;
+use crate::media::{Spectrum, Wave};
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::containers::menu::SubMenuButton;
@@ -12,8 +12,11 @@ use egui::{
     Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
     WidgetInfo,
 };
+use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use mixpilot_editor_audio::peaks::BASE;
-use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
+use mixpilot_editor_audio::spectrogram::{byte_db, ROWS};
+use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, Spectrogram, WavFile};
+use mixpilot_editor_core::effect::hertz_text;
 use mixpilot_editor_core::{
     envelope_db, format_clock, Action, Channels, EnvPoint, FadeShape, Item, ItemGain, ItemId, Marker,
     MarkerId, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB,
@@ -143,6 +146,8 @@ pub struct Timeline {
     rows: Vec<Rangef>,
     /// Громкость элемента крутят колесом с Alt.
     wheel_gain: Option<WheelGain>,
+    /// Картинки спектрограмм записей: снимаются, когда спектрограмму впервые показали.
+    spectra: HashMap<String, SpectrumTiles>,
 }
 
 /// Громкость элементов, которую крутят колесом с Alt: элемента под указателем, а если он
@@ -572,6 +577,58 @@ fn screen_x(rect: Rect, view: &TimeView, time: Time) -> f32 {
     rect.left() + view.x_of(time).clamp(-1.0e6, 1.0e6) as f32
 }
 
+/// Столбцов спектрограммы в одной картинке.
+const SPECTRUM_TILE: usize = 2048;
+/// Уровни спектрограммы на экране, дБ: тише нижнего — темнота, громче верхнего — самый яркий цвет.
+const SPECTRUM_LOW_DB: f32 = -100.0;
+const SPECTRUM_HIGH_DB: f32 = -20.0;
+
+/// Картинки спектрограммы одной записи, слоями: в каждом следующем столбцы вчетверо длиннее.
+struct SpectrumTiles {
+    /// Спектрограмма, с которой картинки сняты.
+    of: Arc<Spectrogram>,
+    /// Картинки слоя: с какого его столбца, сколько столбцов, картинка. `None` — слой ещё не
+    /// понадобился.
+    levels: Vec<Option<Vec<(usize, usize, TextureHandle)>>>,
+}
+
+/// Цвет каждого уровня спектрограммы: от тёмного фона через фиолетовый и красный к светло-жёлтому.
+fn spectrum_palette() -> [Color32; 256] {
+    const STOPS: [(f32, [u8; 3]); 6] = [
+        (0.0, [14, 16, 26]),
+        (0.3, [52, 32, 98]),
+        (0.5, [126, 42, 122]),
+        (0.68, [206, 72, 70]),
+        (0.84, [242, 152, 52]),
+        (1.0, [255, 241, 176]),
+    ];
+    std::array::from_fn(|level| {
+        let db = byte_db(level as u8);
+        let t = ((db - SPECTRUM_LOW_DB) / (SPECTRUM_HIGH_DB - SPECTRUM_LOW_DB)).clamp(0.0, 1.0);
+        let upper = STOPS
+            .iter()
+            .position(|(at, _)| *at >= t)
+            .unwrap_or(STOPS.len() - 1)
+            .max(1);
+        let ((a, low), (b, high)) = (STOPS[upper - 1], STOPS[upper]);
+        let k = (t - a) / (b - a);
+        let mix = |i: usize| (f32::from(low[i]) + (f32::from(high[i]) - f32::from(low[i])) * k).round() as u8;
+        Color32::from_rgb(mix(0), mix(1), mix(2))
+    })
+}
+
+/// Слой спектрограммы: по `group` столбцов подряд сведены в один, в клетке — самое громкое.
+fn spectrum_level(spectrum: &Spectrogram, group: usize) -> Vec<u8> {
+    let mut out = vec![0u8; spectrum.columns().div_ceil(group) * ROWS];
+    for column in 0..spectrum.columns() {
+        let cell = &mut out[column / group * ROWS..][..ROWS];
+        for (slot, level) in cell.iter_mut().zip(spectrum.column(column)) {
+            *slot = (*slot).max(*level);
+        }
+    }
+    out
+}
+
 /// Полоса ленты, в которой у элемента рисуется волна и кривые фейдов: под полосой его имени.
 fn wave_band(lane: Rect) -> Rangef {
     Rangef::new(lane.top() + 5.0 + TITLE_HEIGHT + 1.0, lane.bottom() - 7.0)
@@ -772,6 +829,22 @@ impl Timeline {
         );
 
         editor.lane_width = ruler.width().max(1.0) as f64;
+        if editor.spectrogram() {
+            // картинки держатся, пока их запись в проекте и спектрограмма у неё та же
+            let shown = editor.shown_snapshot();
+            let alive: HashSet<*const Spectrogram> = shown
+                .sources
+                .iter()
+                .filter_map(|source| match editor.spectrum_of(source.id) {
+                    Some(Spectrum::Ready(spectrum)) => Some(Arc::as_ptr(spectrum)),
+                    _ => None,
+                })
+                .collect();
+            self.spectra
+                .retain(|_, tiles| alive.contains(&Arc::as_ptr(&tiles.of)));
+        } else {
+            self.spectra.clear();
+        }
         if editor.fit_pending {
             editor.zoom_fit();
         }
@@ -3417,6 +3490,19 @@ impl Timeline {
             note(&format!("запись не открылась: {why}"));
             return;
         }
+        if editor.spectrogram()
+            && self.spectrum(
+                painter,
+                editor,
+                &source.path,
+                item,
+                area,
+                lane,
+                color != theme::WAVE,
+            )
+        {
+            return;
+        }
         let view = editor.view;
         let rate = source.sample_rate as f64;
         let lanes = wave_lanes(source.channels, item.channels);
@@ -3557,6 +3643,186 @@ impl Timeline {
         painter
             .with_clip_rect(area.intersect(lane))
             .add(Shape::mesh(mesh));
+    }
+
+    /// Спектрограмма элемента вместо волны. `false` — её ещё нет: тогда рисуется волна, а в углу
+    /// — сколько спектрограммы уже готово.
+    #[allow(clippy::too_many_arguments)]
+    fn spectrum(
+        &mut self,
+        painter: &Painter,
+        editor: &Editor,
+        path: &str,
+        item: &Item,
+        area: Rect,
+        lane: Rect,
+        dim: bool,
+    ) -> bool {
+        let clip = area.intersect(lane);
+        let corner = |text: String| {
+            painter.with_clip_rect(clip).text(
+                pos2(clip.right() - 6.0, area.top() + 2.0),
+                Align2::RIGHT_TOP,
+                text,
+                FontId::proportional(11.0),
+                theme::TEXT_DIM,
+            );
+        };
+        let spectrum = match editor.spectrum_of(item.source) {
+            Some(Spectrum::Ready(spectrum)) => spectrum.clone(),
+            Some(Spectrum::Building(progress)) => {
+                let percent = progress.load(std::sync::atomic::Ordering::Relaxed) / 10;
+                corner(format!("спектрограмма: {percent}%"));
+                return false;
+            }
+            Some(Spectrum::Failed(why)) => {
+                corner(format!("спектрограмма не построилась: {why}"));
+                return false;
+            }
+            None => return false,
+        };
+        if spectrum.columns() == 0 || clip.width() <= 0.0 || area.height() < 6.0 {
+            return true;
+        }
+        let view = editor.view;
+        let rate = f64::from(spectrum.rate());
+        // столбцы мельче точки экрана берутся из слоя погрубее: в его столбце самое громкое из
+        // четырёх, и узкий свист не пропадает между точками
+        let per_point = rate / view.px_per_sec / spectrum.hop() as f64;
+        let mut level = 0;
+        while per_point / 4f64.powi(level as i32) > 2.0 && 4usize.pow(level as u32 + 1) < spectrum.columns() {
+            level += 1;
+        }
+        let column_frames = spectrum.hop() as f64 * 4f64.powi(level as i32);
+        let item_x0 = lane.left() as f64 + view.x_of(item.pos);
+        let offset = item.offset.as_secs_f64() * rate;
+        let x_of_column = |column: usize| {
+            (item_x0 + (column as f64 * column_frames - offset) / rate * view.px_per_sec) as f32
+        };
+        let clipped = painter.with_clip_rect(clip);
+        // заглушённый элемент виден тусклее, как и его волна
+        let tint = if dim {
+            Color32::from_gray(120)
+        } else {
+            Color32::WHITE
+        };
+        let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        for (first, count, texture) in self.spectrum_tiles(painter.ctx(), path, &spectrum, level) {
+            let (x0, x1) = (x_of_column(first), x_of_column(first + count));
+            if x1 < clip.left() || x0 > clip.right() {
+                continue;
+            }
+            clipped.image(
+                texture,
+                Rect::from_x_y_ranges(x0..=x1, area.y_range()),
+                whole,
+                tint,
+            );
+        }
+        // шкала частот у левого края того, что видно
+        let y_of = |hz: f64| area.bottom() - spectrum.share_of(hz) as f32 * area.height();
+        if area.height() >= 40.0 {
+            for (hz, label) in [(100.0, "100"), (1000.0, "1к"), (10_000.0, "10к")] {
+                if hz >= spectrum.high() {
+                    continue;
+                }
+                let y = y_of(hz);
+                clipped.hline(
+                    clip.left()..=clip.left() + 4.0,
+                    y,
+                    Stroke::new(1.0, theme::TEXT_DIM),
+                );
+                clipped.text(
+                    pos2(clip.left() + 6.0, y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(10.0),
+                    theme::TEXT_DIM,
+                );
+            }
+        }
+        // частота под указателем: по ней ищут звон
+        if let Some(pointer) = painter
+            .ctx()
+            .pointer_hover_pos()
+            .filter(|pos| clip.contains(*pos))
+        {
+            let share = f64::from((area.bottom() - pointer.y) / area.height());
+            let text = hertz_text(spectrum.freq_at(share) as f32);
+            // высота отмечена у краёв, а не линией поперёк: линия закрыла бы ту самую черту, на
+            // которую указывают
+            for edge in [clip.left()..=clip.left() + 8.0, clip.right() - 8.0..=clip.right()] {
+                clipped.hline(edge, pointer.y, Stroke::new(1.0, theme::TEXT));
+            }
+            // подпись на тёмной подложке, чтобы читалась и над ярким, и у правого края
+            let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::TEXT);
+            let size = galley.size();
+            let mut at = pointer + vec2(12.0, -8.0 - size.y);
+            if at.x + size.x > clip.right() - 4.0 {
+                at.x = pointer.x - 12.0 - size.x;
+            }
+            clipped.rect_filled(Rect::from_min_size(at, size).expand(3.0), 3.0, theme::PANEL);
+            clipped.galley(at, galley, theme::TEXT);
+        }
+        true
+    }
+
+    /// Картинки слоя `level` спектрограммы записи `path`: с какого столбца слоя, сколько
+    /// столбцов, картинка. Снимаются, когда слой впервые нужен.
+    fn spectrum_tiles(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        spectrum: &Arc<Spectrogram>,
+        level: usize,
+    ) -> Vec<(usize, usize, TextureId)> {
+        let fresh = self
+            .spectra
+            .get(path)
+            .is_some_and(|tiles| Arc::ptr_eq(&tiles.of, spectrum));
+        if !fresh {
+            self.spectra.insert(
+                path.to_string(),
+                SpectrumTiles {
+                    of: spectrum.clone(),
+                    levels: Vec::new(),
+                },
+            );
+        }
+        let Some(entry) = self.spectra.get_mut(path) else {
+            return Vec::new();
+        };
+        if entry.levels.len() <= level {
+            entry.levels.resize_with(level + 1, || None);
+        }
+        let tiles = entry.levels[level].get_or_insert_with(|| {
+            let data = spectrum_level(spectrum, 4usize.pow(level as u32));
+            let columns = data.len() / ROWS;
+            let palette = spectrum_palette();
+            (0..columns)
+                .step_by(SPECTRUM_TILE)
+                .map(|first| {
+                    let count = SPECTRUM_TILE.min(columns - first);
+                    let mut pixels = vec![Color32::BLACK; count * ROWS];
+                    for x in 0..count {
+                        for (row, value) in data[(first + x) * ROWS..][..ROWS].iter().enumerate() {
+                            // верхняя строка картинки — самые высокие частоты
+                            pixels[(ROWS - 1 - row) * count + x] = palette[usize::from(*value)];
+                        }
+                    }
+                    let texture = ctx.load_texture(
+                        format!("spectrum {path} {level} {first}"),
+                        ColorImage::new([count, ROWS], pixels),
+                        TextureOptions::LINEAR,
+                    );
+                    (first, count, texture)
+                })
+                .collect()
+        });
+        tiles
+            .iter()
+            .map(|(first, count, texture)| (*first, *count, texture.id()))
+            .collect()
     }
 
     fn scrollbar(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {

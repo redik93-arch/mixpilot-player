@@ -1,14 +1,14 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
-//! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез и эквалайзер во
-//! время звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное
+//! Настоящее окно само проходит короткий сценарий — импорт записи, спектрограмма на ленте, пуск,
+//! разрез и эквалайзер во время звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное
 //! открытие проекта, пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют там,
 //! где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
 
 use crate::app::EditorApp;
 use crate::editor::{db_text, NoticeKind};
 use crate::lesson::{prepare, Clock, LessonOptions, LessonRun, Stage, MOCK_ENV};
-use crate::media::Wave;
+use crate::media::{Spectrum, Wave};
 use crate::pane::{counts, PaneAction};
 use crate::{probe, theme};
 use egui::{Color32, ColorImage, ViewportCommand};
@@ -35,6 +35,8 @@ pub type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 enum Step {
     Import,
     Wave,
+    Spectrum,
+    SpectrumShown,
     Play,
     Export,
     Lesson,
@@ -49,6 +51,8 @@ impl Step {
         match self {
             Step::Import => "импорт записи",
             Step::Wave => "чтение волны",
+            Step::Spectrum => "спектрограмма",
+            Step::SpectrumShown => "спектрограмма на ленте",
             Step::Play => "воспроизведение",
             Step::Export => "экспорт и сохранение",
             Step::Lesson => "урок: первый экран и шаги",
@@ -188,15 +192,31 @@ impl Smoke {
                 let source = editor.project().sources[0].id;
                 match editor.wave_of(source) {
                     Some(Wave::Ready(_)) => {
-                        editor.toggle_play();
-                        if !editor.playing() {
-                            return Err("звук не пошёл".into());
-                        }
-                        Ok(Some(Step::Play))
+                        editor.set_spectrogram(true);
+                        Ok(Some(Step::Spectrum))
                     }
                     Some(Wave::Failed(why)) => Err(why.clone()),
                     _ => Ok(None),
                 }
+            }
+            Step::Spectrum => {
+                let source = self.app.editor.project().sources[0].id;
+                match self.app.editor.spectrum_of(source) {
+                    Some(Spectrum::Ready(_)) => Ok(Some(Step::SpectrumShown)),
+                    Some(Spectrum::Failed(why)) => Err(why.clone()),
+                    Some(Spectrum::Building(_)) => Ok(None),
+                    None => Err("спектрограмму никто не строит".into()),
+                }
+            }
+            Step::SpectrumShown => {
+                // этот кадр лента уже нарисовала спектрограммой: её картинки ушли в видеокарту
+                let editor = &mut self.app.editor;
+                editor.set_spectrogram(false);
+                editor.toggle_play();
+                if !editor.playing() {
+                    return Err("звук не пошёл".into());
+                }
+                Ok(Some(Step::Play))
             }
             Step::Play => {
                 let editor = &mut self.app.editor;
@@ -508,9 +528,9 @@ impl Smoke {
         }
         let report = result.map(|()| {
             let mut lines = vec![
-                "Проверка пройдена: запись импортирована, звук шёл, разрез, эквалайзер, маркер с \
-                 именем, экспорт, сохранение и открытие проекта сработали, пробный урок пройден до \
-                 отчёта."
+                "Проверка пройдена: запись импортирована, спектрограмма построена и показана, звук \
+                 шёл, разрез, эквалайзер, маркер с именем, экспорт, сохранение и открытие проекта \
+                 сработали, пробный урок пройден до отчёта."
                     .to_string(),
             ];
             lines.append(&mut self.notes);

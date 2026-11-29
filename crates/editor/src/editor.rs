@@ -5,7 +5,7 @@
 
 use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
-use crate::media::{Media, Wave};
+use crate::media::{Media, Spectrum, Wave};
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
@@ -252,6 +252,8 @@ pub struct Editor {
     chosen_effect: Option<EffectId>,
     /// Шумоподавление запоминает шум, пока идёт звук.
     learning: Option<NoiseLearning>,
+    /// Лента показывает спектрограммы записей вместо волн.
+    spectrogram: bool,
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
@@ -339,6 +341,7 @@ impl Editor {
             effects_track: None,
             chosen_effect: None,
             learning: None,
+            spectrogram: false,
             epoch: 1,
             started: Instant::now(),
         };
@@ -430,6 +433,41 @@ impl Editor {
     pub fn wave_of(&self, source: SourceId) -> Option<&Wave> {
         let source = self.shown().source(source)?;
         self.media.wave(&source.path)
+    }
+
+    /// Спектрограмма записи для ленты. Её строят, только пока лента показывает спектрограммы.
+    pub fn spectrum_of(&self, source: SourceId) -> Option<&Spectrum> {
+        let source = self.shown().source(source)?;
+        self.media.spectrum(&source.path)
+    }
+
+    /// Лента показывает спектрограммы записей вместо волн.
+    pub fn spectrogram(&self) -> bool {
+        self.spectrogram
+    }
+
+    /// Показывать на ленте спектрограммы вместо волн. Спектрограммы записей начинают строиться в
+    /// фоне, когда их впервые попросили показать.
+    pub fn set_spectrogram(&mut self, on: bool) {
+        if self.spectrogram == on {
+            return;
+        }
+        self.spectrogram = on;
+        if !on {
+            self.info("На ленте снова волна");
+            return;
+        }
+        let project = self.session.snapshot();
+        for source in &project.sources {
+            if let Some(file) = self.bank.get(source.id) {
+                self.media.request_spectrum(&source.path, file);
+            }
+        }
+        self.session.note("spectrogram");
+        self.info(
+            "Спектрограмма: внизу низкие частоты, вверху высокие, чем ярче, тем громче. Ровный свист \
+             (звон) виден яркой чертой поперёк записи, гул сети виден чертой у самого низа",
+        );
     }
 
     /// Почему запись не открылась.
@@ -595,6 +633,9 @@ impl Editor {
         for source in &project.sources {
             if let Some(file) = bank.get(source.id) {
                 self.media.request(&source.path, file);
+                if self.spectrogram {
+                    self.media.request_spectrum(&source.path, file);
+                }
             }
         }
         self.player.set_project(project.clone(), bank.clone());

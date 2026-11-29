@@ -1470,3 +1470,81 @@ fn the_lesson_pane() {
     shoot(harness, "25-урок-итог-с-тестом.png");
     assert!(window.opened.borrow().is_empty());
 }
+
+/// Запись со звоном: тихое шипение, тон с гармониками, как у голоса, а с первой по вторую
+/// секунду поверх — ровный свист 2500 Гц.
+fn ringing(path: &Path, seconds: f64) {
+    let frames = (RATE as f64 * seconds).round() as usize;
+    let mut seed: u32 = 11;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / RATE as f64;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let white = (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0;
+        let tau = 2.0 * std::f64::consts::PI;
+        let voice = (1..=6)
+            .map(|k| 0.12 / k as f64 * (tau * 180.0 * k as f64 * t).sin())
+            .sum::<f64>()
+            * (t * 2.5).sin().abs();
+        let mut sample = 0.003 * white + voice;
+        if (1.0..2.0).contains(&t) {
+            sample += 0.05 * (tau * 2500.0 * t).sin();
+        }
+        samples.extend_from_slice(&[sample as f32, sample as f32]);
+    }
+    let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Float32).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+}
+
+/// Свист спектрограммы: самые яркие цвета её шкалы, от оранжевого к светло-жёлтому.
+fn hot(pixel: egui::Color32) -> bool {
+    pixel.r() >= 230 && pixel.g() >= 130 && pixel.b() <= 190
+}
+
+/// Сколько столбцов точек в `area`, где есть хоть одна яркая точка.
+fn hot_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
+    (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
+        .filter(|x| ys.clone().any(|y| hot(image.pixels[y * image.size[0] + x])))
+        .count()
+}
+
+/// Спектрограмма вместо волны: свист — яркая черта на своей высоте и только там, где он звучит,
+/// а под указателем — его частота.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_spectrogram_shows_a_ringing_whistle_as_a_line() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-spectrogram").join("песня.wav");
+    ringing(&wav, 3.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    editor.set_spectrogram(true);
+    settle(&mut harness);
+    let lane = harness.get_by_label("Лента дорожки 1").rect();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    // спектрограмма занимает полосу волны: под заголовком элемента и до нижнего края
+    let (top, bottom) = (lane.top() + 5.0 + 17.0 + 1.0, lane.bottom() - 7.0);
+    let share = (2500f32 / 40.0).ln() / 400f32.ln();
+    let y = bottom - share * (bottom - top);
+    harness.event(egui::Event::PointerMoved(Pos2::new(x(1.5), y)));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "50-спектрограмма.png");
+    let strip = |from: f64, to: f64| egui::Rect::from_x_y_ranges(x(from)..=x(to), y - 3.0..=y + 3.0);
+    let whistle = strip(1.1, 1.4);
+    let width = whistle.width() as usize;
+    let lit = hot_columns(&image, whistle);
+    assert!(
+        lit * 10 >= width * 9,
+        "черта свиста: яркое в {lit} столбцах из {width}"
+    );
+    let (before, after) = (
+        hot_columns(&image, strip(0.2, 0.8)),
+        hot_columns(&image, strip(2.2, 2.8)),
+    );
+    assert_eq!((before, after), (0, 0), "до свиста и после него черты нет");
+}

@@ -975,6 +975,8 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
+                self.spectrogram_switch(ui);
+                ui.separator();
                 self.menu_item(ui, Command::Results);
             });
             ui.menu_button("Транспорт", |ui| {
@@ -1028,6 +1030,22 @@ impl EditorApp {
         };
         if response.on_hover_text(hint).clicked() {
             self.editor.set_auto_crossfade(!on);
+        }
+    }
+
+    /// Спектрограмма вместо волны: галочка в меню «Вид».
+    fn spectrogram_switch(&mut self, ui: &mut Ui) {
+        let on = self.editor.spectrogram();
+        let mut checked = on;
+        let response = ui
+            .checkbox(&mut checked, "Спектрограмма вместо волны")
+            .on_hover_text(
+                "Спектрограмма (Spectrogram): по высоте частоты, внизу низкие, вверху высокие; чем ярче, \
+                 тем громче. Звон микрофона — яркая черта поперёк записи, гул сети — черта у самого низа. \
+                 Частота под указателем видна рядом с ним",
+            );
+        if response.clicked() {
+            self.editor.set_spectrogram(!on);
         }
     }
 

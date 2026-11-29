@@ -2,6 +2,7 @@
 //!
 //! - `wav` — записи на диске: чтение с любого места без загрузки в память, запись готового файла;
 //! - `peaks` — волна записи для ленты;
+//! - `spectrogram` — спектрограмма записи для ленты: какие частоты где звучат;
 //! - `resample` — пересчёт частоты дискретизации;
 //! - `mix` — сведение проекта в стерео: одно и то же для воспроизведения и для файла;
 //! - `render` — готовый файл;
@@ -24,6 +25,7 @@ pub mod peaks;
 pub mod playback;
 pub mod render;
 pub mod resample;
+pub mod spectrogram;
 pub mod wav;
 
 pub use fx::{
@@ -34,4 +36,5 @@ pub use mix::{db_to_gain, item_peak, Library, Mixer, SourceBank};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};
 pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};
+pub use spectrogram::Spectrogram;
 pub use wav::{SampleFormat, WavError, WavFile, WavInfo, WavWriter};
