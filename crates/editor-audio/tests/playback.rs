@@ -4,7 +4,7 @@ mod common;
 
 use common::{bank, import, mix, noise, run, scratch, secs, write_wav};
 use mixpilot_editor_audio::playback::AudioCallback;
-use mixpilot_editor_audio::{Player, SampleFormat};
+use mixpilot_editor_audio::{Player, SampleFormat, SourceBank};
 use mixpilot_editor_core::{Action, Project, Time};
 use std::path::Path;
 use std::sync::Arc;
@@ -78,6 +78,47 @@ fn faded_in(mut expected: Vec<f32>) -> Vec<f32> {
         frame[1] *= g;
     }
     expected
+}
+
+/// Что слышно с повтором: от кадра `from` до конца повтора, потом снова и снова от его начала,
+/// всего `frames` кадров.
+fn round(
+    project: &Project,
+    bank: &SourceBank,
+    from: i64,
+    (start, end): (i64, i64),
+    frames: usize,
+) -> Vec<f32> {
+    let mut heard = Vec::with_capacity(frames * 2);
+    let mut at = from;
+    while heard.len() < frames * 2 {
+        let left = frames - heard.len() / 2;
+        let piece = if at < end {
+            ((end - at) as usize).min(left)
+        } else {
+            left
+        };
+        heard.extend(mix(project, bank, RATE, at, piece));
+        at += piece as i64;
+        if at == end {
+            at = start;
+        }
+    }
+    heard
+}
+
+/// Короткая моно-запись в 12 000 кадров (0,25 с) с начала проекта.
+fn short_project(dir: &Path) -> Project {
+    write_wav(
+        &dir.join("short.wav"),
+        RATE,
+        1,
+        SampleFormat::Pcm24,
+        &noise(3, 12_000, 24),
+    );
+    let mut project = Project::new(RATE);
+    import(&mut project, &dir.join("short.wav"), Time::ZERO, None);
+    project
 }
 
 /// Проект из одной стерео-записи в две секунды и одной моно на другой частоте.
@@ -474,4 +515,258 @@ fn dropping_a_playing_player_does_not_hang() {
     player.play(Time::ZERO);
     player.stop();
     drop(player);
+}
+
+#[test]
+fn repeat_goes_round_the_loop_without_a_break() {
+    let dir = scratch("play-repeat");
+    let project = Arc::new(sample_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    // повтор с 0,5 до 0,7 с, пуск левее него: звук доходит до конца повтора и идёт с его начала
+    player.set_loop(Some((secs(0.5), secs(0.7))));
+    assert_eq!(player.loop_range(), Some((secs(0.5), secs(0.7))));
+    player.play(secs(0.4));
+    let heard = pull(&player, &mut callback, 30_000);
+    let expected = faded_in(round(&project, &bank, 19_200, (24_000, 33_600), 30_000));
+    assert!(
+        heard == expected,
+        "звук с повтором отличается от сведения по кругу"
+    );
+    // 14 400 кадров до конца повтора, потом 15 600 по кругу длиной 9 600: место у кадра 30 000
+    let state = player.state();
+    let frame = state.position.to_frames(RATE);
+    assert!(
+        (30_000 - CARD_BLOCK as i64..=30_000).contains(&frame),
+        "кадр {frame}"
+    );
+    assert!(state.playing && !state.at_end);
+    assert_eq!(state.underruns, 0);
+}
+
+#[test]
+fn repeat_of_the_whole_project_does_not_end() {
+    let dir = scratch("play-repeat-all");
+    let project = Arc::new(short_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    player.set_loop(Some((Time::ZERO, project.end())));
+    player.play(secs(0.2));
+    // до конца проекта 2 400 кадров, ровно пять блоков карты
+    let mut heard = pull(&player, &mut callback, 2_400);
+    // место дошло до конца проекта и стоит там, пока карта не попросит дальше, а звук не кончился
+    std::thread::sleep(Duration::from_millis(20));
+    let state = player.state();
+    assert_eq!(state.position.to_frames(RATE), 12_000);
+    assert!(state.playing && !state.at_end, "{state:?}");
+    // следующий блок звучит с начала проекта, и место вместе с ним
+    heard.extend(pull(&player, &mut callback, CARD_BLOCK));
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(player.state().position.to_frames(RATE), CARD_BLOCK as i64);
+    heard.extend(pull(&player, &mut callback, 40_000 - 2_400 - CARD_BLOCK));
+    assert!(heard == faded_in(round(&project, &bank, 9_600, (0, 12_000), 40_000)));
+    let state = player.state();
+    assert!(state.playing && !state.at_end, "{state:?}");
+    assert!(state.position < project.end());
+    assert_eq!(state.underruns, 0);
+
+    // повтор выключили: звук доигрывает до конца проекта и кончается
+    player.set_loop(None);
+    assert_eq!(player.loop_range(), None);
+    let rest = drain(&player, &mut callback, 20);
+    assert!(rest.iter().any(|&s| s != 0.0));
+    let state = player.state();
+    assert!(state.playing && state.at_end, "{state:?}");
+}
+
+#[test]
+fn a_new_loop_is_heard_without_a_break() {
+    let dir = scratch("play-repeat-change");
+    let project = Arc::new(sample_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    player.set_loop(Some((secs(0.5), secs(1.5))));
+    player.play(secs(0.5));
+    let mut heard = pull(&player, &mut callback, 4_800);
+    // повтор укоротили, пока звук идёт: очередь не сбрасывается, звук доходит до нового конца
+    // и идёт по новому кругу
+    player.set_loop(Some((secs(0.5), secs(1.0))));
+    heard.extend(pull(&player, &mut callback, 50_000));
+    let expected = faded_in(round(&project, &bank, 24_000, (24_000, 48_000), 54_800));
+    assert!(heard == expected, "звук прервался или пошёл не по новому кругу");
+    assert_eq!(player.state().underruns, 0);
+}
+
+#[test]
+fn a_loop_too_short_or_left_of_the_start_is_not_repeated() {
+    let dir = scratch("play-repeat-none");
+    let project = Arc::new(sample_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    // 10 мс короче самого короткого повтора
+    player.set_loop(Some((secs(0.5), secs(0.51))));
+    assert_eq!(player.loop_range(), None);
+    // 1 000 кадров длиннее 20 мс, но короче блока сведения (1 024 кадра): в один блок попало бы
+    // два перескока
+    player.set_loop(Some((secs(0.5), secs(0.5) + Time::from_frames(1_000, RATE))));
+    assert_eq!(player.loop_range(), None);
+    // левее начала проекта звука нет: повтор начинается с 0:00
+    player.set_loop(Some((secs(-0.5), secs(0.3))));
+    assert_eq!(player.loop_range(), Some((Time::ZERO, secs(0.3))));
+    // повтор левее места пуска: звук идёт, как шёл бы без него
+    player.set_loop(Some((secs(0.1), secs(0.3))));
+    player.play(secs(0.4));
+    let heard = pull(&player, &mut callback, 20_000);
+    assert!(heard == faded_in(mix(&project, &bank, RATE, 19_200, 20_000)));
+}
+
+#[test]
+fn a_loop_past_the_end_of_the_project_comes_back_after_the_silence() {
+    let dir = scratch("play-repeat-past");
+    let project = Arc::new(short_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    // повтор с 0,1 до 0,4 с, а проект кончается на 0,25 с: после конца тишина, потом начало повтора
+    player.set_loop(Some((secs(0.1), secs(0.4))));
+    player.play(secs(0.2));
+    let heard = pull(&player, &mut callback, 30_000);
+    assert!(heard == faded_in(round(&project, &bank, 9_600, (4_800, 19_200), 30_000)));
+    let state = player.state();
+    assert!(state.playing && !state.at_end, "{state:?}");
+    assert_eq!(state.underruns, 0);
+}
+
+#[test]
+fn the_place_jumps_back_together_with_the_sound() {
+    let dir = scratch("play-repeat-place");
+    let project = Arc::new(sample_project(&dir));
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank(&project));
+    player.set_loop(Some((secs(0.5), secs(0.7))));
+    player.play(secs(0.4));
+    let frame = |player: &Player| player.state().position.to_frames(RATE);
+    pull(&player, &mut callback, 14_160);
+    // в этом блоке звук доходит до конца повтора через 240 кадров: место не уходит дальше конца,
+    // даже когда весь блок уже отзвучал
+    pull(&player, &mut callback, CARD_BLOCK);
+    assert!(
+        (33_360..=33_600).contains(&frame(&player)),
+        "кадр {}",
+        frame(&player)
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(frame(&player), 33_600);
+    // следующий блок звучит уже от начала повтора, и место вместе с ним
+    pull(&player, &mut callback, CARD_BLOCK);
+    assert!(
+        (24_240..=24_720).contains(&frame(&player)),
+        "кадр {}",
+        frame(&player)
+    );
+}
+
+#[test]
+fn a_loop_that_ends_on_the_edge_of_a_mixing_block_goes_round_too() {
+    // поток сведения считает звук блоками по 1 024 кадра от места пуска: здесь конец повтора
+    // приходится ровно на конец четвёртого блока
+    let dir = scratch("play-repeat-edge");
+    let project = Arc::new(sample_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    let (start, end) = (21_600, 19_200 + 4 * 1_024);
+    player.set_loop(Some((
+        Time::from_frames(start, RATE),
+        Time::from_frames(end, RATE),
+    )));
+    player.play(secs(0.4));
+    let heard = pull(&player, &mut callback, 12_000);
+    assert!(heard == faded_in(round(&project, &bank, 19_200, (start, end), 12_000)));
+}
+
+#[test]
+fn a_jump_while_repeating_forgets_the_turns_of_the_old_place() {
+    let dir = scratch("play-repeat-seek");
+    let project = Arc::new(sample_project(&dir));
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    player.set_loop(Some((secs(0.5), secs(0.7))));
+    // с 0,6 с до конца повтора 4 800 кадров, а очередь заполнена на 7 200 вперёд: перескок
+    // назад в ней уже лежит
+    player.play(secs(0.6));
+    pull(&player, &mut callback, 960);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while callback.queued() < 6_000 {
+        assert!(Instant::now() < deadline, "очередь не заполнилась за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // перемотка на 0,55 с: прежний перескок забыт, до нового 7 200 кадров
+    player.play(secs(0.55));
+    let frame = |player: &Player| player.state().position.to_frames(RATE);
+    let mut heard = pull(&player, &mut callback, 6_720);
+    assert!(
+        (32_640..=33_120).contains(&frame(&player)),
+        "кадр {}",
+        frame(&player)
+    );
+    heard.extend(pull(&player, &mut callback, 960));
+    assert!(
+        (24_000..=24_480).contains(&frame(&player)),
+        "кадр {}",
+        frame(&player)
+    );
+    assert!(heard == faded_in(round(&project, &bank, 26_400, (24_000, 33_600), 7_680)));
+}
+
+#[test]
+fn an_edit_at_the_turn_of_the_loop_fades_over_the_turn() {
+    let dir = scratch("play-repeat-edit");
+    let before = Arc::new(sample_project(&dir));
+    let bank = bank(&before);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(before.clone(), bank.clone());
+    // очередь в 7 200 кадров вмещает семь блоков сведения по 1 024: правка, сделанная при полной
+    // очереди, слышна с восьмого блока. Конец повтора — через 100 кадров после его начала
+    let switch = 7 * 1_024;
+    let (start, end) = (24_000, 19_200 + switch as i64 + 100);
+    player.set_loop(Some((
+        Time::from_frames(start, RATE),
+        Time::from_frames(end, RATE),
+    )));
+    player.play(secs(0.4));
+    settle(&player, &mut callback);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while callback.queued() < switch {
+        assert!(Instant::now() < deadline, "очередь не заполнилась за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut after = (*before).clone();
+    let track = after.tracks[0].id;
+    run(&mut after, Action::SetTrackMute { track, mute: true });
+    let after = Arc::new(after);
+    player.set_project(after.clone(), bank.clone());
+    let total = 20_000;
+    let heard = pull(&player, &mut callback, total);
+
+    // и прежнее, и новое состояние на переходе идут по кругу: первые 100 кадров перехода — до
+    // конца повтора, остальные — от его начала
+    let old = faded_in(round(&before, &bank, 19_200, (start, end), total));
+    let new = round(&after, &bank, 19_200, (start, end), total);
+    assert!(heard[..switch * 2] == old[..switch * 2]);
+    for k in 0..FADE {
+        let g = (k + 1) as f32 / FADE as f32;
+        for c in 0..2 {
+            let at = (switch + k) * 2 + c;
+            let want = old[at] + (new[at] - old[at]) * g;
+            assert_eq!(heard[at], want, "кадр перехода {k}");
+        }
+    }
+    assert!(heard[(switch + FADE) * 2..] == new[(switch + FADE) * 2..]);
+    assert_eq!(player.state().underruns, 0);
 }

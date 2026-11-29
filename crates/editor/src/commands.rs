@@ -30,8 +30,12 @@ pub enum Command {
     Region,
     PlayStop,
     StopReturn,
+    /// Включить или выключить повтор: звук по кругу в выделенном времени или по всему проекту.
+    Repeat,
     GoStart,
     GoEnd,
+    /// Набрать время, на которое встанет курсор.
+    GoToTime,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -60,7 +64,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 27] = [
+    pub const ALL: [Command; 29] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -80,10 +84,12 @@ impl Command {
         Command::NamedMarker,
         Command::Marker,
         Command::Region,
+        Command::Repeat,
         Command::StopReturn,
         Command::PlayStop,
         Command::GoStart,
         Command::GoEnd,
+        Command::GoToTime,
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomFit,
@@ -114,8 +120,10 @@ impl Command {
             Command::Region => "Создать регион из выделения",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
+            Command::Repeat => "Повтор",
             Command::GoStart => "В начало",
             Command::GoEnd => "В конец",
+            Command::GoToTime => "Перейти ко времени…",
             Command::ZoomIn => "Крупнее",
             Command::ZoomOut => "Мельче",
             Command::ZoomFit => "Весь проект",
@@ -144,11 +152,14 @@ impl Command {
         const REGION: [KeyboardShortcut; 1] = [key(SHIFT, Key::R)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
+        const REPEAT: [KeyboardShortcut; 1] = [key(NONE, Key::R)];
         const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
         const END: [KeyboardShortcut; 1] = [key(NONE, Key::End)];
+        const GO_TO_TIME: [KeyboardShortcut; 1] = [key(CTRL, Key::J)];
         const ZOOM_IN: [KeyboardShortcut; 2] = [key(NONE, Key::Plus), key(NONE, Key::Equals)];
         const ZOOM_OUT: [KeyboardShortcut; 1] = [key(NONE, Key::Minus)];
-        const ZOOM_FIT: [KeyboardShortcut; 1] = [key(CTRL, Key::Num0)];
+        // Ctrl+PgDn — как в REAPER, по нему этой клавише учат уроки
+        const ZOOM_FIT: [KeyboardShortcut; 2] = [key(CTRL, Key::Num0), key(CTRL, Key::PageDown)];
         match self {
             Command::New => &NEW,
             Command::Open => &OPEN,
@@ -171,8 +182,10 @@ impl Command {
             Command::Region => &REGION,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
+            Command::Repeat => &REPEAT,
             Command::GoStart => &START,
             Command::GoEnd => &END,
+            Command::GoToTime => &GO_TO_TIME,
             Command::ZoomIn => &ZOOM_IN,
             Command::ZoomOut => &ZOOM_OUT,
             Command::ZoomFit => &ZOOM_FIT,
@@ -258,6 +271,7 @@ mod tests {
             (Command::RippleDelete, Command::Delete),
             (Command::NamedMarker, Command::Marker),
             (Command::StopReturn, Command::PlayStop),
+            (Command::Region, Command::Repeat),
         ] {
             assert!(
                 position(with_shift) < position(without),
@@ -282,6 +296,8 @@ mod tests {
         assert_eq!(Command::Region.shortcut_text().as_deref(), Some("Shift+R"));
         assert_eq!(Command::RenameItem.shortcut_text().as_deref(), Some("F2"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
+        assert_eq!(Command::Repeat.shortcut_text().as_deref(), Some("R"));
+        assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());
     }

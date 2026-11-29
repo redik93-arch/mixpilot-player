@@ -161,9 +161,91 @@ pub fn format_clock(time: Time) -> String {
     }
 }
 
+/// Время, набранное человеком: «12:34», «1:02:03», «12:34,5» или секунды числом («754», «2,5»).
+/// Секунды после двоеточия и минуты после часов меньше 60, дробь пишется через точку или
+/// запятую. Отрицательного времени не бывает.
+pub fn parse_clock(text: &str) -> Option<Time> {
+    let text = text.trim().replace(',', ".");
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    let (whole, last) = parts.split_at(parts.len() - 1);
+    let digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    // секунды: целые и до девяти знаков после точки
+    let (int, frac) = last[0].split_once('.').unwrap_or((last[0], ""));
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) || frac.len() > 9 {
+        return None;
+    }
+    let mut secs: i64 = if int.is_empty() { 0 } else { int.parse().ok()? };
+    if !whole.is_empty() && secs >= 60 {
+        return None;
+    }
+    let frac_ticks = if frac.is_empty() {
+        0
+    } else {
+        let n: i128 = frac.parse().ok()?;
+        div_round(n * TICKS_PER_SECOND as i128, 10i128.pow(frac.len() as u32)) as i64
+    };
+    // минуты, а перед ними часы
+    for (i, part) in whole.iter().rev().enumerate() {
+        if part.is_empty() || !digits(part) {
+            return None;
+        }
+        let value: i64 = part.parse().ok()?;
+        if i == 0 && whole.len() == 2 && value >= 60 {
+            return None;
+        }
+        let scale = if i == 0 { 60 } else { 3600 };
+        secs = secs.checked_add(value.checked_mul(scale)?)?;
+    }
+    Some(Time(secs.checked_mul(TICKS_PER_SECOND)?.checked_add(frac_ticks)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_time_is_read_like_a_clock() {
+        assert_eq!(parse_clock("12:34"), Some(Time::from_secs(754)));
+        assert_eq!(parse_clock(" 12:34 "), Some(Time::from_secs(754)));
+        assert_eq!(parse_clock("12:34.000"), Some(Time::from_secs(754)));
+        assert_eq!(
+            parse_clock("1234"),
+            Some(Time::from_secs(1234)),
+            "без двоеточия — секунды"
+        );
+        assert_eq!(parse_clock("1:02:03"), Some(Time::from_secs(3723)));
+        assert_eq!(parse_clock("0:05,5"), Some(Time::from_millis(5500)));
+        assert_eq!(parse_clock("0:05.25"), Some(Time::from_millis(5250)));
+        assert_eq!(parse_clock("2,5"), Some(Time::from_millis(2500)));
+        assert_eq!(parse_clock(".5"), Some(Time::from_millis(500)));
+        assert_eq!(parse_clock("0"), Some(Time::ZERO));
+        // наносекунда — 0,7 тика: дробь округляется до ближайшего тика
+        assert_eq!(parse_clock("0.000000001"), Some(Time(1)));
+        // то, что показывают часы, читается обратно в то же время
+        let shown = Time::from_millis(3_723_456);
+        assert_eq!(parse_clock(&format_clock(shown)), Some(shown));
+        for wrong in [
+            "",
+            " ",
+            ":",
+            ":30",
+            "1:75",
+            "1:60:00",
+            "-3",
+            "12:34:56:78",
+            "1:02:03:04",
+            "1e3",
+            "12:3a",
+            "1..5",
+            "1,2,3",
+            "0.0000000001",
+        ] {
+            assert_eq!(parse_clock(wrong), None, "«{wrong}»");
+        }
+    }
 
     #[test]
     fn common_rates_divide_the_tick() {

@@ -415,6 +415,48 @@ fn an_item_name_is_typed_on_the_tape() {
     );
 }
 
+/// Повтор включён (кнопка у пуска горит зелёным), а в часах набирают время курсора.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn repeat_and_a_typed_time_in_the_transport() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-repeat");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.select_time(secs(1.0), secs(3.0));
+    editor.set_repeat(true);
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("12:34".into()));
+    harness.run_steps(3);
+    let on = harness.get_by_label("Повтор").rect();
+    let off = harness.get_by_label("В конец").rect();
+    let image = shoot(&mut harness, "40-повтор-и-время-курсора.png");
+    // горит только кнопка повтора
+    assert!(green_pixels(&image, on) > 200, "{}", green_pixels(&image, on));
+    assert_eq!(green_pixels(&image, off), 0);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(harness.state().editor.cursor(), secs(754.0));
+}
+
+/// Точка нарисована цветом звучащего места: зелёным, в том числе вполсилы на тёмном.
+fn green(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    g - r >= 20 && g - b >= 12
+}
+
+fn green_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| green(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
 /// Меню правой кнопки: у элемента — громкость, заглушение, разрез и удаление, у фейда — форма.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]

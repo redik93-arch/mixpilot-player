@@ -307,6 +307,7 @@ pub struct Desk {
     /// Номер открытого проекта.
     pub epoch: u64,
     pub playing: bool,
+    pub repeat: bool,
 }
 
 impl Default for Desk {
@@ -331,6 +332,7 @@ impl Desk {
             now_ms: START_MS,
             epoch: 1,
             playing: false,
+            repeat: false,
         }
     }
 
@@ -413,6 +415,7 @@ impl Desk {
             cursor: self.cursor,
             time_sel: self.time_sel,
             playing: self.playing,
+            repeat: self.repeat,
             journal: self.session.journal(),
         }
     }

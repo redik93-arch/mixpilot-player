@@ -8,8 +8,8 @@ use crate::pane::{Pane, PaneAction};
 use crate::theme;
 use crate::timeline::Timeline;
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, FontId, Layout, Painter, Rect, Response, RichText, Role,
-    Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, FontId, Key, Layout, Painter, Pos2, Rect, Response, RichText,
+    Role, Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time};
@@ -95,6 +95,17 @@ pub struct EditorApp {
     lesson_ask: Option<LessonAsk>,
     /// Чем открывается отчёт и папка ученика. Тесты ставят своё, чтобы не запускать браузер.
     opener: Box<dyn FnMut(&Path)>,
+    /// Поле в часах транспорта, пока в нём набирают время курсора.
+    clock: Option<ClockEdit>,
+}
+
+/// Время курсора, которое набирают в часах транспорта.
+struct ClockEdit {
+    text: String,
+    /// Поле только что открылось: ему отдаются клавиши, прежнее время выделено целиком.
+    fresh: bool,
+    /// Что показывали часы, когда поле открылось.
+    was: String,
 }
 
 impl EditorApp {
@@ -117,6 +128,7 @@ impl EditorApp {
             lesson: None,
             pane: Pane::default(),
             lesson_ask: None,
+            clock: None,
             opener: Box::new(open_in_system),
         }
     }
@@ -350,8 +362,10 @@ impl EditorApp {
             },
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
+            Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
             Command::GoStart => self.editor.go_start(),
             Command::GoEnd => self.editor.go_end(),
+            Command::GoToTime => self.open_clock(),
             Command::ZoomIn => self.editor.zoom(1.5),
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
@@ -901,9 +915,12 @@ impl EditorApp {
                     Command::StopReturn,
                     Command::GoStart,
                     Command::GoEnd,
+                    Command::GoToTime,
                 ] {
                     self.menu_item(ui, command);
                 }
+                ui.separator();
+                self.repeat_switch(ui, true);
             });
             if self.lesson.is_some() {
                 ui.menu_button("Урок", |ui| self.lesson_menu(ui));
@@ -943,6 +960,88 @@ impl EditorApp {
         };
         if response.on_hover_text(hint).clicked() {
             self.editor.set_auto_crossfade(!on);
+        }
+    }
+
+    /// Повтор: кнопка со стрелкой по кругу у пуска или галочка в меню «Транспорт».
+    fn repeat_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+        let on = self.editor.repeat();
+        let hint = format!(
+            "Повтор (R): звук идёт по кругу в выделенном времени, а без выделения — по всему проекту. \
+             Сейчас {}.",
+            if on { "включён" } else { "выключен" }
+        );
+        let clicked = if in_menu {
+            let mut checked = on;
+            ui.checkbox(&mut checked, "Повтор по кругу")
+                .on_hover_text(hint)
+                .clicked()
+        } else {
+            icon_button(ui, "Повтор", &hint, on, paint_repeat).clicked()
+        };
+        if clicked {
+            self.editor.set_repeat(!on);
+        }
+    }
+
+    /// Открыть поле в часах транспорта: в нём прежнее время, выделенное целиком, поверх него
+    /// набирают новое.
+    fn open_clock(&mut self) {
+        let text = format_clock(self.editor.now());
+        self.clock = Some(ClockEdit {
+            text: text.clone(),
+            fresh: true,
+            was: text,
+        });
+    }
+
+    /// Часы транспорта: место курсора, а во время звука — место, которое звучит. Двойной щелчок
+    /// по ним или Ctrl+J открывает поле, в котором набирают время курсора. Enter или щелчок мимо
+    /// поля ставят курсор, Escape оставляет его на месте.
+    fn clock(&mut self, ui: &mut Ui, playing: bool) {
+        let font = FontId::monospace(20.0);
+        if let Some(edit) = self.clock.as_mut() {
+            let mut output = egui::TextEdit::singleline(&mut edit.text)
+                .font(font)
+                .desired_width(132.0)
+                .char_limit(16)
+                .hint_text("12:34")
+                .show(ui);
+            if edit.fresh {
+                edit.fresh = false;
+                output.response.request_focus();
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(edit.text.chars().count()),
+                );
+                output.state.cursor.set_char_range(Some(all));
+                output.state.store(ui.ctx(), output.response.id);
+            }
+            if output.response.lost_focus() {
+                let escaped = ui.input(|i| i.key_pressed(Key::Escape));
+                if let Some(edit) = self.clock.take() {
+                    if !escaped && edit.text.trim() != edit.was {
+                        self.editor.go_to_typed(&edit.text);
+                    }
+                }
+            }
+            return;
+        }
+        let response = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(format_clock(self.editor.now()))
+                        .font(font)
+                        .color(if playing { theme::PLAYHEAD } else { theme::TEXT }),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_text(
+                "Место курсора, а во время звука — место, которое звучит. Двойной щелчок (или Ctrl+J) — \
+                 набрать время",
+            );
+        if response.double_clicked() {
+            self.open_clock();
         }
     }
 
@@ -1042,14 +1141,9 @@ impl EditorApp {
             if icon_button(ui, "В конец", "В конец (End)", false, paint_to_end).clicked() {
                 self.run(Command::GoEnd, &ctx);
             }
+            self.repeat_switch(ui, false);
             ui.add_space(8.0);
-            let clock = format_clock(self.editor.now());
-            ui.label(
-                RichText::new(clock)
-                    .font(FontId::monospace(20.0))
-                    .color(if playing { theme::PLAYHEAD } else { theme::TEXT }),
-            )
-            .on_hover_text("Место курсора, а во время звука — место, которое звучит");
+            self.clock(ui, playing);
             ui.add_space(12.0);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1297,6 +1391,30 @@ fn paint_play(painter: &Painter, rect: Rect, color: Color32) {
 
 fn paint_stop(painter: &Painter, rect: Rect, color: Color32) {
     painter.rect_filled(rect.shrink(0.5), 1.5, color);
+}
+
+/// Стрелка по кругу: дуга почти во весь круг и наконечник по её ходу.
+fn paint_repeat(painter: &Painter, rect: Rect, color: Color32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let center = rect.center();
+    let radius = rect.width() * 0.45;
+    let (from, to) = (-FRAC_PI_2 + 0.7, -FRAC_PI_2 + TAU - 0.5);
+    let at = |angle: f32| center + vec2(angle.cos(), angle.sin()) * radius;
+    let arc: Vec<Pos2> = (0..=24)
+        .map(|k| at(from + (to - from) * k as f32 / 24.0))
+        .collect();
+    painter.add(Shape::line(arc, Stroke::new(1.8, color)));
+    let end = at(to);
+    let (along, across) = (vec2(-to.sin(), to.cos()), vec2(to.cos(), to.sin()));
+    painter.add(Shape::convex_polygon(
+        vec![
+            end + along * 3.5,
+            end - along * 1.0 + across * 3.0,
+            end - along * 1.0 - across * 3.0,
+        ],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 fn paint_to_start(painter: &Painter, rect: Rect, color: Color32) {

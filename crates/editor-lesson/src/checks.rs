@@ -75,6 +75,8 @@ pub enum Seen {
     Pan(TrackId),
     /// Громкость дорожки была сдвинута.
     Vol(TrackId),
+    /// Повтор был включён.
+    Repeat,
 }
 
 /// Всё, на что смотрят проверки.
@@ -880,6 +882,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
         SeenWhat::Playing => (Ok(Seen::Playing), "воспроизведение включали"),
         SeenWhat::CursorMoved => (Ok(Seen::CursorMoved), "курсор двигали"),
         SeenWhat::TimeSel => (Ok(Seen::TimeSel), "выделение времени было"),
+        SeenWhat::Repeat => (Ok(Seen::Repeat), "повтор включали"),
         SeenWhat::Mute => (per_track(Seen::Mute), "кнопка M горела"),
         SeenWhat::Solo => (per_track(Seen::Solo), "кнопка S горела"),
         SeenWhat::Pan => (per_track(Seen::Pan), "панораму сдвигали"),
@@ -892,7 +895,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
     };
     let ok = ctx.seen.contains(&key);
     let place = match (key, track_ref) {
-        (Seen::Playing | Seen::CursorMoved | Seen::TimeSel, _) | (_, None) => String::new(),
+        (Seen::Playing | Seen::CursorMoved | Seen::TimeSel | Seen::Repeat, _) | (_, None) => String::new(),
         (_, Some(track_ref)) => format!(" ({})", track_label(track_ref)),
     };
     Verdict::new(

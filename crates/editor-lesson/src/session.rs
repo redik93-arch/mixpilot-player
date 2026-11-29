@@ -278,6 +278,8 @@ pub struct World<'a> {
     /// Выделение времени на линейке: начало и конец, секунды.
     pub time_sel: Option<(f64, f64)>,
     pub playing: bool,
+    /// Повтор включён.
+    pub repeat: bool,
     pub journal: &'a [JournalEntry],
 }
 
@@ -848,6 +850,7 @@ impl LessonSession {
                     match code.as_str() {
                         "play" => self.seen.insert(Seen::Playing),
                         "cursor" | "seek" => self.seen.insert(Seen::CursorMoved),
+                        "repeat" => self.seen.insert(Seen::Repeat),
                         _ => false,
                     };
                     None
@@ -876,6 +879,9 @@ impl LessonSession {
         }
         if world.time_sel.is_some_and(|(from, to)| to > from) {
             self.seen.insert(Seen::TimeSel);
+        }
+        if world.repeat {
+            self.seen.insert(Seen::Repeat);
         }
         for track in &world.project.tracks {
             if track.mute {

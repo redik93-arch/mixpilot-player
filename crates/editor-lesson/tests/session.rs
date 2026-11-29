@@ -728,6 +728,28 @@ fn playing_is_noticed_by_the_journal_and_by_the_transport() {
 }
 
 #[test]
+fn repeat_is_noticed_by_the_journal_and_by_the_transport() {
+    let lesson = parse(&changed("what: playing", "what: repeat")).unwrap();
+    // кнопка повтора оставляет заметку в журнале: её видно, даже если повтор сразу выключили
+    let mut class = Class::with_lesson(lesson.clone(), Regime::Learn);
+    assert_eq!(class.status(0, 0), "watching");
+    class.desk.session.note("play");
+    class.look();
+    assert_eq!(class.status(0, 0), "watching");
+    class.desk.session.note("repeat");
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+
+    // повтор уже был включён, когда урок начался: это тоже «включали»
+    let mut class = Class::with_lesson(lesson, Regime::Learn);
+    class.desk.repeat = true;
+    assert!(class.look());
+    class.desk.repeat = false;
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+}
+
+#[test]
 fn a_time_selection_is_noticed_and_remembered_for_the_step() {
     let lesson = parse(&changed("what: playing", "what: timeSel")).unwrap();
     let mut class = Class::with_lesson(lesson, Regime::Learn);

@@ -1376,3 +1376,89 @@ fn zoom_keeps_the_cursor_in_place() {
     editor.go_start();
     assert_eq!(editor.view.left, 0.0);
 }
+
+#[test]
+fn repeat_goes_round_the_selected_time_or_the_whole_project() {
+    let dir = scratch("repeat");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, mut card) = editor();
+    editor.import_files(&[wav]);
+    let steps = editor.session().serial();
+    assert!(!editor.repeat());
+    assert_eq!(editor.loop_range(), None);
+
+    // без выделения по кругу идёт весь проект
+    editor.set_repeat(true);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Повтор включён: звук идёт по кругу по всему проекту, а если выделить время — по нему".into()
+        )
+    );
+    assert_eq!(editor.player().loop_range(), Some((Time::ZERO, secs(2.0))));
+
+    // выделили время: по кругу идёт оно, и плеер узнаёт об этом с ближайшим кадром
+    editor.select_time(secs(0.5), secs(1.0));
+    editor.tick();
+    assert_eq!(editor.loop_range(), Some((secs(0.5), secs(1.0))));
+    assert_eq!(editor.player().loop_range(), Some((secs(0.5), secs(1.0))));
+    editor.set_cursor(secs(0.5));
+    editor.toggle_play();
+    // три четверти секунды звука: круг в полсекунды пройден, звук идёт дальше внутри выделения
+    assert_eq!(card.play(editor.player(), 36_000), 36_000);
+    editor.tick();
+    let at = editor.playhead().expect("звук идёт");
+    assert!((secs(0.5)..=secs(1.0)).contains(&at), "{} с", at.as_secs_f64());
+
+    // повтор не правка проекта: шагов отмены нет, а урок видит заметку в журнале
+    assert_eq!(editor.session().serial(), steps);
+    assert!(editor
+        .session()
+        .journal()
+        .iter()
+        .any(|entry| matches!(&entry.event, JournalEvent::Note { code } if code == "repeat")));
+
+    // повтор выключили: звук доигрывает до конца проекта и останавливается там
+    editor.set_repeat(false);
+    assert_eq!(notice_of(&editor).1, "Повтор выключен");
+    assert_eq!(editor.player().loop_range(), None);
+    card.play(editor.player(), 2 * RATE as usize);
+    wait(&mut editor, "звук кончился", |editor| {
+        !editor.playing()
+    });
+    assert_eq!(editor.cursor(), secs(2.0));
+}
+
+#[test]
+fn the_cursor_goes_to_the_typed_time() {
+    let dir = scratch("typed-time");
+    let wav = dir.join("a.wav");
+    tone(&wav, RATE, 1, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    assert!(editor.go_to_typed("0:01,5"));
+    assert_eq!(editor.cursor(), secs(1.5));
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Курсор на 0:01.500".into())
+    );
+    // правее конца проекта курсор тоже встаёт, и лента показывает его
+    assert!(editor.go_to_typed("12:34"));
+    assert_eq!(editor.cursor(), secs(754.0));
+    let x = editor.view.x_of(secs(754.0));
+    assert!((0.0..=editor.lane_width).contains(&x), "x = {x}");
+    // непонятное время курсор не двигает, а редактор подсказывает, как набирать
+    assert!(!editor.go_to_typed(" 12:75 "));
+    assert_eq!(editor.cursor(), secs(754.0));
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Warning,
+            "Время «12:75» не понято: наберите минуты и секунды через двоеточие (12:34) или секунды \
+             числом (754)"
+                .into()
+        )
+    );
+}

@@ -271,6 +271,7 @@ fn world(editor: &Editor, now_ms: i64) -> World<'_> {
             .time_selection()
             .map(|(from, to)| (from.as_secs_f64(), to.as_secs_f64())),
         playing: editor.playing(),
+        repeat: editor.repeat(),
         journal: session.journal(),
     }
 }

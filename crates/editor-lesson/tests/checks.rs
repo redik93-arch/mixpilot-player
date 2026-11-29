@@ -702,6 +702,13 @@ fn what_the_student_did_is_remembered_per_step() {
     );
     desk.seen.insert(Seen::TimeSel);
     assert_eq!(desk.see("type: seen, what: timeSel"), yes("да"));
+    let repeat = desk.verdict("type: seen, what: repeat");
+    assert_eq!(
+        (repeat.ok, repeat.detail.as_str()),
+        (Some(false), "повтор включали: хотя бы раз за этот шаг")
+    );
+    desk.seen.insert(Seen::Repeat);
+    assert_eq!(desk.see("type: seen, what: repeat"), yes("да"));
 
     let mute = desk.verdict("type: seen, what: mute, track: 1");
     assert_eq!(
@@ -1113,7 +1120,7 @@ fn checks_the_editor_cannot_count_say_so() {
         "type: item, track: 1, prop: chanMode, equals: 2",
         "type: project, prop: tabs, equals: 1",
         "type: project, prop: mediaInside, equals: true",
-        "type: seen, what: repeat",
+        "type: seen, what: paused",
         "type: render, prop: format, equals: wav",
     ] {
         let verdict = desk.verdict(fields);

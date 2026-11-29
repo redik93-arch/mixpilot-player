@@ -11,8 +11,8 @@ use mixpilot_editor_audio::{
     SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, Action, ActionError, ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId,
-    Time, TrackId,
+    file, format_clock, parse_clock, Action, ActionError, ItemId, Marker, MarkerId, Outcome, Project,
+    Session, SourceId, Time, TrackId,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -169,6 +169,10 @@ pub struct Editor {
     /// Привязка: то, что тянут мышью, и курсор после щелчка по линейке прилипают к маркерам,
     /// краям регионов и элементов, курсору и началу проекта.
     snap: bool,
+    /// Повтор: звук ходит по кругу в выделенном времени, а без выделения — по всему проекту.
+    repeat: bool,
+    /// Отрезок повтора, который плеер уже знает.
+    applied_loop: Option<(Time, Time)>,
     /// Место, с которого начато прослушивание: к нему возвращает «стоп с возвратом».
     played_from: Time,
     pub view: TimeView,
@@ -241,6 +245,8 @@ impl Editor {
             time_sel: None,
             auto_crossfade: true,
             snap: true,
+            repeat: false,
+            applied_loop: None,
             played_from: Time::ZERO,
             view: TimeView::default(),
             lane_width: 1000.0,
@@ -427,6 +433,7 @@ impl Editor {
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.media.poll();
         self.watch_output();
+        self.sync_loop();
         let state = self.player.state();
         if state.playing && state.at_end {
             self.player.stop();
@@ -478,6 +485,7 @@ impl Editor {
         // прежний плеер уходит целиком: его поток сведения отпускает записи
         self.player = fresh;
         self.player.set_project(self.shown_snapshot(), self.bank.clone());
+        self.player.set_loop(self.applied_loop);
         if state.playing {
             self.player.play(state.position);
         }
@@ -1104,6 +1112,47 @@ impl Editor {
         self.snap != alt
     }
 
+    /// Повтор включён.
+    pub fn repeat(&self) -> bool {
+        self.repeat
+    }
+
+    pub fn set_repeat(&mut self, on: bool) {
+        self.repeat = on;
+        if on {
+            self.session.note("repeat");
+        }
+        self.sync_loop();
+        self.info(match (on, self.time_sel.is_some()) {
+            (true, true) => "Повтор включён: звук идёт по кругу в выделенном времени",
+            (true, false) => {
+                "Повтор включён: звук идёт по кругу по всему проекту, а если выделить время — по нему"
+            }
+            (false, _) => "Повтор выключен",
+        });
+    }
+
+    /// Что повторяется: выделенное время, а без него весь проект. Без повтора ничего.
+    pub fn loop_range(&self) -> Option<(Time, Time)> {
+        if !self.repeat {
+            return None;
+        }
+        self.time_sel.or_else(|| {
+            let end = self.project().end();
+            (!end.is_zero()).then_some((Time::ZERO, end))
+        })
+    }
+
+    /// Сказать плееру, что повторять, если это переменилось: выделение сдвинули, проект
+    /// удлинился, повтор включили или выключили. Звук при этом не прерывается.
+    fn sync_loop(&mut self) {
+        let wanted = self.loop_range();
+        if wanted != self.applied_loop {
+            self.player.set_loop(wanted);
+            self.applied_loop = wanted;
+        }
+    }
+
     /// «Удалить выделенную область»: выделенное время уходит со всех дорожек вместе с маркерами в
     /// нём, а всё правее подтягивается к его началу. С автокроссфейдом куски на стыке заходят
     /// друг на друга на 10 мс и сходятся кроссфейдом. Курсор встаёт на стык, выделение снимается.
@@ -1301,6 +1350,27 @@ impl Editor {
             self.session.note("seek");
         } else {
             self.session.note("cursor");
+        }
+    }
+
+    /// Курсор на набранное время: «12:34», «1:02:03,5» или секунды числом. Возвращает, понял ли
+    /// редактор набранное; если нет, он говорит, как набирать. Во время звука звук идёт оттуда.
+    pub fn go_to_typed(&mut self, text: &str) -> bool {
+        match parse_clock(text) {
+            Some(time) => {
+                self.set_cursor(time);
+                self.view.reveal(self.cursor, self.lane_width);
+                self.info(format!("Курсор на {}", format_clock(self.cursor)));
+                true
+            }
+            None => {
+                self.warn(format!(
+                    "Время «{}» не понято: наберите минуты и секунды через двоеточие (12:34) или секунды \
+                     числом (754)",
+                    text.trim()
+                ));
+                false
+            }
         }
     }
 

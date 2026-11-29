@@ -446,7 +446,6 @@ impl Check {
             },
             CheckKind::Seen { what, track } => track.as_ref().and_then(master).or_else(|| match what {
                 SeenWhat::Paused => Some("паузы в редакторе нет: стоп оставляет курсор на месте".to_string()),
-                SeenWhat::Repeat => Some("повтора в редакторе пока нет".to_string()),
                 _ => None,
             }),
             CheckKind::Render { prop } => (*prop != RenderProp::Exists).then(|| {

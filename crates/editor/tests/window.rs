@@ -31,6 +31,7 @@ fn every_control_is_in_place_and_has_a_name() {
         "В начало",
         "Пуск",
         "В конец",
+        "Повтор",
     ] {
         assert!(
             !harness
@@ -197,6 +198,16 @@ fn keys_run_the_same_commands() {
     assert_eq!(harness.state().editor.cursor(), secs(1.0));
     key(&mut harness, Modifiers::NONE, Key::Home);
     assert_eq!(harness.state().editor.cursor(), Time::ZERO);
+
+    // Ctrl+0 и Ctrl+PgDn показывают весь проект
+    harness.state_mut().editor.zoom_fit();
+    let fit = harness.state().editor.view.px_per_sec;
+    for whole in [Key::Num0, Key::PageDown] {
+        harness.state_mut().editor.zoom(4.0);
+        harness.run_steps(2);
+        key(&mut harness, CTRL, whole);
+        assert_eq!(harness.state().editor.view.px_per_sec, fit, "{whole:?}");
+    }
 
     key(&mut harness, Modifiers::NONE, Key::Space);
     assert!(harness.state().editor.playing(), "пробел пускает звук");

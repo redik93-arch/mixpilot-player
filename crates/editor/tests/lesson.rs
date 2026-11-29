@@ -447,6 +447,44 @@ fn a_cut_of_selected_time_passes_the_joint_checks() {
 }
 
 #[test]
+fn repeat_left_on_from_the_step_before_is_seen() {
+    let dir = scratch("lesson-repeat");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    // второй шаг пробного урока заменён прослушиванием по кругу
+    let yaml = lesson_dir.join("lesson.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    let (from, to) = (
+        text.find("  - id: trim").unwrap(),
+        text.find("  - id: export").unwrap(),
+    );
+    let listen = "  - id: listen
+    title: Послушай по кругу
+    text: Выдели время и включи повтор.
+    checks:
+      - id: looped
+        type: seen
+        what: repeat
+        severity: soft
+        message: Повтор включали
+";
+    std::fs::write(&yaml, format!("{}{listen}{}", &text[..from], &text[to..])).unwrap();
+    let mut class = class_in(&dir, &lesson_dir, Regime::Practice, "Иван Петров");
+    class.start();
+    // повтор включили ещё на первом шаге: на втором он так и включён, и шаг это видит
+    class.editor.set_repeat(true);
+    class.tick();
+    assert!(class.run.answer_step_quiz(&class.editor, &[Some(0)]));
+    assert!(
+        class.run.next(&mut class.editor, false),
+        "{:?}",
+        class.run.flash()
+    );
+    assert_eq!(class.step(), 1);
+    class.tick();
+    assert_eq!(class.status("looped"), Status::Ok, "{:?}", class.check("looped"));
+}
+
+#[test]
 fn hints_come_in_order_and_then_the_theory() {
     let mut class = class("lesson-hints", Regime::Learn);
     assert!(class.run.hint(&class.editor).is_none(), "урок ещё не начат");

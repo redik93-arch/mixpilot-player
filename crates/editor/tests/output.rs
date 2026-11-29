@@ -103,6 +103,33 @@ fn sound_moves_to_the_new_card_and_goes_on_from_the_same_place() {
 }
 
 #[test]
+fn repeat_goes_on_on_the_new_card() {
+    let (mut editor, mut speakers, fault, system) = desk("output-switch-repeat");
+    let (player, mut phones, _phones_fault) = plugged("Наушники");
+    system.add(player);
+    editor.select_time(secs(0.5), secs(1.0));
+    editor.set_repeat(true);
+    editor.set_cursor(secs(0.5));
+    editor.toggle_play();
+    assert_eq!(speakers.play(editor.player(), 12_000), 12_000);
+
+    pull_out(&fault);
+    editor.tick();
+
+    assert_eq!(editor.player().output_name(), Some("Наушники"));
+    assert_eq!(
+        editor.player().loop_range(),
+        Some((secs(0.5), secs(1.0))),
+        "новая карта знает, что повторять"
+    );
+    // секунда на новой карте: звук прошёл два круга и всё ещё внутри выделения
+    assert_eq!(phones.play(editor.player(), 48_000), 48_000);
+    editor.tick();
+    let at = editor.playhead().expect("звук идёт");
+    assert!((secs(0.5)..=secs(1.0)).contains(&at), "{} с", at.as_secs_f64());
+}
+
+#[test]
 fn a_stopped_editor_stays_stopped_on_the_new_card() {
     let (mut editor, mut speakers, fault, system) = desk("output-switch-stopped");
     let (player, mut phones, _phones_fault) = plugged("Наушники");

@@ -475,7 +475,6 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
             "prop: tabs\n        equals: 1",
             "вкладок нет",
         ),
-        ("what: mute\n        track: 1", "what: repeat", "повтора"),
         ("what: mute\n        track: 1", "what: paused", "паузы"),
         (
             "prop: exists\n        message: Готовый",
