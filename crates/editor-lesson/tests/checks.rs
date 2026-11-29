@@ -544,6 +544,28 @@ fn the_project_is_checked_as_a_whole() {
     desk.cursor = 12.34;
     assert_eq!(desk.see("type: project, prop: cursor, min: 10"), yes("0:12,3"));
 
+    // у выделения времени проверяется длина; когда его нет, длина нулевая
+    let wanted = "type: project, prop: timeSel, min: 1.5";
+    let none = desk.verdict(wanted);
+    assert_eq!(
+        (none.ok, none.value.as_str(), none.detail.as_str()),
+        (Some(false), "нет выделения", "не меньше 1,50 с")
+    );
+    desk.time_sel = Some((2.0, 2.0));
+    assert_eq!(desk.see(wanted), no("нет выделения"));
+    desk.time_sel = Some((1.0, 3.25));
+    assert_eq!(desk.see(wanted), yes("0:01,0–0:03,3 (2,25 с)"));
+    assert_eq!(
+        desk.see("type: project, prop: timeSel, max: 0.5"),
+        no("0:01,0–0:03,3 (2,25 с)")
+    );
+    desk.time_sel = Some((4.0, 4.4));
+    assert_eq!(
+        desk.see("type: project, prop: timeSel, max: 0.5"),
+        yes("0:04,0–0:04,4 (400 мс)")
+    );
+    desk.time_sel = None;
+
     // не сохранён, сохранён, изменён после сохранения
     let saved = desk.verdict("type: project, prop: saved, equals: true");
     assert_eq!(
@@ -673,6 +695,13 @@ fn what_the_student_did_is_remembered_per_step() {
     assert_eq!(desk.see("type: seen, what: cursorMoved"), no("пока нет"));
     desk.seen.insert(Seen::CursorMoved);
     assert_eq!(desk.see("type: seen, what: cursorMoved"), yes("да"));
+    let selected = desk.verdict("type: seen, what: timeSel");
+    assert_eq!(
+        (selected.ok, selected.detail.as_str()),
+        (Some(false), "выделение времени было: хотя бы раз за этот шаг")
+    );
+    desk.seen.insert(Seen::TimeSel);
+    assert_eq!(desk.see("type: seen, what: timeSel"), yes("да"));
 
     let mute = desk.verdict("type: seen, what: mute, track: 1");
     assert_eq!(
@@ -1082,7 +1111,7 @@ fn checks_the_editor_cannot_count_say_so() {
         "type: envelope, track: 1",
         "type: track, track: master, prop: vol, max: 0",
         "type: item, track: 1, prop: chanMode, equals: 2",
-        "type: project, prop: timeSel, min: 1",
+        "type: project, prop: tabs, equals: 1",
         "type: project, prop: mediaInside, equals: true",
         "type: seen, what: repeat",
         "type: render, prop: format, equals: wav",

@@ -3,7 +3,7 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
-use crate::drag::Drag;
+use crate::drag::{length_text, Drag};
 use crate::media::{Media, Wave};
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 
 /// Частота нового проекта, пока в нём нет записей. Первая запись приносит свою.
 pub const DEFAULT_RATE: u32 = 48_000;
+
+/// Длина автокроссфейда на стыке после «Удалить выделенную область», мс: стык не щёлкает, а
+/// звука по краям вырезанного в нём почти не слышно.
+pub const CROSSFADE_MS: i64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -158,6 +162,10 @@ pub struct Editor {
     pub(crate) drag: Option<Drag>,
     cursor: Time,
     selection: BTreeSet<ItemId>,
+    /// Выделение времени на линейке: от и до, начало раньше конца.
+    time_sel: Option<(Time, Time)>,
+    /// Автокроссфейд: стык после «Удалить выделенную область» сходится кроссфейдом.
+    auto_crossfade: bool,
     /// Место, с которого начато прослушивание: к нему возвращает «стоп с возвратом».
     played_from: Time,
     pub view: TimeView,
@@ -227,6 +235,8 @@ impl Editor {
             drag: None,
             cursor: Time::ZERO,
             selection: BTreeSet::new(),
+            time_sel: None,
+            auto_crossfade: true,
             played_from: Time::ZERO,
             view: TimeView::default(),
             lane_width: 1000.0,
@@ -514,6 +524,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.played_from = Time::ZERO;
         self.selection.clear();
+        self.time_sel = None;
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
         // уже остановлен, потоки волн останавливает `clear`, а поток сведения дожидаемся в конце
@@ -1035,6 +1046,84 @@ impl Editor {
                 format!("Элементы перемещены к курсору, на {}", format_clock(at))
             });
         }
+    }
+
+    // ---- выделение времени ----
+
+    /// Выделение времени: от и до, начало раньше конца.
+    pub fn time_selection(&self) -> Option<(Time, Time)> {
+        self.time_sel
+    }
+
+    /// Выделить время между `a` и `b`, в каком порядке их ни назови. Края встают на границы
+    /// сэмплов и не уходят левее начала проекта; выделение нулевой длины снимается.
+    pub fn select_time(&mut self, a: Time, b: Time) {
+        let (from, to) = (self.on_grid(a.min(b)), self.on_grid(a.max(b)));
+        self.time_sel = (to > from).then_some((from, to));
+    }
+
+    pub fn clear_time_selection(&mut self) {
+        self.time_sel = None;
+    }
+
+    /// Автокроссфейд включён.
+    pub fn auto_crossfade(&self) -> bool {
+        self.auto_crossfade
+    }
+
+    pub fn set_auto_crossfade(&mut self, on: bool) {
+        self.auto_crossfade = on;
+        self.info(if on {
+            "Автокроссфейд включён: стык после «Удалить выделенную область» сойдётся кроссфейдом 10 мс"
+        } else {
+            "Автокроссфейд выключен: после «Удалить выделенную область» куски встанут встык"
+        });
+    }
+
+    /// «Удалить выделенную область»: выделенное время уходит со всех дорожек вместе с маркерами в
+    /// нём, а всё правее подтягивается к его началу. С автокроссфейдом куски на стыке заходят
+    /// друг на друга на 10 мс и сходятся кроссфейдом. Курсор встаёт на стык, выделение снимается.
+    pub fn delete_time_selection(&mut self) {
+        let Some((from, to)) = self.time_sel else {
+            self.info("Выделения времени нет: протяните мышью по линейке над дорожками");
+            return;
+        };
+        let xfade = if self.auto_crossfade {
+            Time::from_millis(CROSSFADE_MS).snap_to_frames(self.project().sample_rate)
+        } else {
+            Time::ZERO
+        };
+        let action = Action::DeleteRange {
+            from,
+            to,
+            tracks: Vec::new(),
+            ripple: true,
+            xfade,
+        };
+        if self.apply(action).is_none() {
+            return;
+        }
+        self.time_sel = None;
+        self.set_cursor(from);
+        // кроссфейд выходит не всегда: за краем куска может не быть звука
+        let crossfaded = !xfade.is_zero()
+            && self.project().tracks.iter().any(|track| {
+                track
+                    .items
+                    .iter()
+                    .any(|item| item.pos < from && item.end() > from && item.fade_out.len == xfade)
+            });
+        let joint = if crossfaded {
+            format!(", на стыке кроссфейд {CROSSFADE_MS} мс")
+        } else {
+            String::new()
+        };
+        self.info(format!(
+            "Удалено {}–{} ({}), всё правее подтянулось{joint}",
+            format_clock(from),
+            format_clock(to),
+            length_text(to - from)
+        ));
     }
 
     /// Удалить выделенные элементы. С `ripple` всё, что правее на той же дорожке, подтягивается.

@@ -267,6 +267,9 @@ fn world(editor: &Editor, now_ms: i64) -> World<'_> {
         serial: session.serial(),
         epoch: editor.epoch(),
         cursor: editor.cursor().as_secs_f64(),
+        time_sel: editor
+            .time_selection()
+            .map(|(from, to)| (from.as_secs_f64(), to.as_secs_f64())),
         playing: editor.playing(),
         journal: session.journal(),
     }

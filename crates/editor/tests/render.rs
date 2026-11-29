@@ -363,6 +363,175 @@ fn the_item_menu_and_the_fade_shapes() {
     shoot(&mut harness, "27-меню-формы-фейда.png");
 }
 
+/// Точка нарисована цветом выделения времени: бирюзовым, у которого зелёного и синего поровну.
+/// У элементов, волны и кнопок синего заметно больше, чем зелёного, у звучащего места наоборот.
+fn turquoise(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    g >= 70 && g - r >= 30 && (g - b).abs() <= 20
+}
+
+fn turquoise_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| turquoise(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована цветом кривой фейда: светло-серым, у которого красного, зелёного и синего
+/// почти поровну. Волна и рамки элементов синие, курсор белый.
+fn fade_line(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    (110..235).contains(&r) && (r - g).abs() <= 25 && (g - b).abs() <= 25
+}
+
+fn fade_line_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| fade_line(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Сумма яркостей точек снимка внутри `area`.
+fn brightness(image: &egui::ColorImage, area: egui::Rect) -> u64 {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let pixel = image.pixels[y * image.size[0] + x];
+            u64::from(pixel.r()) + u64::from(pixel.g()) + u64::from(pixel.b())
+        })
+        .sum()
+}
+
+/// Выделение времени: его тянут по линейке, оно лежит полосой на линейке и лёгкой заливкой на
+/// дорожках, у него своё меню, а после «Удалить выделенную область» на стыке кроссфейд.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_time_selection_on_the_tape() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-time-selection");
+    settle(&mut harness);
+    let tape = Tape::of(&harness);
+    let image = harness.render().expect("окно нарисовалось");
+    let before = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    assert_eq!(
+        turquoise_pixels(&before, tape.ruler),
+        0,
+        "до выделения бирюзового нет"
+    );
+
+    // выделение тянут по линейке: у указателя написано, что выделено
+    let y = tape.ruler.bottom() - 6.0;
+    let (from, to) = (Pos2::new(tape.x(2.0), y), Pos2::new(tape.x(3.0), y));
+    down(&mut harness, from, Modifiers::NONE);
+    move_to(&mut harness, Pos2::new(tape.x(2.5), y));
+    move_to(&mut harness, to);
+    assert!(harness
+        .state()
+        .readout()
+        .is_some_and(|text| text.starts_with("Выделено")));
+    shoot(&mut harness, "33-выделение-тянут-по-линейке.png");
+    up(&mut harness, to);
+    let (start, end) = harness.state().editor.time_selection().expect("время выделено");
+    let image = shoot(&mut harness, "34-выделение-времени.png");
+
+    // на линейке полоса во всю ширину выделения, и больше нигде
+    let (_, under_flags) = tape.flags();
+    let (x0, x1) = (
+        tape.lane.left() + tape.view.x_of(start) as f32,
+        tape.lane.left() + tape.view.x_of(end) as f32,
+    );
+    let inside = Tape::cut(under_flags, x0 + 3.0, x1 - 3.0);
+    let area = (inside.width() * inside.height()) as usize;
+    assert!(
+        turquoise_pixels(&image, inside) * 2 > area,
+        "полоса выделения на линейке: {} из {area}",
+        turquoise_pixels(&image, inside)
+    );
+    for outside in [
+        Tape::cut(tape.ruler, tape.ruler.left(), x0 - 3.0),
+        Tape::cut(tape.ruler, x1 + 3.0, tape.ruler.right()),
+    ] {
+        assert_eq!(turquoise_pixels(&image, outside), 0, "линейка вне выделения");
+    }
+    // конец выделения — линия через дорожки и место под ними. На начале стоит курсор: его
+    // белая линия рисуется поверх
+    let column = Tape::cut(tape.below, x1 - 1.5, x1 + 1.5);
+    assert!(
+        turquoise_pixels(&image, column) > 20,
+        "край выделения под дорожками"
+    );
+    assert_eq!(
+        harness.state().editor.cursor(),
+        start,
+        "курсор в начале выделения"
+    );
+    // на дорожке внутри выделения светлее, чем было, а вне его всё как было
+    let lane = Tape::cut(tape.lane, x0 + 3.0, x1 - 3.0);
+    let (was, now) = (brightness(&before, lane), brightness(&image, lane));
+    assert!(
+        now * 100 > was * 102,
+        "заливка выделения: было {was}, стало {now}"
+    );
+    let away = Tape::cut(tape.lane, tape.x(5.8), tape.x(7.0));
+    assert_eq!(
+        brightness(&image, away),
+        brightness(&before, away),
+        "вне выделения"
+    );
+
+    // правая кнопка на линейке: меню выделения
+    right_click(&mut harness, Pos2::new(tape.x(2.5), y));
+    harness.get_by_label("Снять выделение");
+    shoot(&mut harness, "35-меню-выделения.png");
+
+    // «Удалить выделенную область»: кусок ушёл, правее подтянулось, стык сошёлся кроссфейдом
+    click(&mut harness, "Удалить выделенную область");
+    assert_eq!(harness.state().editor.time_selection(), None);
+    let editor = &mut harness.state_mut().editor;
+    editor.view.px_per_sec = 4000.0;
+    editor.view.left = start.as_secs_f64() - 0.04;
+    settle(&mut harness);
+    let image = shoot(&mut harness, "36-стык-с-кроссфейдом.png");
+    let tape = Tape::of(&harness);
+    assert_eq!(turquoise_pixels(&image, tape.ruler), 0, "выделения больше нет");
+    // на стыке крест из двух кривых. У левого края кроссфейда вверху проходит только кривая
+    // затухания левого куска, хотя он лежит под правым: правый там только начинает звучать
+    let (band, _) = tape.waves();
+    let joint = start.as_secs_f64();
+    let (xa, xb) = (tape.x(joint - 0.005), tape.x(joint + 0.005));
+    let corner = egui::Rect::from_x_y_ranges(
+        xa + 2.0..=xa + (xb - xa) * 0.3,
+        band.top() - 1.0..=band.top() + band.height() * 0.2,
+    );
+    assert!(
+        fade_line_pixels(&image, corner) >= 4,
+        "кривая затухания левого куска: {} точек",
+        fade_line_pixels(&image, corner)
+    );
+    // а внизу там же только кривая нарастания правого
+    let low = egui::Rect::from_x_y_ranges(
+        xa + 2.0..=xa + (xb - xa) * 0.3,
+        band.bottom() - band.height() * 0.45..=band.bottom(),
+    );
+    assert!(
+        fade_line_pixels(&image, low) >= 4,
+        "кривая нарастания правого куска: {} точек",
+        fade_line_pixels(&image, low)
+    );
+}
+
 /// Точка нарисована цветом решения преподавателя, хотя бы вполсилы: розовым поверх тёмного. Так
 /// видны и бледные линии его маркеров, а других розовых цветов в окне нет.
 fn pink(pixel: egui::Color32) -> bool {

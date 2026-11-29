@@ -2,7 +2,7 @@
 
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
-use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved};
+use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::pane::{Pane, PaneAction};
 use crate::theme;
@@ -271,6 +271,7 @@ impl EditorApp {
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
+            Command::DeleteTimeSelection => editor.time_selection().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -326,6 +327,7 @@ impl EditorApp {
             Command::MoveToCursor => self.editor.move_to_cursor(),
             Command::Delete => self.editor.delete(false),
             Command::RippleDelete => self.editor.delete(true),
+            Command::DeleteTimeSelection => self.editor.delete_time_selection(),
             Command::SelectAll => self.editor.select_all(),
             Command::Marker => {
                 self.editor.add_marker();
@@ -724,6 +726,11 @@ impl EditorApp {
         self.timeline.ghost()
     }
 
+    /// Подпись возле указателя, пока на ленте что-то тянут.
+    pub fn readout(&self) -> Option<String> {
+        self.timeline.readout_text(&self.editor)
+    }
+
     fn ask(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.question.clone() else {
             return;
@@ -846,6 +853,9 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
+                self.menu_item(ui, Command::DeleteTimeSelection);
+                self.crossfade_switch(ui, true);
+                ui.separator();
                 self.menu_item(ui, Command::SelectAll);
                 ui.separator();
                 self.menu_item(ui, Command::Marker);
@@ -889,6 +899,26 @@ impl EditorApp {
         }
     }
 
+    /// Переключатель автокроссфейда: на панели кнопка, которая горит, пока он включён, в меню
+    /// галочка.
+    fn crossfade_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+        let on = self.editor.auto_crossfade();
+        let hint = format!(
+            "Автокроссфейд: стык после «Удалить выделенную область» сходится кроссфейдом {CROSSFADE_MS} мс, \
+             куски заходят друг на друга, и стык не щёлкает. Сейчас {}.",
+            if on { "включён" } else { "выключен" }
+        );
+        let response = if in_menu {
+            let mut checked = on;
+            ui.checkbox(&mut checked, "Автокроссфейд на стыках")
+        } else {
+            ui.add(Button::selectable(on, "Кроссфейд"))
+        };
+        if response.on_hover_text(hint).clicked() {
+            self.editor.set_auto_crossfade(!on);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         /// Кнопки масштаба: они стоят у правого края панели.
         const ZOOM: [(Command, &str); 3] = [
@@ -906,6 +936,8 @@ impl EditorApp {
             ui.separator();
             self.tool(ui, Command::Split, "Разрезать");
             self.tool(ui, Command::Delete, "Удалить");
+            self.tool(ui, Command::DeleteTimeSelection, "Удалить область");
+            self.crossfade_switch(ui, false);
             self.tool(ui, Command::Marker, "Маркер");
             // в узком окне (или рядом с панелью урока) кнопкам масштаба у правого края места нет:
             // тогда они переходят на вторую строку, а не ложатся поверх соседних

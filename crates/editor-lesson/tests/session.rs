@@ -728,6 +728,38 @@ fn playing_is_noticed_by_the_journal_and_by_the_transport() {
 }
 
 #[test]
+fn a_time_selection_is_noticed_and_remembered_for_the_step() {
+    let lesson = parse(&changed("what: playing", "what: timeSel")).unwrap();
+    let mut class = Class::with_lesson(lesson, Regime::Learn);
+    assert_eq!(class.status(0, 0), "watching");
+    // выделение нулевой длины — ещё не выделение
+    class.desk.time_sel = Some((2.0, 2.0));
+    class.look();
+    assert_eq!(class.status(0, 0), "watching");
+    class.desk.time_sel = Some((1.0, 2.5));
+    assert!(class.look(), "занятие заметило новое выделение");
+    assert_eq!(class.status(0, 0), "ok");
+    // выделение сняли: что оно было, занятие помнит до конца шага
+    class.desk.time_sel = None;
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+
+    // длина выделения: проверка видит каждую её перемену, хотя проект тот же
+    let lesson = parse(&changed(
+        "type: seen\n        what: playing",
+        "type: project\n        prop: timeSel\n        min: 1",
+    ))
+    .unwrap();
+    let mut class = Class::with_lesson(lesson, Regime::Learn);
+    class.desk.time_sel = Some((1.0, 1.5));
+    class.look();
+    assert_eq!(class.status(0, 0), "watching");
+    class.desk.time_sel = Some((1.0, 3.0));
+    assert!(class.look(), "занятие заметило, что выделение стало длиннее");
+    assert_eq!(class.status(0, 0), "ok");
+}
+
+#[test]
 fn quizzes_are_graded_once() {
     let mut class = Class::new(Regime::Learn);
     // тест после урока — только после последнего шага

@@ -1,6 +1,6 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
 
-use crate::drag::{Grip, Held};
+use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::Wave;
 use crate::theme;
@@ -14,7 +14,7 @@ use egui::{
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
 use mixpilot_editor_core::{
-    Action, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId,
+    format_clock, Action, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +46,8 @@ const HANDLE_INSET: f32 = 7.0;
 const FADE_MENU_PX: f32 = 14.0;
 /// Насколько указатель должен уйти от места нажатия, чтобы щелчок стал протяжкой.
 const DRAG_START_PX: f32 = 6.0;
+/// На каком расстоянии от края выделения времени линейка берёт этот край, а не начинает новое.
+const SPAN_EDGE_PX: f32 = 5.0;
 /// Ширина поля, в котором набирают имя маркера.
 const NAME_FIELD_WIDTH: f32 = 170.0;
 /// Сколько знаков в имени маркера можно набрать.
@@ -109,6 +111,28 @@ pub struct Timeline {
     naming: Option<Naming>,
     /// Решение преподавателя, как оно нарисовано в этом кадре поверх ленты ученика.
     ghost: Option<Ghost>,
+    /// По линейке нажали: протяжка выделяет время.
+    span: Option<Span>,
+    /// В прошлом кадре было открыто меню: Escape закрывает его, а не снимает выделение времени.
+    popup_was_open: bool,
+}
+
+/// Выделение времени, которое тянут по линейке.
+struct Span {
+    /// Край, который стоит на месте: где нажали, а если взяли за край выделения, то другой край.
+    anchor: Time,
+    /// Точка экрана, где нажали.
+    origin: Pos2,
+    /// Указатель ушёл от места нажатия: это выделение, а не щелчок. За край тянут сразу.
+    dragging: bool,
+    /// Взяли за край готового выделения.
+    edge: bool,
+    /// Место, к которому прилип край, который тянут.
+    snapped: Option<Time>,
+    /// Выделение до нажатия: Escape возвращает его.
+    before: Option<(Time, Time)>,
+    /// Жест бросили клавишей Escape: до отпускания кнопки ничего не происходит.
+    cancelled: bool,
 }
 
 /// Нажатие на элемент или на флажок маркера, которое может стать жестом.
@@ -382,6 +406,54 @@ fn press_or_scrub(response: &Response, ui: &Ui, playing: bool) -> Option<Pos2> {
     }
 }
 
+/// Линия кривой фейда.
+const FADE_LINE: Stroke = Stroke {
+    width: 1.25,
+    color: Color32::from_rgba_premultiplied(184, 190, 194, 204),
+};
+
+/// Точки кривой фейда от `from` до `to` на ленте `lane`, в полосе `band` по высоте: внизу
+/// полосы тишина, вверху полная громкость. `None`, если фейд уже точки или не виден.
+fn fade_curve(
+    view: &TimeView,
+    lane: Rect,
+    band: Rangef,
+    from: Time,
+    to: Time,
+    rising: bool,
+    shape: FadeShape,
+) -> Option<Vec<Pos2>> {
+    let (xa, xb) = (screen_x(lane, view, from), screen_x(lane, view, to));
+    if xb - xa < 1.5 || xb < lane.left() || xa > lane.right() {
+        return None;
+    }
+    let steps = (((xb - xa) / 4.0) as usize).clamp(2, 64);
+    Some(
+        (0..=steps)
+            .map(|k| {
+                let u = k as f32 / steps as f32;
+                let gain = shape.gain(if rising { u as f64 } else { 1.0 - u as f64 }) as f32;
+                pos2(xa + (xb - xa) * u, band.max - gain * band.span())
+            })
+            .collect(),
+    )
+}
+
+/// Край выделения времени под точкой `x` линейки `rect`, если до него не дальше `SPAN_EDGE_PX`.
+/// Возвращает другой край: он при протяжке стоит на месте.
+fn edge_under(editor: &Editor, rect: Rect, x: f32) -> Option<Time> {
+    let (from, to) = editor.time_selection()?;
+    let distance = |time: Time| (screen_x(rect, &editor.view, time) - x).abs();
+    let (to_from, to_to) = (distance(from), distance(to));
+    if to_to <= SPAN_EDGE_PX && to_to <= to_from {
+        Some(from)
+    } else if to_from <= SPAN_EDGE_PX {
+        Some(to)
+    } else {
+        None
+    }
+}
+
 impl Timeline {
     /// Нарисовать ленту на всё свободное место. `solution` — проект с решением преподавателя,
     /// когда урок его показывает: оно рисуется пунктиром поверх ленты ученика.
@@ -401,6 +473,13 @@ impl Timeline {
         if editor.fit_pending {
             editor.zoom_fit();
         }
+        // Escape снимает выделение времени, если клавиша не нужна ничему другому: жесту, полю ввода
+        // или меню, которое она закрывает. Смотрим, что было, до того, как Escape это закроет
+        let escape_is_free = self.span.is_none()
+            && self.grab.is_none()
+            && self.naming.is_none()
+            && !self.popup_was_open
+            && !ui.ctx().text_edit_focused();
         self.follow(editor);
         self.wheel(ui, editor, Rect::from_min_max(ruler.min, bar.max));
         // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
@@ -414,6 +493,11 @@ impl Timeline {
             }
         }
 
+        // выделение времени тоже ведётся до того, как нарисованы дорожки: заливка на них идёт за
+        // указателем в том же кадре
+        let ruler_response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
+        self.span_gesture(ui, editor, &ruler_response, ruler);
+
         let project = editor.shown_snapshot();
         // решение считается от того, что сейчас на экране: пока элемент несут, оно едет с ним
         self.ghost = solution.map(|reference| ghost::ghost(&project, reference));
@@ -424,7 +508,7 @@ impl Timeline {
             // на экране и в звуке не осталось того, чего нет в проекте
             self.commit_item_gain(editor);
         }
-        self.ruler(ui, editor, &project, ruler);
+        self.ruler(ui, editor, &project, ruler, &ruler_response);
         let painter = ui.painter_at(full);
         painter.rect_filled(corner, 0.0, theme::PANEL);
         painter.text(
@@ -449,6 +533,101 @@ impl Timeline {
 
         self.samples.retain(|id, _| project.source(*id).is_some());
         self.readout(ui, editor, full);
+
+        if escape_is_free && editor.time_selection().is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            editor.clear_time_selection();
+            editor.info("Выделение времени снято");
+        }
+        self.popup_was_open = Popup::is_any_open(ui.ctx());
+    }
+
+    /// Нажатие на линейку ставит курсор, протяжка выделяет время. За край готового выделения
+    /// его растягивают и сужают. Края прилипают к маркерам, краям элементов, курсору и началу
+    /// проекта; с Alt не прилипают.
+    fn span_gesture(&mut self, ui: &Ui, editor: &mut Editor, response: &Response, rect: Rect) {
+        let time_at = |editor: &Editor, x: f32| editor.view.time_at((x - rect.left()) as f64);
+        if pressed_on(response, ui) {
+            let pos = ui
+                .input(|i| i.pointer.press_origin())
+                .or(response.interact_pointer_pos())
+                .unwrap_or(rect.center());
+            let free = ui.input(|i| i.modifiers.alt);
+            let before = editor.time_selection();
+            self.span = Some(match edge_under(editor, rect, pos.x) {
+                // за край: другой край стоит на месте, курсор тоже
+                Some(anchor) => Span {
+                    anchor,
+                    origin: pos,
+                    dragging: true,
+                    edge: true,
+                    snapped: None,
+                    before,
+                    cancelled: false,
+                },
+                None => {
+                    let at = time_at(editor, pos.x);
+                    // начало выделения прилипает, как и его конец; курсор встаёт точно под указатель
+                    let anchor = editor.snap_time(at, !free).0;
+                    editor.set_cursor(at);
+                    Span {
+                        anchor,
+                        origin: pos,
+                        dragging: false,
+                        edge: false,
+                        snapped: None,
+                        before,
+                        cancelled: false,
+                    }
+                }
+            });
+        }
+        let Some(span) = self.span.as_mut() else {
+            return;
+        };
+        let (pointer, down, free, escape) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.modifiers.alt,
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if span.cancelled {
+            if !down {
+                self.span = None;
+            }
+            return;
+        }
+        if escape {
+            // жест брошен: выделение стоит, каким было до нажатия
+            match span.before {
+                Some((from, to)) => editor.select_time(from, to),
+                None => editor.clear_time_selection(),
+            }
+            span.cancelled = true;
+            span.snapped = None;
+            return;
+        }
+        let pointer = pointer.unwrap_or(span.origin);
+        if !span.dragging && (pointer - span.origin).length() > DRAG_START_PX {
+            span.dragging = true;
+        }
+        if span.dragging {
+            let (edge, snapped) = editor.snap_time(time_at(editor, pointer.x), !free);
+            editor.select_time(span.anchor, edge);
+            span.snapped = snapped.filter(|_| editor.time_selection().is_some());
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        if !down {
+            // новое выделение: курсор встаёт в его начало, оттуда пойдёт звук. Во время звука
+            // курсор не трогаем: звук перескочил бы
+            if span.dragging && !span.edge && !editor.playing() {
+                if let Some((from, _)) = editor.time_selection() {
+                    editor.set_cursor(from);
+                }
+            }
+            self.span = None;
+        }
     }
 
     /// Решение преподавателя, как оно сейчас нарисовано на ленте.
@@ -456,9 +635,27 @@ impl Timeline {
         self.ghost.as_ref()
     }
 
-    /// Подпись возле указателя, пока идёт жест: где сейчас край и какой выходит длина.
+    /// Подпись возле указателя, пока идёт жест: где край, который тянут, и какой выходит длина,
+    /// или что выделено по линейке.
+    pub fn readout_text(&self, editor: &Editor) -> Option<String> {
+        let span = self
+            .span
+            .as_ref()
+            .filter(|span| span.dragging && !span.cancelled)
+            .and_then(|_| editor.time_selection())
+            .map(|(from, to)| {
+                format!(
+                    "Выделено {}–{}, длина {}",
+                    format_clock(from),
+                    format_clock(to),
+                    length_text(to - from)
+                )
+            });
+        editor.drag_readout().or(span)
+    }
+
     fn readout(&self, ui: &Ui, editor: &Editor, area: Rect) {
-        let (Some(text), Some(pointer)) = (editor.drag_readout(), ui.input(|i| i.pointer.latest_pos()))
+        let (Some(text), Some(pointer)) = (self.readout_text(editor), ui.input(|i| i.pointer.latest_pos()))
         else {
             return;
         };
@@ -518,12 +715,15 @@ impl Timeline {
         }
     }
 
-    fn ruler(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
-        let response = ui.interact(rect, ui.scope_id().with("ruler"), Sense::click_and_drag());
+    fn ruler(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut Editor,
+        project: &Project,
+        rect: Rect,
+        response: &Response,
+    ) {
         response.widget_info(|| WidgetInfo::labeled(Role::Group, true, "Линейка времени"));
-        if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
-            editor.set_cursor(editor.view.time_at((pos.x - rect.left()) as f64));
-        }
         let view = editor.view;
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::RULER);
@@ -563,6 +763,43 @@ impl Timeline {
             }
             k += 1;
         }
+
+        // выделение времени: полоса во всю высоту линейки, края — линии
+        if let Some((from, to)) = editor.time_selection() {
+            let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));
+            if x1 >= rect.left() && x0 <= rect.right() {
+                let band = Rect::from_x_y_ranges(x0.max(rect.left())..=x1.min(rect.right()), rect.y_range());
+                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.3));
+                for x in [x0, x1] {
+                    if (rect.left() - 1.0..=rect.right() + 1.0).contains(&x) {
+                        painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::TIME_SEL));
+                    }
+                }
+            }
+            if self.span.is_none() {
+                let near_edge = response
+                    .hover_pos()
+                    .is_some_and(|pos| edge_under(editor, rect, pos.x).is_some());
+                if near_edge {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+            }
+        }
+        response.context_menu(|ui| {
+            let some = editor.time_selection().is_some();
+            let delete = ui
+                .add_enabled(some, Button::new("Удалить выделенную область"))
+                .on_hover_text("Выделенное время уходит, всё правее подтягивается к его началу")
+                .on_disabled_hover_text("Сначала выделите время: протяните мышью по линейке");
+            if delete.clicked() {
+                editor.delete_time_selection();
+                ui.close();
+            }
+            if ui.add_enabled(some, Button::new("Снять выделение")).clicked() {
+                editor.clear_time_selection();
+                ui.close();
+            }
+        });
 
         // решение преподавателя: его маркеры и области, пунктиром
         if let Some(ghost) = &self.ghost {
@@ -1133,6 +1370,7 @@ impl Timeline {
             };
             self.item(&painter, editor, project, track, item, rect, mark);
         }
+        self.crossfades(&painter, &view, track, rect);
         self.solution(&painter, &view, index, rect);
         self.lines(&painter, editor, project, rect);
     }
@@ -1442,6 +1680,23 @@ impl Timeline {
     fn lines(&self, painter: &Painter, editor: &Editor, project: &Project, rect: Rect) {
         let view = editor.view;
         let visible = |x: f32| x >= rect.left() - 1.0 && x <= rect.right() + 1.0;
+        // выделение времени: лёгкая заливка поверх волны, чтобы её было видно сквозь неё
+        if let Some((from, to)) = editor.time_selection() {
+            let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));
+            if x1 >= rect.left() && x0 <= rect.right() {
+                let band = Rect::from_x_y_ranges(x0.max(rect.left())..=x1.min(rect.right()), rect.y_range());
+                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.1));
+                for x in [x0, x1] {
+                    if visible(x) {
+                        painter.vline(
+                            x,
+                            rect.y_range(),
+                            Stroke::new(1.0, theme::TIME_SEL.gamma_multiply(0.7)),
+                        );
+                    }
+                }
+            }
+        }
         for marker in &project.markers {
             let x = screen_x(rect, &view, marker.pos);
             if visible(x) {
@@ -1471,7 +1726,11 @@ impl Timeline {
             painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::CURSOR));
         }
         // место, к которому прилип край, который сейчас тянут
-        if let Some(snapped) = editor.drag().and_then(|drag| drag.snapped()) {
+        let snapped = editor
+            .drag()
+            .and_then(|drag| drag.snapped())
+            .or(self.span.as_ref().and_then(|span| span.snapped));
+        if let Some(snapped) = snapped {
             let x = screen_x(rect, &view, snapped);
             if visible(x) {
                 painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::ACCENT));
@@ -1604,30 +1863,23 @@ impl Timeline {
     /// Затемнение над кривой фейда: видно, где и как звук нарастает и затухает.
     fn fades(&self, painter: &Painter, view: &TimeView, item: &Item, area: Rect, lane: Rect) {
         let shade = Color32::from_black_alpha(110);
-        let line = Stroke::new(1.25, theme::TEXT.gamma_multiply(0.8));
-        let draw = |from: Time, to: Time, rising: bool, shape: mixpilot_editor_core::FadeShape| {
-            let (xa, xb) = (screen_x(lane, view, from), screen_x(lane, view, to));
-            if xb - xa < 1.5 || xb < lane.left() || xa > lane.right() {
+        let draw = |from: Time, to: Time, rising: bool, shape: FadeShape| {
+            let Some(curve) = fade_curve(view, lane, area.y_range(), from, to, rising, shape) else {
                 return;
-            }
-            let steps = (((xb - xa) / 4.0) as usize).clamp(2, 64);
+            };
+            // над кривой волна затемнена: там звук тише
             let mut mesh = Mesh::default();
-            let mut curve = Vec::with_capacity(steps + 1);
-            for k in 0..=steps {
-                let u = k as f32 / steps as f32;
-                let gain = shape.gain(if rising { u as f64 } else { 1.0 - u as f64 }) as f32;
-                let point = pos2(xa + (xb - xa) * u, area.bottom() - gain * area.height());
+            for (k, point) in curve.iter().enumerate() {
                 mesh.colored_vertex(pos2(point.x, area.top()), shade);
-                mesh.colored_vertex(point, shade);
+                mesh.colored_vertex(*point, shade);
                 if k > 0 {
                     let i = (k as u32 - 1) * 2;
                     mesh.add_triangle(i, i + 1, i + 2);
                     mesh.add_triangle(i + 1, i + 3, i + 2);
                 }
-                curve.push(point);
             }
             painter.add(Shape::mesh(mesh));
-            painter.line(curve, line);
+            painter.line(curve, FADE_LINE);
         };
         if !item.fade_in.len.is_zero() {
             draw(item.pos, item.pos + item.fade_in.len, true, item.fade_in.shape);
@@ -1639,6 +1891,27 @@ impl Timeline {
                 false,
                 item.fade_out.shape,
             );
+        }
+    }
+
+    /// Кроссфейды дорожки. Элемент, который начался раньше, нарисован под следующим, и его
+    /// затухание закрыто: кривая затухания рисуется ещё раз поверх, и на стыке видны обе кривые.
+    fn crossfades(&self, painter: &Painter, view: &TimeView, track: &Track, lane: Rect) {
+        for (k, item) in track.items.iter().enumerate() {
+            if item.fade_out.len.is_zero() {
+                continue;
+            }
+            let from = item.end() - item.fade_out.len;
+            let covered = track.items[k + 1..]
+                .iter()
+                .any(|next| next.pos < item.end() && next.end() > from);
+            if !covered {
+                continue;
+            }
+            let band = wave_band(lane);
+            if let Some(curve) = fade_curve(view, lane, band, from, item.end(), false, item.fade_out.shape) {
+                painter.line(curve, FADE_LINE);
+            }
         }
     }
 

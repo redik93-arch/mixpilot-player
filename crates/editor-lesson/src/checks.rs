@@ -65,6 +65,8 @@ pub enum Seen {
     Playing,
     /// Переставлял курсор.
     CursorMoved,
+    /// Выделял время на линейке.
+    TimeSel,
     /// Кнопка M на дорожке горела.
     Mute(TrackId),
     /// Кнопка S на дорожке горела.
@@ -85,6 +87,8 @@ pub struct Context<'a> {
     pub dirty: bool,
     /// Курсор, секунды.
     pub cursor: f64,
+    /// Выделение времени на линейке: начало и конец, секунды.
+    pub time_sel: Option<(f64, f64)>,
     /// Решение преподавателя.
     pub reference: Option<&'a Project>,
     /// Измерение его готового файла.
@@ -825,6 +829,23 @@ fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
             ctx.reference.map(|reference| reference.tracks.len() as f64),
         ),
         ProjectProp::Cursor => judge(ctx.cursor, cond, Unit::Position, None),
+        ProjectProp::TimeSel => {
+            // проверяется длина выделения; когда его нет, длина нулевая
+            let selected = ctx.time_sel.filter(|(from, to)| to > from);
+            let (from, to) = selected.unwrap_or_default();
+            Verdict {
+                value: match selected {
+                    Some(_) => format!(
+                        "{}–{} ({})",
+                        Unit::Position.show(from),
+                        Unit::Position.show(to),
+                        Unit::Duration.show(to - from)
+                    ),
+                    None => "нет выделения".into(),
+                },
+                ..judge(to - from, cond, Unit::Duration, None)
+            }
+        }
         _ => Verdict::new(
             false,
             "—",
@@ -869,6 +890,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
     let (key, text) = match what {
         SeenWhat::Playing => (Ok(Seen::Playing), "воспроизведение включали"),
         SeenWhat::CursorMoved => (Ok(Seen::CursorMoved), "курсор двигали"),
+        SeenWhat::TimeSel => (Ok(Seen::TimeSel), "выделение времени было"),
         SeenWhat::Mute => (per_track(Seen::Mute), "кнопка M горела"),
         SeenWhat::Solo => (per_track(Seen::Solo), "кнопка S горела"),
         SeenWhat::Pan => (per_track(Seen::Pan), "панораму сдвигали"),
@@ -881,7 +903,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
     };
     let ok = ctx.seen.contains(&key);
     let place = match (key, track_ref) {
-        (Seen::Playing | Seen::CursorMoved, _) | (_, None) => String::new(),
+        (Seen::Playing | Seen::CursorMoved | Seen::TimeSel, _) | (_, None) => String::new(),
         (_, Some(track_ref)) => format!(" ({})", track_label(track_ref)),
     };
     Verdict::new(

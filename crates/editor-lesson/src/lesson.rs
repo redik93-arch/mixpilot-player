@@ -439,7 +439,6 @@ impl Check {
             }),
             CheckKind::Project { prop } => match prop {
                 ProjectProp::Tabs => Some("в редакторе открыт один проект, вкладок нет".to_string()),
-                ProjectProp::TimeSel => Some("выделения времени в редакторе пока нет".to_string()),
                 ProjectProp::MediaInside => {
                     Some("копирования записей в папку проекта в редакторе пока нет".to_string())
                 }
@@ -448,7 +447,6 @@ impl Check {
             CheckKind::Seen { what, track } => track.as_ref().and_then(master).or_else(|| match what {
                 SeenWhat::Paused => Some("паузы в редакторе нет: стоп оставляет курсор на месте".to_string()),
                 SeenWhat::Repeat => Some("повтора в редакторе пока нет".to_string()),
-                SeenWhat::TimeSel => Some("выделения времени в редакторе пока нет".to_string()),
                 _ => None,
             }),
             CheckKind::Render { prop } => (*prop != RenderProp::Exists).then(|| {

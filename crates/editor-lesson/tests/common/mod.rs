@@ -293,6 +293,8 @@ pub fn in_work_dir(name: &str) -> String {
 pub struct Desk {
     pub session: Session,
     pub cursor: f64,
+    /// Выделение времени на линейке, секунды.
+    pub time_sel: Option<(f64, f64)>,
     pub reference: Option<Project>,
     pub reference_measure: Option<Measure>,
     pub material_measure: Option<Measure>,
@@ -318,6 +320,7 @@ impl Desk {
         Desk {
             session: Session::new(Project::new(48_000)),
             cursor: 0.0,
+            time_sel: None,
             reference: None,
             reference_measure: None,
             material_measure: None,
@@ -387,6 +390,7 @@ impl Desk {
             file: self.session.file(),
             dirty: self.session.is_dirty(),
             cursor: self.cursor,
+            time_sel: self.time_sel,
             reference: self.reference.as_ref(),
             reference_measure: self.reference_measure.as_ref(),
             material_measure: self.material_measure.as_ref(),
@@ -407,6 +411,7 @@ impl Desk {
             serial: self.session.serial(),
             epoch: self.epoch,
             cursor: self.cursor,
+            time_sel: self.time_sel,
             playing: self.playing,
             journal: self.session.journal(),
         }

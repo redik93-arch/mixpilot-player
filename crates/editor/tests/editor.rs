@@ -217,6 +217,152 @@ fn split_cuts_at_the_cursor() {
 }
 
 #[test]
+fn the_selected_time_is_cut_out_and_the_rest_moves_up() {
+    let dir = scratch("delete-time");
+    let path = dir.join("проповедь.wav");
+    tone(&path, RATE, 2, 6.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(std::slice::from_ref(&path));
+    editor.apply(Action::AddMarker {
+        pos: secs(4.0),
+        name: "конец".into(),
+    });
+    let layout = |editor: &Editor| -> Vec<(Time, Time, Time)> {
+        editor.project().tracks[0]
+            .items
+            .iter()
+            .map(|item| (item.pos, item.len, item.offset))
+            .collect()
+    };
+
+    // без выделения удалять нечего
+    let before = editor.session().serial();
+    editor.delete_time_selection();
+    assert_eq!(editor.session().serial(), before);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Выделения времени нет: протяните мышью по линейке над дорожками".into()
+        )
+    );
+
+    // края выделения называют в любом порядке; они встают на сэмплы и не уходят левее нуля
+    editor.select_time(secs(2.0), secs(1.0));
+    assert_eq!(editor.time_selection(), Some((secs(1.0), secs(2.0))));
+    editor.select_time(secs(-1.0), secs(0.5));
+    assert_eq!(editor.time_selection(), Some((Time::ZERO, secs(0.5))));
+    editor.select_time(secs(0.25) + Time(7), Time(1));
+    assert_eq!(editor.time_selection(), Some((Time::ZERO, secs(0.25))));
+    editor.select_time(secs(1.0), secs(1.0));
+    assert_eq!(editor.time_selection(), None, "выделение нулевой длины снимается");
+
+    // автокроссфейд включён с самого начала: куски на стыке заходят друг на друга на 10 мс
+    assert!(editor.auto_crossfade());
+    editor.set_cursor(secs(5.0));
+    editor.select_time(secs(1.0), secs(2.0));
+    editor.delete_time_selection();
+    let half = Time::from_millis(5);
+    assert_eq!(
+        layout(&editor),
+        vec![
+            (Time::ZERO, secs(1.0) + half, Time::ZERO),
+            (secs(1.0) - half, secs(4.0) + half, secs(2.0) - half)
+        ]
+    );
+    let items = &editor.project().tracks[0].items;
+    assert_eq!(
+        (items[0].fade_out.len, items[1].fade_in.len),
+        (Time::from_millis(10), Time::from_millis(10))
+    );
+    assert_eq!(
+        (items[0].fade_out.shape, items[1].fade_in.shape),
+        (FadeShape::EqualPower, FadeShape::EqualPower)
+    );
+    assert_eq!(editor.time_selection(), None, "вырезанного выделения больше нет");
+    assert_eq!(editor.cursor(), secs(1.0), "курсор встал на стык");
+    assert_eq!(
+        editor.project().markers[0].pos,
+        secs(3.0),
+        "маркер правее подтянулся вместе со звуком"
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Удалено 0:01.000–0:02.000 (1,00 с), всё правее подтянулось, на стыке кроссфейд 10 мс".into()
+        )
+    );
+    assert_eq!(editor.session().undo_label(), Some("Удалить выделенную область"));
+    // урок видит в журнале одно действие, вместе с кроссфейдом
+    let last = editor
+        .session()
+        .journal()
+        .iter()
+        .rev()
+        .find(|entry| matches!(entry.event, JournalEvent::Do { .. }))
+        .map(|entry| &entry.event);
+    assert!(
+        matches!(last, Some(JournalEvent::Do { code, error: None, .. }) if code == "delete-range-ripple"),
+        "{last:?}"
+    );
+
+    // отмена возвращает и запись, и маркер
+    editor.undo();
+    assert_eq!(layout(&editor), vec![(Time::ZERO, secs(6.0), Time::ZERO)]);
+    assert_eq!(editor.project().markers[0].pos, secs(4.0));
+
+    // без автокроссфейда куски встают встык
+    editor.set_auto_crossfade(false);
+    assert!(!editor.auto_crossfade());
+    assert_eq!(
+        notice_of(&editor).1,
+        "Автокроссфейд выключен: после «Удалить выделенную область» куски встанут встык"
+    );
+    editor.select_time(secs(1.0), secs(2.0));
+    editor.delete_time_selection();
+    assert_eq!(
+        layout(&editor),
+        vec![
+            (Time::ZERO, secs(1.0), Time::ZERO),
+            (secs(1.0), secs(4.0), secs(2.0))
+        ]
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Удалено 0:01.000–0:02.000 (1,00 с), всё правее подтянулось".into()
+        )
+    );
+    editor.set_auto_crossfade(true);
+    assert_eq!(
+        notice_of(&editor).1,
+        "Автокроссфейд включён: стык после «Удалить выделенную область» сойдётся кроссфейдом 10 мс"
+    );
+
+    // вырезано начало: слева от стыка ничего, кроссфейду не с чем сойтись, и о нём не сказано
+    editor.select_time(Time::ZERO, secs(0.5));
+    editor.delete_time_selection();
+    assert_eq!(
+        notice_of(&editor).1,
+        "Удалено 0:00.000–0:00.500 (0,50 с), всё правее подтянулось"
+    );
+    assert!(editor.project().tracks[0].items[0].fade_in.len.is_zero());
+
+    // за концом проекта вырезать нечего: проект и выделение остаются как были
+    editor.select_time(secs(10.0), secs(11.0));
+    let before = editor.session().serial();
+    editor.delete_time_selection();
+    assert_eq!(editor.session().serial(), before);
+    assert_eq!(editor.time_selection(), Some((secs(10.0), secs(11.0))));
+
+    // у нового проекта выделения нет
+    editor.new_project();
+    assert_eq!(editor.time_selection(), None);
+}
+
+#[test]
 fn selected_items_move_to_the_cursor_together() {
     let dir = scratch("move-to-cursor");
     let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));

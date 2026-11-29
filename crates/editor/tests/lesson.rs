@@ -350,6 +350,103 @@ fn the_lesson_is_walked_from_the_first_screen_to_the_report() {
 }
 
 #[test]
+fn a_cut_of_selected_time_passes_the_joint_checks() {
+    let dir = scratch("lesson-cut");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    // второй шаг пробного урока заменён вырезанием куска: проверки стыка как в уроках монтажа
+    let yaml = lesson_dir.join("lesson.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    let (from, to) = (
+        text.find("  - id: trim").unwrap(),
+        text.find("  - id: export").unwrap(),
+    );
+    let cut = "  - id: cut
+    title: Вырежи лишнее
+    text: Выдели время на линейке и удали его.
+    checks:
+      - id: selected
+        type: seen
+        what: timeSel
+        severity: soft
+        message: Время выделяли
+      - id: selection
+        type: project
+        prop: timeSel
+        max: 0
+        severity: soft
+        message: Выделенное вырезано
+      - id: cut-action
+        type: action
+        name: [Удалить выделенную область]
+        severity: soft
+        message: Вырезано с подтягиванием
+      - id: joint
+        type: overlap
+        track: 1
+        min: 0.004
+        max: 0.25
+        message: На стыке кроссфейд
+      - id: tight
+        type: gap
+        track: 1
+        max: 0.05
+        message: Дыр нет
+";
+    std::fs::write(&yaml, format!("{}{cut}{}", &text[..from], &text[to..])).unwrap();
+    let mut class = class_in(&dir, &lesson_dir, Regime::Practice, "Иван Петров");
+    class.start();
+    assert!(class.run.answer_step_quiz(&class.editor, &[Some(0)]));
+    assert!(
+        class.run.next(&mut class.editor, false),
+        "{:?}",
+        class.run.flash()
+    );
+    assert_eq!(class.step(), 1);
+    assert_eq!(class.status("cut-action"), Status::Watching);
+    assert_eq!(class.status("selected"), Status::Watching);
+
+    // выделение видно урокам: что оно было и какой оно длины
+    class.editor.select_time(secs(1.0), secs(1.5));
+    class.tick();
+    assert_eq!(class.status("selected"), Status::Ok);
+    assert_eq!(class.status("selection"), Status::Watching);
+    assert!(
+        class.check("selection").1.starts_with("0:01,0–0:01,5 (500 мс)"),
+        "{:?}",
+        class.check("selection")
+    );
+
+    // без автокроссфейда куски встают встык: дыры нет, а кроссфейда тоже нет
+    class.editor.set_auto_crossfade(false);
+    class.editor.delete_time_selection();
+    class.tick();
+    assert_eq!(class.status("selection"), Status::Ok);
+    assert!(class.check("selection").1.starts_with("нет выделения"));
+    assert_eq!(class.status("cut-action"), Status::Ok);
+    assert_eq!(class.status("tight"), Status::Ok);
+    assert_eq!(
+        class.status("joint"),
+        Status::Watching,
+        "{:?}",
+        class.check("joint")
+    );
+
+    // с автокроссфейдом тот же разрез проходит и проверку стыка
+    class.editor.undo();
+    class.editor.set_auto_crossfade(true);
+    class.editor.select_time(secs(1.0), secs(1.5));
+    class.editor.delete_time_selection();
+    class.tick();
+    assert_eq!(class.status("joint"), Status::Ok, "{:?}", class.check("joint"));
+    assert_eq!(class.status("tight"), Status::Ok);
+    assert!(
+        class.check("joint").1.contains("10 мс"),
+        "{:?}",
+        class.check("joint")
+    );
+}
+
+#[test]
 fn hints_come_in_order_and_then_the_theory() {
     let mut class = class("lesson-hints", Regime::Learn);
     assert!(class.run.hint(&class.editor).is_none(), "урок ещё не начат");

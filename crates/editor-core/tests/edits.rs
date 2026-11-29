@@ -477,6 +477,7 @@ fn delete_range_cuts_a_piece_out_of_the_middle() {
             to: secs(14.0),
             tracks: vec![],
             ripple: false,
+            xfade: Time::ZERO,
         },
     );
     assert_eq!(outcome.items.len(), 1, "правая часть получает новый номер");
@@ -514,6 +515,7 @@ fn delete_range_with_ripple_pulls_the_rest_and_the_markers() {
             to: secs(14.0),
             tracks: vec![],
             ripple: true,
+            xfade: Time::ZERO,
         },
     );
     assert_eq!(
@@ -547,6 +549,7 @@ fn delete_range_trims_items_at_its_edges() {
             to: secs(45.0),
             tracks: vec![],
             ripple: false,
+            xfade: Time::ZERO,
         },
     );
     assert_eq!(layout(&project, track), vec![(0.0, 5.0, 0.0), (45.0, 5.0, 5.0)]);
@@ -570,6 +573,7 @@ fn delete_range_on_one_track_leaves_the_others_and_the_markers() {
             to: secs(20.0),
             tracks: vec![track],
             ripple: true,
+            xfade: Time::ZERO,
         },
     );
     assert_eq!(
@@ -588,6 +592,7 @@ fn delete_range_over_empty_time_changes_nothing() {
         to: secs(18.0),
         tracks: vec![],
         ripple: false,
+        xfade: Time::ZERO,
     };
     assert!(matches!(project.applied(&hole), Err(ActionError::Nothing(_))));
     let backwards = Action::DeleteRange {
@@ -595,11 +600,210 @@ fn delete_range_over_empty_time_changes_nothing() {
         to: secs(12.0),
         tracks: vec![],
         ripple: false,
+        xfade: Time::ZERO,
     };
     assert!(matches!(
         project.applied(&backwards),
         Err(ActionError::Invalid(_))
     ));
+}
+
+/// Вырезать отрезок со всех дорожек с подтягиванием и кроссфейдом `xfade`.
+fn cut_with_crossfade(from: f64, to: f64, xfade: Time) -> Action {
+    Action::DeleteRange {
+        from: secs(from),
+        to: secs(to),
+        tracks: vec![],
+        ripple: true,
+        xfade,
+    }
+}
+
+#[test]
+fn the_joint_after_a_cut_gets_a_crossfade() {
+    let (mut project, track, item) = one_minute();
+    let xfade = Time::from_millis(10);
+    let action = cut_with_crossfade(12.0, 14.0, xfade);
+    assert_eq!(action.label(), "Удалить выделенную область");
+    let outcome = apply(&mut project, action);
+    let right = outcome.items[0];
+    let (l, r) = (project.item(item).unwrap(), project.item(right).unwrap());
+    // каждый кусок заходит за стык на 5 мс тем звуком, что был у краёв вырезанного
+    let half = Time::from_millis(5);
+    assert_eq!(
+        (l.pos, l.len, l.offset),
+        (Time::ZERO, secs(12.0) + half, Time::ZERO)
+    );
+    assert_eq!(
+        (r.pos, r.len, r.offset),
+        (secs(12.0) - half, secs(46.0) + half, secs(14.0) - half)
+    );
+    let fade = Fade {
+        len: xfade,
+        shape: FadeShape::EqualPower,
+    };
+    assert_eq!((l.fade_out, r.fade_in), (fade, fade));
+    assert_eq!((l.fade_in.len, r.fade_out.len), (Time::ZERO, Time::ZERO));
+    assert_eq!(
+        l.end() - r.pos,
+        xfade,
+        "куски заходят друг на друга на длину кроссфейда"
+    );
+    // длина проекта та же, что без кроссфейда: стык стоит посередине наложения
+    assert_eq!(project.end(), secs(58.0));
+    assert_eq!(project.validate(), Ok(()));
+    assert_eq!(project.track(track).unwrap().items.len(), 2);
+
+    // без подтягивания стыка нет, и кроссфейд не нужен: остаётся дыра
+    let (mut plain, track, _) = one_minute();
+    let action = Action::DeleteRange {
+        from: secs(12.0),
+        to: secs(14.0),
+        tracks: vec![],
+        ripple: false,
+        xfade,
+    };
+    assert_eq!(action.label(), "Очистить выделенную область");
+    apply(&mut plain, action);
+    assert_eq!(layout(&plain, track), vec![(0.0, 12.0, 0.0), (14.0, 46.0, 14.0)]);
+    let items = &plain.track(track).unwrap().items;
+    assert!(items
+        .iter()
+        .all(|it| it.fade_in.len.is_zero() && it.fade_out.len.is_zero()));
+}
+
+#[test]
+fn a_crossfade_stays_on_the_frame_grid() {
+    // 5 мс при 44,1 кГц — 220,5 кадра: половины разные, но вместе ровно 10 мс
+    let mut project = Project::new(44_100);
+    let outcome = apply(
+        &mut project,
+        Action::ImportFile {
+            path: "/записи/служение.wav".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            frames: 60 * 44_100,
+            track: None,
+            pos: Time::ZERO,
+        },
+    );
+    let item = outcome.items[0];
+    let xfade = Time::from_millis(10);
+    let right = apply(&mut project, cut_with_crossfade(12.0, 14.0, xfade)).items[0];
+    let (l, r) = (project.item(item).unwrap(), project.item(right).unwrap());
+    assert_eq!(l.end() - r.pos, xfade);
+    for edge in [l.end(), r.pos, r.offset] {
+        assert_eq!(edge, edge.snap_to_frames(44_100), "край между сэмплами: {edge:?}");
+    }
+    assert_eq!(project.end(), secs(58.0));
+}
+
+#[test]
+fn without_sound_past_the_edge_the_joint_stays_butted() {
+    // у каждой записи ровно её элемент: за краями звука нет
+    let (mut project, track, ids) = three_pieces();
+    let xfade = Time::from_millis(10);
+    apply(&mut project, cut_with_crossfade(10.0, 20.0, xfade));
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 10.0, 0.0), (10.0, 10.0, 0.0), (30.0, 10.0, 0.0)]
+    );
+    assert!(project.item(ids[0]).unwrap().fade_out.len.is_zero());
+    assert!(project.item(ids[1]).unwrap().fade_in.len.is_zero());
+
+    // слева звук за краем есть (вырезанное), а справа нет: тоже встык
+    let (mut project, track, ids) = three_pieces();
+    apply(&mut project, cut_with_crossfade(5.0, 20.0, xfade));
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 5.0, 0.0), (5.0, 10.0, 0.0), (25.0, 10.0, 0.0)]
+    );
+    assert!(project.item(ids[0]).unwrap().fade_out.len.is_zero());
+    assert!(project.item(ids[1]).unwrap().fade_in.len.is_zero());
+
+    // и наоборот: справа звук есть, а слева кусок кончается вместе со своей записью
+    let (mut project, track, ids) = three_pieces();
+    apply(&mut project, cut_with_crossfade(10.0, 25.0, xfade));
+    assert_eq!(
+        layout(&project, track),
+        vec![(0.0, 10.0, 0.0), (10.0, 5.0, 5.0), (25.0, 10.0, 0.0)]
+    );
+    assert!(project.item(ids[0]).unwrap().fade_out.len.is_zero());
+    assert!(project.item(ids[1]).unwrap().fade_in.len.is_zero());
+}
+
+#[test]
+fn a_piece_too_short_for_the_crossfade_stays_butted() {
+    let xfade = Time::from_millis(10);
+    let clear = |from: f64, to: f64| Action::DeleteRange {
+        from: secs(from),
+        to: secs(to),
+        tracks: vec![],
+        ripple: false,
+        xfade: Time::ZERO,
+    };
+    let fades = |project: &Project| -> Vec<(Time, Time)> {
+        project.tracks[0]
+            .items
+            .iter()
+            .map(|it| (it.fade_in.len, it.fade_out.len))
+            .collect()
+    };
+
+    // слева от стыка остался обрезок в 3 мс: даже продлённый на 5 мс, он короче кроссфейда
+    let (mut project, track, _) = one_minute();
+    apply(&mut project, clear(0.0, 11.997));
+    apply(&mut project, cut_with_crossfade(12.0, 14.0, xfade));
+    let pieces = layout(&project, track);
+    assert_eq!(pieces.len(), 2);
+    assert!((pieces[0].0 - 11.997).abs() < 1e-9 && (pieces[0].1 - 0.003).abs() < 1e-9);
+    assert_eq!((pieces[1].0, pieces[1].2), (12.0, 14.0));
+    assert_eq!(fades(&project), vec![(Time::ZERO, Time::ZERO); 2]);
+
+    // справа то же
+    let (mut project, track, _) = one_minute();
+    apply(&mut project, clear(14.003, 60.0));
+    apply(&mut project, cut_with_crossfade(12.0, 14.0, xfade));
+    let pieces = layout(&project, track);
+    assert_eq!(pieces[0], (0.0, 12.0, 0.0));
+    assert!((pieces[1].0 - 12.0).abs() < 1e-9 && (pieces[1].1 - 0.003).abs() < 1e-9);
+    assert_eq!(fades(&project), vec![(Time::ZERO, Time::ZERO); 2]);
+
+    // кусок длинный, но почти весь занят его фейдом в начале: кроссфейд рядом не встанет, а с
+    // фейдом на миллисекунду короче помещается ровно
+    let with_fade_in = |len: f64| {
+        let (mut project, track, item) = one_minute();
+        let fade = Action::SetFadeIn {
+            item,
+            len: secs(len),
+            shape: FadeShape::Linear,
+        };
+        apply(&mut project, fade);
+        apply(&mut project, cut_with_crossfade(12.0, 14.0, xfade));
+        assert_eq!(project.validate(), Ok(()));
+        (layout(&project, track)[1].0, fades(&project))
+    };
+    assert_eq!(
+        with_fade_in(11.996),
+        (12.0, vec![(secs(11.996), Time::ZERO), (Time::ZERO, Time::ZERO)])
+    );
+    assert_eq!(
+        with_fade_in(11.995),
+        (11.995, vec![(secs(11.995), xfade), (xfade, Time::ZERO)])
+    );
+}
+
+#[test]
+fn a_crossfade_is_never_negative_and_old_journals_have_none() {
+    let (project, _, _) = one_minute();
+    assert!(matches!(
+        project.applied(&cut_with_crossfade(12.0, 14.0, Time(-1))),
+        Err(ActionError::Invalid(_))
+    ));
+    // журнал, записанный до автокроссфейда, читается: кроссфейда в нём нет
+    let old = r#"{"do":"delete-range","from":0,"to":705600000,"tracks":[],"ripple":true}"#;
+    let action: Action = serde_json::from_str(old).unwrap();
+    assert_eq!(action, cut_with_crossfade(0.0, 1.0, Time::ZERO));
 }
 
 #[test]
@@ -813,6 +1017,7 @@ fn random_edits_keep_the_project_valid() {
                         to: time + len,
                         tracks: if next(2) == 0 { vec![] } else { vec![first_track] },
                         ripple: next(2) == 0,
+                        xfade: Time::from_millis([0, 0, 10, 40][next(4) as usize]),
                     }
                 }
                 7 => Action::SetFadeIn {

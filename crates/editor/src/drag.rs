@@ -198,6 +198,24 @@ impl Editor {
         true
     }
 
+    /// Куда встанет край выделения времени, который тянут к моменту `at`: к маркеру, краю
+    /// элемента, курсору или началу проекта, если до них не дальше `SNAP_PX` (с `snap`), а иначе
+    /// на границу сэмпла. Второе — место, к которому край прилип.
+    pub fn snap_time(&self, at: Time, snap: bool) -> (Time, Option<Time>) {
+        let reach = if snap {
+            Time::from_secs_f64(SNAP_PX / self.view.px_per_sec)
+        } else {
+            Time(-1)
+        };
+        match nearest(&self.snap_points(&[], None), at, reach) {
+            Some(point) => (point, Some(point)),
+            None => (
+                at.max(Time::ZERO).snap_to_frames(self.project().sample_rate),
+                None,
+            ),
+        }
+    }
+
     /// Места, к которым прилипают края и маркеры. Элементы из `skip` и маркер `skip_marker` не в
     /// счёт: это они и едут.
     fn snap_points(&self, skip: &[ItemId], skip_marker: Option<MarkerId>) -> Vec<Time> {

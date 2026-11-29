@@ -87,12 +87,15 @@ pub enum Action {
         ripple: bool,
     },
     /// Вырезать отрезок времени. Пустой список дорожек значит «на всех»; тогда при подтягивании
-    /// сдвигаются и маркеры.
+    /// сдвигаются и маркеры. С подтягиванием и `xfade` больше нуля (автокроссфейд) куски на
+    /// новом стыке заходят друг на друга на `xfade` и сходятся кроссфейдом.
     DeleteRange {
         from: Time,
         to: Time,
         tracks: Vec<TrackId>,
         ripple: bool,
+        #[serde(default)]
+        xfade: Time,
     },
     SetItemGain {
         item: ItemId,
@@ -197,8 +200,8 @@ impl Action {
             Action::Move { .. } => "Передвинуть",
             Action::Delete { ripple: false, .. } => "Удалить",
             Action::Delete { ripple: true, .. } => "Удалить с подтягиванием",
-            Action::DeleteRange { ripple: false, .. } => "Вырезать время",
-            Action::DeleteRange { ripple: true, .. } => "Вырезать время с подтягиванием",
+            Action::DeleteRange { ripple: false, .. } => "Очистить выделенную область",
+            Action::DeleteRange { ripple: true, .. } => "Удалить выделенную область",
             Action::SetItemGain { .. } => "Громкость элемента",
             Action::SetItemMute { mute: true, .. } => "Заглушить элемент",
             Action::SetItemMute { mute: false, .. } => "Включить элемент",
@@ -252,6 +255,52 @@ impl std::error::Error for ActionError {}
 
 fn invalid(text: impl Into<String>) -> ActionError {
     ActionError::Invalid(text.into())
+}
+
+/// Стык в момент `at` после вырезания с подтягиванием: один кусок дорожки кончается там, другой
+/// там же начинается. Каждый из них продлевается за стык на половину `xfade` (тем звуком, что
+/// был у края вырезанного), и они сходятся кроссфейдом равной мощности длиной `xfade`: так стык
+/// не щёлкает и не проваливается по громкости. Длина проекта не меняется. Если у куска за краем
+/// нет записи или кусок так короток, что кроссфейд не поместится в нём рядом с его другим фейдом,
+/// стык остаётся встык, без кроссфейда.
+fn crossfade(items: &mut [Item], at: Time, xfade: Time, sources: &[Source], rate: u32) {
+    let half = Time(xfade.0 / 2).snap_to_frames(rate);
+    let rest = xfade - half;
+    let Some(left) = items.iter().position(|item| item.end() == at && item.pos < at) else {
+        return;
+    };
+    let Some(right) = items.iter().position(|item| item.pos == at) else {
+        return;
+    };
+    let duration = |item: &Item| {
+        sources
+            .iter()
+            .find(|source| source.id == item.source)
+            .map(Source::duration)
+            .unwrap_or(Time::ZERO)
+    };
+    let after = duration(&items[left]) - items[left].source_end();
+    let before = items[right].offset;
+    // продлённый кусок вмещает весь кроссфейд и свой другой фейд
+    let fits = |item: &Item, grown: Time, other: Time| item.len + grown >= xfade + other;
+    let (l, r) = (&items[left], &items[right]);
+    if after < half || before < rest || !fits(l, half, l.fade_in.len) || !fits(r, rest, r.fade_out.len) {
+        return;
+    }
+    let fade = Fade {
+        len: xfade,
+        shape: FadeShape::EqualPower,
+    };
+    let l = &mut items[left];
+    l.len += half;
+    l.fade_out = fade;
+    // левый кусок не короче `rest`, так что стык не ближе `rest` к началу проекта и правый кусок
+    // левее нуля не уйдёт
+    let r = &mut items[right];
+    r.pos -= rest;
+    r.offset -= rest;
+    r.len += rest;
+    r.fade_in = fade;
 }
 
 fn clamp_gain(gain_db: f32) -> Result<f32, ActionError> {
@@ -567,10 +616,14 @@ impl Project {
                 to,
                 tracks,
                 ripple,
+                xfade,
             } => {
                 let (from, to) = (*from, *to);
                 if from < Time::ZERO || to <= from {
                     return Err(invalid("отрезок времени задан неверно"));
+                }
+                if *xfade < Time::ZERO {
+                    return Err(invalid("кроссфейд не бывает короче нуля"));
                 }
                 for id in tracks {
                     self.track_index(*id).ok_or(ActionError::NoTrack(*id))?;
@@ -627,6 +680,9 @@ impl Project {
                             right.clamp_fades();
                             new.push(right);
                         }
+                    }
+                    if *ripple && *xfade > Time::ZERO {
+                        crossfade(&mut new, from, *xfade, &self.sources, self.sample_rate);
                     }
                     let track = Arc::make_mut(&mut self.tracks[t]);
                     track.items = new;

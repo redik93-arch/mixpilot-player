@@ -275,6 +275,8 @@ pub struct World<'a> {
     pub epoch: u64,
     /// Курсор, секунды.
     pub cursor: f64,
+    /// Выделение времени на линейке: начало и конец, секунды.
+    pub time_sel: Option<(f64, f64)>,
     pub playing: bool,
     pub journal: &'a [JournalEntry],
 }
@@ -338,6 +340,7 @@ struct Mark {
     epoch: u64,
     journal: usize,
     cursor: u64,
+    time_sel: Option<(u64, u64)>,
     playing: bool,
     dirty: bool,
     file: u64,
@@ -352,6 +355,7 @@ impl Mark {
             epoch: world.epoch,
             journal: world.journal.len(),
             cursor: world.cursor.to_bits(),
+            time_sel: world.time_sel.map(|(from, to)| (from.to_bits(), to.to_bits())),
             playing: world.playing,
             dirty: world.dirty,
             file: hasher.finish(),
@@ -693,6 +697,7 @@ impl LessonSession {
             file: world.file,
             dirty: world.dirty,
             cursor: world.cursor,
+            time_sel: world.time_sel,
             reference: self.reference.as_ref(),
             reference_measure: self.reference_measure.as_ref(),
             material_measure: self.material_measure.as_ref(),
@@ -865,9 +870,12 @@ impl LessonSession {
             self.journal_seen = entry.seq;
         }
 
-        // что видно прямо сейчас: кнопки горят, ручки сдвинуты
+        // что видно прямо сейчас: кнопки горят, ручки сдвинуты, время выделено
         if world.playing {
             self.seen.insert(Seen::Playing);
+        }
+        if world.time_sel.is_some_and(|(from, to)| to > from) {
+            self.seen.insert(Seen::TimeSel);
         }
         for track in &world.project.tracks {
             if track.mute {

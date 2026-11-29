@@ -475,11 +475,6 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
             "prop: tabs\n        equals: 1",
             "вкладок нет",
         ),
-        (
-            "prop: saved\n        equals: true",
-            "prop: timeSel\n        min: 1",
-            "выделения времени",
-        ),
         ("what: mute\n        track: 1", "what: repeat", "повтора"),
         ("what: mute\n        track: 1", "what: paused", "паузы"),
         (
