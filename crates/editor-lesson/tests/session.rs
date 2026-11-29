@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{changed, measure, parse, secs, teacher_project, Class, Desk, START_MS, WORK_DIR};
+use common::{changed, in_work_dir, measure, parse, secs, teacher_project, Class, Desk, START_MS, WORK_DIR};
 use mixpilot_editor_core::{Action, Time};
 use mixpilot_editor_lesson::checks::RenderOutcome;
 use mixpilot_editor_lesson::session::{
@@ -300,7 +300,10 @@ fn a_failed_export_fails_the_step() {
     let exists = class.run.checks_of("export").next().unwrap();
     assert_eq!(
         exists.detail,
-        format!("готовый файл не получился: диск переполнен · ждали {WORK_DIR}/probe-cut-01_попытка-1.wav")
+        format!(
+            "готовый файл не получился: диск переполнен · ждали {}",
+            in_work_dir("probe-cut-01_попытка-1.wav")
+        )
     );
     assert_eq!((class.run.step().attempts, class.run.step().failures), (1, 1));
     assert!(!class.run.can_advance());
@@ -855,7 +858,7 @@ fn the_log_tells_the_story() {
     assert_eq!(start["lesson"], "probe-cut-01");
     assert_eq!(start["mode"], "editor");
     assert_eq!(start["regime"], "learn");
-    assert_eq!(start["project"], format!("{WORK_DIR}/probe-cut-01.mixproj"));
+    assert_eq!(start["project"], in_work_dir("probe-cut-01.mixproj"));
     assert_eq!(start["reference"], false);
     assert_eq!(
         (start["pos"].as_f64(), start["attempt"].as_u64()),
@@ -903,7 +906,7 @@ fn the_log_tells_the_story() {
     let render = find("render_start");
     assert_eq!(render["name"], "probe-cut-01_попытка-1.wav");
     let done = find("render_done");
-    assert_eq!(done["file"], format!("{WORK_DIR}/probe-cut-01_попытка-1.wav"));
+    assert_eq!(done["file"], in_work_dir("probe-cut-01_попытка-1.wav"));
     assert_eq!(
         (done["exists"].as_bool(), done["ms"].as_u64()),
         (Some(true), Some(2000))

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{measure, teacher_project, Class, START_MS, WORK_DIR};
+use common::{in_work_dir, measure, teacher_project, Class, START_MS, WORK_DIR};
 use mixpilot_editor_core::Action;
 use mixpilot_editor_lesson::report::{self, ReportInfo};
 use mixpilot_editor_lesson::session::{Places, Regime};
@@ -122,7 +122,7 @@ fn the_summary_has_what_mchat_reads() {
     });
     assert_eq!(
         summary["result"],
-        json!({ "file": format!("{WORK_DIR}/probe-cut-01_попытка-1.wav"), "measure": numbers })
+        json!({ "file": in_work_dir("probe-cut-01_попытка-1.wav"), "measure": numbers })
     );
     assert_eq!(summary["reference"]["lufs"], -16.2);
     assert_eq!(summary["reference"].as_object().unwrap().len(), 10);
@@ -325,7 +325,8 @@ fn the_page_shows_what_to_go_over() {
         "<tr class=\"fail\"><td>✖</td><td>2. Сколько бит в записи talk.wav?<div class=\"muted\">ответ: 8 · верно: 24</div></td><td></td></tr>"
     ));
     assert!(html.contains(&format!(
-        "Проект ученика: {WORK_DIR}/probe-cut-01.mixproj · полный лог: 2026-11-28T19-05_probe-cut-01_editor.jsonl"
+        "Проект ученика: {} · полный лог: 2026-11-28T19-05_probe-cut-01_editor.jsonl",
+        in_work_dir("probe-cut-01.mixproj")
     )));
     // ошибок с теорией нет: текста теории на странице тоже нет
     assert!(!html.contains("<section id=\"t-"));

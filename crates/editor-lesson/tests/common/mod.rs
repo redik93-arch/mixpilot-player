@@ -284,6 +284,11 @@ pub const START_MS: i64 = 1_795_867_500_000;
 /// Папка ученика для выдуманного урока.
 pub const WORK_DIR: &str = "/students/Иван Петров/probe-cut-01_2026-11-28T19-05";
 
+/// Файл в папке ученика, как его пишет система: в Windows черта перед именем обратная.
+pub fn in_work_dir(name: &str) -> String {
+    Path::new(WORK_DIR).join(name).to_string_lossy().into_owned()
+}
+
 /// Стол ученика: проект и всё остальное, на что смотрят проверки.
 pub struct Desk {
     pub session: Session,

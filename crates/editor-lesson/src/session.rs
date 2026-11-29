@@ -349,7 +349,7 @@ impl Mark {
 }
 
 /// Два пути ведут к одному файлу: косая черта и регистр букв не важны (Windows их не различает).
-fn same_path(a: &Path, b: &Path) -> bool {
+pub fn same_path(a: &Path, b: &Path) -> bool {
     let plain = |path: &Path| path.to_string_lossy().replace('\\', "/").to_lowercase();
     plain(a) == plain(b)
 }

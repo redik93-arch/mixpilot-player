@@ -150,6 +150,47 @@ pub fn now_ms() -> i64 {
     }
 }
 
+/// Сколько сейчас времени по часам этого компьютера. Им подписаны папка и файлы занятия: ученик
+/// и преподаватель ищут их по тому времени, которое видели на своих часах.
+#[cfg(windows)]
+pub fn local_now() -> Civil {
+    #[repr(C)]
+    #[derive(Default)]
+    struct WinTime {
+        year: u16,
+        month: u16,
+        _day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        millis: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(time: *mut WinTime);
+    }
+    let mut time = WinTime::default();
+    // SAFETY: GetLocalTime только заполняет структуру, на которую ей дали указатель; структура
+    // повторяет SYSTEMTIME из Windows поле в поле.
+    unsafe { GetLocalTime(&mut time) };
+    Civil {
+        year: i64::from(time.year),
+        month: u32::from(time.month),
+        day: u32::from(time.day),
+        hour: u32::from(time.hour),
+        minute: u32::from(time.minute),
+        second: u32::from(time.second),
+        millis: u32::from(time.millis),
+    }
+}
+
+/// Вне Windows часовой пояс не спрашиваем: время всемирное.
+#[cfg(not(windows))]
+pub fn local_now() -> Civil {
+    Civil::from_unix_ms(now_ms())
+}
+
 /// Номер из шестнадцати случайных байтов, записанный как UUID версии 4:
 /// `3f2a6c1e-8f0b-4d57-9a3e-0c1d2e3f4a5b`.
 pub fn uuid_text(mut bytes: [u8; 16]) -> String {
@@ -239,6 +280,18 @@ mod tests {
         assert_eq!(file_stamp(&local), "2026-11-28T19-05");
         let early = Civil::from_unix_ms(1_767_229_260_000);
         assert_eq!(file_stamp(&early), "2026-01-01T01-01");
+    }
+
+    #[test]
+    fn local_time_is_a_real_date_close_to_universal_time() {
+        let (local, universal) = (local_now(), Civil::from_unix_ms(now_ms()));
+        assert!((1..=12).contains(&local.month) && (1..=31).contains(&local.day));
+        assert!(local.hour < 24 && local.minute < 60 && local.second < 61);
+        // пояса отстоят от всемирного времени не больше чем на сутки: год тот же или соседний
+        assert!(
+            (local.year - universal.year).abs() <= 1,
+            "{local:?} и {universal:?}"
+        );
     }
 
     #[test]
