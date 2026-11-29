@@ -107,7 +107,7 @@ pub struct Timeline {
     playhead_was_visible: bool,
     /// На элемент или флажок маркера нажали. Жест начнётся, когда указатель сдвинется.
     grab: Option<Grab>,
-    /// Имя маркера набирают прямо на линейке.
+    /// Имя маркера набирают прямо на линейке, имя элемента — на его полосе имени.
     naming: Option<Naming>,
     /// Решение преподавателя, как оно нарисовано в этом кадре поверх ленты ученика.
     ghost: Option<Ghost>,
@@ -163,9 +163,18 @@ enum Grabbed {
     Marker(MarkerId),
 }
 
-/// Имя маркера, которое сейчас набирают.
+/// Чему набирают имя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    /// Маркеру или региону: поле стоит на линейке.
+    Marker(MarkerId),
+    /// Элементу: поле стоит на полосе его имени.
+    Item(ItemId),
+}
+
+/// Имя, которое сейчас набирают.
 struct Naming {
-    marker: MarkerId,
+    what: Named,
     text: String,
     /// Поле только что появилось: ему ещё нужно отдать клавиатуру.
     fresh: bool,
@@ -551,8 +560,8 @@ impl Timeline {
     }
 
     /// Нажатие на линейку ставит курсор, протяжка выделяет время, с Shift — от курсора. За край
-    /// готового выделения его растягивают и сужают. Курсор и края прилипают к маркерам, краям
-    /// регионов и элементов, курсору и началу проекта; с Alt не прилипают.
+    /// готового выделения его растягивают и сужают. С привязкой курсор и края прилипают к
+    /// маркерам, краям регионов и элементов, курсору и началу проекта; Alt меняет привязку.
     fn span_gesture(&mut self, ui: &Ui, editor: &mut Editor, response: &Response, rect: Rect) {
         let time_at = |editor: &Editor, x: f32| editor.view.time_at((x - rect.left()) as f64);
         if pressed_on(response, ui) {
@@ -578,7 +587,7 @@ impl Timeline {
                 None if shift => span(editor.cursor(), true, true),
                 None => {
                     // щелчок ставит курсор, и он прилипает так же, как начало выделения
-                    let anchor = editor.snap_time(time_at(editor, pos.x), !free).0;
+                    let anchor = editor.snap_time(time_at(editor, pos.x), editor.snapping(free)).0;
                     editor.set_cursor(anchor);
                     span(anchor, false, false)
                 }
@@ -616,7 +625,7 @@ impl Timeline {
             span.dragging = true;
         }
         if span.dragging {
-            let (edge, snapped) = editor.snap_time(time_at(editor, pointer.x), !free);
+            let (edge, snapped) = editor.snap_time(time_at(editor, pointer.x), editor.snapping(free));
             editor.select_time(span.anchor, edge);
             span.snapped = snapped.filter(|_| editor.time_selection().is_some());
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -1060,7 +1069,7 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
-        self.name_field(ui, editor, rect);
+        self.marker_name_field(ui, editor, rect);
     }
 
     /// Начать набирать имя маркера: на линейке у его флажка появляется поле с прежним именем.
@@ -1071,8 +1080,27 @@ impl Timeline {
         let (pos, text) = (found.pos, found.name.clone());
         // маркер за краем окна: показать его, иначе поле окажется не у своего флажка
         editor.view.reveal(pos, editor.lane_width);
+        self.start_naming(Named::Marker(marker), text);
+    }
+
+    /// Начать набирать имя элемента: на полосе его имени появляется поле с прежним именем.
+    pub fn name_item(&mut self, editor: &mut Editor, item: ItemId) {
+        let Some(found) = editor.project().item(item) else {
+            return;
+        };
+        let (pos, end, text) = (found.pos, found.end(), found.name.clone());
+        // элемент целиком за краем окна: показать его начало. Если видна хоть часть, поле
+        // встанет на видимую часть полосы имени, как и само имя
+        let view = editor.view;
+        if view.x_of(end) <= 0.0 || view.x_of(pos) >= editor.lane_width {
+            editor.view.reveal(pos, editor.lane_width);
+        }
+        self.start_naming(Named::Item(item), text);
+    }
+
+    fn start_naming(&mut self, what: Named, text: String) {
         self.naming = Some(Naming {
-            marker,
+            what,
             text,
             fresh: true,
             opened_with: HashSet::new(),
@@ -1081,24 +1109,68 @@ impl Timeline {
 
     /// Имя какого маркера сейчас набирают.
     pub fn naming(&self) -> Option<MarkerId> {
-        self.naming.as_ref().map(|naming| naming.marker)
+        match self.naming.as_ref()?.what {
+            Named::Marker(marker) => Some(marker),
+            Named::Item(_) => None,
+        }
     }
 
-    /// Поле, в котором набирают имя маркера. Enter и щелчок мимо поля принимают имя, Escape
-    /// оставляет прежнее.
-    fn name_field(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
-        let Some(naming) = self.naming.as_mut() else {
+    /// Имя какого элемента сейчас набирают.
+    pub fn naming_item(&self) -> Option<ItemId> {
+        match self.naming.as_ref()?.what {
+            Named::Item(item) => Some(item),
+            Named::Marker(_) => None,
+        }
+    }
+
+    /// Поле имени маркера на линейке, у его флажка.
+    fn marker_name_field(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
+        let Some(Named::Marker(marker)) = self.naming.as_ref().map(|naming| naming.what) else {
             return;
         };
         // маркера могло не стать (отмена, новый проект): набирать имя больше нечему
         let Some((pos, region)) = editor
             .project()
-            .marker(naming.marker)
+            .marker(marker)
             .map(|marker| (marker.pos, marker.is_region()))
         else {
             self.naming = None;
             return;
         };
+        let width = NAME_FIELD_WIDTH.min(rect.width());
+        let left = screen_x(rect, &editor.view, pos).clamp(rect.left(), rect.right() - width);
+        let field = Rect::from_min_size(pos2(left, rect.top()), vec2(width, 20.0));
+        let hint = if region {
+            "имя региона"
+        } else {
+            "имя маркера"
+        };
+        if let Some(name) = self.name_field(ui, field, hint) {
+            editor.rename_marker(marker, &name);
+        }
+    }
+
+    /// Поле имени элемента на полосе его имени, если элемент лежит на этой дорожке. Когда
+    /// начало элемента ушло за левый край, поле стоит у края, там же, где видно имя.
+    fn item_name_field(&mut self, ui: &mut Ui, editor: &mut Editor, track: &Track, lane: Rect) {
+        let Some(Named::Item(item)) = self.naming.as_ref().map(|naming| naming.what) else {
+            return;
+        };
+        let Some(found) = track.items.iter().find(|found| found.id == item) else {
+            return;
+        };
+        let width = NAME_FIELD_WIDTH.min(lane.width());
+        let left = screen_x(lane, &editor.view, found.pos).clamp(lane.left(), lane.right() - width);
+        let field = Rect::from_min_size(pos2(left, lane.top() + 4.0), vec2(width, 20.0));
+        if let Some(name) = self.name_field(ui, field, "имя элемента") {
+            editor.rename_item(item, &name);
+        }
+    }
+
+    /// Поле, в котором набирают имя. Enter и щелчок мимо поля принимают имя: тогда поле
+    /// закрывается и отдаёт набранное. Escape закрывает поле и оставляет прежнее имя.
+    fn name_field(&mut self, ui: &mut Ui, field: Rect, hint: &'static str) -> Option<String> {
+        let naming = self.naming.as_mut()?;
         if naming.fresh {
             naming.opened_with = ui.input(|i| i.keys_down.clone());
         }
@@ -1106,24 +1178,16 @@ impl Timeline {
         if !naming.opened_with.is_empty() {
             ui.input_mut(|i| drop_repeats(&mut i.events, &naming.opened_with));
         }
-        let width = NAME_FIELD_WIDTH.min(rect.width());
-        let left = screen_x(rect, &editor.view, pos).clamp(rect.left(), rect.right() - width);
-        let field = Rect::from_min_size(pos2(left, rect.top()), vec2(width, 20.0));
-        let mut output = ui
-            .scope_builder(UiBuilder::new().max_rect(field), |ui| {
-                egui::TextEdit::singleline(&mut naming.text)
-                    .font(FontId::proportional(12.0))
-                    .hint_text(if region {
-                        "имя региона"
-                    } else {
-                        "имя маркера"
-                    })
-                    .char_limit(NAME_LIMIT)
-                    .desired_width(width)
-                    .margin(vec2(4.0, 2.0))
-                    .show(ui)
-            })
-            .inner;
+        // поле лежит поверх линейки или ленты и места в раскладке не занимает: иначе дорожки
+        // под ним съехали бы вверх
+        let mut child = ui.new_child(UiBuilder::new().id_salt("name-field").max_rect(field));
+        let mut output = egui::TextEdit::singleline(&mut naming.text)
+            .font(FontId::proportional(12.0))
+            .hint_text(hint)
+            .char_limit(NAME_LIMIT)
+            .desired_width(field.width())
+            .margin(vec2(4.0, 2.0))
+            .show(&mut child);
         if naming.fresh {
             naming.fresh = false;
             output.response.request_focus();
@@ -1136,15 +1200,20 @@ impl Timeline {
             output.state.store(ui.ctx(), output.response.id);
         }
         if output.response.lost_focus() {
-            let (marker, text) = (naming.marker, std::mem::take(&mut naming.text));
+            let text = std::mem::take(&mut naming.text);
             self.naming = None;
-            if !ui.input(|i| i.key_pressed(Key::Escape)) {
-                editor.rename_marker(marker, &text);
-            }
+            return (!ui.input(|i| i.key_pressed(Key::Escape))).then_some(text);
         }
+        None
     }
 
     fn tracks(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Arc<Project>, body: Rect) {
+        // элемента, которому набирают имя, могло не стать (отмена, удаление клавишей)
+        if let Some(Named::Item(item)) = self.naming.as_ref().map(|naming| naming.what) {
+            if project.item(item).is_none() {
+                self.naming = None;
+            }
+        }
         ui.painter_at(body).rect_filled(body, 0.0, theme::WINDOW);
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -1392,6 +1461,12 @@ impl Timeline {
                 None => {}
             }
         }
+        // двойной щелчок по элементу открывает поле его имени
+        if response.double_clicked() {
+            if let Some((item, _)) = response.interact_pointer_pos().and_then(hit) {
+                self.name_item(editor, item);
+            }
+        }
 
         let mut hovered = None;
         match self.grab.as_mut() {
@@ -1440,6 +1515,7 @@ impl Timeline {
         self.crossfades(&painter, &view, track, rect);
         self.solution(&painter, &view, index, rect);
         self.lines(&painter, editor, project, rect);
+        self.item_name_field(ui, editor, track, rect);
     }
 
     /// Решение преподавателя на ленте дорожки: пунктиром рамки его элементов и кривые его
@@ -1619,6 +1695,14 @@ impl Timeline {
             editor.apply(Action::SetItemMute { item: id, mute });
             ui.close();
         }
+        if ui
+            .add(Button::new("Переименовать элемент…").shortcut_text("F2"))
+            .clicked()
+        {
+            editor.click_item(id, false);
+            self.name_item(editor, id);
+            ui.close();
+        }
         ui.separator();
         let at = editor.now();
         let under_cursor = item.pos < at && at < item.end();
@@ -1718,7 +1802,8 @@ impl Timeline {
                     }
                     _ => 0,
                 };
-                editor.drag_to(time_under(lane, &editor.view, pointer), lanes, !free);
+                let snap = editor.snapping(free);
+                editor.drag_to(time_under(lane, &editor.view, pointer), lanes, snap);
                 ui.ctx().set_cursor_icon(match grab.what {
                     Grabbed::Item { grip: Grip::Body, .. } | Grabbed::Marker(_) => CursorIcon::Grabbing,
                     Grabbed::Item { .. } => CursorIcon::ResizeHorizontal,

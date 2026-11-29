@@ -166,6 +166,9 @@ pub struct Editor {
     time_sel: Option<(Time, Time)>,
     /// Автокроссфейд: стык после «Удалить выделенную область» сходится кроссфейдом.
     auto_crossfade: bool,
+    /// Привязка: то, что тянут мышью, и курсор после щелчка по линейке прилипают к маркерам,
+    /// краям регионов и элементов, курсору и началу проекта.
+    snap: bool,
     /// Место, с которого начато прослушивание: к нему возвращает «стоп с возвратом».
     played_from: Time,
     pub view: TimeView,
@@ -237,6 +240,7 @@ impl Editor {
             selection: BTreeSet::new(),
             time_sel: None,
             auto_crossfade: true,
+            snap: true,
             played_from: Time::ZERO,
             view: TimeView::default(),
             lane_width: 1000.0,
@@ -1080,6 +1084,26 @@ impl Editor {
         });
     }
 
+    /// Привязка включена.
+    pub fn snap(&self) -> bool {
+        self.snap
+    }
+
+    pub fn set_snap(&mut self, on: bool) {
+        self.snap = on;
+        self.info(if on {
+            "Привязка включена: края, маркеры и курсор прилипают к маркерам, краям регионов и элементов; с Alt не прилипают"
+        } else {
+            "Привязка выключена: ничего не прилипает; с Alt прилипает"
+        });
+    }
+
+    /// Прилипать ли в жесте мышью: Alt на время жеста меняет привязку, включённая не действует,
+    /// выключенная действует.
+    pub fn snapping(&self, alt: bool) -> bool {
+        self.snap != alt
+    }
+
     /// «Удалить выделенную область»: выделенное время уходит со всех дорожек вместе с маркерами в
     /// нём, а всё правее подтягивается к его началу. С автокроссфейдом куски на стыке заходят
     /// друг на друга на 10 мс и сходятся кроссфейдом. Курсор встаёт на стык, выделение снимается.
@@ -1173,6 +1197,29 @@ impl Editor {
             format_clock(to)
         ));
         outcome.marker
+    }
+
+    /// Назвать элемент; пустое имя убирает прежнее. Пробелы по краям не в счёт. Возвращает,
+    /// изменилось ли имя: то же самое имя не оставляет ни шага отмены, ни сообщения.
+    pub fn rename_item(&mut self, item: ItemId, name: &str) -> bool {
+        let name = name.trim();
+        if self.project().item(item).is_some_and(|found| found.name == name) {
+            return false;
+        }
+        let renamed = self
+            .apply(Action::RenameItem {
+                item,
+                name: name.to_string(),
+            })
+            .is_some();
+        if renamed {
+            self.info(if name.is_empty() {
+                "Имя элемента убрано".to_string()
+            } else {
+                format!("Элемент назван «{name}»")
+            });
+        }
+        renamed
     }
 
     /// Назвать маркер или регион; пустое имя убирает прежнее. Пробелы по краям не в счёт.

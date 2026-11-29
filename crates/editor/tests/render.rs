@@ -386,6 +386,35 @@ fn a_region_is_made_from_the_selected_time() {
     shoot(&mut harness, "38-меню-региона.png");
 }
 
+/// Имя элемента набирают прямо на ленте, на полосе его имени (F2 или двойной щелчок).
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn an_item_name_is_typed_on_the_tape() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-item-name");
+    settle(&mut harness);
+    let item = harness.state().editor.project().tracks[0].items[1].id;
+    harness.state_mut().editor.click_item(item, false);
+    harness.run_steps(2);
+    harness.key_press(Key::F2);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("вступление".into()));
+    harness.run_steps(3);
+    assert_eq!(harness.state().naming_item(), Some(item));
+    shoot(&mut harness, "39-имя-элемента-набирают.png");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(
+        harness
+            .state()
+            .editor
+            .project()
+            .item(item)
+            .map(|it| it.name.as_str()),
+        Some("вступление")
+    );
+}
+
 /// Меню правой кнопки: у элемента — громкость, заглушение, разрез и удаление, у фейда — форма.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]

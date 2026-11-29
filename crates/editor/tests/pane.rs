@@ -947,11 +947,18 @@ fn the_toolbar_keeps_every_button_beside_the_lesson_pane() {
         "Удалить область",
         "Кроссфейд",
         "Маркер",
+        "Привязка",
         "Мельче",
         "Крупнее",
         "Весь проект",
     ];
-    for (width, one_row) in [(1500.0, true), (1024.0, false), (820.0, false)] {
+    for (width, one_row) in [
+        (1920.0, true),
+        (1600.0, true),
+        (1500.0, false),
+        (1024.0, false),
+        (820.0, false),
+    ] {
         let name = format!("pane-toolbar-{width}");
         let window = lesson_window(&name, Some(Regime::Learn), Vec2::new(width, 700.0), 1.0);
         let harness = &window.harness;
@@ -972,13 +979,15 @@ fn the_toolbar_keeps_every_button_beside_the_lesson_pane() {
             assert_eq!(rect("Мельче").top(), rect("Маркер").top());
             assert!(pane - rect("Весь проект").right() < 30.0);
         } else {
-            // места нет: кнопки переходят на вторую строку, а не ложатся поверх соседних
+            // места нет: кнопки масштаба все вместе переходят на вторую строку, а не ложатся
+            // поверх соседних и не разрываются между строками
             assert!(
                 rect("Мельче").top() >= rect("Импорт").bottom(),
                 "при ширине {width}: «Импорт» {:?}, «Мельче» {:?}",
                 rect("Импорт"),
                 rect("Мельче")
             );
+            assert_eq!(rect("Мельче").top(), rect("Весь проект").top());
         }
     }
 }

@@ -69,8 +69,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers xvfb xauth \
             libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libx11-xcb1
 
+      # Окна рисуются по одному: программная отрисовка падала (SIGSEGV), когда несколько тестов
+      # рисовали свои окна одновременно.
       - name: Снимки окна редактора
-        run: cargo test -p mixpilot-editor --test render --locked -- --ignored
+        run: cargo test -p mixpilot-editor --test render --locked -- --ignored --test-threads=1
 
       - name: Редактор запускается и проходит проверку
         run: xvfb-run -a -s "-screen 0 1600x1000x24" cargo run -p mixpilot-editor --locked -- --smoke

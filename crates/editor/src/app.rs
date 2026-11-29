@@ -12,7 +12,7 @@ use egui::{
     Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
-use mixpilot_editor_core::{format_clock, MarkerId, Time};
+use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time};
 use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use std::path::{Path, PathBuf};
@@ -272,6 +272,7 @@ impl EditorApp {
             Command::Redo => editor.session().can_redo(),
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::DeleteTimeSelection | Command::Region => editor.time_selection().is_some(),
+            Command::RenameItem => editor.selection().len() == 1,
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -340,6 +341,13 @@ impl EditorApp {
             Command::Region => {
                 self.editor.add_region();
             }
+            Command::RenameItem => match self.editor.selection().iter().copied().collect::<Vec<_>>()[..] {
+                [item] => self.timeline.name_item(&mut self.editor, item),
+                _ => self.editor.notify(
+                    NoticeKind::Info,
+                    "Имя даётся одному элементу: щёлкните по нему, потом F2",
+                ),
+            },
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::GoStart => self.editor.go_start(),
@@ -724,6 +732,11 @@ impl EditorApp {
         self.timeline.naming()
     }
 
+    /// Имя какого элемента сейчас набирают на ленте.
+    pub fn naming_item(&self) -> Option<ItemId> {
+        self.timeline.naming_item()
+    }
+
     /// Решение преподавателя, как оно сейчас нарисовано на ленте.
     pub fn solution_on_tape(&self) -> Option<&Ghost> {
         self.timeline.ghost()
@@ -813,8 +826,13 @@ impl EditorApp {
             });
             if (pressed || (held && command.repeats())) && self.enabled(command) {
                 self.run(command, ctx);
-            } else if pressed && matches!(command, Command::DeleteTimeSelection | Command::Region) {
-                // клавиша есть, а выделения времени нет: редактор подскажет, как его сделать
+            } else if pressed
+                && matches!(
+                    command,
+                    Command::DeleteTimeSelection | Command::Region | Command::RenameItem
+                )
+            {
+                // клавиша есть, а выделения нет: редактор подскажет, как его сделать
                 self.run(command, ctx);
             }
         }
@@ -855,12 +873,14 @@ impl EditorApp {
                     Command::MoveToCursor,
                     Command::Delete,
                     Command::RippleDelete,
+                    Command::RenameItem,
                 ] {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
                 self.menu_item(ui, Command::DeleteTimeSelection);
                 self.crossfade_switch(ui, true);
+                self.snap_switch(ui, true);
                 ui.separator();
                 self.menu_item(ui, Command::SelectAll);
                 ui.separator();
@@ -926,6 +946,30 @@ impl EditorApp {
         }
     }
 
+    /// Привязка: кнопка на панели или галочка в меню «Правка».
+    fn snap_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+        let on = self.editor.snap();
+        let hint = format!(
+            "Привязка: края элементов, маркеры, регионы, края выделения и курсор после щелчка по \
+             линейке прилипают к маркерам, краям регионов и элементов, курсору и началу проекта. \
+             Alt на время жеста меняет её. Сейчас {}.",
+            if on {
+                "включена"
+            } else {
+                "выключена"
+            }
+        );
+        let response = if in_menu {
+            let mut checked = on;
+            ui.checkbox(&mut checked, "Привязка к маркерам и краям")
+        } else {
+            ui.add(Button::selectable(on, "Привязка"))
+        };
+        if response.on_hover_text(hint).clicked() {
+            self.editor.set_snap(!on);
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         /// Кнопки масштаба: они стоят у правого края панели.
         const ZOOM: [(Command, &str); 3] = [
@@ -946,6 +990,8 @@ impl EditorApp {
             self.tool(ui, Command::DeleteTimeSelection, "Удалить область");
             self.crossfade_switch(ui, false);
             self.tool(ui, Command::Marker, "Маркер");
+            ui.separator();
+            self.snap_switch(ui, false);
             // в узком окне (или рядом с панелью урока) кнопкам масштаба у правого края места нет:
             // тогда они переходят на вторую строку, а не ложатся поверх соседних
             let font = egui::TextStyle::Button.resolve(ui.style());
@@ -959,7 +1005,13 @@ impl EditorApp {
                     text.size().x + 2.0 * padding
                 })
                 .sum();
-            let room = ui.available_size_before_wrap().x - labels - gap * (ZOOM.len() - 1) as f32;
+            let group = labels + gap * (ZOOM.len() - 1) as f32;
+            if ui.available_size_before_wrap().x - group <= 1.0 {
+                // в этой строке группе масштаба места нет: она целиком переходит на следующую, а
+                // не разрывается между строками
+                ui.end_row();
+            }
+            let room = ui.available_size_before_wrap().x - group;
             if room > 1.0 {
                 ui.add_space(room - 1.0);
             }

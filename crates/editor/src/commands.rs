@@ -18,6 +18,8 @@ pub enum Command {
     MoveToCursor,
     Delete,
     RippleDelete,
+    /// Назвать выделенный элемент.
+    RenameItem,
     /// Вырезать выделенное время со всех дорожек, подтянув всё, что правее.
     DeleteTimeSelection,
     SelectAll,
@@ -58,7 +60,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 26] = [
+    pub const ALL: [Command; 27] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -74,6 +76,7 @@ impl Command {
         Command::SelectAll,
         Command::Split,
         Command::MoveToCursor,
+        Command::RenameItem,
         Command::NamedMarker,
         Command::Marker,
         Command::Region,
@@ -103,6 +106,7 @@ impl Command {
             Command::MoveToCursor => "Переместить элементы к курсору",
             Command::Delete => "Удалить",
             Command::RippleDelete => "Удалить с подтягиванием",
+            Command::RenameItem => "Переименовать элемент…",
             Command::DeleteTimeSelection => "Удалить выделенную область",
             Command::SelectAll => "Выделить всё",
             Command::Marker => "Поставить маркер",
@@ -134,6 +138,7 @@ impl Command {
         const RIPPLE: [KeyboardShortcut; 2] = [key(SHIFT, Key::Delete), key(SHIFT, Key::Backspace)];
         const DELETE_TIME: [KeyboardShortcut; 2] = [key(CTRL, Key::Delete), key(CTRL, Key::Backspace)];
         const SELECT_ALL: [KeyboardShortcut; 1] = [key(CTRL, Key::A)];
+        const RENAME_ITEM: [KeyboardShortcut; 1] = [key(NONE, Key::F2)];
         const MARKER: [KeyboardShortcut; 1] = [key(NONE, Key::M)];
         const NAMED_MARKER: [KeyboardShortcut; 1] = [key(SHIFT, Key::M)];
         const REGION: [KeyboardShortcut; 1] = [key(SHIFT, Key::R)];
@@ -158,6 +163,7 @@ impl Command {
             Command::MoveToCursor => &[],
             Command::Delete => &DELETE,
             Command::RippleDelete => &RIPPLE,
+            Command::RenameItem => &RENAME_ITEM,
             Command::DeleteTimeSelection => &DELETE_TIME,
             Command::SelectAll => &SELECT_ALL,
             Command::Marker => &MARKER,
@@ -274,6 +280,7 @@ mod tests {
             Some("Ctrl+Delete")
         );
         assert_eq!(Command::Region.shortcut_text().as_deref(), Some("Shift+R"));
+        assert_eq!(Command::RenameItem.shortcut_text().as_deref(), Some("F2"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());

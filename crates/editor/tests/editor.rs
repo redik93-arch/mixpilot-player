@@ -6,7 +6,7 @@ use common::{editor, scratch, secs, steady_tone, tone, wait, RATE};
 use mixpilot_editor::editor::{Editor, ExportStage, Exported, NoticeKind, Saved, DEFAULT_RATE};
 use mixpilot_editor::media::Wave;
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, FadeShape, JournalEvent, MarkerId, Time};
+use mixpilot_editor_core::{file, Action, FadeShape, ItemId, JournalEvent, MarkerId, Time};
 use std::fs;
 use std::sync::Arc;
 
@@ -604,6 +604,106 @@ fn a_marker_is_named_renamed_and_removed() {
     editor.go_to_marker(missing);
     assert_eq!(editor.cursor(), secs(0.3));
     assert_eq!(editor.session().serial(), steps);
+}
+
+#[test]
+fn an_item_is_named_renamed_and_its_name_removed() {
+    let dir = scratch("item-names");
+    let wav = dir.join("служение.wav");
+    tone(&wav, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[wav]);
+    let item = editor.project().tracks[0].items[0].id;
+    let name = |editor: &Editor| {
+        editor
+            .project()
+            .item(item)
+            .expect("элемент в проекте")
+            .name
+            .clone()
+    };
+    // запись приходит с именем своего файла
+    assert_eq!(name(&editor), "служение");
+    let steps = editor.session().serial();
+
+    assert!(editor.rename_item(item, "  вступление "));
+    assert_eq!(name(&editor), "вступление", "пробелы по краям в имя не входят");
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Элемент назван «вступление»".into())
+    );
+    assert_eq!(editor.session().undo_label(), Some("Переименовать элемент"));
+    assert_eq!(editor.session().serial(), steps + 1);
+
+    // то же имя ещё раз: ни шага отмены, ни сообщения
+    editor.notify(NoticeKind::Info, "прежнее сообщение");
+    assert!(!editor.rename_item(item, "вступление "));
+    assert_eq!(editor.session().serial(), steps + 1);
+    assert_eq!(notice_of(&editor).1, "прежнее сообщение");
+
+    // пустое имя убирает прежнее, отмена его возвращает
+    assert!(editor.rename_item(item, " "));
+    assert_eq!(name(&editor), "");
+    assert_eq!(notice_of(&editor).1, "Имя элемента убрано");
+    editor.undo();
+    assert_eq!(name(&editor), "вступление");
+
+    // разрез оставляет имя обоим кускам, и каждый потом называется по-своему
+    editor.set_cursor(secs(1.0));
+    editor.select_all();
+    editor.split();
+    let pieces: Vec<_> = editor.project().tracks[0].items.iter().map(|it| it.id).collect();
+    assert_eq!(pieces.len(), 2);
+    assert!(editor.rename_item(pieces[1], "проповедь"));
+    let names: Vec<&str> = editor.project().tracks[0]
+        .items
+        .iter()
+        .map(|it| it.name.as_str())
+        .collect();
+    assert_eq!(names, ["вступление", "проповедь"]);
+
+    // имена записываются в файл проекта
+    assert!(editor.save_as(&dir.join("куски")));
+    let (mut other, _other_card) = common::editor();
+    assert!(other.open_project(&dir.join(format!("куски.{}", file::EXTENSION))));
+    let names: Vec<&str> = other.project().tracks[0]
+        .items
+        .iter()
+        .map(|it| it.name.as_str())
+        .collect();
+    assert_eq!(names, ["вступление", "проповедь"]);
+
+    // элемента с таким номером нет: команда говорит об этом и ничего не меняет
+    let steps = editor.session().serial();
+    assert!(!editor.rename_item(ItemId(9_999), "имя"));
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Error, "Элемента с номером 9999 нет".into())
+    );
+    assert_eq!(editor.session().serial(), steps);
+}
+
+#[test]
+fn snapping_is_switched_off_and_alt_turns_it_over() {
+    let (mut editor, _card) = editor();
+    assert!(editor.snap(), "привязка включена сразу");
+    assert!(editor.snapping(false) && !editor.snapping(true));
+    editor.set_snap(false);
+    assert!(!editor.snap());
+    assert!(
+        !editor.snapping(false) && editor.snapping(true),
+        "с Alt выключенная привязка действует"
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Привязка выключена: ничего не прилипает; с Alt прилипает".into()
+        )
+    );
+    editor.set_snap(true);
+    assert!(editor.snapping(false));
+    assert!(notice_of(&editor).1.starts_with("Привязка включена"));
 }
 
 #[test]
