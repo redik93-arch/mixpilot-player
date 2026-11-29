@@ -9,11 +9,11 @@
 
 use crate::fmt;
 use crate::lesson::{
-    pattern, Check, CheckKind, Cond, Equals, ItemProp, ItemSel, MarkerProp, Near, ProjectProp, RelativeProp,
-    RenderProp, ResultProp, SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
+    pattern, Check, CheckKind, Cond, EnvelopeProp, Equals, ItemProp, ItemSel, MarkerProp, Near, ProjectProp,
+    RelativeProp, RenderProp, ResultProp, SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
 };
 use mixpilot_editor_audio::Measure;
-use mixpilot_editor_core::{Channels, Item, Marker, Project, Track, TrackId};
+use mixpilot_editor_core::{Channels, EnvPoint, Item, Marker, Project, Track, TrackId};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -599,6 +599,73 @@ fn eval_gap(track_ref: &TrackRef, overlap: bool, cond: &Cond, ctx: &Context) -> 
         return Verdict::new(true, value, describe_cond(cond, Unit::Duration, None));
     }
     judge_many(&values, cond, Unit::Duration, "нет стыков")
+}
+
+/// Точки огибающей громкости дорожки в окне `from`–`to` (секунды; края входят).
+fn envelope_points(track: &Track, from: Option<f64>, to: Option<f64>) -> Vec<&EnvPoint> {
+    track
+        .volume_envelope
+        .iter()
+        .filter(|point| {
+            let at = point.pos.as_secs_f64();
+            from.is_none_or(|from| at >= from - 1e-6) && to.is_none_or(|to| at <= to + 1e-6)
+        })
+        .collect()
+}
+
+fn eval_envelope(
+    track_ref: &TrackRef,
+    prop: EnvelopeProp,
+    window: (Option<f64>, Option<f64>),
+    cond: &Cond,
+    ctx: &Context,
+) -> Verdict {
+    let Some((_, track)) = find_track(ctx.project, track_ref) else {
+        return no_track(track_ref);
+    };
+    let (from, to) = window;
+    let points = envelope_points(track, from, to);
+    let place = match window {
+        (None, None) => String::new(),
+        _ => format!(
+            " в окне {}–{}",
+            fmt::position(from.unwrap_or(0.0)),
+            to.map_or_else(|| "конец".to_string(), fmt::position)
+        ),
+    };
+    if prop == EnvelopeProp::Count {
+        let reference = ctx
+            .reference
+            .and_then(|reference| find_track(reference, track_ref))
+            .map(|(_, theirs)| envelope_points(theirs, from, to).len() as f64);
+        let verdict = judge(points.len() as f64, cond, Unit::Whole, reference);
+        let value = format!("{}{place}", fmt::count(points.len(), "точка", "точки", "точек"));
+        return Verdict { value, ..verdict };
+    }
+    if points.is_empty() {
+        return Verdict::new(
+            false,
+            format!("нет точек{place}"),
+            describe_cond(cond, Unit::Gain, None),
+        );
+    }
+    let gains = points.iter().map(|point| f64::from(point.gain_db));
+    if prop == EnvelopeProp::Range {
+        let (low, high) = gains.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), gain| {
+            (low.min(gain), high.max(gain))
+        });
+        return judge(high - low, cond, Unit::Spread, None);
+    }
+    let values: Vec<Labeled> = points
+        .iter()
+        .enumerate()
+        .map(|(k, point)| Labeled {
+            label: format!("точка {} ({})", k + 1, fmt::position(point.pos.as_secs_f64())),
+            v: f64::from(point.gain_db),
+            reference: None,
+        })
+        .collect();
+    judge_many(&values, cond, Unit::Gain, "нет точек")
 }
 
 fn markers<'a>(project: &'a Project, region: bool, name: Option<&str>) -> Vec<&'a Marker> {
@@ -1452,6 +1519,13 @@ pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
     match &check.kind {
         CheckKind::Item { track, item, prop } => eval_item(track, *item, *prop, cond, ctx),
         CheckKind::Gap { track, overlap } => eval_gap(track, *overlap, cond, ctx),
+        CheckKind::Envelope {
+            track,
+            prop,
+            from,
+            to,
+            ..
+        } => eval_envelope(track, *prop, (*from, *to), cond, ctx),
         CheckKind::Marker { region, name, prop } => eval_marker(*region, name.as_deref(), *prop, cond, ctx),
         CheckKind::Track { track, prop, .. } => eval_track(track.as_ref(), *prop, cond, ctx),
         CheckKind::Project { prop } => eval_project(*prop, cond, ctx),
@@ -1468,8 +1542,8 @@ pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
             intervals,
             file,
         } => eval_source(track, *prop, intervals.as_deref(), file.as_deref(), cond, ctx),
-        // эффекты, огибающие и настройки готового файла названы непосчитанными выше
-        CheckKind::Fx { .. } | CheckKind::Envelope { .. } | CheckKind::Render { .. } => {
+        // эффекты и настройки готового файла названы непосчитанными выше
+        CheckKind::Fx { .. } | CheckKind::Render { .. } => {
             Verdict::new(None, "—", "редактор пока не проверяет это")
         }
     }
@@ -1494,7 +1568,7 @@ pub fn describe_target(check: &Check) -> String {
         } => format!("{}, стыки", track_label(track)),
         CheckKind::Gap { track, overlap: true } => format!("{}, перекрытия", track_label(track)),
         CheckKind::Fx { track, name, .. } => format!("{name} {}", on_track(track)),
-        CheckKind::Envelope { track, name } => format!("огибающая {name}, {}", track_label(track)),
+        CheckKind::Envelope { track, name, .. } => format!("огибающая {name}, {}", track_label(track)),
         CheckKind::Marker { region, name, .. } => match (region, name) {
             (false, Some(name)) => format!("маркер «{name}»"),
             (false, None) => "маркеры".into(),

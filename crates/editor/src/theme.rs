@@ -25,6 +25,10 @@ pub const ITEM_EDGE_SELECTED: Color32 = Color32::from_rgb(140, 190, 255);
 pub const WAVE: Color32 = Color32::from_rgb(169, 208, 255);
 pub const WAVE_MUTED: Color32 = Color32::from_rgb(110, 122, 138);
 pub const ITEM_MUTED: Color32 = Color32::from_rgb(38, 43, 51);
+/// Огибающая громкости: её линия и точки.
+pub const ENVELOPE: Color32 = Color32::from_rgb(178, 150, 255);
+/// Полоса огибающей под дорожкой.
+pub const ENVELOPE_LANE: Color32 = Color32::from_rgb(21, 22, 31);
 
 pub const CURSOR: Color32 = Color32::from_rgb(240, 243, 246);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(63, 185, 80);

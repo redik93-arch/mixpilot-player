@@ -4,9 +4,9 @@ mod common;
 
 use common::{changed, lesson, lesson_dir, parse, FakeDisk, LESSON};
 use mixpilot_editor_lesson::lesson::{
-    images_in, normalized, AudioFormat, CheckKind, Equals, ItemProp, ItemSel, Lesson, MarkerProp, Near,
-    ProjectProp, RelativeProp, RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp,
-    TrackProp, TrackRef, Versus, When,
+    images_in, normalized, AudioFormat, CheckKind, EnvelopeProp, Equals, ItemProp, ItemSel, Lesson,
+    MarkerProp, Near, ProjectProp, RelativeProp, RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity,
+    SourceProp, TrackProp, TrackRef, Versus, When,
 };
 use std::path::{Path, PathBuf};
 
@@ -408,7 +408,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     );
     assert_eq!(
         export[6].unsupported().as_deref(),
-        Some("огибающих в редакторе пока нет")
+        Some("в редакторе у дорожки есть только огибающая громкости (Volume)")
     );
     assert!(export[7].unsupported().is_some());
     assert!(export[..5].iter().all(|check| check.unsupported().is_none()));
@@ -1033,4 +1033,80 @@ fn a_channel_mode_is_read_as_a_lesson_word_or_a_number() {
         assert_eq!(check.cond.equals, Some(Equals::Number(number)), "{equals}");
         assert_eq!(check.unsupported(), None, "режим каналов редактор проверяет");
     }
+}
+
+#[test]
+fn an_envelope_check_reads_what_to_look_at_and_its_window() {
+    let envelope = |fields: &str| {
+        let lesson =
+            parse(&changed("        name: Pan\n", fields)).unwrap_or_else(|e| panic!("{fields}: {e}"));
+        lesson.step("export").unwrap().checks[6].clone()
+    };
+    // по умолчанию огибающая громкости и число её точек, как в приложении MixPilot
+    let plain = envelope("");
+    assert_eq!(
+        plain.kind,
+        CheckKind::Envelope {
+            track: TrackRef::Number(1),
+            name: "Volume".into(),
+            prop: EnvelopeProp::Count,
+            from: None,
+            to: None,
+        }
+    );
+    assert_eq!(
+        plain.unsupported(),
+        None,
+        "огибающую громкости редактор проверяет"
+    );
+    let range = envelope("        prop: range\n        max: 12\n");
+    assert!(matches!(
+        range.kind,
+        CheckKind::Envelope {
+            prop: EnvelopeProp::Range,
+            ..
+        }
+    ));
+    assert_eq!(range.cond.max, Some(12.0));
+    let window =
+        envelope("        name: Громкость дорожки\n        prop: value\n        from: 2.5\n        to: 4\n");
+    assert_eq!(
+        window.kind,
+        CheckKind::Envelope {
+            track: TrackRef::Number(1),
+            name: "Громкость дорожки".into(),
+            prop: EnvelopeProp::Value,
+            from: Some(2.5),
+            to: Some(4.0),
+        }
+    );
+    assert_eq!(window.unsupported(), None);
+    // других огибающих в редакторе нет, у мастера огибающей нет
+    assert!(envelope("        name: Pan\n").unsupported().is_some());
+    let master = parse(&changed(
+        "        track: 1\n        name: Pan\n",
+        "        track: master\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        master.step("export").unwrap().checks[6].unsupported().as_deref(),
+        Some("у мастера в редакторе только громкость и заглушение")
+    );
+
+    refused(
+        &changed("        name: Pan\n", "        prop: points\n"),
+        &[
+            "проверка «export-7»",
+            "в поле prop стоит «points»",
+            "count, value, range",
+        ],
+    );
+    refused(
+        &changed("        name: Pan\n", "        from: 5\n        to: 2\n"),
+        &["проверка «export-7»: окно огибающей кончается раньше, чем начинается"],
+    );
+    refused(
+        &changed("        name: Pan\n", "        from: начало\n"),
+        &["в поле from нужно число"],
+    );
 }

@@ -9,10 +9,41 @@
 
 use crate::resample::Kernel;
 use crate::wav::WavFile;
-use mixpilot_editor_core::{Item, Project, SourceId, Track, TICKS_PER_SECOND};
+use mixpilot_editor_core::{Item, Project, SourceId, Time, Track, TICKS_PER_SECOND};
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
+
+/// Пик элемента: наибольший по модулю сэмпл того, что из него звучит, до его громкости, фейдов и
+/// огибающей. Каналы берутся так же, как их берёт сведение, с режимом каналов элемента. Кусок
+/// записи под элементом читается целиком, по 65 536 кадров за раз.
+pub fn item_peak(file: &WavFile, item: &Item) -> io::Result<f32> {
+    const CHUNK: usize = 1 << 16;
+    let info = file.info();
+    let channels = usize::from(info.channels.max(1));
+    let right = if channels > 1 { 1 } else { 0 };
+    let from = item.offset.to_frames(info.sample_rate).max(0) as u64;
+    let to = (item.offset + item.len).to_frames_ceil(info.sample_rate).max(0) as u64;
+    let to = to.min(info.frames);
+    let mut buf = vec![0.0f32; CHUNK * channels];
+    let mut bytes = Vec::new();
+    let mut peak = 0.0f32;
+    let mut frame = from;
+    while frame < to {
+        let wanted = ((to - frame) as usize).min(CHUNK);
+        let got = file.read(frame, &mut buf[..wanted * channels], &mut bytes)?;
+        if got == 0 {
+            break;
+        }
+        for samples in buf[..got * channels].chunks_exact(channels) {
+            let (l, r) = item.channels.route(samples[0], samples[right]);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        frame += got as u64;
+    }
+    Ok(peak)
+}
 
 /// Громкость в децибелах как множитель. Ниже −150 дБ — тишина.
 pub fn db_to_gain(db: f32) -> f32 {
@@ -85,6 +116,8 @@ pub struct Mixer {
     /// Кусок записи, из которого считается текущий блок.
     source_buf: Vec<f32>,
     bytes: Vec<u8>,
+    /// Множитель огибающей громкости дорожки на каждом кадре блока.
+    envelope: Vec<f32>,
 }
 
 impl Mixer {
@@ -94,6 +127,7 @@ impl Mixer {
             rate: rate.max(1),
             source_buf: Vec::new(),
             bytes: Vec::new(),
+            envelope: Vec::new(),
         }
     }
 
@@ -103,7 +137,8 @@ impl Mixer {
 
     /// Посчитать стерео начиная с кадра `start` (кадр 0 — начало проекта). `out` — пары
     /// «левый, правый»; прежнее содержимое затирается. Всё сведённое проходит через мастер: его
-    /// громкость входит в громкость каждой дорожки, а заглушённый мастер даёт тишину.
+    /// громкость входит в громкость каждой дорожки, а заглушённый мастер даёт тишину. Огибающая
+    /// громкости дорожки считается на каждом кадре по его месту на ленте.
     pub fn render(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
         out.fill(0.0);
         let frames = (out.len() / 2) as i64;
@@ -121,6 +156,16 @@ impl Mixer {
             if gain == 0.0 {
                 continue;
             }
+            // буфер огибающей берётся из сведения на время дорожки: элементы пишутся через `self`
+            let mut envelope = std::mem::take(&mut self.envelope);
+            let shaped = !track.volume_envelope.is_empty();
+            if shaped {
+                envelope.clear();
+                envelope.extend(
+                    (start..start + frames)
+                        .map(|frame| db_to_gain(track.envelope_db(Time::from_frames(frame, self.rate)))),
+                );
+            }
             for item in &track.items {
                 if item.mute {
                     continue;
@@ -134,18 +179,23 @@ impl Mixer {
                     continue;
                 };
                 let slice = &mut out[((first - start) * 2) as usize..((end - start) * 2) as usize];
-                self.add_item(track, item, file, gain, first, slice);
+                let shape = shaped.then(|| &envelope[(first - start) as usize..(end - start) as usize]);
+                self.add_item(track, item, file, gain, shape, first, slice);
             }
+            self.envelope = envelope;
         }
     }
 
-    /// Добавить в `out` звук элемента на кадрах выхода начиная с `first`.
+    /// Добавить в `out` звук элемента на кадрах выхода начиная с `first`. `shape` — множитель
+    /// огибающей дорожки на тех же кадрах, если у дорожки есть огибающая.
+    #[allow(clippy::too_many_arguments)]
     fn add_item(
         &mut self,
         track: &Track,
         item: &Item,
         file: &WavFile,
         track_gain: f32,
+        shape: Option<&[f32]>,
         first: i64,
         out: &mut [f32],
     ) {
@@ -182,8 +232,10 @@ impl Mixer {
         let (fade_in, fade_out) = (item.fade_in.len.0 as f64, item.fade_out.len.0 as f64);
         let envelope = |k: usize| -> f32 {
             let n = first + k as i64;
+            // огибающая дорожки на кадре: без неё множитель не нужен, и нетронутое идёт бит в бит
+            let shape = shape.map_or(1.0, |shape| shape[k]);
             if n >= fade_in_until && n < fade_out_from {
-                return 1.0;
+                return shape;
             }
             let rel = ((n as i128 * tps).div_euclid(rate) - pos_ticks) as f64;
             let mut g = 1.0f64;
@@ -193,7 +245,7 @@ impl Mixer {
             if n >= fade_out_from {
                 g *= item.fade_out.shape.gain((len - rel) / fade_out);
             }
-            g as f32
+            g as f32 * shape
         };
 
         let exact = source_rate == rate && frac == 0;

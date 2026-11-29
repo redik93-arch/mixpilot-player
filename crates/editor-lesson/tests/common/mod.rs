@@ -247,8 +247,9 @@ steps:
         message: Эквалайзер стоит на дорожке
       - type: envelope
         track: 1
+        name: Pan
         severity: soft
-        message: Нарисована огибающая громкости
+        message: Нарисована огибающая панорамы
       - type: result
         prop: hum
         max: -60

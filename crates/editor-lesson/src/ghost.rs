@@ -7,11 +7,15 @@
 //! с разрезом преподавателя. Маркеры стоят на своих местах на ленте: преподаватель ставит их до
 //! обрезки, там же, где их ищет ученик, и проверки сравнивают их по месту на ленте.
 //!
+//! Огибающая громкости преподавателя рисуется на полосе огибающей той дорожки ученика, которая
+//! досталась его дорожке, на своих местах на ленте: точки огибающей стоят во времени дорожки, а
+//! не записи.
+//!
 //! Здесь только расчёт: окно рисует то, что отсюда вышло.
 
 use crate::checks::{file_name, same_text};
 use crate::fmt;
-use mixpilot_editor_core::{Fade, Item, Project, Time, Track};
+use mixpilot_editor_core::{EnvPoint, Fade, Item, Project, Time, Track};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
@@ -43,11 +47,20 @@ pub struct GhostMarker {
     pub end: Option<Time>,
 }
 
+/// Огибающая громкости преподавателя на дорожке ученика.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GhostEnvelope {
+    /// Дорожка ученика по порядку с нуля.
+    pub track: usize,
+    pub points: Vec<EnvPoint>,
+}
+
 /// Всё, что рисуется на ленте ученика от решения преподавателя.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Ghost {
     pub items: Vec<GhostItem>,
     pub markers: Vec<GhostMarker>,
+    pub envelopes: Vec<GhostEnvelope>,
 }
 
 /// Имя файла записи, из которой взят элемент: по нему узнаётся та же запись у ученика и у
@@ -101,11 +114,18 @@ fn shared(a: &Item, b: &Item) -> Time {
 /// Призрак решения `reference` на ленте проекта `student`.
 pub fn ghost(student: &Project, reference: &Project) -> Ghost {
     let mut items = Vec::new();
+    let mut envelopes = Vec::new();
     let pairs = pairs(student, reference);
     for (index, (track, theirs)) in student.tracks.iter().zip(pairs).enumerate() {
         let Some(theirs) = theirs else {
             continue;
         };
+        if !theirs.volume_envelope.is_empty() {
+            envelopes.push(GhostEnvelope {
+                track: index,
+                points: theirs.volume_envelope.clone(),
+            });
+        }
         for item in &theirs.items {
             let file = file_of(reference, item);
             // элемент ученика, в котором больше всего того куска записи, что взял преподаватель;
@@ -141,7 +161,25 @@ pub fn ghost(student: &Project, reference: &Project) -> Ghost {
             end: marker.end,
         })
         .collect();
-    Ghost { items, markers }
+    Ghost {
+        items,
+        markers,
+        envelopes,
+    }
+}
+
+/// Точки огибающей словами: «0:10,0 0,0 дБ; 0:10,2 −6,0 дБ». Больше восьми не перечисляются.
+fn envelope_words(points: &[EnvPoint]) -> String {
+    const SHOWN: usize = 8;
+    let mut words: Vec<String> = points
+        .iter()
+        .take(SHOWN)
+        .map(|point| format!("{} {}", clock(point.pos), fmt::decibels(f64::from(point.gain_db))))
+        .collect();
+    if points.len() > SHOWN {
+        words.push(format!("и ещё {}", points.len() - SHOWN));
+    }
+    words.join("; ")
 }
 
 fn clock(time: Time) -> String {
@@ -158,15 +196,15 @@ fn fade_words(fade: Fade) -> String {
     }
 }
 
-/// Решение словами, для панели урока: что преподаватель оставил от записи, какие у него фейды и
-/// где его маркеры. Строка на элемент и строка на маркер.
+/// Решение словами, для панели урока: что преподаватель оставил от записи, какие у него фейды,
+/// огибающие и где его маркеры. Строка на элемент, на огибающую дорожки и на маркер.
 pub fn describe(reference: &Project) -> Vec<String> {
     let mut lines = Vec::new();
     let all = || reference.tracks.iter().flat_map(|track| track.items.iter());
     let busy_tracks = reference
         .tracks
         .iter()
-        .filter(|track| !track.items.is_empty())
+        .filter(|track| !track.items.is_empty() || !track.volume_envelope.is_empty())
         .count();
     // запись называется по имени, только когда их в решении несколько
     let files: BTreeSet<_> = all().map(|item| item.source).collect();
@@ -208,6 +246,19 @@ pub fn describe(reference: &Project) -> Vec<String> {
             if item.mute {
                 line += " Заглушён.";
             }
+            lines.push(line);
+        }
+        let points = &track.volume_envelope;
+        if !points.is_empty() {
+            let mut line = String::new();
+            if busy_tracks > 1 {
+                line += &format!("Дорожка {}. ", index + 1);
+            }
+            line += &format!(
+                "Огибающая громкости, {}: {}.",
+                fmt::count(points.len(), "точка", "точки", "точек"),
+                envelope_words(points)
+            );
             lines.push(line);
         }
     }

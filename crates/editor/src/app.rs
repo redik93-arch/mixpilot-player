@@ -288,7 +288,9 @@ impl EditorApp {
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::DeleteTimeSelection | Command::Region => editor.time_selection().is_some(),
             Command::RenameItem => editor.selection().len() == 1,
+            Command::Normalize => !editor.selection().is_empty(),
             Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
+            Command::VolumeEnvelope => editor.envelope_target().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -305,6 +307,10 @@ impl EditorApp {
             Command::Redo => match self.editor.session().redo_label() {
                 Some(what) => format!("Вернуть: {what}"),
                 None => "Вернуть".into(),
+            },
+            Command::VolumeEnvelope => match self.editor.envelope_target() {
+                Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
+                _ => "Показать огибающую громкости".into(),
             },
             other => other.label().into(),
         }
@@ -370,6 +376,7 @@ impl EditorApp {
                     "Имя даётся одному элементу: щёлкните по нему, потом F2",
                 ),
             },
+            Command::Normalize => self.editor.normalize_selected(),
             Command::NewTrack => {
                 self.editor.add_track(false);
             }
@@ -385,6 +392,7 @@ impl EditorApp {
                     self.editor.remove_track(track);
                 }
             }
+            Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
@@ -873,10 +881,14 @@ impl EditorApp {
             } else if pressed
                 && matches!(
                     command,
-                    Command::DeleteTimeSelection | Command::Region | Command::RenameItem
+                    Command::DeleteTimeSelection
+                        | Command::Region
+                        | Command::RenameItem
+                        | Command::VolumeEnvelope
                 )
             {
-                // клавиша есть, а выделения нет: редактор подскажет, как его сделать
+                // клавиша есть, а выделения или выбранной дорожки нет: редактор подскажет, как их
+                // сделать
                 self.run(command, ctx);
             }
         }
@@ -924,6 +936,7 @@ impl EditorApp {
                     Command::Delete,
                     Command::RippleDelete,
                     Command::RenameItem,
+                    Command::Normalize,
                 ] {
                     self.menu_item(ui, command);
                 }
@@ -942,6 +955,8 @@ impl EditorApp {
                 for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
                     self.menu_item(ui, command);
                 }
+                ui.separator();
+                self.menu_item(ui, Command::VolumeEnvelope);
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {

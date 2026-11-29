@@ -5,8 +5,8 @@ mod common;
 use common::{
     bank, import, left, mix, mix_in_blocks, noise, peak, right, run, scratch, secs, sine, write_wav,
 };
-use mixpilot_editor_audio::{db_to_gain, Library, SampleFormat, SourceBank};
-use mixpilot_editor_core::{Action, Channels, FadeShape, Project, Time};
+use mixpilot_editor_audio::{db_to_gain, item_peak, Library, SampleFormat, SourceBank, WavFile};
+use mixpilot_editor_core::{envelope_db, Action, Channels, FadeShape, Project, Time};
 
 fn frames_time(frames: i64, rate: u32) -> Time {
     Time::from_frames(frames, rate)
@@ -683,4 +683,222 @@ fn the_channel_mode_picks_what_plays_in_each_ear() {
         }
         assert_eq!(mix(&p, &bank(&p), 48_000, 0, 3000), plain, "{mode:?}");
     }
+}
+
+#[test]
+fn the_volume_envelope_shapes_the_track_frame_by_frame() {
+    let dir = scratch("mix-envelope");
+    write_wav(
+        &dir.join("one.wav"),
+        48_000,
+        1,
+        SampleFormat::Float32,
+        &vec![1.0f32; 2 * 48_000],
+    );
+    write_wav(
+        &dir.join("noise.wav"),
+        48_000,
+        2,
+        SampleFormat::Pcm24,
+        &noise(9, 2 * 48_000, 24),
+    );
+    let mut project = Project::new(48_000);
+    let (item, track) = import(&mut project, &dir.join("one.wav"), Time::ZERO, None);
+    let plain = mix(&project, &bank(&project), 48_000, 0, 96_000);
+    let point = |pos: f64, gain_db: f32| Action::AddEnvelopePoint {
+        track,
+        pos: secs(pos),
+        gain_db,
+    };
+
+    // точки только на 0 дБ ничего не меняют, звук идёт бит в бит
+    let mut flat = project.clone();
+    run(&mut flat, point(0.5, 0.0));
+    run(&mut flat, point(1.5, 0.0));
+    assert_eq!(mix(&flat, &bank(&flat), 48_000, 0, 96_000), plain);
+
+    // от 0 дБ на 0,5 с к −20 дБ на 1 с: до первой точки полная громкость, после последней −20 дБ
+    run(&mut project, point(0.5, 0.0));
+    run(&mut project, point(1.0, -20.0));
+    let out = mix(&project, &bank(&project), 48_000, 0, 96_000);
+    let ones = left(&out);
+    assert_eq!(right(&out), ones, "в обоих ушах одинаково");
+    let shaped = project.track(track).unwrap().clone();
+    for k in [
+        0usize, 1000, 24_000, 30_000, 36_000, 47_999, 48_000, 70_000, 95_999,
+    ] {
+        let want = db_to_gain(shaped.envelope_db(frames_time(k as i64, 48_000)));
+        assert!(
+            (ones[k] - want).abs() < 1e-6,
+            "кадр {k}: {} вместо {want}",
+            ones[k]
+        );
+    }
+    assert_eq!((ones[0], ones[24_000]), (1.0, 1.0));
+    assert!(
+        (ones[36_000] - db_to_gain(-10.0)).abs() < 1e-6,
+        "посередине −10 дБ"
+    );
+    assert!((ones[60_000] - 0.1).abs() < 1e-6, "после последней точки −20 дБ");
+    assert!(
+        ones[24_000..48_000].windows(2).all(|w| w[1] < w[0]),
+        "громкость идёт вниз без скачков"
+    );
+    // и не зависит от того, какими кусками считают
+    assert_eq!(
+        mix_in_blocks(&project, &bank(&project), 48_000, 0, 96_000, &[1, 77, 512, 4096]),
+        out
+    );
+    // элемент, который начинается внутри блока, слышит огибающую на своём месте ленты
+    let mut moved = project.clone();
+    run(
+        &mut moved,
+        Action::Move {
+            items: vec![item],
+            delta: secs(0.25),
+            track_delta: 0,
+        },
+    );
+    let later = left(&mix(&moved, &bank(&moved), 48_000, 0, 96_000));
+    assert_eq!(later[11_999], 0.0, "до элемента тишина");
+    for k in [12_000usize, 30_000, 40_000, 60_000, 95_999] {
+        let want = db_to_gain(shaped.envelope_db(frames_time(k as i64, 48_000)));
+        assert!(
+            (later[k] - want).abs() < 1e-6,
+            "кадр {k}: {} вместо {want}",
+            later[k]
+        );
+    }
+
+    // огибающая ложится поверх громкости элемента, дорожки и фейдов
+    let mut stacked = project.clone();
+    run(&mut stacked, Action::SetItemGain { item, gain_db: -6.0 });
+    run(&mut stacked, Action::SetTrackGain { track, gain_db: -6.0 });
+    run(
+        &mut stacked,
+        Action::SetFadeOut {
+            item,
+            len: secs(0.5),
+            shape: FadeShape::Linear,
+        },
+    );
+    let both = left(&mix(&stacked, &bank(&stacked), 48_000, 0, 96_000));
+    let quarter = db_to_gain(-6.0) * db_to_gain(-6.0);
+    for (k, fade) in [(10_000usize, 1.0), (36_000, 1.0), (60_000, 1.0), (84_000, 0.5)] {
+        let want = ones[k] * quarter * fade;
+        assert!(
+            (both[k] - want).abs() < 1e-6,
+            "кадр {k}: {} вместо {want}",
+            both[k]
+        );
+    }
+
+    // с пересчётом частоты огибающая считается по месту кадра выхода на ленте
+    let resampled_plain = left(&mix(&flat, &bank(&flat), 44_100, 0, 88_200));
+    let resampled = left(&mix(&project, &bank(&project), 44_100, 0, 88_200));
+    for k in [100usize, 22_050, 33_075, 44_100, 60_000] {
+        let gain = db_to_gain(envelope_db(
+            &shaped.volume_envelope,
+            frames_time(k as i64, 44_100),
+        ));
+        assert!(
+            (resampled[k] - resampled_plain[k] * gain).abs() < 1e-5,
+            "кадр {k} на 44,1 кГц: {} вместо {}",
+            resampled[k],
+            resampled_plain[k] * gain
+        );
+    }
+
+    // другую дорожку огибающая не трогает: вместе звучит сумма двух дорожек порознь
+    let (_, other) = import(&mut project, &dir.join("noise.wav"), Time::ZERO, None);
+    let together = mix(&project, &bank(&project), 48_000, 0, 96_000);
+    let mut noise_alone = project.clone();
+    run(&mut noise_alone, Action::RemoveTrack { track });
+    let noise_out = mix(&noise_alone, &bank(&noise_alone), 48_000, 0, 96_000);
+    let sum: Vec<f32> = out.iter().zip(&noise_out).map(|(a, b)| a + b).collect();
+    assert_eq!(together, sum, "дорожка {other:?}");
+}
+
+#[test]
+fn the_peak_of_an_item_is_the_loudest_sample_it_plays() {
+    let dir = scratch("mix-item-peak");
+    // слева ровно 0,25 и один выброс 0,9 в самом начале, справа 0,1 и провал −0,6 на 1,25 с
+    let frames = 2 * 48_000;
+    let mut stereo = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let left = if n == 100 { 0.9 } else { 0.25 };
+        let right = if n == 60_000 { -0.6 } else { 0.1 };
+        stereo.extend_from_slice(&[left, right]);
+    }
+    write_wav(&dir.join("st.wav"), 48_000, 2, SampleFormat::Float32, &stereo);
+    let mono: Vec<f32> = (0..frames)
+        .map(|n| if n == 70_000 { -0.75 } else { 0.2 })
+        .collect();
+    write_wav(&dir.join("mono.wav"), 48_000, 1, SampleFormat::Float32, &mono);
+
+    let mut project = Project::new(48_000);
+    let (item, _) = import(&mut project, &dir.join("st.wav"), Time::ZERO, None);
+    let file = WavFile::open(&dir.join("st.wav")).unwrap();
+    let peaks = |project: &Project| -> Vec<f32> {
+        Channels::ALL
+            .iter()
+            .map(|&mode| {
+                let mut shown = project.item(item).unwrap().clone();
+                shown.channels = mode;
+                item_peak(&file, &shown).unwrap()
+            })
+            .collect()
+    };
+    // по режимам: стерео, каналы местами, сумма вполовину, левый, правый
+    assert_eq!(Channels::ALL[2], Channels::Mono);
+    assert_eq!(peaks(&project), [0.9, 0.9, 0.5, 0.9, 0.6]);
+    // выброс в начале подрезан: пик того, что осталось
+    run(
+        &mut project,
+        Action::TrimStart {
+            item,
+            to: frames_time(101, 48_000),
+        },
+    );
+    // сумма вполовину: так её считает сведение, вплоть до округления
+    let sum = ((0.25f32 + 0.1) * 0.5).max(((0.25f32 - 0.6) * 0.5).abs());
+    assert_eq!(peaks(&project), [0.6, 0.6, sum, 0.25, 0.6]);
+    // и провал справа тоже: элемент кончается перед ним
+    run(
+        &mut project,
+        Action::TrimEnd {
+            item,
+            to: frames_time(60_000, 48_000),
+        },
+    );
+    assert_eq!(peaks(&project), [0.25, 0.25, (0.25f32 + 0.1) * 0.5, 0.25, 0.1]);
+    // а кадр провала — последний, что ещё звучит
+    run(
+        &mut project,
+        Action::TrimEnd {
+            item,
+            to: frames_time(60_001, 48_000),
+        },
+    );
+    assert_eq!(peaks(&project)[4], 0.6);
+
+    // у одноканальной записи режим ничего не меняет
+    let mut project = Project::new(48_000);
+    let (item, _) = import(&mut project, &dir.join("mono.wav"), Time::ZERO, None);
+    let file = WavFile::open(&dir.join("mono.wav")).unwrap();
+    for mode in Channels::ALL {
+        let mut shown = project.item(item).unwrap().clone();
+        shown.channels = mode;
+        assert_eq!(item_peak(&file, &shown).unwrap(), 0.75, "{mode:?}");
+    }
+    // элемент, сдвинутый по ленте, читает тот же кусок записи
+    run(
+        &mut project,
+        Action::Move {
+            items: vec![item],
+            delta: secs(3.0),
+            track_delta: 0,
+        },
+    );
+    assert_eq!(item_peak(&file, project.item(item).unwrap()).unwrap(), 0.75);
 }

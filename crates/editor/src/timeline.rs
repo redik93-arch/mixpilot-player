@@ -15,8 +15,8 @@ use egui::{
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
 use mixpilot_editor_core::{
-    format_clock, Action, Channels, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time,
-    Track, TrackId,
+    envelope_db, format_clock, Action, Channels, EnvPoint, FadeShape, Item, ItemGain, ItemId, Marker,
+    MarkerId, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,13 @@ pub const RULER_HEIGHT: f32 = 44.0;
 /// подписи времени.
 const MARKER_BAND: f32 = 17.0;
 pub const LANE_HEIGHT: f32 = 132.0;
+/// Высота полосы огибающей громкости под дорожкой.
+pub const ENVELOPE_HEIGHT: f32 = 84.0;
+/// Отступ шкалы огибающей от краёв её полосы: крайние точки видны целиком.
+const ENVELOPE_PAD: f32 = 8.0;
+/// Точку огибающей берёт указатель, который ближе стольких точек экрана; так же близко к линии
+/// новая точка встаёт прямо на линию.
+const POINT_PX: f32 = 6.0;
 const SCROLLBAR_HEIGHT: f32 = 14.0;
 /// Полоса мастера внизу ленты.
 pub const MASTER_HEIGHT: f32 = 40.0;
@@ -48,6 +55,10 @@ const HANDLE_INSET: f32 = 7.0;
 /// Правая кнопка открывает меню фейда не только на самом фейде, но и на таком расстоянии от его
 /// края элемента: короткий фейд на мелком масштабе уже одной точки, и в него не попасть.
 const FADE_MENU_PX: f32 = 14.0;
+/// На сколько децибел меняет громкость элемента один щелчок колеса с Alt.
+const WHEEL_GAIN_STEP: f32 = 1.0;
+/// Сколько секунд колесо с Alt должно постоять, чтобы громкость элемента записалась.
+const WHEEL_GAIN_PAUSE: f64 = 0.8;
 /// Насколько указатель должен уйти от места нажатия, чтобы щелчок стал протяжкой.
 const DRAG_START_PX: f32 = 6.0;
 /// На каком расстоянии от края выделения времени линейка берёт этот край, а не начинает новое.
@@ -123,6 +134,83 @@ pub struct Timeline {
     span: Option<Span>,
     /// В прошлом кадре было открыто меню: Escape закрывает его, а не снимает выделение времени.
     popup_was_open: bool,
+    /// Точку огибающей взяли мышью.
+    point_drag: Option<PointDrag>,
+    /// Меню полосы огибающей: на какой дорожке его открыли и над какой точкой.
+    envelope_menu: Option<(TrackId, Option<usize>)>,
+    /// Где по высоте стоят ряды дорожек вместе с их огибающими: по ним перенос элемента узнаёт
+    /// дорожку под указателем.
+    rows: Vec<Rangef>,
+    /// Громкость элемента крутят колесом с Alt.
+    wheel_gain: Option<WheelGain>,
+}
+
+/// Громкость элементов, которую крутят колесом с Alt: элемента под указателем, а если он
+/// выделен, то всех выделенных. Её слышно сразу, а записывается она одним шагом, когда Alt
+/// отпустят или колесо постоит.
+struct WheelGain {
+    /// Элементы и их громкость до того, как колесо тронули.
+    items: Vec<(ItemId, f32)>,
+    /// На сколько децибел колесо повернуло громкость.
+    turned: f32,
+    /// Когда колесо повернули в последний раз, секунды часов окна.
+    last: f64,
+}
+
+impl WheelGain {
+    /// Громкость элемента, которая была `from`, после поворота.
+    fn gain(&self, from: f32) -> f32 {
+        (from + self.turned).clamp(*GAIN_RANGE.start(), *GAIN_RANGE.end())
+    }
+
+    /// Действие, которое запишет поворот: у одного элемента — его громкость, у нескольких —
+    /// громкость всех одним шагом.
+    fn action(&self) -> Action {
+        match self.items[..] {
+            [(item, from)] => Action::SetItemGain {
+                item,
+                gain_db: self.gain(from),
+            },
+            _ => Action::SetItemGains {
+                gains: self
+                    .items
+                    .iter()
+                    .map(|&(item, from)| ItemGain {
+                        item,
+                        gain_db: self.gain(from),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    /// Подпись у указателя.
+    fn readout(&self) -> String {
+        let by = format!("{:.1}", self.turned.abs()).replace('.', ",");
+        match self.items[..] {
+            [(_, from)] => format!("Громкость элемента: {} дБ", db_text(self.gain(from))),
+            _ if self.turned > 0.0 => format!("Выделенные элементы громче на {by} дБ"),
+            _ if self.turned < 0.0 => format!("Выделенные элементы тише на {by} дБ"),
+            _ => "Громкость выделенных элементов прежняя".into(),
+        }
+    }
+}
+
+/// Точка огибающей, которую тянут.
+struct PointDrag {
+    track: TrackId,
+    index: usize,
+    /// Точка до жеста.
+    from: EnvPoint,
+    /// Точка экрана, где нажали.
+    origin: Pos2,
+    /// Где полоса огибающей стояла на экране, когда её рисовали в последний раз: по её высоте
+    /// считается громкость под указателем.
+    lane: Rect,
+    /// Указатель ушёл от места нажатия: это перенос, а не щелчок.
+    moved: bool,
+    /// Жест бросили клавишей Escape: до отпускания кнопки ничего не происходит.
+    cancelled: bool,
 }
 
 /// Выделение времени, которое тянут по линейке.
@@ -329,6 +417,77 @@ fn wave_lanes(source_channels: u16, mode: Channels) -> &'static [Lane] {
         Channels::Mono => &[Lane::Both],
         Channels::MonoLeft => &[Lane::Channel(0)],
         Channels::MonoRight => &[Lane::Channel(1)],
+    }
+}
+
+/// Высота на полосе огибающей для громкости `db`: сверху +12 дБ, снизу −24 дБ.
+fn envelope_y(rect: Rect, db: f32) -> f32 {
+    let (top, bottom) = (rect.top() + ENVELOPE_PAD, rect.bottom() - ENVELOPE_PAD);
+    let share =
+        (ENVELOPE_MAX_DB - db.clamp(ENVELOPE_MIN_DB, ENVELOPE_MAX_DB)) / (ENVELOPE_MAX_DB - ENVELOPE_MIN_DB);
+    top + share * (bottom - top)
+}
+
+/// Громкость на высоте `y` полосы огибающей, с шагом в десятую долю децибела.
+fn envelope_db_at(rect: Rect, y: f32) -> f32 {
+    let (top, bottom) = (rect.top() + ENVELOPE_PAD, rect.bottom() - ENVELOPE_PAD);
+    let share = ((y - top) / (bottom - top)).clamp(0.0, 1.0);
+    let db = ENVELOPE_MAX_DB - share * (ENVELOPE_MAX_DB - ENVELOPE_MIN_DB);
+    (db * 10.0).round() / 10.0
+}
+
+/// Точка огибающей под указателем: ближайшая из тех, что ближе `POINT_PX`.
+fn point_at(rect: Rect, view: &TimeView, points: &[EnvPoint], pos: Pos2) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .map(|(index, point)| {
+            let at = pos2(screen_x(rect, view, point.pos), envelope_y(rect, point.gain_db));
+            (index, at.distance(pos))
+        })
+        .filter(|(_, distance)| *distance <= POINT_PX)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+/// Громкость новой точки, поставленной в точке экрана `pos`: у самой линии огибающей — та, что
+/// на линии (точка встаёт на неё, форма не меняется), дальше — та, что на этой высоте.
+fn new_point_db(rect: Rect, points: &[EnvPoint], at: Time, pos: Pos2) -> f32 {
+    let on_line = envelope_db(points, at);
+    if (envelope_y(rect, on_line) - pos.y).abs() <= POINT_PX {
+        on_line
+    } else {
+        envelope_db_at(rect, pos.y)
+    }
+}
+
+/// Ломаная огибающей на полосе: от левого края через точки, что видны, до правого края. Без
+/// точек — прямая на 0 дБ.
+fn envelope_line(rect: Rect, view: &TimeView, points: &[EnvPoint]) -> Vec<Pos2> {
+    let (from, to) = (view.time_at(0.0), view.time_at(rect.width() as f64));
+    let mut line = vec![pos2(rect.left(), envelope_y(rect, envelope_db(points, from)))];
+    line.extend(
+        points
+            .iter()
+            .filter(|point| point.pos > from && point.pos < to)
+            .map(|point| pos2(screen_x(rect, view, point.pos), envelope_y(rect, point.gain_db))),
+    );
+    line.push(pos2(rect.right(), envelope_y(rect, envelope_db(points, to))));
+    line
+}
+
+/// Точка огибающей словами: «−6,0 дБ на 0:01.250».
+fn point_text(point: &EnvPoint) -> String {
+    format!("{} дБ на {}", db_text(point.gain_db), format_clock(point.pos))
+}
+
+/// Подпись шкалы огибающей: «+12», «0 дБ», «−24».
+fn scale_text(db: f32) -> String {
+    let db = db.round() as i32;
+    match db.signum() {
+        1 => format!("+{db}"),
+        -1 => format!("−{}", -db),
+        _ => "0 дБ".into(),
     }
 }
 
@@ -620,11 +779,14 @@ impl Timeline {
         // или меню, которое она закрывает. Смотрим, что было, до того, как Escape это закроет
         let escape_is_free = self.span.is_none()
             && self.grab.is_none()
+            && self.point_drag.is_none()
+            && self.wheel_gain.is_none()
             && self.naming.is_none()
             && !self.popup_was_open
             && !ui.ctx().text_edit_focused();
         self.follow(editor);
-        self.wheel(ui, editor, Rect::from_min_max(ruler.min, bar.max));
+        let lanes = Rect::from_min_max(pos2(ruler.left(), body.top()), body.max);
+        self.wheel(ui, editor, Rect::from_min_max(ruler.min, bar.max), lanes);
         // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
         if self.grab.is_some() {
             if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -636,6 +798,11 @@ impl Timeline {
             }
         }
 
+        // точка огибающей тоже едет в том же кадре, что и указатель
+        if self.point_drag.is_some() {
+            self.point_gesture(ui, editor);
+        }
+
         // выделение времени тоже ведётся до того, как нарисованы дорожки: заливка на них идёт за
         // указателем в том же кадре
         let ruler_response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
@@ -643,7 +810,17 @@ impl Timeline {
 
         let project = editor.shown_snapshot();
         // решение считается от того, что сейчас на экране: пока элемент несут, оно едет с ним
-        self.ghost = solution.map(|reference| ghost::ghost(&project, reference));
+        let ghost = solution.map(|reference| ghost::ghost(&project, reference));
+        if self.ghost.is_none() {
+            // решение только что показали: огибающую преподавателя видно на полосе огибающей,
+            // и полоса открывается сама, если ученик её не открыл
+            for envelope in ghost.iter().flat_map(|ghost| &ghost.envelopes) {
+                if let Some(track) = project.tracks.get(envelope.track) {
+                    editor.reveal_envelope(track.id);
+                }
+            }
+        }
+        self.ghost = ghost;
         self.menu_shown = false;
         self.tracks(ui, editor, &project, body);
         self.master(ui, editor, &project, master);
@@ -789,7 +966,14 @@ impl Timeline {
                     length_text(to - from)
                 )
             });
-        editor.drag_readout().or(span)
+        let point = self
+            .point_drag
+            .as_ref()
+            .filter(|drag| drag.moved && !drag.cancelled)
+            .and_then(|drag| editor.shown().track(drag.track)?.volume_envelope.get(drag.index))
+            .map(|point| format!("Точка огибающей: {}", point_text(point)));
+        let wheel = self.wheel_gain.as_ref().map(WheelGain::readout);
+        editor.drag_readout().or(span).or(point).or(wheel)
     }
 
     fn readout(&self, ui: &Ui, editor: &Editor, area: Rect) {
@@ -832,14 +1016,55 @@ impl Timeline {
         self.playhead_was_visible = (0.0..width).contains(&x);
     }
 
-    /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка.
-    fn wheel(&mut self, ui: &Ui, editor: &mut Editor, area: Rect) {
+    /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка; с Alt над элементом
+    /// — его громкость, по 1 дБ на щелчок колеса.
+    fn wheel(&mut self, ui: &Ui, editor: &mut Editor, area: Rect, lanes: Rect) {
+        let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
         let (scroll, zoom, pointer) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+        let (alt, now, pressed, escape) = ui.input(|i| {
+            (
+                i.modifiers.alt,
+                i.time,
+                i.pointer.any_pressed(),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        // щелчки колеса этого кадра, как они пришли, без сглаживания: громкость меняется сразу
+        let notches: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .map(|event| match event {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Point => (delta.x + delta.y) / line,
+                        _ => delta.x + delta.y,
+                    },
+                    _ => 0.0,
+                })
+                .sum()
+        });
+        if let Some(wheel) = &self.wheel_gain {
+            if escape {
+                // Escape бросает громкость, которую накрутили, как бросает любой жест
+                self.wheel_gain = None;
+                editor.end_preview();
+            } else if !alt || pressed || now - wheel.last >= WHEEL_GAIN_PAUSE {
+                self.commit_wheel_gain(editor);
+            }
+        }
         // над лентой, а не над тем, что лежит поверх неё: меню или окно измерений
         let Some(pointer) = pointer.filter(|_| ui.rect_contains_pointer(area)) else {
             return;
         };
+        if alt {
+            if let Some(item) = self.item_under(editor, lanes, pointer) {
+                if notches != 0.0 {
+                    self.turn_item_gain(ui, editor, item, notches, now);
+                }
+                // колесо с Alt над элементом крутит его громкость, а масштаб стоит
+                return;
+            }
+        }
         let x = (pointer.x - area.left()) as f64;
         if zoom != 1.0 {
             editor.view.zoom_around(x, zoom as f64);
@@ -850,6 +1075,87 @@ impl Timeline {
         }
         if scroll.x != 0.0 {
             editor.view.scroll_px(-scroll.x as f64);
+        }
+    }
+
+    /// Элемент под указателем на ленте дорожки: верхний из тех, что под ним лежат. Над полосой
+    /// огибающей элементов нет.
+    fn item_under(&self, editor: &Editor, lanes: Rect, pointer: Pos2) -> Option<ItemId> {
+        if !lanes.contains(pointer) {
+            return None;
+        }
+        let index = self.rows.iter().position(|row| row.contains(pointer.y))?;
+        if pointer.y > self.rows[index].min + LANE_HEIGHT {
+            return None;
+        }
+        let at = editor.view.time_at((pointer.x - lanes.left()) as f64);
+        editor
+            .shown()
+            .tracks
+            .get(index)?
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.pos <= at && at < item.end())
+            .map(|item| item.id)
+    }
+
+    /// Повернуть колесом на `notches` щелчков громкость элемента под указателем, а если он
+    /// выделен, то всех выделенных. Если только что крутили громкость других элементов, она
+    /// сначала записывается.
+    fn turn_item_gain(&mut self, ui: &Ui, editor: &mut Editor, item: ItemId, notches: f32, now: f64) {
+        let project = editor.project();
+        let items: Vec<(ItemId, f32)> = if editor.is_selected(item) {
+            project
+                .tracks
+                .iter()
+                .flat_map(|track| &track.items)
+                .filter(|found| editor.is_selected(found.id))
+                .map(|found| (found.id, found.gain_db))
+                .collect()
+        } else {
+            project
+                .item(item)
+                .map(|found| vec![(item, found.gain_db)])
+                .unwrap_or_default()
+        };
+        let same = |wheel: &WheelGain| {
+            wheel
+                .items
+                .iter()
+                .map(|(id, _)| id)
+                .eq(items.iter().map(|(id, _)| id))
+        };
+        if self.wheel_gain.as_ref().is_some_and(|wheel| !same(wheel)) {
+            self.commit_wheel_gain(editor);
+        }
+        if items.is_empty() {
+            return;
+        }
+        let wheel = self.wheel_gain.get_or_insert(WheelGain {
+            items,
+            turned: 0.0,
+            last: now,
+        });
+        wheel.turned = ((wheel.turned + notches * WHEEL_GAIN_STEP) * 10.0).round() / 10.0;
+        wheel.last = now;
+        editor.preview(&wheel.action());
+        // колесо встанет, и громкость запишется, даже если мышь больше не тронут
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_GAIN_PAUSE + 0.05));
+    }
+
+    /// Записать громкость, которую накрутили колесом. Слышно её уже было.
+    fn commit_wheel_gain(&mut self, editor: &mut Editor) {
+        let Some(wheel) = self.wheel_gain.take() else {
+            return;
+        };
+        let action = wheel.action();
+        if editor.project().applied(&action).is_ok() {
+            editor.apply(action);
+        } else {
+            // повернули туда и обратно или упёрлись в предел: записывать нечего
+            editor.end_preview();
         }
     }
 
@@ -1375,6 +1681,7 @@ impl Timeline {
             .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                self.rows.clear();
                 for (index, track) in project.tracks.iter().enumerate() {
                     let (row, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), LANE_HEIGHT), Sense::hover());
@@ -1382,6 +1689,18 @@ impl Timeline {
                     let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
                     self.lane(ui, editor, project, index, track, lane);
                     self.header(ui, editor, index, track, header);
+                    let mut bottom = row.bottom();
+                    if editor.envelope_shown(track.id) {
+                        let (row, _) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), ENVELOPE_HEIGHT), Sense::hover());
+                        let header =
+                            Rect::from_min_max(row.min, pos2(row.left() + HEADER_WIDTH, row.bottom()));
+                        let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
+                        self.envelope_lane(ui, editor, project, index, track, lane);
+                        self.envelope_header(ui, editor, index, track, header);
+                        bottom = row.bottom();
+                    }
+                    self.rows.push(Rangef::new(row.top(), bottom));
                 }
                 // пустое место под дорожками тоже ставит курсор и снимает выделение
                 let mut free = ui.available_rect_before_wrap();
@@ -1632,6 +1951,33 @@ impl Timeline {
             }
         });
         child.horizontal(|ui| self.track_pan(ui, editor, index, track));
+        child.horizontal(|ui| {
+            let shown = editor.envelope_shown(track.id);
+            let points = track.volume_envelope.len();
+            let text = if points == 0 {
+                "Огибающая".to_string()
+            } else {
+                format!("Огибающая · {points}")
+            };
+            let response = ui.add(Button::selectable(shown, text.as_str())).on_hover_text(
+                "Огибающая громкости (V): линия под дорожкой, по которой её громкость меняется во \
+                 времени. Число — сколько на ней точек",
+            );
+            response.widget_info(|| {
+                let mut info = WidgetInfo::selected(
+                    Role::Button,
+                    true,
+                    shown,
+                    format!("Огибающая дорожки {}", index + 1),
+                );
+                // надпись с числом точек: её слышно и с экранным диктором
+                info.current_text_value = Some(text.clone());
+                info
+            });
+            if response.clicked() {
+                editor.toggle_envelope(track.id);
+            }
+        });
     }
 
     /// Панорама дорожки: куда в стерео уходит её звук. Её тянут или набирают, как громкость;
@@ -1696,6 +2042,387 @@ impl Timeline {
                     editor.end_preview();
                 }
             }
+        }
+    }
+
+    /// Панель слева от полосы огибающей: что это за линия, сколько на ней точек и шкала громкости.
+    /// Щелчок выбирает дорожку, правая кнопка открывает меню огибающей.
+    fn envelope_header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
+        let selected = editor.selected_track() == Some(track.id);
+        let panel = ui.interact(
+            rect,
+            ui.scope_id().with(("envelope-panel", track.id.0)),
+            Sense::click(),
+        );
+        panel.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Group,
+                true,
+                format!("Панель огибающей дорожки {}", index + 1),
+            )
+        });
+        if panel.clicked() {
+            editor.select_track(track.id);
+        }
+        if panel.secondary_clicked() {
+            self.envelope_menu = Some((track.id, None));
+        }
+        panel.context_menu(|ui| self.envelope_menu_rows(ui, editor, track.id));
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            rect,
+            0.0,
+            if selected {
+                theme::PANEL_SELECTED
+            } else {
+                theme::PANEL
+            },
+        );
+        if selected {
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                0.0,
+                theme::ACCENT,
+            );
+        }
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
+        // шкала у правого края: на той же высоте, что и линии на полосе
+        for db in [ENVELOPE_MAX_DB, 0.0, -12.0, ENVELOPE_MIN_DB] {
+            painter.text(
+                pos2(rect.right() - 8.0, envelope_y(rect, db)),
+                Align2::RIGHT_CENTER,
+                scale_text(db),
+                FontId::proportional(10.5),
+                theme::TEXT_FAINT,
+            );
+        }
+        painter.text(
+            rect.left_top() + vec2(14.0, 10.0),
+            Align2::LEFT_TOP,
+            "Огибающая громкости",
+            FontId::proportional(12.5),
+            theme::ENVELOPE,
+        );
+        let points = track.volume_envelope.len();
+        let hint = if points == 0 {
+            "двойной щелчок по линии\nставит точку".to_string()
+        } else {
+            mixpilot_editor_lesson::fmt::count(points, "точка", "точки", "точек")
+        };
+        painter.text(
+            rect.left_top() + vec2(14.0, 30.0),
+            Align2::LEFT_TOP,
+            hint,
+            FontId::proportional(11.0),
+            theme::TEXT_DIM,
+        );
+    }
+
+    /// Полоса огибающей громкости под дорожкой. Двойной щелчок или щелчок с Shift ставит точку,
+    /// точку тянут мышью по времени и по громкости, правая кнопка открывает меню точки. Мимо
+    /// точек нажатие ставит курсор, как на ленте дорожки.
+    fn envelope_lane(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut Editor,
+        project: &Project,
+        index: usize,
+        track: &Track,
+        rect: Rect,
+    ) {
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with(("envelope", track.id.0)),
+            Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Group,
+                true,
+                format!("Полоса огибающей дорожки {}", index + 1),
+            )
+        });
+        let view = editor.view;
+        let points = &track.volume_envelope;
+        let shift = ui.input(|i| i.modifiers.shift);
+        // берётся точка, где кнопку нажали: к этому кадру указатель мог уже уйти дальше
+        let press = pressed_on(&response, ui)
+            .then(|| {
+                ui.input(|i| i.pointer.press_origin())
+                    .or(response.interact_pointer_pos())
+            })
+            .flatten();
+        let mut taken = false;
+        if let Some(pos) = press {
+            let grabbed = match point_at(rect, &view, points, pos) {
+                Some(point) => Some((point, points[point])),
+                // с Shift нажатие ставит точку, и её можно сразу тянуть
+                None if shift => self.add_point(editor, track, rect, pos),
+                None => None,
+            };
+            if let Some((point, from)) = grabbed {
+                taken = true;
+                self.point_drag = Some(PointDrag {
+                    track: track.id,
+                    index: point,
+                    from,
+                    origin: pos,
+                    lane: rect,
+                    moved: false,
+                    cancelled: false,
+                });
+                // отпустить могли в том же кадре: тогда это щелчок, и он уже весь здесь
+                self.point_gesture(ui, editor);
+            }
+        }
+        if response.double_clicked() {
+            let pos = response.interact_pointer_pos();
+            if let Some(pos) = pos.filter(|pos| point_at(rect, &view, points, *pos).is_none()) {
+                self.add_point(editor, track, rect, pos);
+            }
+        }
+        let held = match self.point_drag.as_mut() {
+            Some(drag) if drag.track == track.id => {
+                // полоса могла сдвинуться (дорожки прокрутили): жест считает от того места, где она сейчас
+                drag.lane = rect;
+                taken = true;
+                (!drag.cancelled).then_some(drag.index)
+            }
+            _ => None,
+        };
+        if !taken {
+            if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
+                editor.set_cursor(view.time_at((pos.x - rect.left()) as f64));
+            }
+        }
+        if response.secondary_clicked() {
+            let point = response
+                .interact_pointer_pos()
+                .and_then(|pos| point_at(rect, &view, points, pos));
+            self.envelope_menu = Some((track.id, point));
+        }
+        response.context_menu(|ui| self.envelope_menu_rows(ui, editor, track.id));
+        let hovered = match held {
+            Some(_) => None,
+            None => response
+                .hover_pos()
+                .and_then(|pos| point_at(rect, &view, points, pos)),
+        };
+        if held.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if hovered.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, theme::ENVELOPE_LANE);
+        painter.hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1.0, theme::LANE_LINE),
+        );
+        for db in [6.0, -6.0, -12.0, -18.0] {
+            painter.hline(
+                rect.x_range(),
+                envelope_y(rect, db),
+                Stroke::new(1.0, theme::LANE_LINE),
+            );
+        }
+        painter.hline(
+            rect.x_range(),
+            envelope_y(rect, 0.0),
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
+        // решение преподавателя: его огибающая пунктиром
+        if let Some(ghost) = &self.ghost {
+            for envelope in ghost.envelopes.iter().filter(|envelope| envelope.track == index) {
+                painter.extend(Shape::dashed_line(
+                    &envelope_line(rect, &view, &envelope.points),
+                    Stroke::new(1.5, theme::GHOST),
+                    GHOST_DASH,
+                    GHOST_GAP,
+                ));
+            }
+        }
+        // без точек линия бледная: громкость она не меняет
+        let color = if points.is_empty() {
+            theme::ENVELOPE.gamma_multiply(0.45)
+        } else {
+            theme::ENVELOPE
+        };
+        painter.add(Shape::line(
+            envelope_line(rect, &view, points),
+            Stroke::new(1.5, color),
+        ));
+        let seen = Rangef::new(rect.left() - 8.0, rect.right() + 8.0);
+        for (k, point) in points.iter().enumerate() {
+            let center = pos2(screen_x(rect, &view, point.pos), envelope_y(rect, point.gain_db));
+            if !seen.contains(center.x) {
+                continue;
+            }
+            if held == Some(k) || hovered == Some(k) {
+                painter.circle(center, 5.0, theme::ENVELOPE, Stroke::new(1.5, theme::TEXT));
+            } else {
+                painter.circle_filled(center, 3.5, theme::ENVELOPE);
+            }
+        }
+        // под указателем точка: подпись с её громкостью и местом. Пока её тянут, то же пишет
+        // подпись у указателя
+        if let Some(point) = hovered.and_then(|k| points.get(k)) {
+            let center = pos2(screen_x(rect, &view, point.pos), envelope_y(rect, point.gain_db));
+            let galley = painter.layout_no_wrap(point_text(point), FontId::proportional(11.0), theme::TEXT);
+            let size = galley.size() + vec2(8.0, 4.0);
+            let mut min = pos2(center.x - size.x / 2.0, center.y - 9.0 - size.y);
+            if min.y < rect.top() + 1.0 {
+                min.y = center.y + 9.0;
+            }
+            min.x = min.x.min(rect.right() - size.x - 2.0).max(rect.left() + 2.0);
+            let tag = Rect::from_min_size(min, size);
+            painter.rect_filled(tag, 3.0, theme::PANEL);
+            painter.galley(tag.min + vec2(4.0, 2.0), galley, theme::TEXT);
+        }
+        self.lines(&painter, editor, project, rect);
+    }
+
+    /// Поставить точку огибающей там, где нажали: у самой линии — на линию, выше или ниже — на
+    /// громкость этой высоты. Возвращает номер новой точки и её саму.
+    fn add_point(
+        &mut self,
+        editor: &mut Editor,
+        track: &Track,
+        rect: Rect,
+        pos: Pos2,
+    ) -> Option<(usize, EnvPoint)> {
+        let rate = editor.project().sample_rate;
+        let at = editor
+            .view
+            .time_at((pos.x - rect.left()) as f64)
+            .snap_to_frames(rate);
+        let gain_db = new_point_db(rect, &track.volume_envelope, at, pos);
+        editor.apply(Action::AddEnvelopePoint {
+            track: track.id,
+            pos: at,
+            gain_db,
+        })?;
+        // новая точка встала последней из тех, что не правее её
+        let points = &editor.project().track(track.id)?.volume_envelope;
+        let index = points.partition_point(|point| point.pos <= at).checked_sub(1)?;
+        Some((index, points[index]))
+    }
+
+    /// Точку огибающей, которую взяли, тянут: по времени (не дальше соседних точек) и по
+    /// громкости. Escape бросает жест, отпускание записывает его одним шагом отмены.
+    fn point_gesture(&mut self, ui: &Ui, editor: &mut Editor) {
+        let Some(drag) = self.point_drag.as_mut() else {
+            return;
+        };
+        if !editor.envelope_shown(drag.track) {
+            // полосу, на которой тянули точку, скрыли или убрали вместе с дорожкой: жест брошен
+            self.point_drag = None;
+            editor.end_preview();
+            return;
+        }
+        let (pointer, down, escape) = ui.input(|i| {
+            (
+                i.pointer.interact_pos(),
+                i.pointer.primary_down(),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if drag.cancelled {
+            if !down {
+                self.point_drag = None;
+            }
+            return;
+        }
+        if escape {
+            // жест брошен: точка стоит, где стояла
+            drag.cancelled = true;
+            editor.end_preview();
+            return;
+        }
+        let pointer = pointer.unwrap_or(drag.origin);
+        let delta = pointer - drag.origin;
+        if !drag.moved && delta.length() > DRAG_START_PX {
+            drag.moved = true;
+        }
+        let (track, index) = (drag.track, drag.index);
+        if drag.moved {
+            let rate = editor.project().sample_rate;
+            let shift = Time::from_secs_f64(f64::from(delta.x) / editor.view.px_per_sec);
+            let pos = (drag.from.pos + shift).snap_to_frames(rate).max(Time::ZERO);
+            let gain_db = envelope_db_at(drag.lane, envelope_y(drag.lane, drag.from.gain_db) + delta.y);
+            editor.preview(&Action::MoveEnvelopePoint {
+                track,
+                index,
+                pos,
+                gain_db,
+            });
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
+        if !down {
+            let moved = drag.moved;
+            self.point_drag = None;
+            let point = |project: &Project| project.track(track)?.volume_envelope.get(index).copied();
+            // точка уже показана и слышна там, куда её притянули: соседи её ограничили, если надо
+            match (moved, point(editor.shown()), point(editor.project())) {
+                (true, Some(shown), recorded) if Some(shown) != recorded => {
+                    editor.apply(Action::MoveEnvelopePoint {
+                        track,
+                        index,
+                        pos: shown.pos,
+                        gain_db: shown.gain_db,
+                    });
+                }
+                _ => editor.end_preview(),
+            }
+        }
+    }
+
+    /// Меню огибающей: точка под указателем, если меню открыли на ней, все точки сразу и сама
+    /// полоса.
+    fn envelope_menu_rows(&mut self, ui: &mut Ui, editor: &mut Editor, track: TrackId) {
+        // точки — как они записаны сейчас: пока меню было открыто, могли отменить шаг
+        let points = editor
+            .project()
+            .track(track)
+            .map(|found| found.volume_envelope.clone())
+            .unwrap_or_default();
+        let point = self
+            .envelope_menu
+            .filter(|(owner, _)| *owner == track)
+            .and_then(|(_, point)| point)
+            .filter(|&index| index < points.len());
+        ui.set_min_width(200.0);
+        if let Some(index) = point {
+            ui.label(
+                RichText::new(format!("Точка {}: {}", index + 1, point_text(&points[index])))
+                    .color(theme::TEXT_DIM),
+            );
+            if ui.button("Удалить точку").clicked() {
+                editor.apply(Action::RemoveEnvelopePoint { track, index });
+                ui.close();
+            }
+            ui.separator();
+        }
+        if ui
+            .add_enabled(!points.is_empty(), Button::new("Удалить все точки"))
+            .clicked()
+        {
+            editor.apply(Action::ClearEnvelope { track });
+            ui.close();
+        }
+        if ui
+            .button("Скрыть огибающую")
+            .on_hover_text("Огибающая звучит и скрытой: убрана только её полоса. Показать снова — V")
+            .clicked()
+        {
+            editor.toggle_envelope(track);
+            ui.close();
         }
     }
 
@@ -2154,6 +2881,20 @@ impl Timeline {
         }
         self.channels_menu(ui, editor, item);
         if ui
+            .button("Нормализовать")
+            .on_hover_text(
+                "Громкость элемента станет такой, что его пик встанет на −1 дБFS. Несколько \
+                 элементов сразу: выделите их, «Правка» → «Нормализовать»",
+            )
+            .clicked()
+        {
+            // громкость, которую только что набрали в этом меню, записывается раньше
+            self.commit_item_gain(editor);
+            editor.click_item(id, false);
+            editor.normalize(&[id]);
+            ui.close();
+        }
+        if ui
             .add(Button::new("Переименовать элемент…").shortcut_text("F2"))
             .clicked()
         {
@@ -2251,6 +2992,13 @@ impl Timeline {
     ///
     /// `fresh` — нажали в этом же кадре.
     fn gesture(&mut self, ui: &Ui, editor: &mut Editor, fresh: bool) {
+        // ряд дорожки под высотой `y`: выше первого — первая, ниже последнего — последняя
+        let rows = &self.rows;
+        let row_at = |y: f32| {
+            rows.iter()
+                .position(|row| y < row.max)
+                .unwrap_or(rows.len().saturating_sub(1))
+        };
         let Some(grab) = self.grab.as_mut() else {
             return;
         };
@@ -2287,11 +3035,17 @@ impl Timeline {
                 // жест бросили клавишей, или проект переменился под ним (отмена, разрез)
                 grab.state = GrabState::Cancelled;
             } else {
-                // на сколько лент указатель ушёл вниз от той, на которой нажали
+                // на сколько дорожек указатель ушёл вниз от той, на которой нажали: под дорожкой
+                // может стоять полоса её огибающей, поэтому дорожка ищется по рядам
                 let lanes = match grab.what {
-                    Grabbed::Item { grip: Grip::Body, .. } => {
-                        ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32
-                    }
+                    Grabbed::Item {
+                        grip: Grip::Body,
+                        track,
+                        ..
+                    } => match editor.shown().track_index(track) {
+                        Some(from) if !rows.is_empty() => row_at(pointer.y) as i32 - from as i32,
+                        _ => ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32,
+                    },
                     _ => 0,
                 };
                 let snap = editor.snapping(free);
@@ -2815,6 +3569,113 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Полоса огибающей в 84 точки высотой: шкала от +12 до −24 дБ занимает 68 точек между
+    /// отступами, 100 точек экрана на секунду.
+    fn envelope_strip() -> (Rect, TimeView) {
+        let rect = Rect::from_min_size(pos2(200.0, 100.0), vec2(1000.0, ENVELOPE_HEIGHT));
+        let view = TimeView {
+            px_per_sec: 100.0,
+            left: 0.0,
+        };
+        (rect, view)
+    }
+
+    fn point(secs: f64, gain_db: f32) -> EnvPoint {
+        EnvPoint {
+            pos: Time::from_secs_f64(secs),
+            gain_db,
+        }
+    }
+
+    #[test]
+    fn the_envelope_scale_runs_from_plus_twelve_at_the_top_to_minus_twenty_four_at_the_bottom() {
+        let (rect, _) = envelope_strip();
+        assert_eq!(envelope_y(rect, ENVELOPE_MAX_DB), rect.top() + ENVELOPE_PAD);
+        assert_eq!(envelope_y(rect, ENVELOPE_MIN_DB), rect.bottom() - ENVELOPE_PAD);
+        // 36 дБ на 68 точек: 0 дБ на трети шкалы сверху
+        assert!((envelope_y(rect, 0.0) - (rect.top() + 8.0 + 68.0 / 3.0)).abs() < 1e-3);
+        // за пределами шкалы громкость прижата к её краям
+        assert_eq!(envelope_y(rect, 40.0), envelope_y(rect, ENVELOPE_MAX_DB));
+        assert_eq!(envelope_y(rect, -90.0), envelope_y(rect, ENVELOPE_MIN_DB));
+        // и обратно, с шагом в десятую долю децибела
+        for db in [12.0, 6.0, 0.0, -3.5, -6.0, -12.0, -24.0] {
+            assert_eq!(envelope_db_at(rect, envelope_y(rect, db)), db, "{db} дБ");
+        }
+        assert_eq!(envelope_db_at(rect, rect.top() - 50.0), ENVELOPE_MAX_DB);
+        assert_eq!(envelope_db_at(rect, rect.bottom() + 50.0), ENVELOPE_MIN_DB);
+        assert_eq!(envelope_db_at(rect, envelope_y(rect, -6.04)), -6.0);
+        assert_eq!(scale_text(12.0), "+12");
+        assert_eq!(scale_text(0.0), "0 дБ");
+        assert_eq!(scale_text(-24.0), "−24");
+        assert_eq!(point_text(&point(1.25, -6.0)), "−6,0 дБ на 0:01.250");
+    }
+
+    #[test]
+    fn the_pointer_takes_the_nearest_point_within_reach() {
+        let (rect, view) = envelope_strip();
+        let points = [point(1.0, 0.0), point(1.08, 0.0), point(3.0, -12.0)];
+        let at = |secs: f64, db: f32| pos2(rect.left() + (secs * 100.0) as f32, envelope_y(rect, db));
+        assert_eq!(point_at(rect, &view, &points, at(1.0, 0.0)), Some(0));
+        // две точки в восьми точках экрана друг от друга: берётся ближняя
+        assert_eq!(point_at(rect, &view, &points, at(1.05, 0.0)), Some(1));
+        assert_eq!(point_at(rect, &view, &points, at(1.03, 0.0)), Some(0));
+        assert_eq!(
+            point_at(rect, &view, &points, at(3.0, -12.0) + vec2(4.0, 4.0)),
+            Some(2)
+        );
+        // дальше шести точек — мимо
+        assert_eq!(
+            point_at(rect, &view, &points, at(3.0, -12.0) + vec2(0.0, 6.5)),
+            None
+        );
+        assert_eq!(point_at(rect, &view, &[], at(1.0, 0.0)), None);
+    }
+
+    #[test]
+    fn a_new_point_near_the_line_lands_on_it_and_elsewhere_at_the_height_of_the_pointer() {
+        let (rect, _) = envelope_strip();
+        let points = [point(1.0, 0.0), point(2.0, -12.0)];
+        let at = Time::from_secs_f64(1.5);
+        let line = envelope_y(rect, -6.0);
+        assert_eq!(new_point_db(rect, &points, at, pos2(0.0, line + 5.0)), -6.0);
+        assert_eq!(new_point_db(rect, &points, at, pos2(0.0, line - 5.0)), -6.0);
+        assert_eq!(
+            new_point_db(rect, &points, at, pos2(0.0, envelope_y(rect, 3.0))),
+            3.0
+        );
+        // без точек линия стоит на 0 дБ
+        assert_eq!(
+            new_point_db(rect, &[], at, pos2(0.0, envelope_y(rect, 0.0) + 3.0)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn the_envelope_line_goes_edge_to_edge_through_the_points_that_are_seen() {
+        let (rect, view) = envelope_strip();
+        // без точек — прямая на 0 дБ от края до края
+        let zero = envelope_y(rect, 0.0);
+        assert_eq!(
+            envelope_line(rect, &view, &[]),
+            [pos2(rect.left(), zero), pos2(rect.right(), zero)]
+        );
+        // на экране от 2 до 12 с; точки за краями не рисуются, а линия у краёв идёт так, как
+        // огибающая звучит в этот момент
+        let view = TimeView { left: 2.0, ..view };
+        let points = [
+            point(0.0, 0.0),
+            point(4.0, -12.0),
+            point(6.0, 0.0),
+            point(16.0, -24.0),
+        ];
+        let line = envelope_line(rect, &view, &points);
+        let at = |secs: f64, db: f32| pos2(rect.left() + ((secs - 2.0) * 100.0) as f32, envelope_y(rect, db));
+        assert_eq!(line.len(), 4, "{line:?}");
+        assert_eq!(line[0], pos2(rect.left(), envelope_y(rect, -6.0)));
+        assert_eq!(&line[1..3], [at(4.0, -12.0), at(6.0, 0.0)]);
+        assert_eq!(line[3], pos2(rect.right(), envelope_y(rect, -14.4)));
+    }
 
     #[test]
     fn the_wave_shows_what_the_channel_mode_plays() {

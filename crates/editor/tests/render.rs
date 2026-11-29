@@ -570,6 +570,147 @@ fn the_channel_mode_on_the_tape() {
     shoot(&mut harness, "44-меню-режима-каналов.png");
 }
 
+/// Огибающая громкости: полоса под дорожкой, на ней четыре точки, которые опускают одно слово
+/// на 9 дБ, и подпись точки под указателем.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_volume_envelope_under_the_track() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-envelope").join("интервью.wav");
+    tone(&wav, RATE, 2, 6.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    let track = editor.project().tracks[0].id;
+    for (at, gain_db) in [(1.0, 0.0), (1.4, -9.0), (2.6, -9.0), (3.0, 0.0)] {
+        editor.apply(Action::AddEnvelopePoint {
+            track,
+            pos: secs(at),
+            gain_db,
+        });
+    }
+    editor.toggle_envelope(track);
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    settle(&mut harness);
+    let lane = harness.get_by_label("Полоса огибающей дорожки 1").rect();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    // под указателем вторая точка: у неё подпись с громкостью и местом
+    harness.event(egui::Event::PointerMoved(Pos2::new(
+        x(1.4),
+        envelope_y(lane, -9.0),
+    )));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "45-огибающая-громкости.png");
+    looks_right(&image).unwrap();
+    // столбец в пять точек вокруг момента `at` и полоса в девять точек вокруг громкости `db`
+    let around = |at: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(at) - 2.5..=x(at) + 2.5,
+            envelope_y(lane, db) - 4.5..=envelope_y(lane, db) + 4.5,
+        )
+    };
+    let line = |at: f64, db: f32| violet_pixels(&image, around(at, db));
+    // до первой точки и после последней линия на 0 дБ, между внутренними — на −9 дБ
+    let seen = [line(0.5, 0.0), line(2.0, -9.0), line(4.5, 0.0)];
+    assert!(seen.iter().all(|&count| count >= 3), "{seen:?}");
+    let missing = [line(0.5, -9.0), line(2.0, 0.0), line(4.5, -9.0)];
+    assert_eq!(missing, [0, 0, 0], "линия там, где её быть не должно");
+}
+
+/// Решение преподавателя с огибающей: «Показать решение» само открывает полосу огибающей, и на
+/// ней пунктиром его линия.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_teachers_envelope_opens_its_lane() {
+    let dir = scratch("render-solution-envelope");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    let mut solution = Session::new(write_solution(&lesson_dir, 0.1, 3.0));
+    let track = solution.project().tracks[0].id;
+    for (at, gain_db) in [(1.0, 0.0), (1.3, -12.0), (2.0, -12.0), (2.3, 0.0)] {
+        solution
+            .apply(Action::AddEnvelopePoint {
+                track,
+                pos: secs(at),
+                gain_db,
+            })
+            .unwrap();
+    }
+    file::save(&lesson_dir.join("reference.mixproj"), solution.project()).unwrap();
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    assert!(harness.query_by_label("Полоса огибающей дорожки 1").is_none());
+    // у второй дорожки ученика полоса открыта, но решения для неё у преподавателя нет
+    let editor = &mut harness.state_mut().editor;
+    let second = editor.add_track(true).expect("вторая дорожка");
+    editor.toggle_envelope(second);
+    settle(harness);
+    click(harness, "Проверить");
+    click(harness, "Проверить");
+    click(harness, "Показать решение");
+    harness.run_steps(3);
+    let lane = harness.get_by_label("Полоса огибающей дорожки 1").rect();
+    let image = shoot(harness, "46-огибающая-решения.png");
+    looks_right(&image).unwrap();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    let band = |from: f64, to: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(from)..=x(to),
+            envelope_y(lane, db) - 4.5..=envelope_y(lane, db) + 4.5,
+        )
+    };
+    // пунктир решения на −12 дБ между внутренними точками и на 0 дБ до первой
+    let dashed = [
+        solution_pixels(&image, band(1.4, 1.9, -12.0)),
+        solution_pixels(&image, band(0.2, 0.9, 0.0)),
+    ];
+    assert!(dashed.iter().all(|&count| count >= 20), "{dashed:?}");
+    assert_eq!(solution_pixels(&image, band(1.4, 1.9, 0.0)), 0);
+    // своих точек у ученика нет: его линия бледная, на 0 дБ
+    assert_eq!(violet_pixels(&image, band(1.4, 1.9, -12.0)), 0);
+    // на полосе второй дорожки решения нет; её пересекает только линия маркера преподавателя
+    let other = harness.get_by_label("Полоса огибающей дорожки 2").rect();
+    assert!(other.bottom() <= image.size[1] as f32, "{other:?}");
+    let on_other = |from: f64, to: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(from)..=x(to),
+            envelope_y(other, db) - 4.5..=envelope_y(other, db) + 4.5,
+        )
+    };
+    let elsewhere = [
+        solution_pixels(&image, on_other(1.4, 1.9, -12.0)),
+        solution_pixels(&image, on_other(0.2, 0.9, 0.0)),
+    ];
+    assert_eq!(elsewhere, [0, 0]);
+}
+
+/// Высота громкости `db` на полосе огибающей: +12 дБ в восьми точках от её верха, −24 дБ в
+/// восьми точках от низа.
+fn envelope_y(lane: egui::Rect, db: f32) -> f32 {
+    let (top, bottom) = (lane.top() + 8.0, lane.bottom() - 8.0);
+    top + (12.0 - db) / 36.0 * (bottom - top)
+}
+
+/// Точка нарисована цветом огибающей в полную силу: сиреневым.
+fn violet(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    b >= 200 && r >= 140 && b - g >= 70 && r - g >= 10
+}
+
+fn violet_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| violet(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
 /// Сколько столбцов области задевает волна: точки цвета волны в любой строке столбца.
 fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
     let wave = |pixel: egui::Color32| {

@@ -103,6 +103,18 @@ pub fn percent(value: f64) -> String {
     }
 }
 
+/// Сколько чего, с нужным окончанием: «1 точка», «3 точки», «11 точек». Слова даются для
+/// одного, для двух и для пяти.
+pub fn count(n: usize, one: &str, two: &str, five: &str) -> String {
+    let word = match (n % 10, n % 100) {
+        (_, 11..=14) => five,
+        (1, _) => one,
+        (2..=4, _) => two,
+        _ => five,
+    };
+    format!("{n} {word}")
+}
+
 /// Время занятия: «45 с», «3 мин 20 с».
 pub fn minutes(seconds: u64) -> String {
     if seconds < 60 {
@@ -172,5 +184,33 @@ mod tests {
         assert_eq!(percent(0.0), "0%");
         assert_eq!(yes_no(true), "да");
         assert_eq!(yes_no(false), "нет");
+    }
+
+    #[test]
+    fn counts_take_the_right_ending() {
+        let points = |n| count(n, "точка", "точки", "точек");
+        let words: Vec<String> = [0, 1, 2, 4, 5, 11, 12, 14, 21, 22, 25, 101, 111, 112]
+            .into_iter()
+            .map(points)
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "0 точек",
+                "1 точка",
+                "2 точки",
+                "4 точки",
+                "5 точек",
+                "11 точек",
+                "12 точек",
+                "14 точек",
+                "21 точка",
+                "22 точки",
+                "25 точек",
+                "101 точка",
+                "111 точек",
+                "112 точек"
+            ]
+        );
     }
 }

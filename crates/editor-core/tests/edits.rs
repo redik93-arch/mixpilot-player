@@ -1,7 +1,8 @@
 //! Правки проекта: что именно делает каждое действие и где оно останавливается.
 
 use mixpilot_editor_core::{
-    Action, ActionError, Channels, Fade, FadeShape, ItemId, Project, SourceId, Time, TrackId, MIN_ITEM_LEN,
+    envelope_db, Action, ActionError, Channels, EnvPoint, Fade, FadeShape, ItemGain, ItemId, Project,
+    SourceId, Time, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, GAIN_MAX_DB, MIN_ITEM_LEN,
 };
 
 const RATE: u32 = 48_000;
@@ -1026,7 +1027,7 @@ fn random_edits_keep_the_project_valid() {
                 pos: time,
             }
         } else {
-            match next(11) {
+            match next(13) {
                 0 | 1 => Action::Split {
                     items: items.clone(),
                     at: time,
@@ -1072,11 +1073,40 @@ fn random_edits_keep_the_project_valid() {
                     pos: time,
                     name: format!("м{step}"),
                 },
-                _ => Action::AddRegion {
+                10 => Action::AddRegion {
                     from: time,
                     to: time + Time::from_millis(next(5000) as i64 + 1),
                     name: format!("о{step}"),
                 },
+                _ => {
+                    // точки огибающей: и за пределами громкости, и левее начала проекта
+                    let track = &project.tracks[next(project.tracks.len() as u64) as usize];
+                    let gain_db = next(80) as f32 - 50.0;
+                    match track.volume_envelope.len() as u64 {
+                        0 => Action::AddEnvelopePoint {
+                            track: track.id,
+                            pos: time - secs(10.0),
+                            gain_db,
+                        },
+                        points => match next(4) {
+                            0 => Action::RemoveEnvelopePoint {
+                                track: track.id,
+                                index: next(points) as usize,
+                            },
+                            1 => Action::AddEnvelopePoint {
+                                track: track.id,
+                                pos: time,
+                                gain_db,
+                            },
+                            _ => Action::MoveEnvelopePoint {
+                                track: track.id,
+                                index: next(points) as usize,
+                                pos: time - secs(10.0),
+                                gain_db,
+                            },
+                        },
+                    }
+                }
             }
         };
         match project.applied(&action) {
@@ -1102,6 +1132,11 @@ fn random_edits_keep_the_project_valid() {
             "шаг {step}: маркеры идут не по порядку"
         );
     }
+    let points: usize = project.tracks.iter().map(|t| t.volume_envelope.len()).sum();
+    assert!(
+        points > 3,
+        "на огибающих осталось {points} точек: их почти не трогали"
+    );
     assert!(
         done > 1500,
         "выполнилось только {done} правок: тест проверяет слишком мало"
@@ -1204,6 +1239,118 @@ fn the_channel_mode_of_an_item_is_set_kept_by_a_cut_and_named() {
 }
 
 #[test]
+fn normalizing_sets_the_gain_of_each_item_in_one_step() {
+    let (mut project, track, item) = one_minute();
+    apply(
+        &mut project,
+        Action::Split {
+            items: vec![item],
+            at: secs(20.0),
+        },
+    );
+    let pieces: Vec<ItemId> = project
+        .track(track)
+        .unwrap()
+        .items
+        .iter()
+        .map(|it| it.id)
+        .collect();
+    let gains = |project: &Project| -> Vec<f32> {
+        project
+            .track(track)
+            .unwrap()
+            .items
+            .iter()
+            .map(|it| it.gain_db)
+            .collect()
+    };
+    let action = Action::Normalize {
+        gains: vec![
+            ItemGain {
+                item: pieces[0],
+                gain_db: 3.5,
+            },
+            ItemGain {
+                item: pieces[1],
+                gain_db: -2.25,
+            },
+        ],
+    };
+    assert_eq!((action.code(), action.label()), ("normalize", "Нормализовать"));
+    apply(&mut project, action.clone());
+    assert_eq!(gains(&project), [3.5, -2.25]);
+    // те же громкости ещё раз ничего не меняют; без элементов делать нечего
+    assert!(matches!(project.applied(&action), Err(ActionError::Nothing(_))));
+    assert!(matches!(
+        project.applied(&Action::Normalize { gains: vec![] }),
+        Err(ActionError::Nothing("не выбран ни один элемент"))
+    ));
+    // элемента, которого нет, не найти, и тогда не меняется ничего
+    let with_ghost = Action::Normalize {
+        gains: vec![
+            ItemGain {
+                item: pieces[0],
+                gain_db: 0.0,
+            },
+            ItemGain {
+                item: ItemId(999),
+                gain_db: 1.0,
+            },
+        ],
+    };
+    assert_eq!(
+        project.applied(&with_ghost).unwrap_err(),
+        ActionError::NoItem(ItemId(999))
+    );
+    assert_eq!(gains(&project), [3.5, -2.25]);
+    // громче предела не бывает, а громкость не числом не ставится
+    let too_loud = |gain_db: f32| Action::Normalize {
+        gains: vec![ItemGain {
+            item: pieces[1],
+            gain_db,
+        }],
+    };
+    apply(&mut project, too_loud(40.0));
+    assert_eq!(gains(&project), [3.5, GAIN_MAX_DB]);
+    assert!(matches!(
+        project.applied(&too_loud(f32::NAN)),
+        Err(ActionError::Invalid(_))
+    ));
+    // в журнале громкости записаны по элементам
+    let json = serde_json::to_string(&action).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"do":"normalize","gains":[{{"item":{},"gainDb":3.5}},{{"item":{},"gainDb":-2.25}}]}}"#,
+            pieces[0].0, pieces[1].0
+        )
+    );
+    assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), action);
+
+    // громкость нескольких элементов колесом — то же самое под своим именем: урок отличает её
+    // от нормализации
+    let turned = Action::SetItemGains {
+        gains: vec![
+            ItemGain {
+                item: pieces[0],
+                gain_db: 1.5,
+            },
+            ItemGain {
+                item: pieces[1],
+                gain_db: -1.5,
+            },
+        ],
+    };
+    assert_eq!(
+        (turned.code(), turned.label()),
+        ("item-gains", "Громкость элементов")
+    );
+    apply(&mut project, turned.clone());
+    assert_eq!(gains(&project), [1.5, -1.5]);
+    assert!(matches!(project.applied(&turned), Err(ActionError::Nothing(_))));
+}
+
+#[test]
 fn channel_modes_have_lesson_words_numbers_names_and_routes() {
     let words: Vec<(&str, u8)> = Channels::ALL
         .iter()
@@ -1256,4 +1403,305 @@ fn channel_modes_have_lesson_words_numbers_names_and_routes() {
     );
     // одинаковый звук в двух каналах от суммы громче не становится
     assert_eq!(Channels::Mono.route(0.3, 0.3), (0.3, 0.3));
+}
+
+/// Точки огибающей дорожки как (место, громкость) в секундах и децибелах.
+fn points(project: &Project, track: TrackId) -> Vec<(f64, f32)> {
+    project
+        .track(track)
+        .unwrap()
+        .volume_envelope
+        .iter()
+        .map(|point| (point.pos.as_secs_f64(), point.gain_db))
+        .collect()
+}
+
+#[test]
+fn the_volume_envelope_goes_straight_between_its_points() {
+    let point = |s: f64, gain_db: f32| EnvPoint {
+        pos: secs(s),
+        gain_db,
+    };
+    assert_eq!(
+        envelope_db(&[], secs(3.0)),
+        0.0,
+        "без точек огибающая ничего не меняет"
+    );
+    let points = [
+        point(1.0, 0.0),
+        point(2.0, -12.0),
+        point(4.0, -12.0),
+        point(5.0, 6.0),
+    ];
+    for (at, expected) in [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.5, -6.0),
+        (1.75, -9.0),
+        (2.0, -12.0),
+        (3.0, -12.0),
+        (4.5, -3.0),
+        (5.0, 6.0),
+        (60.0, 6.0),
+    ] {
+        assert!(
+            (envelope_db(&points, secs(at)) - expected).abs() < 1e-4,
+            "{at} с: {} вместо {expected}",
+            envelope_db(&points, secs(at))
+        );
+    }
+    // до первой точки держится её громкость
+    assert_eq!(envelope_db(&[point(2.0, -6.0)], secs(1.0)), -6.0);
+    // две точки в один момент: скачок, с этого момента звучит вторая
+    let jump = [
+        point(1.0, 0.0),
+        point(2.0, 0.0),
+        point(2.0, -10.0),
+        point(3.0, -10.0),
+    ];
+    assert!(envelope_db(&jump, secs(2.0) - Time(1)).abs() < 1e-4);
+    assert_eq!(envelope_db(&jump, secs(2.0)), -10.0);
+}
+
+#[test]
+fn points_of_the_volume_envelope_are_added_moved_and_removed() {
+    let (mut project, track, _) = one_minute();
+    assert!(project.track(track).unwrap().volume_envelope.is_empty());
+    let add = |pos: f64, gain_db: f32| Action::AddEnvelopePoint {
+        track,
+        pos: secs(pos),
+        gain_db,
+    };
+    let action = add(10.0, -6.0);
+    assert_eq!(
+        (action.code(), action.label()),
+        ("envelope-add", "Точка огибающей")
+    );
+    apply(&mut project, action);
+    // точки встают по порядку времени, громкость — в пределах огибающей, место — не левее нуля
+    apply(&mut project, add(5.0, 30.0));
+    apply(&mut project, add(-3.0, -100.0));
+    apply(&mut project, add(20.0, 0.0));
+    assert_eq!(
+        points(&project, track),
+        [
+            (0.0, ENVELOPE_MIN_DB),
+            (5.0, ENVELOPE_MAX_DB),
+            (10.0, -6.0),
+            (20.0, 0.0)
+        ]
+    );
+    assert_eq!((ENVELOPE_MIN_DB, ENVELOPE_MAX_DB), (-24.0, 12.0));
+    // точка в тот же момент встаёт после той, что уже там
+    apply(&mut project, add(10.0, -12.0));
+    assert_eq!(points(&project, track)[2..4], [(10.0, -6.0), (10.0, -12.0)]);
+    assert_eq!(project.track(track).unwrap().envelope_db(secs(10.0)), -12.0);
+
+    // передвинуть: соседей точка не обгоняет
+    let shift = |index: usize, pos: f64, gain_db: f32| Action::MoveEnvelopePoint {
+        track,
+        index,
+        pos: secs(pos),
+        gain_db,
+    };
+    assert_eq!(
+        (shift(0, 0.0, 0.0).code(), shift(0, 0.0, 0.0).label()),
+        ("envelope-move", "Передвинуть точку огибающей")
+    );
+    apply(&mut project, shift(1, 15.0, -3.0));
+    assert_eq!(
+        points(&project, track)[1],
+        (10.0, -3.0),
+        "правее соседа справа не уходит"
+    );
+    apply(&mut project, shift(1, 2.0, -3.0));
+    assert_eq!(points(&project, track)[1], (2.0, -3.0));
+    apply(&mut project, shift(1, -5.0, 50.0));
+    assert_eq!(
+        points(&project, track)[1],
+        (0.0, ENVELOPE_MAX_DB),
+        "левее соседа слева не уходит"
+    );
+    apply(&mut project, shift(4, 100.0, -2.0));
+    assert_eq!(
+        points(&project, track)[4],
+        (100.0, -2.0),
+        "последней точке справа места сколько угодно"
+    );
+
+    // убрать одну точку и все сразу
+    let remove = Action::RemoveEnvelopePoint { track, index: 2 };
+    assert_eq!(
+        (remove.code(), remove.label()),
+        ("envelope-remove", "Удалить точку огибающей")
+    );
+    let was = points(&project, track);
+    apply(&mut project, remove);
+    assert_eq!(points(&project, track), [was[0], was[1], was[3], was[4]]);
+    let clear = Action::ClearEnvelope { track };
+    assert_eq!(
+        (clear.code(), clear.label()),
+        ("envelope-clear", "Удалить огибающую")
+    );
+    apply(&mut project, clear.clone());
+    assert!(points(&project, track).is_empty());
+    assert_eq!(
+        project.applied(&clear).unwrap_err(),
+        ActionError::Nothing("на огибающей нет точек")
+    );
+
+    // чего нет, того не тронуть; громкость не числом не ставится
+    let missing = [
+        Action::RemoveEnvelopePoint { track, index: 0 },
+        shift(0, 1.0, 0.0),
+    ];
+    for action in missing {
+        assert!(
+            matches!(project.applied(&action), Err(ActionError::Invalid(ref why)) if why == "такой точки на огибающей нет"),
+            "{action:?}"
+        );
+    }
+    assert!(matches!(
+        project.applied(&add(1.0, f32::NAN)),
+        Err(ActionError::Invalid(_))
+    ));
+    assert_eq!(
+        project
+            .applied(&Action::ClearEnvelope { track: TrackId(999) })
+            .unwrap_err(),
+        ActionError::NoTrack(TrackId(999))
+    );
+    // в журнале точка записана местом в тиках и громкостью
+    let json = serde_json::to_string(&add(1.0, -6.0)).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"do":"add-envelope-point","track":{},"pos":{},"gainDb":-6.0}}"#,
+            track.0,
+            secs(1.0).0
+        )
+    );
+    assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), add(1.0, -6.0));
+}
+
+#[test]
+fn cutting_time_out_takes_the_volume_envelope_along() {
+    let (mut project, track, ids) = three_pieces();
+    let (other, _) = import(&mut project, "музыка", 60, None, Time::ZERO);
+    for (pos, gain_db) in [(5.0, 0.0), (22.0, -6.0), (25.0, -6.0), (30.0, 0.0), (45.0, -3.0)] {
+        for on in [track, other] {
+            apply(
+                &mut project,
+                Action::AddEnvelopePoint {
+                    track: on,
+                    pos: secs(pos),
+                    gain_db,
+                },
+            );
+        }
+    }
+    let before = points(&project, track);
+
+    // удаление без подтягивания огибающую не трогает
+    let mut plain = project.clone();
+    apply(
+        &mut plain,
+        Action::Delete {
+            items: vec![ids[1]],
+            ripple: false,
+        },
+    );
+    assert_eq!(points(&plain, track), before);
+
+    // с подтягиванием точки внутри удалённого элемента уходят, правее — едут вместе с элементами;
+    // точка ровно на его конце встаёт на стык
+    let mut rippled = project.clone();
+    apply(
+        &mut rippled,
+        Action::Delete {
+            items: vec![ids[1]],
+            ripple: true,
+        },
+    );
+    assert_eq!(points(&rippled, track), [(5.0, 0.0), (20.0, 0.0), (35.0, -3.0)]);
+    assert_eq!(
+        points(&rippled, other),
+        points(&project, other),
+        "чужая дорожка на месте"
+    );
+
+    // вырезанное время со всех дорожек уходит и с огибающих, даже где элементов не задело
+    let cut = |tracks: Vec<TrackId>, ripple: bool| Action::DeleteRange {
+        from: secs(24.0),
+        to: secs(35.0),
+        tracks,
+        ripple,
+        xfade: Time::ZERO,
+    };
+    let mut everywhere = project.clone();
+    apply(&mut everywhere, cut(vec![], true));
+    for on in [track, other] {
+        assert_eq!(
+            points(&everywhere, on),
+            [(5.0, 0.0), (22.0, -6.0), (34.0, -3.0)],
+            "дорожка {on:?}"
+        );
+    }
+    let mut one = project.clone();
+    apply(&mut one, cut(vec![track], true));
+    assert_eq!(points(&one, track), [(5.0, 0.0), (22.0, -6.0), (34.0, -3.0)]);
+    assert_eq!(points(&one, other), points(&project, other));
+    // очистка области без подтягивания время не убирает, и точки остаются
+    let mut cleared = project.clone();
+    apply(&mut cleared, cut(vec![], false));
+    assert_eq!(points(&cleared, track), before);
+
+    // точка правее вырезанного на дорожке без элементов там тоже едет
+    let mut empty = Project::new(RATE);
+    let lone = apply(
+        &mut empty,
+        Action::AddTrack {
+            name: String::new(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    apply(
+        &mut empty,
+        Action::AddEnvelopePoint {
+            track: lone,
+            pos: secs(40.0),
+            gain_db: -6.0,
+        },
+    );
+    apply(&mut empty, cut(vec![], true));
+    assert_eq!(points(&empty, lone), [(29.0, -6.0)]);
+    assert_eq!(empty.validate(), Ok(()));
+
+    // точка ровно в начале выреза остаётся на месте, а точка внутри уходит, даже когда правее
+    // выреза точек нет
+    let mut edge = Project::new(RATE);
+    let lone = apply(
+        &mut edge,
+        Action::AddTrack {
+            name: String::new(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    for pos in [24.0, 30.0] {
+        apply(
+            &mut edge,
+            Action::AddEnvelopePoint {
+                track: lone,
+                pos: secs(pos),
+                gain_db: -6.0,
+            },
+        );
+    }
+    let mut rippled = edge.clone();
+    apply(&mut rippled, cut(vec![], true));
+    assert_eq!(points(&rippled, lone), [(24.0, -6.0)]);
 }

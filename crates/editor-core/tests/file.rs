@@ -288,6 +288,60 @@ fn the_channel_mode_is_written_only_when_it_was_changed() {
 }
 
 #[test]
+fn the_volume_envelope_is_written_only_when_it_has_points() {
+    let dir = Path::new("/проекты");
+    let (mut project, outcome) = Project::new(48_000)
+        .applied(&Action::ImportFile {
+            path: "/записи/запись.wav".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 48_000 * 10,
+            track: None,
+            pos: Time::ZERO,
+        })
+        .unwrap();
+    let track = outcome.track.unwrap();
+    assert!(!file::to_text(&project, dir).contains("volumeEnvelope"));
+    for (pos, gain_db) in [(secs(1.0), 0.0), (secs(1.5), -6.5)] {
+        project = project
+            .applied(&Action::AddEnvelopePoint { track, pos, gain_db })
+            .unwrap()
+            .0;
+    }
+    let text = file::to_text(&project, dir);
+    let expected = format!(
+        r#""solo": false,
+        "volumeEnvelope": [
+          {{
+            "pos": {},
+            "gainDb": 0.0
+          }},
+          {{
+            "pos": {},
+            "gainDb": -6.5
+          }}
+        ],
+        "items": ["#,
+        secs(1.0).0,
+        secs(1.5).0
+    );
+    assert!(text.contains(&expected), "{text}");
+    assert_eq!(file::from_text(&text, dir).unwrap(), project);
+
+    // точки не по порядку или вне пределов: файл испорчен, и проект не открывается
+    for broken in [
+        text.replace("\"gainDb\": -6.5", "\"gainDb\": -60.0"),
+        text.replace(&secs(1.5).0.to_string(), "0"),
+        text.replace(&format!("\"pos\": {}", secs(1.0).0), "\"pos\": -1"),
+    ] {
+        match file::from_text(&broken, dir) {
+            Err(FileError::Format(why)) => assert!(why.contains("огибающая дорожки"), "{why}"),
+            other => panic!("испорченный файл открылся: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn files_that_are_not_projects_are_refused_with_a_reason() {
     let dir = Path::new("/проекты");
     let reason = |text: &str| match file::from_text(text, dir) {

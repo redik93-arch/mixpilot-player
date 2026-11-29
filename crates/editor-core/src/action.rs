@@ -6,8 +6,8 @@
 //! и из автотеста, попадает в журнал под своим именем и отменяется одним шагом.
 
 use crate::model::{
-    Channels, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track, TrackId,
-    MIN_ITEM_LEN,
+    Channels, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track,
+    TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
 };
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,14 @@ use std::sync::Arc;
 /// Пределы громкости дорожки, элемента и мастера, дБ.
 pub const GAIN_MIN_DB: f32 = -150.0;
 pub const GAIN_MAX_DB: f32 = 24.0;
+
+/// Громкость одного элемента в действии над несколькими элементами сразу.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemGain {
+    pub item: ItemId,
+    pub gain_db: f32,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case", rename_all_fields = "camelCase")]
@@ -120,6 +128,17 @@ pub enum Action {
         item: ItemId,
         channels: Channels,
     },
+    /// Нормализовать элементы: каждому своя громкость, при которой его пик встаёт на один и тот
+    /// же уровень. Пики считает тот, кто читает записи (в ядре сэмплов нет), и называет готовые
+    /// громкости; все они ставятся одним шагом.
+    Normalize {
+        gains: Vec<ItemGain>,
+    },
+    /// Громкость нескольких элементов одним шагом: так колесо с Alt поворачивает громкость всех
+    /// выделенных элементов разом.
+    SetItemGains {
+        gains: Vec<ItemGain>,
+    },
     RenameItem {
         item: ItemId,
         name: String,
@@ -157,6 +176,29 @@ pub enum Action {
     RemoveMarker {
         marker: MarkerId,
     },
+    /// Поставить точку на огибающую громкости дорожки. Громкость берётся в пределах огибающей,
+    /// точка встаёт по порядку времени, после точек в тот же момент.
+    AddEnvelopePoint {
+        track: TrackId,
+        pos: Time,
+        gain_db: f32,
+    },
+    /// Передвинуть точку огибающей с номером `index` (по порядку слева, с нуля): новое место и
+    /// громкость. Соседние точки она не обгоняет: место ограничено ими.
+    MoveEnvelopePoint {
+        track: TrackId,
+        index: usize,
+        pos: Time,
+        gain_db: f32,
+    },
+    RemoveEnvelopePoint {
+        track: TrackId,
+        index: usize,
+    },
+    /// Убрать все точки огибающей громкости дорожки.
+    ClearEnvelope {
+        track: TrackId,
+    },
     SetSampleRate {
         rate: u32,
     },
@@ -192,6 +234,8 @@ impl Action {
             Action::SetItemGain { .. } => "item-gain",
             Action::SetItemMute { .. } => "item-mute",
             Action::SetItemChannels { .. } => "item-channels",
+            Action::Normalize { .. } => "normalize",
+            Action::SetItemGains { .. } => "item-gains",
             Action::RenameItem { .. } => "rename-item",
             Action::SetFadeIn { .. } => "fade-in",
             Action::SetFadeOut { .. } => "fade-out",
@@ -200,6 +244,10 @@ impl Action {
             Action::RenameMarker { .. } => "rename-marker",
             Action::MoveMarker { .. } => "move-marker",
             Action::RemoveMarker { .. } => "remove-marker",
+            Action::AddEnvelopePoint { .. } => "envelope-add",
+            Action::MoveEnvelopePoint { .. } => "envelope-move",
+            Action::RemoveEnvelopePoint { .. } => "envelope-remove",
+            Action::ClearEnvelope { .. } => "envelope-clear",
             Action::SetSampleRate { .. } => "sample-rate",
             Action::CollectMedia { .. } => "collect-media",
         }
@@ -233,6 +281,8 @@ impl Action {
             Action::SetItemMute { mute: true, .. } => "Заглушить элемент",
             Action::SetItemMute { mute: false, .. } => "Включить элемент",
             Action::SetItemChannels { .. } => "Режим каналов",
+            Action::Normalize { .. } => "Нормализовать",
+            Action::SetItemGains { .. } => "Громкость элементов",
             Action::RenameItem { .. } => "Переименовать элемент",
             Action::SetFadeIn { .. } => "Фейд в начале",
             Action::SetFadeOut { .. } => "Фейд в конце",
@@ -241,6 +291,10 @@ impl Action {
             Action::RenameMarker { .. } => "Переименовать маркер",
             Action::MoveMarker { .. } => "Передвинуть маркер",
             Action::RemoveMarker { .. } => "Удалить маркер",
+            Action::AddEnvelopePoint { .. } => "Точка огибающей",
+            Action::MoveEnvelopePoint { .. } => "Передвинуть точку огибающей",
+            Action::RemoveEnvelopePoint { .. } => "Удалить точку огибающей",
+            Action::ClearEnvelope { .. } => "Удалить огибающую",
             Action::SetSampleRate { .. } => "Частота проекта",
             Action::CollectMedia { .. } => "Собрать записи в папку проекта",
         }
@@ -344,6 +398,23 @@ fn crossfade(items: &mut [Item], at: Time, xfade: Time, sources: &[Source], rate
     r.fade_in = fade;
 }
 
+/// Громкость точки огибающей в её пределах.
+fn clamp_envelope_gain(gain_db: f32) -> Result<f32, ActionError> {
+    if gain_db.is_nan() {
+        return Err(invalid("громкость точки огибающей должна быть числом"));
+    }
+    Ok(gain_db.clamp(ENVELOPE_MIN_DB, ENVELOPE_MAX_DB))
+}
+
+/// Огибающая после того, как время `holes` (по порядку, без наложений) вырезали и подтянули
+/// то, что правее: точки внутри вырезанного уходят, точки правее едут влево вместе с элементами.
+fn close_envelope(points: &mut Vec<EnvPoint>, holes: &[(Time, Time)]) {
+    points.retain(|point| !holes.iter().any(|&(from, to)| point.pos > from && point.pos < to));
+    for point in points.iter_mut() {
+        point.pos -= closed_before(holes, point.pos);
+    }
+}
+
 fn clamp_gain(gain_db: f32) -> Result<f32, ActionError> {
     if gain_db.is_nan() {
         return Err(invalid("громкость должна быть числом"));
@@ -437,6 +508,7 @@ impl Project {
                             pan: 0.0,
                             mute: false,
                             solo: false,
+                            volume_envelope: Vec::new(),
                             items: Vec::new(),
                         }));
                         id
@@ -481,6 +553,7 @@ impl Project {
                         pan: 0.0,
                         mute: false,
                         solo: false,
+                        volume_envelope: Vec::new(),
                         items: Vec::new(),
                     }),
                 );
@@ -653,6 +726,7 @@ impl Project {
                             it.pos -= closed_before(&holes, it.pos);
                         }
                         track.sort_items();
+                        close_envelope(&mut track.volume_envelope, &holes);
                     }
                 }
             }
@@ -679,6 +753,12 @@ impl Project {
                 for t in 0..self.tracks.len() {
                     if !everywhere && !tracks.contains(&self.tracks[t].id) {
                         continue;
+                    }
+                    // вырезанное время уходит и с огибающей, даже если элементов оно не задело
+                    let moves_points = |point: &EnvPoint| point.pos > from;
+                    if *ripple && self.tracks[t].volume_envelope.iter().any(moves_points) {
+                        let track = Arc::make_mut(&mut self.tracks[t]);
+                        close_envelope(&mut track.volume_envelope, &[(from, to)]);
                     }
                     let touched = self.tracks[t]
                         .items
@@ -767,6 +847,17 @@ impl Project {
                 track.items[i].channels = *channels;
             }
 
+            Action::Normalize { gains } | Action::SetItemGains { gains } => {
+                if gains.is_empty() {
+                    return Err(ActionError::Nothing("не выбран ни один элемент"));
+                }
+                for ItemGain { item, gain_db } in gains {
+                    let gain = clamp_gain(*gain_db)?;
+                    let (track, i) = self.item_mut(*item)?;
+                    track.items[i].gain_db = gain;
+                }
+            }
+
             Action::RenameItem { item, name } => {
                 let (track, i) = self.item_mut(*item)?;
                 track.items[i].name = name.trim().to_string();
@@ -834,6 +925,53 @@ impl Project {
                 if self.markers.len() == before {
                     return Err(ActionError::NoMarker(*marker));
                 }
+            }
+
+            Action::AddEnvelopePoint { track, pos, gain_db } => {
+                let point = EnvPoint {
+                    pos: (*pos).max(Time::ZERO),
+                    gain_db: clamp_envelope_gain(*gain_db)?,
+                };
+                let points = &mut self.track_mut(*track)?.volume_envelope;
+                let at = points.partition_point(|other| other.pos <= point.pos);
+                points.insert(at, point);
+            }
+
+            Action::MoveEnvelopePoint {
+                track,
+                index,
+                pos,
+                gain_db,
+            } => {
+                let gain_db = clamp_envelope_gain(*gain_db)?;
+                let points = &mut self.track_mut(*track)?.volume_envelope;
+                if *index >= points.len() {
+                    return Err(invalid("такой точки на огибающей нет"));
+                }
+                let earliest = index
+                    .checked_sub(1)
+                    .map_or(Time::ZERO, |before| points[before].pos);
+                let latest = points.get(index + 1).map_or(Time::MAX, |after| after.pos);
+                points[*index] = EnvPoint {
+                    pos: (*pos).clamp(earliest, latest),
+                    gain_db,
+                };
+            }
+
+            Action::RemoveEnvelopePoint { track, index } => {
+                let points = &mut self.track_mut(*track)?.volume_envelope;
+                if *index >= points.len() {
+                    return Err(invalid("такой точки на огибающей нет"));
+                }
+                points.remove(*index);
+            }
+
+            Action::ClearEnvelope { track } => {
+                let points = &mut self.track_mut(*track)?.volume_envelope;
+                if points.is_empty() {
+                    return Err(ActionError::Nothing("на огибающей нет точек"));
+                }
+                points.clear();
             }
 
             Action::SetSampleRate { rate } => {

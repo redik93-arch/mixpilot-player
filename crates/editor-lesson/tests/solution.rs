@@ -4,8 +4,8 @@
 mod common;
 
 use common::{changed, cut, parse, secs, teacher_project, Class, Desk};
-use mixpilot_editor_core::{Action, Channels, Fade, FadeShape, ItemId, Project};
-use mixpilot_editor_lesson::ghost::{describe, ghost, GhostItem, GhostMarker};
+use mixpilot_editor_core::{Action, Channels, EnvPoint, Fade, FadeShape, ItemId, Project};
+use mixpilot_editor_lesson::ghost::{describe, ghost, GhostEnvelope, GhostItem, GhostMarker};
 use mixpilot_editor_lesson::session::{failed_checks, Hint, Regime};
 use std::sync::Arc;
 
@@ -676,5 +676,83 @@ fn failed_checks_are_counted_in_russian() {
             "101 неудачной проверки",
             "111 неудачных проверок",
         ]
+    );
+}
+
+#[test]
+fn the_teachers_volume_envelope_comes_with_the_solution() {
+    let (mut teacher, _) = student();
+    let speech = teacher.track(0);
+    let words = [(10.0, 0.0), (10.2, -6.0), (10.6, -7.5), (10.8, 0.0)];
+    for (pos, gain_db) in words {
+        teacher.apply(Action::AddEnvelopePoint {
+            track: speech,
+            pos: secs(pos),
+            gain_db,
+        });
+    }
+    let points: Vec<EnvPoint> = words
+        .iter()
+        .map(|&(pos, gain_db)| EnvPoint {
+            pos: secs(pos),
+            gain_db,
+        })
+        .collect();
+    // огибающая стоит на дорожке ученика, которая досталась дорожке преподавателя, на своих местах
+    let (mut desk, _) = student();
+    desk.import("/lessons/media/music.wav", 30.0, None);
+    let music = desk.track(1);
+    desk.apply(Action::RenameTrack {
+        track: music,
+        name: "Музыка".into(),
+    });
+    desk.apply(Action::RemoveTrack { track: desk.track(0) });
+    let speech_again = desk.apply(Action::AddTrack {
+        name: "Речь".into(),
+        index: None,
+    });
+    assert!(speech_again.track.is_some());
+    assert_eq!(
+        ghost(desk.project(), teacher.project()).envelopes,
+        [GhostEnvelope {
+            track: 1,
+            points: points.clone(),
+        }]
+    );
+    let (plain, _) = student();
+    assert_eq!(
+        ghost(plain.project(), teacher.project()).envelopes,
+        [GhostEnvelope { track: 0, points }]
+    );
+
+    // словами: после элементов своей дорожки, все точки по порядку
+    assert_eq!(
+        describe(teacher.project()),
+        [
+            "Из записи взято с 0:00,0 по 1:00,0. На ленте стоит с 0:00,0. Фейдов нет.",
+            "Огибающая громкости, 4 точки: 0:10,0 0,0 дБ; 0:10,2 −6,0 дБ; 0:10,6 −7,5 дБ; 0:10,8 0,0 дБ.",
+        ]
+    );
+    // длинная огибающая перечисляется не вся, а на второй дорожке названа её дорожка
+    let mut long = Desk::new();
+    long.import("/lessons/media/talk.wav", 60.0, None);
+    let empty = long
+        .apply(Action::AddTrack {
+            name: String::new(),
+            index: None,
+        })
+        .track
+        .unwrap();
+    for k in 0..11 {
+        long.apply(Action::AddEnvelopePoint {
+            track: empty,
+            pos: secs(k as f64),
+            gain_db: if k % 2 == 0 { 0.0 } else { 3.0 },
+        });
+    }
+    assert_eq!(
+        describe(long.project())[1],
+        "Дорожка 2. Огибающая громкости, 11 точек: 0:00,0 0,0 дБ; 0:01,0 +3,0 дБ; 0:02,0 0,0 дБ; \
+         0:03,0 +3,0 дБ; 0:04,0 0,0 дБ; 0:05,0 +3,0 дБ; 0:06,0 0,0 дБ; 0:07,0 +3,0 дБ; и ещё 3."
     );
 }

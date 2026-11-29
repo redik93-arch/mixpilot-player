@@ -22,7 +22,7 @@ pub mod resample;
 pub mod wav;
 
 pub use measure::{measure_file, Measure, MeasureOptions, Meter};
-pub use mix::{db_to_gain, Library, Mixer, SourceBank};
+pub use mix::{db_to_gain, item_peak, Library, Mixer, SourceBank};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};
 pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};

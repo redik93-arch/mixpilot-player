@@ -8,12 +8,12 @@ use crate::drag::{length_text, Drag};
 use crate::media::{Media, Wave};
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
-    measure_file, render_to_file, Library, Measure, Player, RenderReport, RenderSpec, SampleFormat,
-    SourceBank, WavFile,
+    item_peak, measure_file, render_to_file, Library, Measure, Player, RenderReport, RenderSpec,
+    SampleFormat, SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, parse_clock, Action, ActionError, ItemId, Marker, MarkerId, Outcome, Project,
-    Session, SourceId, Time, TrackId,
+    file, format_clock, parse_clock, Action, ActionError, ItemGain, ItemId, Marker, MarkerId, Outcome,
+    Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -200,6 +200,8 @@ pub struct Editor {
     collect: Option<Collect>,
     /// Выбранная дорожка: импорт кладёт запись на неё, новая дорожка встаёт под ней.
     selected_track: Option<TrackId>,
+    /// Дорожки, под которыми видна полоса огибающей громкости.
+    envelopes: BTreeSet<TrackId>,
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
@@ -210,6 +212,13 @@ fn file_name(path: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
+
+/// До какого уровня нормализация поднимает или опускает пик элемента, дБFS: запас в 1 дБ до
+/// полной шкалы, как у готового файла курса.
+pub const NORMALIZE_PEAK_DB: f32 = -1.0;
+
+/// Пик тише этого (−100 дБFS) — тишина: нормализовать в ней нечего.
+const SILENCE: f32 = 1.0e-5;
 
 /// Децибелы для показа: один знак после запятой, запятая и настоящий минус.
 pub fn db_text(db: f32) -> String {
@@ -271,9 +280,11 @@ impl Editor {
             export_ends: 0,
             collect: None,
             selected_track: None,
+            envelopes: BTreeSet::new(),
             epoch: 1,
             started: Instant::now(),
         };
+        editor.show_drawn_envelopes();
         if let Some(problem) = editor.player.output_problem() {
             editor.output_lost = true;
             editor.warn(format!("Звука не будет: {problem}"));
@@ -537,6 +548,7 @@ impl Editor {
         {
             self.selected_track = None;
         }
+        self.envelopes.retain(|track| project.track(*track).is_some());
     }
 
     // ---- проект ----
@@ -564,6 +576,7 @@ impl Editor {
         self.played_from = Time::ZERO;
         self.selection.clear();
         self.selected_track = None;
+        self.show_drawn_envelopes();
         self.time_sel = None;
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
@@ -1194,6 +1207,94 @@ impl Editor {
         }
     }
 
+    /// Нормализовать выделенные элементы, по порядку на ленте.
+    pub fn normalize_selected(&mut self) {
+        let items: Vec<ItemId> = self
+            .project()
+            .tracks
+            .iter()
+            .flat_map(|track| &track.items)
+            .map(|item| item.id)
+            .filter(|id| self.selection.contains(id))
+            .collect();
+        self.normalize(&items);
+    }
+
+    /// Нормализовать элементы: каждый получает свою громкость, при которой его пик (того, что из
+    /// него звучит, с режимом каналов) встаёт на `NORMALIZE_PEAK_DB`. Все одним шагом отмены.
+    /// Элемент без звука не трогается: поднимать в нём нечего.
+    pub fn normalize(&mut self, items: &[ItemId]) {
+        if items.is_empty() {
+            self.info("Сначала выделите элементы, которые нужно нормализовать");
+            return;
+        }
+        let mut gains = Vec::new();
+        let (mut silent, mut unread, mut limited) = (0, 0, 0);
+        for id in items {
+            let Some(item) = self.project().item(*id) else {
+                continue;
+            };
+            let peak = self
+                .bank
+                .get(item.source)
+                .and_then(|file| item_peak(file, item).ok());
+            match peak {
+                None => unread += 1,
+                Some(peak) if peak < SILENCE => silent += 1,
+                Some(peak) => {
+                    let wanted = NORMALIZE_PEAK_DB - 20.0 * peak.log10();
+                    if wanted > GAIN_MAX_DB {
+                        limited += 1;
+                    }
+                    let gain_db = ((wanted * 100.0).round() / 100.0).min(GAIN_MAX_DB);
+                    gains.push(ItemGain { item: *id, gain_db });
+                }
+            }
+        }
+        let count = |n: usize| mixpilot_editor_lesson::fmt::count(n, "элемент", "элемента", "элементов");
+        let mut notes = Vec::new();
+        if silent > 0 {
+            notes.push(format!("Без звука, не тронуты: {}.", count(silent)));
+        }
+        if unread > 0 {
+            notes.push(format!("Запись не прочиталась: {}.", count(unread)));
+        }
+        if limited > 0 {
+            notes.push(format!(
+                "Слишком тихие, подняты только на +{GAIN_MAX_DB:.0} дБ: {}.",
+                count(limited)
+            ));
+        }
+        let level = format!("{} дБFS", db_text(NORMALIZE_PEAK_DB));
+        let project = self.project();
+        let unchanged = gains.iter().all(|gain| {
+            project
+                .item(gain.item)
+                .is_some_and(|item| item.gain_db == gain.gain_db)
+        });
+        let done = gains.len();
+        let head = if done == 0 {
+            "Нормализовать нечего.".to_string()
+        } else if unchanged && limited == 0 {
+            format!("Уже нормализовано: пик на {level}.")
+        } else if unchanged {
+            // слишком тихое уже поднято до предела: выше его не поднять
+            "Громкость не изменилась.".to_string()
+        } else {
+            if self.apply(Action::Normalize { gains }).is_none() {
+                // почему не вышло, редактор уже сказал
+                return;
+            }
+            if done == 1 {
+                format!("Элемент нормализован: его пик теперь {level}.")
+            } else {
+                format!("Нормализовано: {}, пик каждого теперь {level}.", count(done))
+            }
+        };
+        notes.insert(0, head);
+        self.info(notes.join(" "));
+    }
+
     /// «Переместить элементы к курсору»: выделенные элементы едут вместе, каждый по своей дорожке,
     /// так что первый из них начинается у курсора (а во время звука — там, где звучит).
     pub fn move_to_cursor(&mut self) {
@@ -1553,6 +1654,79 @@ impl Editor {
             .unwrap_or_default();
         self.info(format!("Добавлена дорожка «{name}»"));
         Some(track)
+    }
+
+    // ---- огибающие ----
+
+    /// Только что открытый проект: огибающие с точками видны сразу, остальные скрыты.
+    fn show_drawn_envelopes(&mut self) {
+        self.envelopes = self
+            .session
+            .project()
+            .tracks
+            .iter()
+            .filter(|track| !track.volume_envelope.is_empty())
+            .map(|track| track.id)
+            .collect();
+    }
+
+    /// Видна ли под дорожкой полоса её огибающей громкости.
+    pub fn envelope_shown(&self, track: TrackId) -> bool {
+        self.envelopes.contains(&track)
+    }
+
+    /// Дорожка, огибающую которой показывает клавиша V: выбранная, а без неё — дорожка первого
+    /// выделенного элемента.
+    pub fn envelope_target(&self) -> Option<TrackId> {
+        let project = self.project();
+        self.selected_track.or_else(|| {
+            project
+                .tracks
+                .iter()
+                .find(|track| track.items.iter().any(|item| self.selection.contains(&item.id)))
+                .map(|track| track.id)
+        })
+    }
+
+    /// Показать или скрыть полосу огибающей громкости дорожки. Скрытая огибающая звучит
+    /// по-прежнему: убрана только её полоса.
+    pub fn toggle_envelope(&mut self, track: TrackId) {
+        let Some(index) = self.project().track_index(track) else {
+            return;
+        };
+        let number = index + 1;
+        if self.envelopes.insert(track) {
+            self.info(format!(
+                "Огибающая громкости дорожки {number}: двойной щелчок по её полосе ставит точку"
+            ));
+            return;
+        }
+        self.envelopes.remove(&track);
+        let points = self.project().tracks[index].volume_envelope.len();
+        if points == 0 {
+            self.info(format!("Огибающая громкости дорожки {number} скрыта"));
+        } else {
+            self.info(format!(
+                "Огибающая громкости дорожки {number} скрыта, но звучит: на ней {}",
+                mixpilot_editor_lesson::fmt::count(points, "точка", "точки", "точек")
+            ));
+        }
+    }
+
+    /// Показать полосу огибающей громкости дорожки молча: так она открывается вместе с
+    /// решением преподавателя, у которого на этой дорожке есть точки.
+    pub fn reveal_envelope(&mut self, track: TrackId) {
+        if self.project().track(track).is_some() {
+            self.envelopes.insert(track);
+        }
+    }
+
+    /// Клавиша V: огибающая громкости выбранной дорожки.
+    pub fn toggle_chosen_envelope(&mut self) {
+        match self.envelope_target() {
+            Some(track) => self.toggle_envelope(track),
+            None => self.info("Сначала выберите дорожку: щёлкните по её панели слева"),
+        }
     }
 
     /// Назвать дорожку. Пробелы по краям не в счёт, а без имени дорожка не остаётся: пустое имя

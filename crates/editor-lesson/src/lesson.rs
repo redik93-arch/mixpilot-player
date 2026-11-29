@@ -101,6 +101,15 @@ named!(MarkerProp {
     Count = "count",
 });
 
+named!(
+    /// Что проверка читает у огибающей: число точек, громкость каждой точки, размах громкости.
+    EnvelopeProp {
+        Count = "count",
+        Value = "value",
+        Range = "range",
+    }
+);
+
 named!(TrackProp {
     Count = "count",
     Exists = "exists",
@@ -292,6 +301,12 @@ impl Cond {
     }
 }
 
+/// Имя огибающей громкости: `Volume`, `Громкость` и похожие. Других огибающих в редакторе нет.
+pub fn is_volume_envelope(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("volume") || name.contains("громкост")
+}
+
 /// Образец из условия `matches`, готовый к сравнению.
 pub fn pattern(text: &str) -> Result<Regex, regex::Error> {
     RegexBuilder::new(text).case_insensitive(true).build()
@@ -314,9 +329,14 @@ pub enum CheckKind {
         name: String,
         prop: String,
     },
+    /// Огибающая дорожки по имени (`Volume`). `from` и `to` — окно в секундах: проверяются
+    /// только точки в нём.
     Envelope {
         track: TrackRef,
         name: String,
+        prop: EnvelopeProp,
+        from: Option<f64>,
+        to: Option<f64>,
     },
     /// Маркер, а с `region` — регион.
     Marker {
@@ -426,7 +446,10 @@ impl Check {
             }),
             CheckKind::Gap { track, .. } | CheckKind::Source { track, .. } => master(track),
             CheckKind::Fx { .. } => Some("эффектов в редакторе пока нет".to_string()),
-            CheckKind::Envelope { .. } => Some("огибающих в редакторе пока нет".to_string()),
+            CheckKind::Envelope { track, name, .. } => master(track).or_else(|| {
+                (!is_volume_envelope(name))
+                    .then(|| "в редакторе у дорожки есть только огибающая громкости (Volume)".to_string())
+            }),
             CheckKind::Marker { .. } | CheckKind::Action { .. } => None,
             CheckKind::Track { track, prop, .. } => match prop {
                 TrackProp::Armed | TrackProp::RecInput | TrackProp::RecMon => {
@@ -1439,11 +1462,26 @@ impl Reader<'_> {
             "envelope" => {
                 let track = f.need_track("track")?;
                 let name = f.words("name")?.unwrap_or_else(|| "Volume".into());
-                for key in ["prop", "from", "to"] {
-                    f.get(key)?;
+                // без prop считаются точки, как в приложении MixPilot
+                let prop = f
+                    .choice("prop", EnvelopeProp::parse, EnvelopeProp::choices)?
+                    .unwrap_or(EnvelopeProp::Count);
+                let (from, to) = (f.number("from")?, f.number("to")?);
+                if let (Some(from), Some(to)) = (from, to) {
+                    if to < from {
+                        return fail(format!(
+                            "{place}: окно огибающей кончается раньше, чем начинается"
+                        ));
+                    }
                 }
                 cond = self.cond(&mut f, &place)?;
-                CheckKind::Envelope { track, name }
+                CheckKind::Envelope {
+                    track,
+                    name,
+                    prop,
+                    from,
+                    to,
+                }
             }
             "marker" | "region" => {
                 let name = f.words("name")?;

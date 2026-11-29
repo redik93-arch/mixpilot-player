@@ -678,6 +678,18 @@ fn actions_of_the_step_are_matched_by_name() {
         desk.see("type: action, name: Удалить, used: false"),
         no("было: «Удалить с подтягиванием»")
     );
+    // нормализацию урок узнаёт по названию в меню и по английскому
+    let normalize = Action::Normalize { gains: vec![] };
+    desk.actions.insert(ActionDone {
+        code: normalize.code().into(),
+        label: normalize.label().into(),
+    });
+    for check in [
+        "type: action, name: [Нормализовать, Normalize]",
+        "type: action, name: normalize",
+    ] {
+        assert_eq!(desk.see(check), yes("было: «Нормализовать»"), "{check}");
+    }
 }
 
 #[test]
@@ -1115,7 +1127,8 @@ fn checks_the_editor_cannot_count_say_so() {
     let (desk, _) = Desk::with_talk();
     for fields in [
         "type: fx, track: 1, name: Эквалайзер",
-        "type: envelope, track: 1",
+        "type: envelope, track: 1, name: Pan",
+        "type: envelope, track: master, prop: range, max: 6",
         "type: track, track: master, prop: pan, max: 0",
         "type: project, prop: tabs, equals: 1",
         "type: seen, what: paused",
@@ -1385,4 +1398,95 @@ fn the_channel_mode_of_an_item_is_checked_by_word_or_number() {
         desk.see(&mode("mono-l")),
         no("не в норме: элемент 2 моно (сумма)")
     );
+}
+
+#[test]
+fn the_volume_envelope_is_checked_by_points_values_and_range() {
+    let (mut desk, _) = Desk::with_talk();
+    let track = desk.track(0);
+    let count = "type: envelope, track: 1, name: Volume, prop: count, min: 2";
+    assert_eq!(desk.see(count), no("0 точек"));
+    assert_eq!(desk.verdict(count).detail, "не меньше 2");
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: range, max: 12"),
+        no("нет точек")
+    );
+    // точки на одно слово: две по краям на уровне, две внутри опущены
+    for (pos, gain_db) in [(10.0, 0.0), (10.2, -6.0), (10.6, -7.5), (10.8, 0.0)] {
+        desk.apply(Action::AddEnvelopePoint {
+            track,
+            pos: secs(pos),
+            gain_db,
+        });
+    }
+    assert_eq!(desk.see(count), yes("4 точки"));
+    assert_eq!(
+        desk.see("type: envelope, track: 1, name: громкость, prop: count, equals: 4"),
+        yes("4 точки")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: range, max: 12"),
+        yes("7,5 дБ")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: range, max: 6"),
+        no("7,5 дБ")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: value, min: -6"),
+        no("не в норме: точка 3 (0:10,6) −7,5 дБ")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: value, min: -12, max: 0"),
+        yes("все 4 в норме")
+    );
+    // окно: только точки между from и to, края входят
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: count, from: 10.2, to: 10.6, equals: 2"),
+        yes("2 точки в окне 0:10,2–0:10,6")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: count, from: 10.5"),
+        yes("2 точки в окне 0:10,5–конец")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: value, from: 10.6, to: 10.6, max: -7"),
+        yes("−7,5 дБ")
+    );
+    assert_eq!(
+        desk.see("type: envelope, track: 1, prop: range, from: 30, max: 12"),
+        no("нет точек в окне 0:30,0–конец")
+    );
+
+    // число точек сравнивается с решением преподавателя
+    let near = "type: envelope, track: 1, prop: count, near: ref, tolerance: 1";
+    assert_eq!(desk.verdict(near).ok, None, "без решения сказать нельзя");
+    desk.keep_as_reference();
+    desk.apply(Action::ClearEnvelope { track });
+    assert_eq!(desk.see(near), no("0 точек"));
+    assert_eq!(desk.verdict(near).detail, "±1 от эталона (4)");
+    desk.apply(Action::AddEnvelopePoint {
+        track,
+        pos: secs(1.0),
+        gain_db: -3.0,
+    });
+    for pos in [2.0, 3.0] {
+        desk.apply(Action::AddEnvelopePoint {
+            track,
+            pos: secs(pos),
+            gain_db: 0.0,
+        });
+    }
+    assert_eq!(desk.see(near), yes("3 точки"));
+    // с окном и у решения считаются только точки в нём: у преподавателя их там две
+    let late = "type: envelope, track: 1, prop: count, from: 10.5, near: ref, tolerance: 2";
+    assert_eq!(desk.see(late), yes("0 точек в окне 0:10,5–конец"));
+    assert_eq!(desk.verdict(late).detail, "±2 от эталона (2)");
+
+    // чего нет, о том и сказано
+    assert_eq!(
+        desk.see("type: envelope, track: 2, prop: count, min: 2"),
+        no("нет дорожки")
+    );
+    assert_eq!(describe_target(&check(count)), "огибающая Volume, дорожка 1");
 }

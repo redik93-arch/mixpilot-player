@@ -227,6 +227,39 @@ impl Channels {
     }
 }
 
+/// Пределы огибающей громкости дорожки, дБ: на её полосе сверху +12 дБ, снизу −24 дБ.
+pub const ENVELOPE_MAX_DB: f32 = 12.0;
+pub const ENVELOPE_MIN_DB: f32 = -24.0;
+
+/// Точка огибающей громкости дорожки: в момент `pos` громкость дорожки меняется на `gain_db`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvPoint {
+    pub pos: Time,
+    pub gain_db: f32,
+}
+
+/// Громкость огибающей с точками `points` (по порядку времени) в момент `at`, дБ. Без точек
+/// огибающая ничего не меняет: 0 дБ. До первой точки и после последней держится их громкость,
+/// между соседними точками громкость идёт по прямой в децибелах. Две точки в один момент дают
+/// скачок: с этого момента звучит громкость второй.
+pub fn envelope_db(points: &[EnvPoint], at: Time) -> f32 {
+    let Some(first) = points.first() else {
+        return 0.0;
+    };
+    let next = points.partition_point(|point| point.pos <= at);
+    if next == 0 {
+        return first.gain_db;
+    }
+    let before = points[next - 1];
+    let Some(after) = points.get(next) else {
+        return before.gain_db;
+    };
+    // before.pos <= at < after.pos: отрезок между точками не пустой
+    let share = (at - before.pos).0 as f64 / (after.pos - before.pos).0 as f64;
+    (f64::from(before.gain_db) + f64::from(after.gain_db - before.gain_db) * share) as f32
+}
+
 /// Элемент: кусок записи на дорожке.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,6 +322,10 @@ pub struct Track {
     pub mute: bool,
     #[serde(default)]
     pub solo: bool,
+    /// Огибающая громкости: точки по порядку времени. Без точек громкость дорожки задаёт
+    /// только её ручка, и в файл огибающая не пишется.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_envelope: Vec<EnvPoint>,
     /// Элементы по порядку начала.
     #[serde(default)]
     pub items: Vec<Item>,
@@ -297,6 +334,11 @@ pub struct Track {
 impl Track {
     pub(crate) fn sort_items(&mut self) {
         self.items.sort_by_key(|item| (item.pos, item.id));
+    }
+
+    /// Громкость огибающей дорожки в момент `at`, дБ.
+    pub fn envelope_db(&self, at: Time) -> f32 {
+        envelope_db(&self.volume_envelope, at)
     }
 
     /// Конец последнего элемента.
@@ -454,6 +496,16 @@ impl Project {
         }
         for track in &self.tracks {
             claim(track.id.0, "дорожка")?;
+            let points = &track.volume_envelope;
+            let in_range = |point: &EnvPoint| {
+                point.pos >= Time::ZERO && (ENVELOPE_MIN_DB..=ENVELOPE_MAX_DB).contains(&point.gain_db)
+            };
+            if !points.iter().all(in_range) || points.windows(2).any(|pair| pair[0].pos > pair[1].pos) {
+                return Err(format!(
+                    "огибающая дорожки «{}» стоит неверно: точки не по порядку или вне пределов",
+                    track.name
+                ));
+            }
             for item in &track.items {
                 claim(item.id.0, "элемент")?;
                 let Some(source) = self.source(item.source) else {
