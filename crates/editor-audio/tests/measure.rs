@@ -1,12 +1,13 @@
-//! Измерение звука: пики, перегруз, громкость, тишина по краям, фон, щелчки, каналы.
+//! Измерение звука: пики, перегруз, громкость, тишина по краям, фон, щелчки, каналы, гул,
+//! звон, полоса речи.
 //!
 //! Опорные значения громкости взяты из EBU Tech 3341 и 3342: стереосинус 1 кГц с пиком −23 дБFS
 //! звучит на −23,0 LUFS, тот же синус в одном канале — на −26,0, а тихие куски вокруг громкого
 //! (−40, −23, −40 по двадцать секунд) интегральную громкость не опускают.
 //!
-//! Числа сверены с измерением приложения MixPilot (`analyzeWav`) на 38 записях: тоны, шум,
-//! «речь», перегруз, стыки у границ блоков, шесть каналов, частоты от 22 до 96 кГц. Наибольшее
-//! расхождение — в пятнадцатом знаке.
+//! Числа сверены с измерением приложения MixPilot (`analyzeWav`) на 51 записи: тоны, шум,
+//! «речь», перегруз, стыки у границ блоков, шесть каналов, частоты от 22 до 96 кГц, гул 50 и
+//! 60 Гц, свисты звона, нота с гармониками. Наибольшее расхождение — в пятнадцатом знаке.
 
 mod common;
 
@@ -532,6 +533,138 @@ fn very_short_sound_is_measured_as_far_as_it_goes() {
     assert_eq!((m.leading_silence, m.trailing_silence), (0.0, 0.0));
     assert_eq!(m.dc_offset, [0.0, 0.0]);
     assert!(m.segment_rms_db.is_empty() && m.click_times.is_empty());
+}
+
+/// «Речь»: шум, сглаженный до голосовой окраски, громкость ходит слогами, между фразами паузы.
+fn speech(seed: u32, seconds: f64, db: f64) -> Vec<f32> {
+    let mut x = noise(seed, RATE, seconds, db);
+    let mut y = 0.0f32;
+    for v in x.iter_mut() {
+        y += 0.15 * (*v - y);
+        *v = y * 3.0;
+    }
+    for (n, v) in x.iter_mut().enumerate() {
+        let t = n as f64 / RATE as f64;
+        let syllable = 0.5 + 0.5 * (2.0 * PI * 3.1 * t).sin();
+        let phrase = if (2.0 * PI * 0.23 * t).sin() > -0.3 {
+            1.0
+        } else {
+            0.003
+        };
+        *v *= (syllable * phrase) as f32;
+    }
+    x
+}
+
+/// Гул сети с призвуками: шесть гармоник, каждая тише предыдущей, общий уровень `db` дБFS.
+fn hum(seconds: f64, base: f64, db: f64) -> Vec<f32> {
+    let relative = [1.0, 0.5, 0.316, 0.2, 0.126, 0.079];
+    let scale = 10f64.powf(db / 20.0) / relative.iter().map(|r| r * r / 2.0).sum::<f64>().sqrt();
+    (0..(seconds * RATE as f64).round() as usize)
+        .map(|n| {
+            let t = n as f64 / RATE as f64;
+            let wave: f64 = (0..6)
+                .map(|k| relative[k] * (2.0 * PI * base * (k + 1) as f64 * t).sin())
+                .sum();
+            (scale * wave) as f32
+        })
+        .collect()
+}
+
+/// Свист: синус `freq`, который с `at` нарастает и через `len` секунд обрывается.
+fn whistle(seconds: f64, at: f64, len: f64, freq: f64, peak_db: f64) -> Vec<f32> {
+    let amp = 10f64.powf(peak_db / 20.0);
+    let mut out = silence(RATE, seconds);
+    let from = (at * RATE as f64).round() as usize;
+    let count = (len * RATE as f64).round() as usize;
+    for i in 0..count.min(out.len().saturating_sub(from)) {
+        let swell = (i as f64 / (0.6 * count as f64)).min(1.0);
+        out[from + i] = (amp * swell * (2.0 * PI * freq * i as f64 / RATE as f64).sin()) as f32;
+    }
+    out
+}
+
+/// Сумма звуков одинаковой длины.
+fn mix(parts: &[&[f32]]) -> Vec<f32> {
+    (0..parts[0].len())
+        .map(|n| parts.iter().map(|p| p[n]).sum())
+        .collect()
+}
+
+#[test]
+fn the_hum_of_the_mains_is_heard_in_the_pauses() {
+    let talk = speech(31, 20.0, -20.0);
+    let floor = noise(32, RATE, 20.0, -62.0);
+    let fifty = measure(RATE, &[&mix(&[&talk, &hum(20.0, 50.0, -45.0), &floor])]);
+    // в паузах звучит только гул: его уровень там и есть уровень гула
+    assert_eq!(fifty.hum_hz, 50);
+    assert_near(fifty.hum_db, -45.0, 1.0);
+    let sixty = measure(RATE, &[&mix(&[&talk, &hum(20.0, 60.0, -38.0), &floor])]);
+    assert_eq!(sixty.hum_hz, 60);
+    assert_near(sixty.hum_db, -38.0, 1.0);
+    // без гула в паузах один шум: на частотах гула его почти нет
+    let clean = measure(RATE, &[&mix(&[&talk, &floor])]);
+    assert!(clean.hum_db < -80.0, "{}", clean.hum_db);
+    // в тишине гула нет совсем
+    assert_eq!(measure(RATE, &[&silence(RATE, 3.0)]).hum_db, f64::NEG_INFINITY);
+}
+
+#[test]
+fn a_whistle_standing_on_one_frequency_is_a_ring() {
+    let music = mix(&[&speech(41, 12.0, -24.0), &noise(42, RATE, 12.0, -55.0)]);
+    let first = whistle(12.0, 4.2, 0.7, 2870.0, -28.0);
+    let second = whistle(12.0, 5.1, 0.9, 4130.0, -30.0);
+    let m = measure(RATE, &[&mix(&[&music, &first, &second])]);
+    assert_eq!(m.ring_count, 2, "{:?}", m.rings);
+    let [a, b] = [m.rings[0], m.rings[1]];
+    assert_near(a.hz, 2870.0, 2.0);
+    assert_near(b.hz, 4130.0, 2.0);
+    // звон замечен вскоре после начала свиста и тянется почти всю его длину
+    assert_near(a.at, 4.3, 0.15);
+    assert_near(b.at, 5.3, 0.15);
+    assert!(a.dur > 0.5 && b.dur > 0.6, "{a:?} {b:?}");
+    // уровень звона — по самому громкому окну; громче тот, что громче свистит
+    assert!(a.db > b.db && a.db > -34.0 && a.db < -28.0, "{a:?} {b:?}");
+    assert_eq!(m.ring_db, a.db);
+
+    // короткий свист звоном не считается, нота с гармониками тоже, а без свиста звона нет
+    let short = measure(RATE, &[&mix(&[&music, &whistle(12.0, 4.2, 0.1, 2870.0, -28.0)])]);
+    let note = mix(&[
+        &whistle(12.0, 3.0, 2.0, 440.0, -24.0),
+        &whistle(12.0, 3.0, 2.0, 880.0, -30.0),
+        &whistle(12.0, 3.0, 2.0, 1320.0, -34.0),
+    ]);
+    let played = measure(RATE, &[&mix(&[&music, &note])]);
+    let plain = measure(RATE, &[&music]);
+    for m in [&short, &played, &plain] {
+        assert_eq!((m.ring_count, m.ring_db), (0, f64::NEG_INFINITY), "{:?}", m.rings);
+        assert!(m.rings.is_empty());
+    }
+}
+
+#[test]
+fn the_speech_band_is_the_share_of_one_to_four_kilohertz() {
+    // тон посреди полосы почти весь в ней; на краях фильтры полосы срезают по 3 дБ
+    let inside = measure(RATE, &[&tone(RATE, 3.0, 2000.0, -20.0, 0.0)]);
+    assert_near(inside.speech_band_db, -1.0, 0.1);
+    let edge = measure(RATE, &[&tone(RATE, 3.0, 1000.0, -20.0, 0.0)]);
+    assert_near(edge.speech_band_db, -6.0, 0.3);
+    // низ и самый верх в полосу не попадают
+    let outside = measure(
+        RATE,
+        &[
+            &tone(RATE, 3.0, 200.0, -20.0, 0.0),
+            &tone(RATE, 3.0, 8000.0, -20.0, 0.0),
+        ],
+    );
+    assert!(outside.speech_band_db < -28.0, "{}", outside.speech_band_db);
+    // доля не зависит от громкости
+    let louder = measure(RATE, &[&tone(RATE, 3.0, 2000.0, -6.0, 0.0)]);
+    assert_near(louder.speech_band_db, inside.speech_band_db, 1e-6);
+    assert_eq!(
+        measure(RATE, &[&silence(RATE, 1.0)]).speech_band_db,
+        f64::NEG_INFINITY
+    );
 }
 
 #[test]

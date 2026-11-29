@@ -76,6 +76,8 @@ pub struct Exported {
 
 /// Чем кончился экспорт.
 #[derive(Debug, Clone, PartialEq)]
+// такое значение одно на экспорт: место, которое занимают пустые варианты, не важно
+#[allow(clippy::large_enum_variant)]
 pub enum ExportEnd {
     /// Файл записан. Внутри его измерение, как в [`Exported::measure`].
     Written(Result<Measure, String>),

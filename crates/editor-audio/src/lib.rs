@@ -5,13 +5,16 @@
 //! - `resample` — пересчёт частоты дискретизации;
 //! - `mix` — сведение проекта в стерео: одно и то же для воспроизведения и для файла;
 //! - `render` — готовый файл;
-//! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки;
+//! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки,
+//!   гул, звон, полоса речи;
+//! - `fft` — быстрое преобразование Фурье;
 //! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
 //!   забирает готовое;
 //! - `output` — выход на звуковую карту.
 //!
 //! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
 
+pub mod fft;
 pub mod measure;
 pub mod mix;
 pub mod output;
@@ -21,7 +24,7 @@ pub mod render;
 pub mod resample;
 pub mod wav;
 
-pub use measure::{measure_file, Measure, MeasureOptions, Meter};
+pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{db_to_gain, item_peak, Library, Mixer, SourceBank};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};

@@ -250,11 +250,12 @@ steps:
         name: Pan
         severity: soft
         message: Нарисована огибающая панорамы
-      - type: result
-        prop: hum
-        max: -60
+      - type: track
+        track: 1
+        prop: armed
+        equals: true
         severity: soft
-        message: Гула не слышно
+        message: Дорожка готова к записи
 quiz:
   - q: Что показывает LUFS?
     options: [Громкость на слух, Пик сигнала, Длину файла]
@@ -458,6 +459,12 @@ pub fn measure() -> Measure {
         click_times: Vec::new(),
         channel_rms_db: vec![-20.4, -20.9],
         correlation: 0.97,
+        speech_band_db: -6.1,
+        hum_db: -78.0,
+        hum_hz: 50,
+        rings: Vec::new(),
+        ring_count: 0,
+        ring_db: f64::NEG_INFINITY,
     }
 }
 

@@ -357,7 +357,7 @@ fn every_kind_of_check_is_read() {
     let export = &lesson.step("export").unwrap().checks;
     assert_eq!(
         export.iter().map(|check| check.type_name()).collect::<Vec<_>>(),
-        ["render", "result", "result", "result", "result", "fx", "envelope", "result"]
+        ["render", "result", "result", "result", "result", "fx", "envelope", "track"]
     );
     // готовый файл проверяется только по кнопке «Проверить»
     assert_eq!(
@@ -370,7 +370,7 @@ fn every_kind_of_check_is_read() {
             When::Check,
             When::Live,
             When::Live,
-            When::Check
+            When::Live
         ]
     );
     assert_eq!(

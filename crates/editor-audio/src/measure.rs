@@ -10,16 +10,17 @@
 //!   (EBU Tech 3342);
 //! - тишина в начале и в конце, уровень фона, постоянная составляющая, уровень каждого канала,
 //!   похожесть каналов, уровень по секундам;
-//! - щелчки: разрывы волны на стыках (жёсткий разрез без фейда, начало без фейда).
+//! - щелчки: разрывы волны на стыках (жёсткий разрез без фейда, начало без фейда);
+//! - доля полосы речи 1–4 кГц во всём звуке;
+//! - гул сети в паузах: 50 или 60 Гц с призвуками в самых тихих окнах;
+//! - звон микрофона: узкие свисты, которые стоят на одной частоте.
 //!
 //! Способ измерения тот же, что в приложении MixPilot (курс «Звукоредактор»), вплоть до размера
 //! блока: отчёты обеих программ можно сравнивать число в число. Коэффициенты K-взвешивания
 //! считаются по формулам библиотеки libebur128 (лицензия MIT) для любой частоты дискретизации и
 //! на 48 кГц совпадают с табличными из стандарта.
-//!
-//! Чего здесь пока нет: гула сети, звона микрофона и доли речевой полосы. Они нужны урокам про
-//! шум и появятся вместе с ними.
 
+use crate::fft::fft;
 use crate::wav::WavFile;
 use std::f64::consts::PI;
 use std::io;
@@ -31,6 +32,9 @@ pub const CLIP_RUN: u32 = 2;
 
 /// Сколько мест щелчков запоминается.
 const CLICK_TIMES: usize = 50;
+
+/// Сколько звонов запоминается.
+const RINGS: usize = 50;
 
 /// Пороги измерения. Обычные значения даёт `Default`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,6 +68,19 @@ impl Default for MeasureOptions {
             click_isolation: 2.5,
         }
     }
+}
+
+/// Звон микрофона: узкий свист, который стоит на одной частоте.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ring {
+    /// Частота, Гц.
+    pub hz: f64,
+    /// Уровень в самом громком окне, дБFS.
+    pub db: f64,
+    /// Начало, секунды от начала записи.
+    pub at: f64,
+    /// Длительность, секунды.
+    pub dur: f64,
 }
 
 /// Что получилось в звуке. Уровни в децибелах; у тишины они равны минус бесконечности.
@@ -109,6 +126,20 @@ pub struct Measure {
     /// Похожесть первых двух каналов от −1 до 1: единица — каналы одинаковые. У записи с
     /// одним каналом единица.
     pub correlation: f64,
+    /// Доля полосы речи 1–4 кГц во всём звуке, дБ: ноль — весь звук в этой полосе. Здесь живёт
+    /// разборчивость: если доля просела, голос стал глухим.
+    pub speech_band_db: f64,
+    /// Гул сети в паузах, дБFS: 50 или 60 Гц с призвуками до 400 Гц в самых тихих окнах
+    /// (тех же, по которым считается фон).
+    pub hum_db: f64,
+    /// Частота гула: 50 или 60 Гц, какой из двух в паузах громче.
+    pub hum_hz: u32,
+    /// Звоны по порядку времени (первые пятьдесят).
+    pub rings: Vec<Ring>,
+    /// Сколько всего звонов.
+    pub ring_count: usize,
+    /// Самый громкий звон, дБFS.
+    pub ring_db: f64,
 }
 
 impl Measure {
@@ -188,6 +219,27 @@ fn k_weighting(rate: f64) -> (Biquad, Biquad) {
         a2: (1.0 - k1 / q1 + k1 * k1) / d,
     };
     (shelf, highpass)
+}
+
+/// Фильтр Баттерворта второго порядка по формулам RBJ (Q = 1/√2): высоких частот (`high`) или
+/// низких. Два таких подряд дают срез 24 дБ на октаву.
+fn butterworth(high: bool, f0: f64, rate: f64) -> Biquad {
+    let w = 2.0 * PI * f0 / rate;
+    let cos = w.cos();
+    let alpha = w.sin() * std::f64::consts::FRAC_1_SQRT_2;
+    let a0 = 1.0 + alpha;
+    let (edge, middle) = if high {
+        ((1.0 + cos) / 2.0 / a0, -(1.0 + cos) / a0)
+    } else {
+        ((1.0 - cos) / 2.0 / a0, (1.0 - cos) / a0)
+    };
+    Biquad {
+        b0: edge,
+        b1: middle,
+        b2: edge,
+        a1: -2.0 * cos / a0,
+        a2: (1.0 - alpha) / a0,
+    }
 }
 
 /// Фильтр второго порядка с памятью между блоками (транспонированная прямая форма II).
@@ -381,6 +433,326 @@ impl ClickDetector {
     }
 }
 
+// ---- гул ----
+
+/// Мощность сигнала на одной частоте за окно (алгоритм Гёрцеля). Частота должна укладываться в
+/// окно целое число раз, иначе мощность размазывается по соседним частотам: у окна 100 мс шаг
+/// 10 Гц, и 50, 60 Гц с призвуками в него попадают.
+struct Goertzel {
+    coef: f64,
+    s1: f64,
+    s2: f64,
+}
+
+impl Goertzel {
+    fn new(freq: f64, rate: f64) -> Goertzel {
+        Goertzel {
+            coef: 2.0 * (2.0 * PI * freq / rate).cos(),
+            s1: 0.0,
+            s2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, x: f64) {
+        let s = x + self.coef * self.s1 - self.s2;
+        self.s2 = self.s1;
+        self.s1 = s;
+    }
+
+    /// Квадрат модуля за окно; после этого окно начинается заново.
+    fn power(&mut self) -> f64 {
+        let power = self.s1 * self.s1 + self.s2 * self.s2 - self.coef * self.s1 * self.s2;
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+        power
+    }
+}
+
+/// Гребёнки гула по окнам 100 мс: 50…400 Гц (восемь гармоник) и 60…420 Гц (семь). Окна те же,
+/// что у фона: потом гул берётся в самых тихих из них.
+struct Hum {
+    len: usize,
+    count: usize,
+    combs: [Vec<Goertzel>; 2],
+    /// Средний квадрат гула 50 и 60 Гц в каждом окне.
+    windows: Vec<[f64; 2]>,
+}
+
+impl Hum {
+    fn new(rate: f64, len: usize) -> Hum {
+        let comb = |base: f64, count: usize| -> Vec<Goertzel> {
+            (1..=count)
+                .map(|k| Goertzel::new(base * k as f64, rate))
+                .collect()
+        };
+        Hum {
+            len: len.max(1),
+            count: 0,
+            combs: [comb(50.0, 8), comb(60.0, 7)],
+            windows: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, mean: f64) {
+        for comb in &mut self.combs {
+            for g in comb.iter_mut() {
+                g.push(mean);
+            }
+        }
+        self.count += 1;
+        if self.count == self.len {
+            self.flush();
+        }
+    }
+
+    /// Закрыть окно, и неполное последнее тоже. Синус амплитуды A даёт |X|² = (A·N/2)², а
+    /// средний квадрат A²/2: отсюда множитель 2/N².
+    fn flush(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let norm = 2.0 / (self.count as f64 * self.count as f64);
+        let [fifty, sixty] = self
+            .combs
+            .each_mut()
+            .map(|comb| comb.iter_mut().fold(0.0, |sum, g| sum + g.power()));
+        self.windows.push([fifty * norm, sixty * norm]);
+        self.count = 0;
+    }
+}
+
+// ---- звон ----
+
+/// Звон, за которым идёт поиск: окна подряд, где на этой частоте стоит пик.
+struct RingRun {
+    bin: usize,
+    start: usize,
+    hops: usize,
+    max_pow: f64,
+    hz_sum: f64,
+    last: usize,
+}
+
+/// Звон микрофона (подвозбуждение). Спектр окна в 4096 отсчётов каждые 50 мс по среднему
+/// каналов. Узкий пик — местный максимум не тише −50 дБFS от 80 Гц до 10 кГц, без гармоник: на
+/// 2f и 3f тише на 20 дБ (у ноты инструмента или голоса гармоники есть, у звона нет) и на f/2 и
+/// f/3 нет пика ближе −8 дБ (иначе это обертон).
+///
+/// Звон начинает «сильный» пик: на 18 дБ выше среднего по соседям ±25 бинов (без ±2) и на 12 дБ
+/// выше самого громкого из них; у гласной соседние гармоники почти такие же громкие, так
+/// отсекается голос. Продолжить звон может и «слабый» пик (15 и 6 дБ): разгон и спад. Звон
+/// стоит на одной частоте (±0,3 бина, около 3 Гц: резонанс зала и тракта стоит как вкопанный, а
+/// обертон голоса плывёт) четыре окна подряд и дольше. Частота уточняется параболой.
+struct RingDetector {
+    rate: f64,
+    n: usize,
+    step: usize,
+    window: Vec<f64>,
+    norm: f64,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    pow: Vec<f64>,
+    /// Накопленная сумма мощностей: сумма по соседям берётся за два обращения.
+    pre: Vec<f64>,
+    /// Кольцо последних `n` отсчётов.
+    buf: Vec<f64>,
+    head: usize,
+    filled: usize,
+    since: usize,
+    index: usize,
+    k_min: usize,
+    /// Последний бин поиска; меньше `k_min`, когда искать негде.
+    k_max: usize,
+    active: Vec<RingRun>,
+    done: Vec<Ring>,
+}
+
+impl RingDetector {
+    fn new(rate: f64, hop_len: usize) -> RingDetector {
+        let n = (1usize << (hop_len.max(1) as f64).log2().floor() as u32).min(4096);
+        let window: Vec<f64> = (0..n)
+            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos())
+            .collect();
+        let sum = window.iter().fold(0.0, |acc, w| acc + w);
+        let k_min = ((80.0 * n as f64 / rate).ceil() as usize).max(3);
+        let k_max = (n as i64 / 2 - 3).min((10_000.0 * n as f64 / rate).floor() as i64);
+        RingDetector {
+            rate,
+            n,
+            step: ((hop_len as f64 / 2.0).round() as usize).max(1),
+            window,
+            norm: 2.0 / (sum * sum),
+            re: vec![0.0; n],
+            im: vec![0.0; n],
+            pow: vec![0.0; n / 2 + 1],
+            pre: vec![0.0; n / 2 + 2],
+            buf: vec![0.0; n],
+            head: 0,
+            filled: 0,
+            since: 0,
+            index: 0,
+            k_min,
+            k_max: if k_max < k_min as i64 { 0 } else { k_max as usize },
+            active: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    /// Очередной отсчёт: среднее каналов.
+    #[inline]
+    fn push(&mut self, mean: f64) {
+        self.buf[self.head] = mean;
+        self.head = if self.head + 1 == self.n { 0 } else { self.head + 1 };
+        if self.filled < self.n {
+            self.filled += 1;
+        }
+        self.since += 1;
+        if self.since >= self.step && self.filled == self.n {
+            self.since = 0;
+            self.search();
+        }
+    }
+
+    fn search(&mut self) {
+        let n = self.n;
+        let index = self.index;
+        self.index += 1;
+        // кольцо в окно: самый старый отсчёт лежит в `head`
+        let (head, tail) = (self.head, n - self.head);
+        for i in 0..n {
+            let x = if i < tail {
+                self.buf[head + i]
+            } else {
+                self.buf[i - tail]
+            };
+            self.re[i] = x * self.window[i];
+            self.im[i] = 0.0;
+        }
+        fft(&mut self.re, &mut self.im);
+        let half = n / 2;
+        let pow = &mut self.pow;
+        let pre = &mut self.pre;
+        pre[0] = 0.0;
+        for k in 0..=half {
+            pow[k] = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) * self.norm;
+            pre[k + 1] = pre[k] + pow[k];
+        }
+        let (pow, pre) = (&self.pow, &self.pre);
+        let min_pow = 10f64.powf(-50.0 / 10.0);
+        let harmonic = 0.01;
+        let sub_harmonic = 10f64.powf(-8.0 / 10.0);
+        let (prominent, over) = (10f64.powf(18.0 / 10.0), 10f64.powf(12.0 / 10.0));
+        let (prominent_weak, over_weak) = (10f64.powf(15.0 / 10.0), 10f64.powf(6.0 / 10.0));
+        let bin_hz = self.rate / n as f64;
+        for k in self.k_min..=self.k_max {
+            let p = pow[k];
+            if p < min_pow || p <= pow[k - 1] || p < pow[k + 1] {
+                continue;
+            }
+            let lo = k.saturating_sub(25).max(1);
+            let hi = (k + 25).min(half);
+            let around = (pre[k - 2] - pre[lo]) + (pre[hi + 1] - pre[k + 3]);
+            let count = (k as i64 - 2 - lo as i64) + (hi as i64 - (k as i64 + 2));
+            if count <= 0 {
+                continue;
+            }
+            let mean = around / count as f64;
+            if p < prominent_weak * mean {
+                continue;
+            }
+            let loudest = pow[lo..(k - 2).max(lo)]
+                .iter()
+                .chain(&pow[k + 3..=hi])
+                .fold(0.0f64, |m, v| if *v > m { *v } else { m });
+            if p < over_weak * loudest {
+                continue;
+            }
+            let strong = p >= prominent * mean && p >= over * loudest;
+            let near = |c: usize| pow[c - 1].max(pow[c]).max(pow.get(c + 1).copied().unwrap_or(0.0));
+            let second = if 2 * k <= half { near(2 * k) } else { 0.0 };
+            let third = if 3 * k <= half { near(3 * k) } else { 0.0 };
+            if second > harmonic * p || third > harmonic * p {
+                continue;
+            }
+            // и не гармоника чего-то ниже: на f/2 или f/3 (±1 бин) не тише −8 дБ от пика
+            let (s2, s3) = (
+                (k as f64 / 2.0).round() as usize,
+                (k as f64 / 3.0).round() as usize,
+            );
+            let below = |s: usize| {
+                if s >= 2 {
+                    pow[s - 1].max(pow[s]).max(pow[s + 1])
+                } else {
+                    0.0
+                }
+            };
+            if below(s2).max(below(s3)) > sub_harmonic * p {
+                continue;
+            }
+            let (a, b, c) = (
+                (pow[k - 1] + 1e-30).ln(),
+                (p + 1e-30).ln(),
+                (pow[k + 1] + 1e-30).ln(),
+            );
+            let den = a - 2.0 * b + c;
+            let d = if den != 0.0 { (0.5 * (a - c)) / den } else { 0.0 };
+            let hz = (k as f64 + d) * self.rate / n as f64;
+            let run = self.active.iter_mut().find(|r| {
+                r.bin.abs_diff(k) <= 1
+                    && r.last + 1 == index
+                    && (r.hz_sum / r.hops as f64 - hz).abs() <= 0.3 * bin_hz
+            });
+            if let Some(run) = run {
+                run.hops += 1;
+                run.last = index;
+                run.hz_sum += hz;
+                if p > run.max_pow {
+                    run.max_pow = p;
+                }
+                run.bin = k;
+            } else if strong {
+                self.active.push(RingRun {
+                    bin: k,
+                    start: index,
+                    hops: 1,
+                    max_pow: p,
+                    hz_sum: hz,
+                    last: index,
+                });
+            }
+        }
+        let runs = std::mem::take(&mut self.active);
+        for run in runs {
+            if run.last == index {
+                self.active.push(run);
+            } else {
+                self.close(run);
+            }
+        }
+    }
+
+    fn close(&mut self, run: RingRun) {
+        if run.hops >= 4 {
+            self.done.push(Ring {
+                hz: run.hz_sum / run.hops as f64,
+                db: db_power(run.max_pow),
+                at: (run.start * self.step) as f64 / self.rate,
+                dur: ((run.hops - 1) * self.step + self.n) as f64 / self.rate,
+            });
+        }
+    }
+
+    fn finish(mut self) -> Vec<Ring> {
+        for run in std::mem::take(&mut self.active) {
+            self.close(run);
+        }
+        self.done.sort_by(|a, b| a.at.total_cmp(&b.at));
+        self.done
+    }
+}
+
 // ---- громкость ----
 
 /// Вес канала в сумме громкости: фронтальные 1, низкочастотный 0, тыловые 1,41. У моно и
@@ -536,6 +908,12 @@ pub struct Meter {
     seconds: Windows,
     scratch: Vec<f64>,
     weighted: Vec<f64>,
+    /// Полоса речи по каналам: два фильтра высоких частот на 1 кГц, два низких на 4 кГц.
+    band: Vec<[Filter; 4]>,
+    /// Энергия полосы речи всех каналов.
+    band_sum: f64,
+    hum: Hum,
+    ring: RingDetector,
 }
 
 impl Meter {
@@ -549,6 +927,12 @@ impl Meter {
         let hop_len = ((rate as f64 / 10.0).round() as usize).max(1);
         let block_len = hop_len * 10;
         let (shelf, highpass) = k_weighting(rate as f64);
+        let band = [
+            butterworth(true, 1000.0, rate as f64),
+            butterworth(true, 1000.0, rate as f64),
+            butterworth(false, 4000.0, rate as f64),
+            butterworth(false, 4000.0, rate as f64),
+        ];
         let per_channel = |make: &dyn Fn() -> Filter| (0..channels).map(|_| make()).collect();
         Meter {
             rate,
@@ -578,6 +962,10 @@ impl Meter {
             seconds: Windows::new(rate as usize),
             scratch: vec![0.0; block_len],
             weighted: vec![0.0; block_len],
+            band: (0..channels).map(|_| band.map(Filter::new)).collect(),
+            band_sum: 0.0,
+            hum: Hum::new(rate as f64, hop_len),
+            ring: RingDetector::new(rate as f64, hop_len),
         }
     }
 
@@ -623,6 +1011,15 @@ impl Meter {
             self.clip_run[c] = run;
             self.true_peak[c].run(&self.taps, x);
             self.clicks[c].run(x, first);
+            // энергия полосы речи
+            let [hp1, hp2, lp1, lp2] = &mut self.band[c];
+            hp1.run(x, &mut self.scratch[..n]);
+            hp2.run(&self.scratch[..n], &mut self.weighted[..n]);
+            lp1.run(&self.weighted[..n], &mut self.scratch[..n]);
+            lp2.run(&self.scratch[..n], &mut self.weighted[..n]);
+            for v in &self.weighted[..n] {
+                self.band_sum += v * v;
+            }
             // K-взвешивание и энергия по окнам 100 мс
             self.shelf[c].run(x, &mut self.scratch[..n]);
             self.highpass[c].run(&self.scratch[..n], &mut self.weighted[..n]);
@@ -640,9 +1037,18 @@ impl Meter {
                 self.cross += l * r;
             }
         }
-        // тишина, фон и секунды считаются по средней мощности каналов
+        // тишина, фон и секунды считаются по средней мощности каналов, гул и звон — по среднему
+        // самих каналов
         for i in 0..n {
-            let power = self.block.iter().map(|x| x[i] * x[i]).sum::<f64>() / self.channels as f64;
+            let (mut power, mut mean) = (0.0, 0.0);
+            for x in &self.block {
+                power += x[i] * x[i];
+                mean += x[i];
+            }
+            let power = power / self.channels as f64;
+            let mean = mean / self.channels as f64;
+            self.hum.push(mean);
+            self.ring.push(mean);
             self.silence.push(power);
             self.floor.push(power);
             self.seconds.push(power);
@@ -658,6 +1064,7 @@ impl Meter {
         self.count_block();
         self.silence.flush();
         self.floor.flush();
+        self.hum.flush();
         self.seconds.flush();
         let rate = self.rate as f64;
         let frames = self.frames;
@@ -684,10 +1091,37 @@ impl Meter {
             .max(from);
         let mut inner: Vec<f64> = floor[from..to].iter().copied().filter(|p| *p > 0.0).collect();
         inner.sort_by(f64::total_cmp);
+        let floor_pow = if inner.is_empty() {
+            0.0
+        } else {
+            percentile(&inner, 0.1)
+        };
         let noise_floor_db = if inner.is_empty() {
             f64::NEG_INFINITY
         } else {
-            db_power(percentile(&inner, 0.1))
+            db_power(floor_pow)
+        };
+
+        // гул — в самых тихих окнах (не громче фона, но не меньше трёх окон): там программа
+        // молчит и слышно только фон
+        let heard = |h: &usize| floor[*h] > 0.0;
+        let mut quiet: Vec<usize> = (from..to)
+            .filter(|h| heard(h) && floor[*h] <= floor_pow)
+            .collect();
+        if quiet.len() < 3 {
+            quiet = (from..to).filter(heard).collect();
+            quiet.sort_by(|a, b| floor[*a].total_cmp(&floor[*b]));
+            quiet.truncate(3);
+        }
+        let [hum_50, hum_60] = quiet.iter().fold([0.0, 0.0], |[a, b], h| {
+            let [x, y] = self.hum.windows.get(*h).copied().unwrap_or_default();
+            [a + x, b + y]
+        });
+        let hum_best = if hum_50 >= hum_60 { hum_50 } else { hum_60 };
+        let hum_db = if !quiet.is_empty() && hum_best > 0.0 {
+            db_power(hum_best / quiet.len() as f64)
+        } else {
+            f64::NEG_INFINITY
         };
 
         // щелчки: скачок должен быть заметен рядом с уровнем записи и с местным уровнем
@@ -743,6 +1177,8 @@ impl Meter {
             .map(|t| t.max)
             .fold(self.sample_peak, f64::max);
         let per_frame = |total: f64| if frames > 0 { total / frames as f64 } else { 0.0 };
+        let total = self.squares.iter().fold(0.0, |sum, q| sum + q);
+        let rings = self.ring.finish();
 
         Measure {
             sample_rate: self.rate,
@@ -785,6 +1221,16 @@ impl Meter {
             } else {
                 0.0
             },
+            speech_band_db: if total > 0.0 {
+                db_power(self.band_sum / total)
+            } else {
+                f64::NEG_INFINITY
+            },
+            hum_db,
+            hum_hz: if hum_50 >= hum_60 { 50 } else { 60 },
+            ring_count: rings.len(),
+            ring_db: rings.iter().map(|r| r.db).fold(f64::NEG_INFINITY, f64::max),
+            rings: rings.into_iter().take(RINGS).collect(),
         }
     }
 }

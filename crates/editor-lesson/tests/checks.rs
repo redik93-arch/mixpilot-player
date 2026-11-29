@@ -898,13 +898,77 @@ fn the_finished_file_is_measured() {
     );
     assert_eq!(desk.see("type: result, prop: truePeak, max: -1"), yes("−∞"));
 
-    // гул редактор пока не измеряет: сказать нельзя, и написано почему
-    let hum = desk.verdict("type: result, prop: hum, max: -60, severity: soft");
-    assert_eq!(hum.ok, None);
-    assert!(
-        hum.detail.starts_with("редактор пока не проверяет: "),
-        "{}",
-        hum.detail
+    // гул, звон и полоса речи
+    let mut noisy = measure();
+    noisy.hum_db = -52.0;
+    desk.render = Some(rendered(noisy.clone()));
+    assert_eq!(
+        desk.see("type: result, prop: hum, max: -60, severity: soft"),
+        no("−52,0 дБFS")
+    );
+    assert_eq!(desk.see("type: result, prop: ring, max: -40"), yes("звона нет"));
+    assert_eq!(desk.see("type: result, prop: rings, equals: 0"), yes("0"));
+    assert_eq!(
+        desk.see("type: result, prop: speechBand, min: -8"),
+        yes("−6,1 дБ")
+    );
+    noisy.ring_db = -38.0;
+    noisy.ring_count = 2;
+    desk.render = Some(rendered(noisy));
+    assert_eq!(desk.see("type: result, prop: ring, max: -40"), no("−38,0 дБFS"));
+    assert_eq!(desk.see("type: result, prop: rings, equals: 0"), no("2"));
+}
+
+#[test]
+fn a_ring_taken_out_entirely_is_compared_with_the_recording_too() {
+    let (mut desk, _) = Desk::with_talk();
+    let mut ringing = measure();
+    ringing.ring_db = -38.0;
+    ringing.ring_count = 1;
+    let clean = measure();
+    let ring = "type: result, prop: ring, vs: material, max: -12";
+    // в записи звон был, в готовом файле его нет совсем
+    desk.material_measure = Some(ringing.clone());
+    desk.render = Some(rendered(clean.clone()));
+    let gone = desk.verdict(ring);
+    assert_eq!(
+        (gone.ok, gone.value.as_str()),
+        (Some(true), "звона нет (в записи было −38,0 дБFS)")
+    );
+    // стал тише, но мало
+    let mut quieter = ringing.clone();
+    quieter.ring_db = -44.0;
+    desk.render = Some(rendered(quieter));
+    let little = desk.verdict(ring);
+    assert_eq!(
+        (little.ok, little.value.as_str()),
+        (Some(false), "−6,0 дБ к записи (−38,0 дБFS → −44,0 дБFS)")
+    );
+    assert_eq!(little.detail, "разница с записью: не больше −12,0 дБ");
+    // не было нигде — хорошо; появился — плохо
+    desk.material_measure = Some(clean.clone());
+    desk.render = Some(rendered(clean));
+    assert_eq!(desk.see(ring), yes("звона нет, как и в записи"));
+    desk.render = Some(rendered(ringing));
+    assert_eq!(desk.see(ring), no("−38,0 дБFS, а в записи не было"));
+
+    // гул и полоса речи: разница с записью в децибелах
+    let mut material = measure();
+    material.hum_db = -45.0;
+    material.speech_band_db = -5.0;
+    desk.material_measure = Some(material);
+    desk.render = Some(rendered(measure()));
+    assert_eq!(
+        desk.see("type: result, prop: hum, vs: material, max: -4"),
+        yes("−33,0 дБ к записи (−45,0 дБFS → −78,0 дБFS)")
+    );
+    assert_eq!(
+        desk.see("type: result, prop: speechBand, vs: material, min: -3"),
+        yes("−1,1 дБ к записи (−5,0 дБ → −6,1 дБ)")
+    );
+    assert_eq!(
+        desk.see("type: result, prop: speechBand, vs: material, min: -1"),
+        no("−1,1 дБ к записи (−5,0 дБ → −6,1 дБ)")
     );
 }
 

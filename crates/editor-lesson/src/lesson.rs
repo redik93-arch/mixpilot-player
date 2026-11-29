@@ -474,11 +474,7 @@ impl Check {
                 "настроек готового файла в редакторе нет: он всегда WAV, стерео, 24 бита, весь проект"
                     .to_string()
             }),
-            CheckKind::Result { prop } => matches!(
-                prop,
-                ResultProp::SpeechBand | ResultProp::Hum | ResultProp::Ring | ResultProp::Rings
-            )
-            .then(|| "гул, звон и речевую полосу редактор пока не измеряет".to_string()),
+            CheckKind::Result { .. } => None,
             CheckKind::Relative { a, b } => master(&a.0).or_else(|| master(&b.0)),
         }
     }

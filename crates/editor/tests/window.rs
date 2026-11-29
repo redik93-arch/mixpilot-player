@@ -520,14 +520,17 @@ fn export_shows_what_is_in_the_file() {
         "−20,0 dBTP",
         "0,50 с",
         "0,00 с",
+        "−23,0 дБFS",
     ] {
         harness.get_by_label(label);
     }
+    // ровный тон стоит на одной частоте: это звон, а гула в нём нет
     assert_eq!(
         harness.query_all_by_label("нет").count(),
-        2,
-        "ни перегруза, ни щелчков"
+        3,
+        "ни перегруза, ни щелчков, ни гула"
     );
+    assert!(harness.query_by_label_contains("1,0 кГц на 0:00").is_some());
 
     // жёсткий стык: в готовом файле щелчок, и по его времени в окне курсор встаёт на стык
     {
@@ -545,7 +548,11 @@ fn export_shows_what_is_in_the_file() {
     click(&mut harness, "Экспорт");
     settle(&mut harness);
     harness.get_by_label("стык.wav");
-    assert_eq!(harness.query_all_by_label("нет").count(), 1, "перегруза нет");
+    assert_eq!(
+        harness.query_all_by_label("нет").count(),
+        2,
+        "перегруза и гула нет"
+    );
     click(&mut harness, "0:01.500");
     assert_eq!(harness.state().editor.cursor(), secs(1.5));
 

@@ -1262,6 +1262,8 @@ impl EditorApp {
 
 /// Сколько мест щелчков показывает окно измерений.
 const CLICKS_SHOWN: usize = 4;
+/// Сколько звонов показывает окно измерений.
+const RINGS_SHOWN: usize = 3;
 
 impl EditorApp {
     /// Окно с измерениями готового файла: что на самом деле легло на диск.
@@ -1302,6 +1304,15 @@ impl EditorApp {
 /// Секунды для показа: два знака и запятая.
 fn seconds_text(seconds: f64) -> String {
     format!("{seconds:.2} с").replace('.', ",")
+}
+
+/// Частота для показа: «440 Гц», «3,2 кГц».
+fn hertz_text(hz: f64) -> String {
+    if hz >= 1000.0 {
+        format!("{:.1} кГц", hz / 1000.0).replace('.', ",")
+    } else {
+        format!("{} Гц", hz.round())
+    }
 }
 
 /// Строки окна измерений. Возвращает место щелчка, на которое нажали: туда нужно поставить курсор.
@@ -1384,6 +1395,57 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                         }
                     }
                     if measure.clicks > CLICKS_SHOWN {
+                        ui.label("…");
+                    }
+                });
+            }
+            ui.end_row();
+            row(
+                ui,
+                "Фон",
+                "Уровень пауз: десятая доля самых тихих окон по 100 мс между началом и концом звука",
+                format!("{} дБFS", db_text(measure.noise_floor_db as f32)).into(),
+            );
+            // гул, который тише фона на 12 дБ и больше, не слышен: в паузах шум, а не сеть
+            let hum = if measure.hum_db.is_finite() && measure.hum_db > measure.noise_floor_db - 12.0 {
+                format!("{} дБFS, {} Гц", db_text(measure.hum_db as f32), measure.hum_hz)
+            } else {
+                "нет".to_string()
+            };
+            row(
+                ui,
+                "Гул сети",
+                "50 или 60 Гц с призвуками в самых тихих местах, там же, где считается фон",
+                hum.into(),
+            );
+            row(
+                ui,
+                "Полоса речи",
+                "Доля 1–4 кГц во всём звуке: здесь живёт разборчивость. Просела — голос стал глухим",
+                format!("{} дБ", db_text(measure.speech_band_db as f32)).into(),
+            );
+            ui.label(RichText::new("Звон").color(theme::TEXT_DIM))
+                .on_hover_text(
+                    "Узкий свист, который стоит на одной частоте: микрофон завёлся. Нажмите на время, чтобы поставить туда курсор.",
+                );
+            if measure.ring_count == 0 {
+                ui.label("нет");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(measure.ring_count.to_string()).color(theme::WARNING));
+                    for ring in measure.rings.iter().take(RINGS_SHOWN) {
+                        let time = Time::from_secs_f64(ring.at);
+                        let text = format!("{} на {}", hertz_text(ring.hz), format_clock(time));
+                        let link = ui.link(text).on_hover_text(format!(
+                            "{} дБFS, {}",
+                            db_text(ring.db as f32),
+                            seconds_text(ring.dur)
+                        ));
+                        if link.clicked() {
+                            jump = Some(time);
+                        }
+                    }
+                    if measure.ring_count > RINGS_SHOWN {
                         ui.label("…");
                     }
                 });

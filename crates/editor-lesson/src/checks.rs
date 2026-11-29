@@ -144,6 +144,8 @@ enum Unit {
     Correlation,
     /// Режим каналов элемента по номеру: «моно L».
     Channels,
+    /// Уровень звона: «−38,0 дБFS», а без звона «звона нет».
+    Ring,
 }
 
 impl Unit {
@@ -165,6 +167,8 @@ impl Unit {
             Unit::Share => format!("{}%", fmt::fixed(v * 100.0, 2)),
             Unit::Correlation if v.is_finite() => fmt::fixed(v, 2),
             Unit::Correlation => "—".into(),
+            Unit::Ring if v == f64::NEG_INFINITY => "звона нет".into(),
+            Unit::Ring => fmt::level(v, "дБFS"),
             Unit::Channels => Channels::ALL
                 .into_iter()
                 .find(|mode| f64::from(mode.number()) == v)
@@ -180,7 +184,7 @@ impl Unit {
         match self {
             Unit::Position | Unit::Duration => fmt::seconds(v),
             Unit::Level("LUFS") | Unit::SignedLu | Unit::Lu => format!("{} LU", fmt::fixed(v, 1)),
-            Unit::Level(_) | Unit::Gain | Unit::Spread => format!("{} дБ", fmt::fixed(v, 1)),
+            Unit::Level(_) | Unit::Gain | Unit::Spread | Unit::Ring => format!("{} дБ", fmt::fixed(v, 1)),
             Unit::Whole | Unit::SignedWhole | Unit::Channels => fmt::whole(v),
             Unit::Percent => format!("{}%", fmt::whole(v)),
             Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation => self.show(v),
@@ -191,7 +195,7 @@ impl Unit {
     fn delta(self) -> Unit {
         match self {
             Unit::Level("LUFS") => Unit::SignedLu,
-            Unit::Level(_) => Unit::Gain,
+            Unit::Level(_) | Unit::Ring => Unit::Gain,
             Unit::Whole => Unit::SignedWhole,
             other => other,
         }
@@ -1106,14 +1110,17 @@ fn result_unit(prop: ResultProp) -> Unit {
     match prop {
         ResultProp::Lufs | ResultProp::LufsShortTermMax | ResultProp::LufsMomentaryMax => Unit::Level("LUFS"),
         ResultProp::TruePeak => Unit::Level("dBTP"),
-        ResultProp::Peak | ResultProp::NoiseFloor | ResultProp::ChannelMin => Unit::Level("дБFS"),
+        ResultProp::Peak | ResultProp::NoiseFloor | ResultProp::ChannelMin | ResultProp::Hum => {
+            Unit::Level("дБFS")
+        }
         ResultProp::LeadingSilence | ResultProp::TrailingSilence | ResultProp::Duration => Unit::Duration,
         ResultProp::Lra => Unit::Lu,
         ResultProp::Srate => Unit::Hertz,
         ResultProp::RmsSpread | ResultProp::ChannelDiff => Unit::Spread,
         ResultProp::DcOffset => Unit::Share,
         ResultProp::Correlation => Unit::Correlation,
-        ResultProp::SpeechBand | ResultProp::Hum | ResultProp::Ring => Unit::Gain,
+        ResultProp::SpeechBand => Unit::Gain,
+        ResultProp::Ring => Unit::Ring,
         ResultProp::Clips
         | ResultProp::ClippedSamples
         | ResultProp::Channels
@@ -1159,7 +1166,10 @@ pub fn result_value(prop: ResultProp, measure: &Measure, bits: Option<u16>) -> f
         ResultProp::Correlation => measure.correlation,
         ResultProp::ChannelMin if measure.channel_rms_db.is_empty() => f64::NAN,
         ResultProp::ChannelMin => lowest(&measure.channel_rms_db),
-        ResultProp::SpeechBand | ResultProp::Hum | ResultProp::Ring | ResultProp::Rings => f64::NAN,
+        ResultProp::SpeechBand => measure.speech_band_db,
+        ResultProp::Hum => measure.hum_db,
+        ResultProp::Ring => measure.ring_db,
+        ResultProp::Rings => measure.ring_count as f64,
     }
 }
 
