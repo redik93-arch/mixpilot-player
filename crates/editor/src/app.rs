@@ -12,7 +12,7 @@ use egui::{
     Role, Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
-use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time};
+use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
 use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use std::path::{Path, PathBuf};
@@ -288,6 +288,7 @@ impl EditorApp {
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::DeleteTimeSelection | Command::Region => editor.time_selection().is_some(),
             Command::RenameItem => editor.selection().len() == 1,
+            Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -369,6 +370,21 @@ impl EditorApp {
                     "Имя даётся одному элементу: щёлкните по нему, потом F2",
                 ),
             },
+            Command::NewTrack => {
+                self.editor.add_track(false);
+            }
+            Command::RenameTrack => match self.editor.selected_track() {
+                Some(track) => self.timeline.name_track(&mut self.editor, track),
+                None => self.editor.notify(
+                    NoticeKind::Info,
+                    "Сначала выберите дорожку: щёлкните по её панели слева",
+                ),
+            },
+            Command::RemoveTrack => {
+                if let Some(track) = self.editor.selected_track() {
+                    self.editor.remove_track(track);
+                }
+            }
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
@@ -760,6 +776,11 @@ impl EditorApp {
         self.timeline.naming_item()
     }
 
+    /// Имя какой дорожки сейчас набирают в её панели.
+    pub fn naming_track(&self) -> Option<TrackId> {
+        self.timeline.naming_track()
+    }
+
     /// Решение преподавателя, как оно сейчас нарисовано на ленте.
     pub fn solution_on_tape(&self) -> Option<&Ghost> {
         self.timeline.ghost()
@@ -916,6 +937,11 @@ impl EditorApp {
                 self.menu_item(ui, Command::Marker);
                 self.menu_item(ui, Command::NamedMarker);
                 self.menu_item(ui, Command::Region);
+            });
+            ui.menu_button("Дорожка", |ui| {
+                for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
+                    self.menu_item(ui, command);
+                }
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {

@@ -30,6 +30,12 @@ pub enum Command {
     NamedMarker,
     /// Регион на месте выделения времени.
     Region,
+    /// Новая пустая дорожка под выбранной.
+    NewTrack,
+    /// Набрать имя выбранной дорожке.
+    RenameTrack,
+    /// Удалить выбранную дорожку вместе с её элементами.
+    RemoveTrack,
     PlayStop,
     StopReturn,
     /// Включить или выключить повтор: звук по кругу в выделенном времени или по всему проекту.
@@ -66,7 +72,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 30] = [
+    pub const ALL: [Command; 33] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -87,6 +93,9 @@ impl Command {
         Command::NamedMarker,
         Command::Marker,
         Command::Region,
+        Command::NewTrack,
+        Command::RenameTrack,
+        Command::RemoveTrack,
         Command::Repeat,
         Command::StopReturn,
         Command::PlayStop,
@@ -122,6 +131,9 @@ impl Command {
             Command::Marker => "Поставить маркер",
             Command::NamedMarker => "Маркер с именем…",
             Command::Region => "Создать регион из выделения",
+            Command::NewTrack => "Новая дорожка",
+            Command::RenameTrack => "Переименовать дорожку…",
+            Command::RemoveTrack => "Удалить дорожку",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
             Command::Repeat => "Повтор",
@@ -154,6 +166,7 @@ impl Command {
         const MARKER: [KeyboardShortcut; 1] = [key(NONE, Key::M)];
         const NAMED_MARKER: [KeyboardShortcut; 1] = [key(SHIFT, Key::M)];
         const REGION: [KeyboardShortcut; 1] = [key(SHIFT, Key::R)];
+        const NEW_TRACK: [KeyboardShortcut; 1] = [key(CTRL, Key::T)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
         const REPEAT: [KeyboardShortcut; 1] = [key(NONE, Key::R)];
@@ -185,6 +198,8 @@ impl Command {
             Command::Marker => &MARKER,
             Command::NamedMarker => &NAMED_MARKER,
             Command::Region => &REGION,
+            Command::NewTrack => &NEW_TRACK,
+            Command::RenameTrack | Command::RemoveTrack => &[],
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
             Command::Repeat => &REPEAT,
@@ -303,6 +318,7 @@ mod tests {
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
         assert_eq!(Command::Repeat.shortcut_text().as_deref(), Some("R"));
         assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));
+        assert_eq!(Command::NewTrack.shortcut_text().as_deref(), Some("Ctrl+T"));
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());
     }

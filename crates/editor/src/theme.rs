@@ -6,6 +6,8 @@ use std::sync::Arc;
 pub const WINDOW: Color32 = Color32::from_rgb(15, 17, 21);
 pub const PANEL: Color32 = Color32::from_rgb(23, 26, 31);
 pub const PANEL_EDGE: Color32 = Color32::from_rgb(38, 43, 51);
+/// Панель выбранной дорожки.
+pub const PANEL_SELECTED: Color32 = Color32::from_rgb(30, 41, 56);
 pub const RULER: Color32 = Color32::from_rgb(27, 31, 36);
 pub const LANE: Color32 = Color32::from_rgb(19, 22, 27);
 pub const LANE_LINE: Color32 = Color32::from_rgb(30, 34, 41);

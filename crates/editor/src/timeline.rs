@@ -98,6 +98,8 @@ pub struct Timeline {
     gain_drag: Option<(TrackId, f32)>,
     /// Тянут громкость мастера: значение, которое запишется с концом жеста.
     master_drag: Option<f32>,
+    /// Тянут панораму дорожки: значение в процентах, которое запишется с концом жеста.
+    pan_drag: Option<(TrackId, f32)>,
     /// Меню, открытое правой кнопкой на ленте дорожки: над чем оно открыто.
     menu: Option<(TrackId, MenuOn)>,
     /// В меню элемента меняют его громкость: значение, которое запишется, когда число отпустят.
@@ -174,6 +176,8 @@ enum Named {
     Marker(MarkerId),
     /// Элементу: поле стоит на полосе его имени.
     Item(ItemId),
+    /// Дорожке: поле стоит на месте её имени в панели дорожки.
+    Track(TrackId),
 }
 
 /// Имя, которое сейчас набирают.
@@ -282,6 +286,42 @@ enum Mark {
     Hover(Grip),
     /// Элемент тянут за это место.
     Held(Grip),
+}
+
+/// Сколько места под дорожками остаётся кнопке новой дорожки, даже когда дорожки заняли всё окно.
+const NEW_TRACK_STRIP: f32 = 44.0;
+
+/// Панорама словами: «центр», «30% Л», «100% П». Значение в процентах: −100 — только левая
+/// колонка, 100 — только правая.
+fn pan_text(value: f64) -> String {
+    let percent = value.abs().round();
+    if percent == 0.0 {
+        "центр".into()
+    } else if value < 0.0 {
+        format!("{percent}% Л")
+    } else {
+        format!("{percent}% П")
+    }
+}
+
+/// Прочитать набранную панораму: «центр», «30 л», «30% П», «-30» (минус — влево).
+fn parse_pan(text: &str) -> Option<f64> {
+    let text = text.trim().to_lowercase().replace(',', ".").replace('−', "-");
+    if text.is_empty() {
+        return None;
+    }
+    if "центр".starts_with(text.as_str()) {
+        return Some(0.0);
+    }
+    let (number, sign) = if let Some(rest) = text.strip_suffix(['л', 'l']) {
+        (rest, -1.0)
+    } else if let Some(rest) = text.strip_suffix(['п', 'r']) {
+        (rest, 1.0)
+    } else {
+        (text.as_str(), 1.0)
+    };
+    let number: f64 = number.trim().trim_end_matches('%').trim().parse().ok()?;
+    Some(sign * number)
 }
 
 /// Прочитать набранную громкость: «-3», «−3,5», «+2 дБ».
@@ -1123,7 +1163,7 @@ impl Timeline {
     pub fn naming(&self) -> Option<MarkerId> {
         match self.naming.as_ref()?.what {
             Named::Marker(marker) => Some(marker),
-            Named::Item(_) => None,
+            Named::Item(_) | Named::Track(_) => None,
         }
     }
 
@@ -1131,8 +1171,26 @@ impl Timeline {
     pub fn naming_item(&self) -> Option<ItemId> {
         match self.naming.as_ref()?.what {
             Named::Item(item) => Some(item),
-            Named::Marker(_) => None,
+            Named::Marker(_) | Named::Track(_) => None,
         }
+    }
+
+    /// Имя какой дорожки сейчас набирают.
+    pub fn naming_track(&self) -> Option<TrackId> {
+        match self.naming.as_ref()?.what {
+            Named::Track(track) => Some(track),
+            Named::Marker(_) | Named::Item(_) => None,
+        }
+    }
+
+    /// Начать набирать имя дорожки: на месте имени в её панели появляется поле с прежним
+    /// именем. Дорожка при этом становится выбранной.
+    pub fn name_track(&mut self, editor: &mut Editor, track: TrackId) {
+        let Some(text) = editor.project().track(track).map(|found| found.name.clone()) else {
+            return;
+        };
+        editor.select_track(track);
+        self.start_naming(Named::Track(track), text);
     }
 
     /// Поле имени маркера на линейке, у его флажка.
@@ -1220,11 +1278,14 @@ impl Timeline {
     }
 
     fn tracks(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Arc<Project>, body: Rect) {
-        // элемента, которому набирают имя, могло не стать (отмена, удаление клавишей)
-        if let Some(Named::Item(item)) = self.naming.as_ref().map(|naming| naming.what) {
-            if project.item(item).is_none() {
-                self.naming = None;
-            }
+        // элемента или дорожки, которым набирают имя, могло не стать (отмена, удаление)
+        let gone = match self.naming.as_ref().map(|naming| naming.what) {
+            Some(Named::Item(item)) => project.item(item).is_none(),
+            Some(Named::Track(track)) => project.track(track).is_none(),
+            _ => false,
+        };
+        if gone {
+            self.naming = None;
         }
         ui.painter_at(body).rect_filled(body, 0.0, theme::WINDOW);
         let mut child = ui.new_child(
@@ -1249,8 +1310,19 @@ impl Timeline {
                     self.header(ui, editor, index, track, header);
                 }
                 // пустое место под дорожками тоже ставит курсор и снимает выделение
-                let rest = ui.available_rect_before_wrap();
-                let rest = Rect::from_min_max(pos2(rest.left() + HEADER_WIDTH, rest.top()), rest.max);
+                let mut free = ui.available_rect_before_wrap();
+                if free.height() < NEW_TRACK_STRIP {
+                    // дорожки заняли всё место: кнопке новой дорожки нужна своя полоса под ними
+                    free = ui
+                        .allocate_exact_size(vec2(ui.available_width(), NEW_TRACK_STRIP), Sense::hover())
+                        .0;
+                }
+                let rest = Rect::from_min_max(pos2(free.left() + HEADER_WIDTH, free.top()), free.max);
+                self.below_headers(
+                    ui,
+                    editor,
+                    Rect::from_min_max(free.min, pos2(rest.left(), free.bottom())),
+                );
                 if rest.height() > 1.0 && rest.width() > 1.0 {
                     let response = ui.interact(rest, ui.scope_id().with("below"), Sense::click_and_drag());
                     if let Some(pos) = press_or_scrub(&response, ui, editor.playing()) {
@@ -1274,9 +1346,109 @@ impl Timeline {
             });
     }
 
+    /// Пустое место под панелями дорожек: кнопка новой дорожки. Двойной щелчок по этому месту
+    /// тоже добавляет дорожку, а щелчок снимает выбор дорожки.
+    fn below_headers(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
+        if rect.height() < 1.0 || rect.width() < 1.0 {
+            return;
+        }
+        let response = ui.interact(rect, ui.scope_id().with("below-headers"), Sense::click());
+        if response.double_clicked() {
+            editor.add_track(true);
+        } else if response.clicked() {
+            editor.unselect_track();
+        }
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt("new-track")
+                .max_rect(rect.shrink2(vec2(12.0, 10.0)))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let hint = "Новая пустая дорожка (Ctrl+T). Двойной щелчок по пустому месту под дорожками — тоже";
+        if child
+            .add(Button::new("+ Новая дорожка"))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            editor.add_track(true);
+        }
+    }
+
+    /// Меню панели дорожки по правой кнопке.
+    fn track_menu(&mut self, ui: &mut Ui, editor: &mut Editor, track: TrackId) {
+        if ui.button("Переименовать дорожку…").clicked() {
+            self.name_track(editor, track);
+            ui.close();
+        }
+        if ui.button("Новая дорожка").clicked() {
+            editor.select_track(track);
+            editor.add_track(false);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Удалить дорожку").clicked() {
+            editor.remove_track(track);
+            ui.close();
+        }
+    }
+
+    /// Имя дорожки в её панели. Двойной щелчок открывает на его месте поле: Enter принимает
+    /// набранное имя, Escape оставляет прежнее.
+    fn track_name(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track) {
+        if self.naming.as_ref().map(|naming| naming.what) == Some(Named::Track(track.id)) {
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            if let Some(name) = self.name_field(ui, field, "имя дорожки") {
+                editor.rename_track(track.id, &name);
+            }
+            return;
+        }
+        let response = ui.add(
+            Label::new(RichText::new(&track.name).font(theme::strong(13.5)))
+                .truncate()
+                .sense(Sense::click()),
+        );
+        // экранный диктор и тесты зовут имя по номеру дорожки: имена у дорожек бывают одинаковые
+        response
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Имя дорожки {}", index + 1)));
+        let response = response.on_hover_text("Двойной щелчок — переименовать дорожку");
+        if response.double_clicked() {
+            self.name_track(editor, track.id);
+        } else if response.clicked() {
+            editor.select_track(track.id);
+        }
+    }
+
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
+        let selected = editor.selected_track() == Some(track.id);
+        // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
+        let panel = ui.interact(
+            rect,
+            ui.scope_id().with(("track-panel", track.id.0)),
+            Sense::click(),
+        );
+        panel.widget_info(|| {
+            WidgetInfo::selected(
+                Role::ListItem,
+                true,
+                selected,
+                format!("Панель дорожки {}", index + 1),
+            )
+        });
+        if panel.clicked() {
+            editor.select_track(track.id);
+        }
+        panel.context_menu(|ui| self.track_menu(ui, editor, track.id));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::PANEL);
+        if selected {
+            painter.rect_filled(rect, 0.0, theme::PANEL_SELECTED);
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
+                0.0,
+                theme::ACCENT,
+            );
+        } else {
+            painter.rect_filled(rect, 0.0, theme::PANEL);
+        }
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
@@ -1291,7 +1463,7 @@ impl Timeline {
         child.spacing_mut().item_spacing = vec2(6.0, 8.0);
         child.horizontal(|ui| {
             ui.label(RichText::new(format!("{}", index + 1)).color(theme::TEXT_FAINT));
-            ui.add(Label::new(RichText::new(&track.name).font(theme::strong(13.5))).truncate());
+            self.track_name(ui, editor, index, track);
         });
         child.horizontal(|ui| {
             let size = vec2(28.0, 22.0);
@@ -1332,13 +1504,31 @@ impl Timeline {
                         .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
                         .custom_parser(parse_db),
                 )
-                .on_hover_text("Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число");
+                .on_hover_text(
+                    "Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число; двойной \
+                     щелчок — 0 дБ",
+                );
             // экранный диктор и тесты отличают поле дорожки от поля мастера по имени
             response.widget_info(|| {
                 let mut info = WidgetInfo::drag_value(true, f64::from(gain));
                 info.label = Some(format!("Громкость дорожки {}", index + 1));
                 info
             });
+            if response.double_clicked() {
+                // двойной щелчок — ровно 0 дБ, как у ручки в любом микшере
+                self.gain_drag = None;
+                response.surrender_focus();
+                let recorded = editor.project().track(track.id).map(|t| t.gain_db);
+                if recorded.is_some_and(|gain| gain != 0.0) {
+                    editor.apply(Action::SetTrackGain {
+                        track: track.id,
+                        gain_db: 0.0,
+                    });
+                } else {
+                    editor.end_preview();
+                }
+                return;
+            }
             if response.changed() {
                 self.gain_drag = Some((track.id, gain));
                 editor.preview(&Action::SetTrackGain {
@@ -1367,6 +1557,72 @@ impl Timeline {
                 }
             }
         });
+        child.horizontal(|ui| self.track_pan(ui, editor, index, track));
+    }
+
+    /// Панорама дорожки: куда в стерео уходит её звук. Её тянут или набирают, как громкость;
+    /// двойной щелчок ставит её в центр.
+    fn track_pan(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track) {
+        ui.label(RichText::new("Панорама").color(theme::TEXT_DIM));
+        let mut pan = match self.pan_drag {
+            Some((id, value)) if id == track.id => value,
+            _ => track.pan * 100.0,
+        };
+        let response = ui
+            .add(
+                DragValue::new(&mut pan)
+                    .range(-100.0..=100.0)
+                    .speed(0.5)
+                    .custom_formatter(|value, _| pan_text(value))
+                    .custom_parser(parse_pan),
+            )
+            .on_hover_text(
+                "Панорама: влево или вправо в стерео. Потяните в сторону или щёлкните, чтобы ввести \
+                 число («30 л», «30 п»); двойной щелчок — центр",
+            );
+        response.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(true, f64::from(pan));
+            info.label = Some(format!("Панорама дорожки {}", index + 1));
+            info
+        });
+        let recorded = editor.project().track(track.id).map(|t| t.pan * 100.0);
+        if response.double_clicked() {
+            self.pan_drag = None;
+            response.surrender_focus();
+            if recorded.is_some_and(|pan| pan != 0.0) {
+                editor.apply(Action::SetTrackPan {
+                    track: track.id,
+                    pan: 0.0,
+                });
+            } else {
+                editor.end_preview();
+            }
+            return;
+        }
+        if response.changed() {
+            self.pan_drag = Some((track.id, pan));
+            editor.preview(&Action::SetTrackPan {
+                track: track.id,
+                pan: pan / 100.0,
+            });
+        }
+        let finished =
+            response.drag_stopped() || response.lost_focus() || !(response.dragged() || response.has_focus());
+        if finished {
+            if let Some((id, value)) = self.pan_drag.filter(|(id, _)| *id == track.id) {
+                self.pan_drag = None;
+                // Escape бросает набранное число, как у громкости
+                let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                if !dropped && Some(value) != recorded {
+                    editor.apply(Action::SetTrackPan {
+                        track: id,
+                        pan: value / 100.0,
+                    });
+                } else {
+                    editor.end_preview();
+                }
+            }
+        }
     }
 
     /// Мастер: полоса внизу ленты. Кнопка M и громкость, как у дорожки, только для всего звука
@@ -1440,13 +1696,24 @@ impl Timeline {
             )
             .on_hover_text(
                 "Громкость мастера: всего звука проекта сразу. Потяните в сторону или щёлкните, чтобы \
-                 ввести число",
+                 ввести число; двойной щелчок — 0 дБ",
             );
         response.widget_info(|| {
             let mut info = WidgetInfo::drag_value(true, f64::from(gain));
             info.label = Some("Громкость мастера".into());
             info
         });
+        if response.double_clicked() {
+            // двойной щелчок — ровно 0 дБ, как у дорожки
+            self.master_drag = None;
+            response.surrender_focus();
+            if editor.project().master.gain_db != 0.0 {
+                editor.apply(Action::SetMasterGain { gain_db: 0.0 });
+            } else {
+                editor.end_preview();
+            }
+            return;
+        }
         if response.changed() {
             self.master_drag = Some(gain);
             editor.preview(&Action::SetMasterGain { gain_db: gain });
@@ -2437,5 +2704,40 @@ impl Timeline {
             theme::PANEL_EDGE
         };
         painter.rect_filled(thumb, 4.0, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pan_is_written_in_words() {
+        assert_eq!(pan_text(0.0), "центр");
+        assert_eq!(pan_text(0.4), "центр", "меньше процента — ещё центр");
+        assert_eq!(pan_text(-30.0), "30% Л");
+        assert_eq!(pan_text(12.5), "13% П");
+        assert_eq!(pan_text(100.0), "100% П");
+    }
+
+    #[test]
+    fn a_typed_pan_is_understood() {
+        for (text, value) in [
+            ("центр", 0.0),
+            ("Ц", 0.0),
+            ("30 л", -30.0),
+            ("30% Л", -30.0),
+            ("30L", -30.0),
+            ("25,5 п", 25.5),
+            ("40 R", 40.0),
+            ("-30", -30.0),
+            ("−30%", -30.0),
+            ("15", 15.0),
+        ] {
+            assert_eq!(parse_pan(text), Some(value), "{text}");
+        }
+        for text in ["", "  ", "влево", "п", "30 x"] {
+            assert_eq!(parse_pan(text), None, "{text}");
+        }
     }
 }

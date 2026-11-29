@@ -198,6 +198,8 @@ pub struct Editor {
     ended: Option<ExportEnded>,
     export_ends: u64,
     collect: Option<Collect>,
+    /// Выбранная дорожка: импорт кладёт запись на неё, новая дорожка встаёт под ней.
+    selected_track: Option<TrackId>,
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
@@ -268,6 +270,7 @@ impl Editor {
             ended: None,
             export_ends: 0,
             collect: None,
+            selected_track: None,
             epoch: 1,
             started: Instant::now(),
         };
@@ -526,6 +529,14 @@ impl Editor {
         self.bank = bank;
         self.missing = missing;
         self.selection.retain(|id| project.find_item(*id).is_some());
+        // дорожки не стало (отмена, удаление): её номер может достаться новой дорожке, а та
+        // выбранной не была
+        if self
+            .selected_track
+            .is_some_and(|track| project.track(track).is_none())
+        {
+            self.selected_track = None;
+        }
     }
 
     // ---- проект ----
@@ -552,6 +563,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.played_from = Time::ZERO;
         self.selection.clear();
+        self.selected_track = None;
         self.time_sel = None;
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
@@ -630,6 +642,11 @@ impl Editor {
     pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
         let pristine = self.project().sources.is_empty();
         let pos = self.cursor;
+        // первая запись ложится на выбранную дорожку, остальные — каждая на свою новую
+        let target = self.selected_track();
+        let onto = target
+            .and_then(|track| self.project().track(track))
+            .map(|track| track.name.clone());
         let mut actions = Vec::new();
         let mut failed = Vec::new();
         let mut first: Option<(u32, String)> = None;
@@ -661,7 +678,7 @@ impl Editor {
                         sample_rate: info.sample_rate,
                         channels: info.channels,
                         frames: info.frames,
-                        track: None,
+                        track: if actions.is_empty() { target } else { None },
                         pos,
                     });
                 }
@@ -694,7 +711,10 @@ impl Editor {
             }
         }
         let done = match (&first, imported) {
-            (Some((_, text)), 1) => format!("Импортировано: {text}"),
+            (Some((_, text)), 1) => match &onto {
+                Some(name) => format!("Импортировано на дорожку «{name}»: {text}"),
+                None => format!("Импортировано: {text}"),
+            },
             (_, n) if n > 1 => format!("Импортировано записей: {n}"),
             _ => String::new(),
         };
@@ -1489,6 +1509,90 @@ impl Editor {
 
     pub fn set_track_solo(&mut self, track: TrackId, solo: bool) {
         self.apply(Action::SetTrackSolo { track, solo });
+    }
+
+    // ---- дорожки ----
+
+    /// Выбранная дорожка. Дорожки, которой не стало (отмена, удаление, другой проект), в выборе
+    /// нет: выбор снимается вместе с ней.
+    pub fn selected_track(&self) -> Option<TrackId> {
+        self.selected_track
+    }
+
+    /// Выбрать дорожку, как щелчком по её панели: импорт ляжет на неё, новая дорожка встанет
+    /// под ней.
+    pub fn select_track(&mut self, track: TrackId) {
+        if self.project().track(track).is_some() {
+            self.selected_track = Some(track);
+        }
+    }
+
+    /// Снять выбор дорожки: импорт снова кладёт каждую запись на свою новую дорожку.
+    pub fn unselect_track(&mut self) {
+        self.selected_track = None;
+    }
+
+    /// Новая пустая дорожка под выбранной, а без выбранной или с `last` — последней. Новая
+    /// дорожка становится выбранной: следующий импорт ляжет на неё.
+    pub fn add_track(&mut self, last: bool) -> Option<TrackId> {
+        let index = match self.selected_track() {
+            Some(track) if !last => self.project().track_index(track).map(|index| index + 1),
+            _ => None,
+        };
+        let track = self
+            .apply(Action::AddTrack {
+                name: String::new(),
+                index,
+            })?
+            .track?;
+        self.selected_track = Some(track);
+        let name = self
+            .project()
+            .track(track)
+            .map(|found| found.name.clone())
+            .unwrap_or_default();
+        self.info(format!("Добавлена дорожка «{name}»"));
+        Some(track)
+    }
+
+    /// Назвать дорожку. Пробелы по краям не в счёт, а без имени дорожка не остаётся: пустое имя
+    /// оставляет прежнее. Возвращает, изменилось ли имя.
+    pub fn rename_track(&mut self, track: TrackId, name: &str) -> bool {
+        let name = name.trim();
+        let Some(old) = self.project().track(track).map(|found| found.name.clone()) else {
+            return false;
+        };
+        if name.is_empty() {
+            self.info(format!(
+                "Без имени дорожка не остаётся: её имя по-прежнему «{old}»"
+            ));
+            return false;
+        }
+        if name == old {
+            return false;
+        }
+        let renamed = self
+            .apply(Action::RenameTrack {
+                track,
+                name: name.to_string(),
+            })
+            .is_some();
+        if renamed {
+            self.info(format!("Дорожка названа «{name}»"));
+        }
+        renamed
+    }
+
+    /// Удалить дорожку вместе с её элементами. Отмена возвращает её на место.
+    pub fn remove_track(&mut self, track: TrackId) -> bool {
+        let Some(name) = self.project().track(track).map(|found| found.name.clone()) else {
+            return false;
+        };
+        let removed = self.apply(Action::RemoveTrack { track }).is_some();
+        if removed {
+            self.info(format!("Дорожка «{name}» удалена"));
+        }
+        removed
     }
 
     /// Заглушить мастер или включить обратно: заглушённый не даёт ни звука, ни звука в готовом

@@ -469,6 +469,55 @@ fn the_master_under_the_tracks() {
     );
 }
 
+/// Панели дорожек: выбранная подсвечена полосой слева, у каждой дорожки панорама, под дорожками
+/// кнопка новой дорожки.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_track_panels() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-tracks");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    let first = editor.project().tracks[0].id;
+    editor.apply(Action::SetTrackPan {
+        track: first,
+        pan: -0.3,
+    });
+    editor.add_track(true);
+    editor.select_track(first);
+    harness.run_steps(2);
+    let stripe = |number: usize| {
+        let panel = harness.get_by_label(&format!("Панель дорожки {number}")).rect();
+        egui::Rect::from_min_size(panel.min, egui::vec2(3.0, panel.height()))
+    };
+    let (chosen, other) = (stripe(1), stripe(2));
+    assert!(harness.query_by_label("+ Новая дорожка").is_some());
+    let image = shoot(&mut harness, "42-дорожки.png");
+    looks_right(&image).unwrap();
+    assert!(
+        accent_pixels(&image, chosen) > 200,
+        "{}",
+        accent_pixels(&image, chosen)
+    );
+    assert_eq!(accent_pixels(&image, other), 0, "другая дорожка не выбрана");
+}
+
+/// Точка нарисована цветом выбора: полоса выбранной дорожки.
+fn accent(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    b >= 200 && b - r >= 120 && (120..=190).contains(&g)
+}
+
+fn accent_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| accent(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
 /// Точка нарисована красным: кнопка заглушения горит, надпись предупреждает.
 fn red(pixel: egui::Color32) -> bool {
     let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
