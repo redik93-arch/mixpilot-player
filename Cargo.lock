@@ -1846,9 +1846,12 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "image",
  "mixpilot-editor-audio",
  "mixpilot-editor-core",
+ "mixpilot-editor-lesson",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]

@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 mixpilot-editor-core = { path = "../editor-core" }
 mixpilot-editor-audio = { path = "../editor-audio" }
+mixpilot-editor-lesson = { path = "../editor-lesson" }
 egui = "0.37"
 # Окно и отрисовка. wgpu на Windows рисует через DirectX 12, а без видеокарты (удалённый рабочий
 # стол, виртуальная машина) — программным DirectX, который есть в каждой Windows 10 и 11.
@@ -29,9 +30,13 @@ eframe = { version = "0.37", default-features = false, features = [
     "x11",
 ] }
 
+# Картинки к шагам урока (PNG). Библиотека уже есть в сборке: её берёт eframe.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # Окна выбора файла. Только Windows: на других системах редактор открывает файлы из командной строки.
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }
+serde_json = { workspace = true }

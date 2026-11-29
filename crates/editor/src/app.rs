@@ -190,7 +190,9 @@ impl EditorApp {
             Command::Export => {
                 let name = format!("{}.wav", self.editor.project_name());
                 match self.dialogs.export_audio(&name) {
-                    Some(path) => self.editor.export_wav(&path),
+                    Some(path) => {
+                        self.editor.export_wav(&path);
+                    }
                     None => self.no_dialogs("Готовый файл в этой сборке можно записать только в Windows."),
                 }
             }

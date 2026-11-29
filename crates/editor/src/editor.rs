@@ -69,6 +69,25 @@ pub struct Exported {
     pub measure: Result<Measure, String>,
 }
 
+/// Чем кончился экспорт.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportEnd {
+    /// Файл записан. Внутри его измерение, как в [`Exported::measure`].
+    Written(Result<Measure, String>),
+    /// Экспорт остановили: файла нет.
+    Cancelled,
+    /// Файл не записался, и почему.
+    Failed(String),
+}
+
+/// Экспорт, который кончился последним: какой файл писали и чем кончилось. В отличие от
+/// [`Exported`], остаётся и после неудачи, и после того, как открыли другой проект.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportEnded {
+    pub path: PathBuf,
+    pub end: ExportEnd,
+}
+
 /// Что ответил поток экспорта, когда файл записан.
 struct Written {
     report: RenderReport,
@@ -143,6 +162,11 @@ pub struct Editor {
     exported: Option<Exported>,
     /// Сколько раз экспорт закончился записанным файлом.
     export_count: u64,
+    /// Экспорт, который кончился последним, и сколько их кончилось всего, чем бы ни кончились.
+    ended: Option<ExportEnded>,
+    export_ends: u64,
+    /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
+    epoch: u64,
     started: Instant,
 }
 
@@ -199,6 +223,9 @@ impl Editor {
             export: None,
             exported: None,
             export_count: 0,
+            ended: None,
+            export_ends: 0,
+            epoch: 1,
             started: Instant::now(),
         };
         if let Some(problem) = editor.player.output_problem() {
@@ -226,6 +253,12 @@ impl Editor {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Номер открытого проекта. Меняется, когда редактор открывает другой проект или новый: у
+    /// каждого открытого проекта своя история и свой журнал.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn cursor(&self) -> Time {
@@ -407,6 +440,7 @@ impl Editor {
         // готовый файл прежнего проекта к новому не относится
         self.exported = None;
         self.session = session;
+        self.epoch += 1;
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.cursor = Time::ZERO;
         self.played_from = Time::ZERO;
@@ -574,10 +608,11 @@ impl Editor {
     // ---- экспорт ----
 
     /// Записать проект целиком в файл WAV: стерео, 24 бита, частота проекта. Работа идёт в фоне.
-    pub fn export_wav(&mut self, path: &Path) {
+    /// Возвращает, начался ли экспорт; если нет, причина стоит в сообщении.
+    pub fn export_wav(&mut self, path: &Path) -> bool {
         if self.export.is_some() {
             self.warn("Экспорт уже идёт");
-            return;
+            return false;
         }
         let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         if path.extension().is_none() {
@@ -586,7 +621,7 @@ impl Editor {
         let project = self.session.snapshot();
         if project.end().is_zero() {
             self.warn("Экспортировать нечего: на ленте нет ни одной записи");
-            return;
+            return false;
         }
         // запись, из которой собран проект, перезаписать нельзя: она нужна, чтобы его собрать
         let target = path.to_string_lossy();
@@ -595,7 +630,7 @@ impl Editor {
                 "Файл {} — исходная запись проекта. Выберите для готового файла другое имя.",
                 file_name(&path)
             ));
-            return;
+            return false;
         }
         let bank = self.bank.clone();
         let spec = RenderSpec {
@@ -636,8 +671,12 @@ impl Editor {
                     done,
                     worker,
                 });
+                true
             }
-            Err(e) => self.error(format!("Экспорт не начался: {e}")),
+            Err(e) => {
+                self.error(format!("Экспорт не начался: {e}"));
+                false
+            }
         }
     }
 
@@ -670,6 +709,16 @@ impl Editor {
         self.export_count
     }
 
+    /// Сколько экспортов кончилось всего: записанных, отменённых и неудачных.
+    pub fn export_ends(&self) -> u64 {
+        self.export_ends
+    }
+
+    /// Экспорт, который кончился последним. Его ждёт урок: он сам просил собрать готовый файл.
+    pub fn export_ended(&self) -> Option<&ExportEnded> {
+        self.ended.as_ref()
+    }
+
     /// Остановить экспорт. Недописанный файл убирается. Если файл уже записан и шло его
     /// измерение, файл остаётся, только без измерения.
     pub fn cancel_export(&mut self) {
@@ -700,8 +749,14 @@ impl Editor {
         let name = file_name(&path);
         let Written { report, measure } = match result {
             Ok(Some(written)) => written,
-            Ok(None) => return self.info("Экспорт отменён"),
-            Err(e) => return self.error(format!("Экспорт не удался. {e}")),
+            Ok(None) => {
+                self.end_export(path, ExportEnd::Cancelled);
+                return self.info("Экспорт отменён");
+            }
+            Err(e) => {
+                self.end_export(path, ExportEnd::Failed(e.clone()));
+                return self.error(format!("Экспорт не удался. {e}"));
+            }
         };
         let length = Time::from_frames(report.frames as i64, rate);
         let clock = format_clock(length);
@@ -745,6 +800,7 @@ impl Editor {
         } else {
             self.notify(kind, text);
         }
+        self.end_export(path.clone(), ExportEnd::Written(measure.clone()));
         self.exported = Some(Exported {
             path,
             length,
@@ -752,6 +808,11 @@ impl Editor {
             measure,
         });
         self.export_count += 1;
+    }
+
+    fn end_export(&mut self, path: PathBuf, end: ExportEnd) {
+        self.ended = Some(ExportEnded { path, end });
+        self.export_ends += 1;
     }
 
     // ---- правки ----
@@ -1051,7 +1112,7 @@ impl Drop for Editor {
     }
 }
 
-fn capitalize(text: &str) -> String {
+pub(crate) fn capitalize(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
