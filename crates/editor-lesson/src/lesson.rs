@@ -12,6 +12,7 @@
 //! Чтение строгое: незнакомое поле или значение не того вида — ошибка с местом, а не тихий
 //! пропуск. Урок с опечаткой должен сломаться у автора, а не у ученика.
 
+use mixpilot_editor_core::{BandKind, EffectType, Param};
 use regex::{Regex, RegexBuilder};
 use std::path::{Component, Path, PathBuf};
 use yaml_rust2::yaml::Hash;
@@ -100,6 +101,96 @@ named!(MarkerProp {
     Length = "length",
     Count = "count",
 });
+
+named!(
+    /// Что проверка читает у эффекта дорожки.
+    FxProp {
+        Exists = "exists",
+        Enabled = "enabled",
+        Position = "position",
+        Param = "param",
+        Band = "band",
+    }
+);
+
+named!(
+    /// Поле полосы эквалайзера: включена ли, частота, усиление и ширина (`q`, в октавах, как
+    /// ширина полосы у эквалайзера REAPER).
+    BandField {
+        Enabled = "enabled",
+        Freq = "freq",
+        Gain = "gain",
+        Q = "q",
+    }
+);
+
+/// Параметр эффекта в проверке: по названию или по номеру у эффекта REAPER.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParamRef {
+    Name(String),
+    Number(i64),
+}
+
+/// Какие полосы эквалайзера ищет проверка: виды через «|» (`notch|peak` — любая из них) или
+/// номер вида, как у эквалайзера REAPER: 0 — ФВЧ, 1 — низкая полка, 2 — полоса, 3 — вырез,
+/// 4 — высокая полка, 5 — ФНЧ.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BandSel {
+    pub kinds: Vec<BandKind>,
+}
+
+impl BandSel {
+    /// Виды словами: «Вырез / Полоса».
+    pub fn title(&self) -> String {
+        self.kinds
+            .iter()
+            .map(|kind| kind.title())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+/// Эффект редактора, который проверка ищет по имени. Уроки называют эффекты по-своему, часто
+/// именами эффектов REAPER: эквалайзер узнаётся по «eq» и «эквал», шумоподавление — по «fir»,
+/// «denois», «noise» и «шум», гейт — по «gate» и «гейт», а любой эффект — по части своего
+/// названия в редакторе, русского или английского. `None` — такого эффекта в редакторе нет.
+pub fn effect_type_of(name: &str) -> Option<EffectType> {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    let says = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    // «noise gate» — гейт, а не шумоподавление
+    if says(&["gate", "гейт"]) {
+        return Some(EffectType::Gate);
+    }
+    if says(&["eq", "эквал"]) {
+        return Some(EffectType::Equalizer);
+    }
+    if says(&["fir", "denois", "noise", "шум"]) {
+        return Some(EffectType::Denoise);
+    }
+    EffectType::ALL.into_iter().find(|kind| {
+        kind.title().to_lowercase().contains(&name) || kind.english().to_lowercase().contains(&name)
+    })
+}
+
+/// Параметр эффекта по названию: сначала точное совпадение русского или английского названия
+/// (регистр не важен), потом часть названия.
+pub fn find_param<'a>(params: &'a [Param], name: &str) -> Option<&'a Param> {
+    let name = name.trim().to_lowercase();
+    let called = |param: &Param| [param.name, param.english].map(str::to_lowercase);
+    params
+        .iter()
+        .find(|param| called(param).contains(&name))
+        .or_else(|| {
+            params
+                .iter()
+                .find(|param| called(param).iter().any(|title| title.contains(&name)))
+        })
+}
+
+const EFFECTS_THERE: &str = "есть эквалайзер, шумоподавление и гейт";
 
 named!(
     /// Что проверка читает у огибающей: число точек, громкость каждой точки, размах громкости.
@@ -324,10 +415,16 @@ pub enum CheckKind {
         track: TrackRef,
         overlap: bool,
     },
+    /// Эффект дорожки по имени: есть ли он, включён ли, где в цепочке (а с `before` — выше ли
+    /// другого), его параметр, полоса эквалайзера и её поле.
     Fx {
         track: TrackRef,
         name: String,
-        prop: String,
+        prop: FxProp,
+        param: Option<ParamRef>,
+        band: Option<BandSel>,
+        field: BandField,
+        before: Option<String>,
     },
     /// Огибающая дорожки по имени (`Volume`). `from` и `to` — окно в секундах: проверяются
     /// только точки в нём.
@@ -445,7 +542,43 @@ impl Check {
                 _ => None,
             }),
             CheckKind::Gap { track, .. } | CheckKind::Source { track, .. } => master(track),
-            CheckKind::Fx { .. } => Some("эффектов в редакторе пока нет".to_string()),
+            CheckKind::Fx {
+                track,
+                name,
+                prop,
+                param,
+                before,
+                ..
+            } => {
+                if *track == TrackRef::Master {
+                    return Some("эффектов у мастера в редакторе нет".to_string());
+                }
+                let Some(kind) = effect_type_of(name) else {
+                    return Some(format!("эффекта «{name}» в редакторе нет: {EFFECTS_THERE}"));
+                };
+                if let Some(before) = before.as_ref().filter(|before| effect_type_of(before).is_none()) {
+                    return Some(format!("эффекта «{before}» в редакторе нет: {EFFECTS_THERE}"));
+                }
+                match (prop, param) {
+                    (FxProp::Param, Some(ParamRef::Number(_))) => Some(
+                        "параметр назван номером у эффекта REAPER, а в редакторе параметры ищутся по названию"
+                            .to_string(),
+                    ),
+                    (FxProp::Param, Some(ParamRef::Name(param)))
+                        if find_param(&kind.fresh().params(), param).is_none() =>
+                    {
+                        Some(format!(
+                            "у эффекта «{}» в редакторе нет параметра «{param}»",
+                            kind.title()
+                        ))
+                    }
+                    (FxProp::Band, _) if kind != EffectType::Equalizer => Some(format!(
+                        "полосы в редакторе есть только у эквалайзера, а «{name}» здесь — {}",
+                        kind.title().to_lowercase()
+                    )),
+                    _ => None,
+                }
+            }
             CheckKind::Envelope { track, name, .. } => master(track).or_else(|| {
                 (!is_volume_envelope(name))
                     .then(|| "в редакторе у дорожки есть только огибающая громкости (Volume)".to_string())
@@ -457,7 +590,10 @@ impl Check {
                 }
                 TrackProp::FolderDepth => Some("папок дорожек в редакторе пока нет".to_string()),
                 TrackProp::Sends | TrackProp::SendTo => Some("посылов в редакторе пока нет".to_string()),
-                TrackProp::FxCount => Some("эффектов в редакторе пока нет".to_string()),
+                TrackProp::FxCount => track
+                    .as_ref()
+                    .filter(|track| **track == TrackRef::Master)
+                    .map(|_| "эффектов у мастера в редакторе нет".to_string()),
                 TrackProp::Exists | TrackProp::Vol | TrackProp::Mute => None,
                 _ => track.as_ref().and_then(master),
             },
@@ -917,6 +1053,44 @@ impl<'a> Fields<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// Полосы, которые ищет проверка: `band` словами через «|» или номером вида.
+fn band_sel(value: &Yaml, place: &str) -> Result<BandSel, LessonError> {
+    let words = || {
+        BandKind::ALL
+            .iter()
+            .map(|kind| kind.code())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match value {
+        Yaml::String(text) => {
+            let mut kinds = Vec::new();
+            for word in text.split('|') {
+                match BandKind::from_code(word) {
+                    Some(kind) => kinds.push(kind),
+                    None => {
+                        return fail(format!(
+                            "{place}: в поле band незнакомый вид полосы «{}»; есть {}, а несколько видов пишутся через «|»",
+                            word.trim(),
+                            words()
+                        ))
+                    }
+                }
+            }
+            Ok(BandSel { kinds })
+        }
+        other => match as_whole(other) {
+            Some(number) if (0..BandKind::ALL.len() as i64).contains(&number) => Ok(BandSel {
+                kinds: vec![BandKind::ALL[number as usize]],
+            }),
+            _ => fail(format!(
+                "{place}: в поле band нужен вид полосы ({}) или его номер от 0 до 5",
+                words()
+            )),
+        },
     }
 }
 
@@ -1448,12 +1622,45 @@ impl Reader<'_> {
             "fx" => {
                 let track = f.need_track("track")?;
                 let name = f.need_words("name")?;
-                let prop = f.words("prop")?.unwrap_or_else(|| "exists".into());
-                for key in ["param", "band", "field", "before"] {
-                    f.get(key)?;
+                let prop = f
+                    .choice("prop", FxProp::parse, FxProp::choices)?
+                    .unwrap_or(FxProp::Exists);
+                let param = match f.get("param")? {
+                    None => None,
+                    Some(Yaml::String(text)) if !text.trim().is_empty() => Some(ParamRef::Name(text.clone())),
+                    Some(value) => match as_whole(value) {
+                        Some(number) if number >= 0 => Some(ParamRef::Number(number)),
+                        _ => {
+                            return fail(format!(
+                                "{place}: в поле param нужно название параметра или его номер"
+                            ))
+                        }
+                    },
+                };
+                let band = match f.get("band")? {
+                    None => None,
+                    Some(value) => Some(band_sel(value, &place)?),
+                };
+                let field = f
+                    .choice("field", BandField::parse, BandField::choices)?
+                    .unwrap_or(BandField::Freq);
+                let before = f.words("before")?;
+                if prop == FxProp::Param && param.is_none() {
+                    return fail(format!("{place}: fx prop: param без поля param"));
+                }
+                if prop == FxProp::Band && band.is_none() {
+                    return fail(format!("{place}: fx prop: band без поля band"));
                 }
                 cond = self.cond(&mut f, &place)?;
-                CheckKind::Fx { track, name, prop }
+                CheckKind::Fx {
+                    track,
+                    name,
+                    prop,
+                    param,
+                    band,
+                    field,
+                    before,
+                }
             }
             "envelope" => {
                 let track = f.need_track("track")?;

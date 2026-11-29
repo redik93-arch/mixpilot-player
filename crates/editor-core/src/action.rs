@@ -5,9 +5,10 @@
 //! и отвечает, что получилось. Поэтому одно и то же действие одинаково работает с мыши, с клавиши
 //! и из автотеста, попадает в журнал под своим именем и отменяется одним шагом.
 
+use crate::effect::{Band, Effect, EffectKind, Gate, NoiseProfile};
 use crate::model::{
-    Channels, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track,
-    TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
+    Channels, EffectId, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId,
+    Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
 };
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -207,6 +208,54 @@ pub enum Action {
     CollectMedia {
         paths: Vec<(SourceId, String)>,
     },
+    /// Добавить эффект в цепочку дорожки на место `index` (с нуля). Без места он встаёт
+    /// последним.
+    AddEffect {
+        track: TrackId,
+        effect: EffectKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    RemoveEffect {
+        track: TrackId,
+        effect: EffectId,
+    },
+    /// Переставить эффект на место `index` в цепочке (с нуля, считая уже без него).
+    MoveEffect {
+        track: TrackId,
+        effect: EffectId,
+        index: usize,
+    },
+    /// Включить эффект или поставить его в обход: в обходе он звук не трогает.
+    SetEffectEnabled {
+        track: TrackId,
+        effect: EffectId,
+        enabled: bool,
+    },
+    /// Полосы эквалайзера, все сразу.
+    SetEqualizer {
+        track: TrackId,
+        effect: EffectId,
+        bands: Vec<Band>,
+    },
+    /// Глубина и порог шумоподавления.
+    SetDenoise {
+        track: TrackId,
+        effect: EffectId,
+        reduction_db: f32,
+        threshold_db: f32,
+    },
+    /// Отпечаток шума у шумоподавления: снятый в паузе, а `None` — сбросить.
+    SetNoiseProfile {
+        track: TrackId,
+        effect: EffectId,
+        profile: Option<NoiseProfile>,
+    },
+    SetGate {
+        track: TrackId,
+        effect: EffectId,
+        gate: Gate,
+    },
 }
 
 impl Action {
@@ -250,6 +299,14 @@ impl Action {
             Action::ClearEnvelope { .. } => "envelope-clear",
             Action::SetSampleRate { .. } => "sample-rate",
             Action::CollectMedia { .. } => "collect-media",
+            Action::AddEffect { .. } => "fx-add",
+            Action::RemoveEffect { .. } => "fx-remove",
+            Action::MoveEffect { .. } => "fx-move",
+            Action::SetEffectEnabled { .. } => "fx-enabled",
+            Action::SetEqualizer { .. } => "eq-bands",
+            Action::SetDenoise { .. } => "denoise",
+            Action::SetNoiseProfile { .. } => "noise-profile",
+            Action::SetGate { .. } => "gate",
         }
     }
 
@@ -297,6 +354,16 @@ impl Action {
             Action::ClearEnvelope { .. } => "Удалить огибающую",
             Action::SetSampleRate { .. } => "Частота проекта",
             Action::CollectMedia { .. } => "Собрать записи в папку проекта",
+            Action::AddEffect { .. } => "Добавить эффект",
+            Action::RemoveEffect { .. } => "Удалить эффект",
+            Action::MoveEffect { .. } => "Переставить эффект",
+            Action::SetEffectEnabled { enabled: true, .. } => "Включить эффект",
+            Action::SetEffectEnabled { enabled: false, .. } => "Обойти эффект",
+            Action::SetEqualizer { .. } => "Полосы эквалайзера",
+            Action::SetDenoise { .. } => "Настройка шумоподавления",
+            Action::SetNoiseProfile { profile: Some(_), .. } => "Снять отпечаток шума",
+            Action::SetNoiseProfile { profile: None, .. } => "Сбросить отпечаток шума",
+            Action::SetGate { .. } => "Настройка гейта",
         }
     }
 
@@ -320,6 +387,7 @@ pub struct Outcome {
     pub track: Option<TrackId>,
     pub items: Vec<ItemId>,
     pub marker: Option<MarkerId>,
+    pub effect: Option<EffectId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,6 +464,14 @@ fn crossfade(items: &mut [Item], at: Time, xfade: Time, sources: &[Source], rate
     r.offset -= rest;
     r.len += rest;
     r.fade_in = fade;
+}
+
+/// Место эффекта в цепочке.
+fn effect_index(chain: &[Effect], effect: EffectId) -> Result<usize, ActionError> {
+    chain
+        .iter()
+        .position(|e| e.id == effect)
+        .ok_or_else(|| invalid("такого эффекта на дорожке нет"))
 }
 
 /// Громкость точки огибающей в её пределах.
@@ -509,6 +585,7 @@ impl Project {
                             mute: false,
                             solo: false,
                             volume_envelope: Vec::new(),
+                            fx: Vec::new(),
                             items: Vec::new(),
                         }));
                         id
@@ -554,6 +631,7 @@ impl Project {
                         mute: false,
                         solo: false,
                         volume_envelope: Vec::new(),
+                        fx: Vec::new(),
                         items: Vec::new(),
                     }),
                 );
@@ -994,8 +1072,108 @@ impl Project {
                     source.path = path.clone();
                 }
             }
+
+            Action::AddEffect { track, effect, index } => {
+                let kind = effect.clone().clamped().map_err(invalid)?;
+                self.track_index(*track).ok_or(ActionError::NoTrack(*track))?;
+                let id = EffectId(self.alloc_id());
+                let chain = &mut self.track_mut(*track)?.fx;
+                let index = index.unwrap_or(chain.len()).min(chain.len());
+                chain.insert(
+                    index,
+                    Effect {
+                        id,
+                        enabled: true,
+                        kind,
+                    },
+                );
+                outcome.track = Some(*track);
+                outcome.effect = Some(id);
+            }
+
+            Action::RemoveEffect { track, effect } => {
+                let chain = &mut self.track_mut(*track)?.fx;
+                let index = effect_index(chain, *effect)?;
+                chain.remove(index);
+            }
+
+            Action::MoveEffect { track, effect, index } => {
+                let chain = &mut self.track_mut(*track)?.fx;
+                let from = effect_index(chain, *effect)?;
+                let moved = chain.remove(from);
+                chain.insert((*index).min(chain.len()), moved);
+            }
+
+            Action::SetEffectEnabled {
+                track,
+                effect,
+                enabled,
+            } => {
+                let chain = &mut self.track_mut(*track)?.fx;
+                let index = effect_index(chain, *effect)?;
+                chain[index].enabled = *enabled;
+            }
+
+            Action::SetEqualizer { track, effect, bands } => {
+                let settings = EffectKind::Equalizer(crate::effect::Equalizer { bands: bands.clone() })
+                    .clamped()
+                    .map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::Equalizer(_)) {
+                    return Err(invalid("полосы бывают только у эквалайзера"));
+                }
+                target.kind = settings;
+            }
+
+            Action::SetDenoise {
+                track,
+                effect,
+                reduction_db,
+                threshold_db,
+            } => {
+                let target = self.effect_mut(*track, *effect)?;
+                let EffectKind::Denoise(denoise) = &target.kind else {
+                    return Err(invalid(
+                        "глубина и порог вычитания бывают только у шумоподавления",
+                    ));
+                };
+                let mut next = denoise.clone();
+                next.reduction_db = *reduction_db;
+                next.threshold_db = *threshold_db;
+                target.kind = EffectKind::Denoise(next).clamped().map_err(invalid)?;
+            }
+
+            Action::SetNoiseProfile {
+                track,
+                effect,
+                profile,
+            } => {
+                let target = self.effect_mut(*track, *effect)?;
+                let EffectKind::Denoise(denoise) = &target.kind else {
+                    return Err(invalid("отпечаток шума бывает только у шумоподавления"));
+                };
+                let mut next = denoise.clone();
+                next.profile = profile.clone();
+                target.kind = EffectKind::Denoise(next).clamped().map_err(invalid)?;
+            }
+
+            Action::SetGate { track, effect, gate } => {
+                let gate = gate.clamped().map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::Gate(_)) {
+                    return Err(invalid("это не гейт"));
+                }
+                target.kind = EffectKind::Gate(gate);
+            }
         }
         Ok(outcome)
+    }
+
+    /// Эффект дорожки на запись.
+    fn effect_mut(&mut self, track: TrackId, effect: EffectId) -> Result<&mut Effect, ActionError> {
+        let chain = &mut self.track_mut(track)?.fx;
+        let index = effect_index(chain, effect)?;
+        Ok(&mut chain[index])
     }
 }
 

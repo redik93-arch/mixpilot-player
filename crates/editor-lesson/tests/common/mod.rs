@@ -240,11 +240,12 @@ steps:
         tolerance: 1
         severity: soft
         message: Длина как у преподавателя
-      - type: fx
+      - type: track
         track: 1
-        name: Эквалайзер
+        prop: sends
+        equals: 0
         severity: soft
-        message: Эквалайзер стоит на дорожке
+        message: Посылов с дорожки нет
       - type: envelope
         track: 1
         name: Pan

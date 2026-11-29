@@ -548,10 +548,12 @@ fn run(shared: Arc<Shared>, mut producer: Producer<f32>, mut jumps: Producer<(u6
                 }
             }
         }
+        // прежнее состояние доигрывает копия сведения: память эффектов нового звука не сбивается
+        let mut old_mixer = (previous.is_some() && !fade_in).then(|| mixer.clone());
         let (after, jump) = render_round(&mut mixer, &project, &bank, pos, looping, &mut block);
         if let Some((old_project, old_bank)) = previous.take() {
-            if !fade_in {
-                render_round(&mut mixer, &old_project, &old_bank, pos, looping, &mut before);
+            if let Some(old_mixer) = old_mixer.as_mut() {
+                render_round(old_mixer, &old_project, &old_bank, pos, looping, &mut before);
                 for (k, (new, old)) in block
                     .chunks_exact_mut(2)
                     .zip(before.chunks_exact(2))

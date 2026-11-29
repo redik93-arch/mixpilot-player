@@ -3,7 +3,9 @@
 mod common;
 
 use common::{check, measure, rendered, secs, Desk};
-use mixpilot_editor_core::{Action, Channels, FadeShape, Time};
+use mixpilot_editor_core::{
+    Action, Band, BandKind, Channels, EffectId, EffectType, FadeShape, NoiseProfile, Time,
+};
 use mixpilot_editor_lesson::checks::{describe_target, evaluate, ActionDone, RenderOutcome, Seen};
 use std::path::PathBuf;
 
@@ -1186,11 +1188,277 @@ fn what_sounds_from_the_recording_is_tracked() {
     );
 }
 
+fn add_effect(desk: &mut Desk, kind: EffectType) -> EffectId {
+    let track = desk.track(0);
+    desk.apply(Action::AddEffect {
+        track,
+        effect: kind.fresh(),
+        index: None,
+    })
+    .effect
+    .unwrap()
+}
+
+#[test]
+fn an_effect_is_found_by_its_name_and_its_place_in_the_chain() {
+    let (mut desk, _) = Desk::with_talk();
+    let track = desk.track(0);
+    assert_eq!(desk.see("type: fx, track: 1, name: Parametric EQ"), no("нет"));
+    let absent = desk.verdict("type: fx, track: 1, name: Parametric EQ, equals: false");
+    assert_eq!(
+        (absent.ok, absent.detail.as_str()),
+        (Some(true), "эффекта «Эквалайзер» быть не должно")
+    );
+    let missing = desk.verdict("type: fx, track: 1, name: Noise Gate, prop: enabled");
+    assert_eq!(
+        (missing.ok, missing.value.as_str(), missing.detail.as_str()),
+        (Some(false), "нет", "в цепочке дорожки нужен эффект «Гейт»")
+    );
+    assert_eq!(
+        desk.see("type: track, track: 1, prop: fxCount, equals: 0"),
+        yes("0")
+    );
+
+    let eq = add_effect(&mut desk, EffectType::Equalizer);
+    add_effect(&mut desk, EffectType::Denoise);
+    // эффект узнаётся по части названия из других программ и по своему названию
+    for name in ["Parametric EQ", "эквалайзер", "Equalizer"] {
+        assert_eq!(
+            desk.see(&format!("type: fx, track: 1, name: {name}")),
+            yes("Эквалайзер"),
+            "{name}"
+        );
+    }
+    for name in ["FIR subtract", "Denoiser", "noise reduction", "Шумоподавление"] {
+        assert_eq!(
+            desk.see(&format!("type: fx, track: 1, name: {name}")),
+            yes("Шумоподавление"),
+            "{name}"
+        );
+    }
+    assert_eq!(desk.see("type: fx, track: 1, name: Noise Gate"), no("нет"));
+    assert_eq!(desk.see("type: track, track: 1, prop: fxCount, min: 2"), yes("2"));
+
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: enabled, equals: true"),
+        yes("включён")
+    );
+    desk.apply(Action::SetEffectEnabled {
+        track,
+        effect: eq,
+        enabled: false,
+    });
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: enabled"),
+        no("в обходе")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: enabled, equals: false"),
+        yes("в обходе")
+    );
+    // эффект в обходе стоит в цепочке: он есть
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ"),
+        yes("Эквалайзер (в обходе)")
+    );
+
+    let order = "type: fx, track: 1, name: EQ, prop: position, before: FIR subtract";
+    assert_eq!(desk.see(order), yes("Эквалайзер 1-й, Шумоподавление 2-й"));
+    assert_eq!(
+        desk.verdict(order).detail,
+        "Эквалайзер раньше, чем шумоподавление"
+    );
+    desk.apply(Action::MoveEffect {
+        track,
+        effect: eq,
+        index: 1,
+    });
+    assert_eq!(desk.see(order), no("Эквалайзер 2-й, Шумоподавление 1-й"));
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: position, before: Noise Gate"),
+        no("Эквалайзер — 2-й, Гейт нет")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: position, equals: 2"),
+        yes("2")
+    );
+    desk.keep_as_reference();
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: position, near: ref, tolerance: 0.5"),
+        yes("2")
+    );
+}
+
+#[test]
+fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
+    let (mut desk, _) = Desk::with_talk();
+    let track = desk.track(0);
+    let denoise = add_effect(&mut desk, EffectType::Denoise);
+    let gate = add_effect(&mut desk, EffectType::Gate);
+    // режим словами: без отпечатка шум не вычитается
+    let mode = "type: fx, track: 1, name: denoise, prop: param, param: Mode, matches: \"subtract|вычит\"";
+    assert_eq!(desk.see(mode), no("Режим: нет отпечатка: шум не убирается"));
+    desk.apply(Action::SetNoiseProfile {
+        track,
+        effect: denoise,
+        profile: Some(NoiseProfile {
+            rate: 48_000,
+            bins: vec![-90.0; 1025],
+            from: Time::ZERO,
+            len: secs(1.0),
+        }),
+    });
+    assert_eq!(desk.see(mode), yes("Режим: вычитание шума по отпечатку"));
+
+    // числа: по английскому названию, по русскому и по его части
+    let threshold = desk
+        .verdict("type: fx, track: 1, name: Noise Gate, prop: param, param: Threshold, min: -60, max: -25");
+    assert_eq!(
+        (threshold.ok, threshold.value.as_str(), threshold.detail.as_str()),
+        (Some(true), "Порог: −45,0 дБ", "от −60,0 дБ до −25,0 дБ")
+    );
+    let hold = desk.verdict("type: fx, track: 1, name: гейт, prop: param, param: Удержание, max: 30");
+    assert_eq!(
+        (hold.ok, hold.value.as_str(), hold.detail.as_str()),
+        (Some(false), "Удержание: 50 мс", "не больше 30 мс")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: denoise, prop: param, param: глуб, min: 12"),
+        yes("Глубина: +18,0 дБ")
+    );
+    desk.apply(Action::SetDenoise {
+        track,
+        effect: denoise,
+        reduction_db: 9.0,
+        threshold_db: 6.0,
+    });
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: denoise, prop: param, param: Reduction, min: 12"),
+        no("Глубина: +9,0 дБ")
+    );
+    // как у преподавателя
+    desk.keep_as_reference();
+    desk.apply(Action::SetGate {
+        track,
+        effect: gate,
+        gate: mixpilot_editor_core::Gate {
+            threshold_db: -40.0,
+            ..Default::default()
+        },
+    });
+    let near = desk
+        .verdict("type: fx, track: 1, name: Gate, prop: param, param: Threshold, near: ref, tolerance: 3");
+    assert_eq!(
+        (near.ok, near.value.as_str(), near.detail.as_str()),
+        (Some(false), "Порог: −40,0 дБ", "±3,0 дБ от эталона (−45,0 дБ)")
+    );
+    // параметр-переключатель: «вкл» или нет
+    let flag = desk.verdict("type: fx, track: 1, name: denoise, prop: param, param: Mode, equals: true");
+    assert_eq!(
+        (flag.ok, flag.value.as_str()),
+        (Some(false), "вычитание шума по отпечатку")
+    );
+}
+
+#[test]
+fn bands_of_the_equalizer_are_found_by_kind() {
+    let (mut desk, _) = Desk::with_talk();
+    let track = desk.track(0);
+    let eq = add_effect(&mut desk, EffectType::Equalizer);
+    let filter = "type: fx, track: 1, name: EQ, prop: band, band: hpf, field: enabled";
+    let none = desk.verdict(&format!("{filter}, equals: true"));
+    assert_eq!(
+        (none.ok, none.value.as_str(), none.detail.as_str()),
+        (Some(false), "полосы нет", "в эквалайзере нужна полоса ФВЧ")
+    );
+    assert_eq!(desk.see(&format!("{filter}, equals: false")), yes("полосы нет"));
+
+    let mut off = Band::new(BandKind::Notch, 3900.0);
+    off.enabled = false;
+    let peak = Band {
+        gain_db: -6.0,
+        ..Band::new(BandKind::Peak, 1000.0)
+    };
+    desk.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![
+            Band::new(BandKind::HighPass, 100.0),
+            Band::new(BandKind::Notch, 2870.0),
+            off,
+            peak,
+        ],
+    });
+    assert_eq!(desk.see(&format!("{filter}, equals: true")), yes("ФВЧ включена"));
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: hpf, field: freq, min: 60, max: 150"),
+        yes("ФВЧ: 100 Гц")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: 0, field: freq, min: 60"),
+        yes("ФВЧ: 100 Гц")
+    );
+    // полос нескольких видов: берётся та, что подходит, даже выключенная
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: \"notch|peak\", field: freq, min: 2800, max: 2950"),
+        yes("Вырез / Полоса: 2,9 кГц (полос Вырез / Полоса: 3)")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: \"notch|peak\", field: freq, min: 3850, max: 3950"),
+        yes("Вырез / Полоса (выкл): 3,9 кГц (полос Вырез / Полоса: 3)")
+    );
+    // а если ни одна не подходит — ближайшая к нужному
+    let far = desk
+        .verdict("type: fx, track: 1, name: EQ, prop: band, band: notch, field: freq, min: 5000, max: 6000");
+    assert_eq!(
+        (far.ok, far.value.as_str(), far.detail.as_str()),
+        (
+            Some(false),
+            "Вырез (выкл): 3,9 кГц (полос Вырез: 2)",
+            "от 5,0 кГц до 6,0 кГц"
+        )
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: peak, field: gain, max: -3"),
+        yes("Полоса: −6,0 дБ")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: EQ, prop: band, band: notch, field: q, max: 0.2"),
+        yes("Вырез: 0,10 (полос Вырез: 2)")
+    );
+    // у фильтра нет усиления
+    let gain = desk.verdict("type: fx, track: 1, name: EQ, prop: band, band: hpf, field: gain, max: 0");
+    assert_eq!(
+        (gain.ok, gain.value.as_str(), gain.detail.as_str()),
+        (Some(false), "—", "у полосы ФВЧ нет поля gain")
+    );
+    // как у преподавателя
+    desk.keep_as_reference();
+    desk.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![Band::new(BandKind::HighPass, 160.0)],
+    });
+    let near = desk.verdict(
+        "type: fx, track: 1, name: EQ, prop: band, band: hpf, field: freq, near: ref, tolerance: 30",
+    );
+    assert_eq!(
+        (near.ok, near.value.as_str(), near.detail.as_str()),
+        (Some(false), "ФВЧ: 160 Гц", "±30 Гц от эталона (100 Гц)")
+    );
+}
+
 #[test]
 fn checks_the_editor_cannot_count_say_so() {
     let (desk, _) = Desk::with_talk();
     for fields in [
-        "type: fx, track: 1, name: Эквалайзер",
+        "type: fx, track: 1, name: Компрессор",
+        "type: fx, track: master, name: Эквалайзер",
+        "type: fx, track: 1, name: Эквалайзер, prop: position, before: Компрессор",
+        "type: fx, track: 1, name: Гейт, prop: param, param: Ratio",
+        "type: fx, track: 1, name: Гейт, prop: param, param: 3",
+        "type: fx, track: 1, name: Гейт, prop: band, band: hpf",
+        "type: track, track: master, prop: fxCount, equals: 0",
         "type: envelope, track: 1, name: Pan",
         "type: envelope, track: master, prop: range, max: 6",
         "type: track, track: master, prop: pan, max: 0",

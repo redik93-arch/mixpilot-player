@@ -3,6 +3,7 @@
 //! Проект хранит только описание: какой кусок какого файла где звучит. Сами записи на диске
 //! редактор не меняет никогда.
 
+use crate::effect::Effect;
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -31,6 +32,10 @@ id_type!(
 id_type!(
     /// Номер маркера или региона.
     MarkerId
+);
+id_type!(
+    /// Номер эффекта.
+    EffectId
 );
 
 /// Самый короткий элемент: короче подрезка и разрез не делают.
@@ -326,6 +331,10 @@ pub struct Track {
     /// только её ручка, и в файл огибающая не пишется.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volume_envelope: Vec<EnvPoint>,
+    /// Эффекты дорожки сверху вниз: звук проходит их по порядку до огибающей, громкости и
+    /// панорамы. Без эффектов в файл ничего не пишется.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<Effect>,
     /// Элементы по порядку начала.
     #[serde(default)]
     pub items: Vec<Item>,
@@ -339,6 +348,21 @@ impl Track {
     /// Громкость огибающей дорожки в момент `at`, дБ.
     pub fn envelope_db(&self, at: Time) -> f32 {
         envelope_db(&self.volume_envelope, at)
+    }
+
+    /// Эффект дорожки по номеру.
+    pub fn effect(&self, id: EffectId) -> Option<&Effect> {
+        self.fx.iter().find(|e| e.id == id)
+    }
+
+    /// Место эффекта в цепочке, с нуля.
+    pub fn effect_index(&self, id: EffectId) -> Option<usize> {
+        self.fx.iter().position(|e| e.id == id)
+    }
+
+    /// Хоть один эффект включён: звук дорожки идёт через цепочку.
+    pub fn has_active_effects(&self) -> bool {
+        self.fx.iter().any(|e| e.enabled)
     }
 
     /// Конец последнего элемента.
@@ -505,6 +529,20 @@ impl Project {
                     "огибающая дорожки «{}» стоит неверно: точки не по порядку или вне пределов",
                     track.name
                 ));
+            }
+            for effect in &track.fx {
+                claim(effect.id.0, "эффект")?;
+                match effect.kind.clone().clamped() {
+                    Ok(kind) if kind == effect.kind => {}
+                    Ok(_) => {
+                        return Err(format!(
+                            "у эффекта «{}» дорожки «{}» настройки вне пределов",
+                            effect.title(),
+                            track.name
+                        ))
+                    }
+                    Err(why) => return Err(format!("дорожка «{}»: {why}", track.name)),
+                }
             }
             for item in &track.items {
                 claim(item.id.0, "элемент")?;

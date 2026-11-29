@@ -3,10 +3,12 @@
 mod common;
 
 use common::{changed, lesson, lesson_dir, parse, FakeDisk, LESSON};
+use mixpilot_editor_core::{BandKind, EffectType};
 use mixpilot_editor_lesson::lesson::{
-    images_in, normalized, AudioFormat, CheckKind, EnvelopeProp, Equals, ItemProp, ItemSel, Lesson,
-    MarkerProp, Near, ProjectProp, RelativeProp, RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity,
-    SourceProp, TrackProp, TrackRef, Versus, When,
+    effect_type_of, images_in, normalized, AudioFormat, BandField, BandSel, Check, CheckKind, EnvelopeProp,
+    Equals, FxProp, ItemProp, ItemSel, Lesson, MarkerProp, Near, ParamRef, ProjectProp, RelativeProp,
+    RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp, TrackProp, TrackRef, Versus,
+    When,
 };
 use std::path::{Path, PathBuf};
 
@@ -357,7 +359,7 @@ fn every_kind_of_check_is_read() {
     let export = &lesson.step("export").unwrap().checks;
     assert_eq!(
         export.iter().map(|check| check.type_name()).collect::<Vec<_>>(),
-        ["render", "result", "result", "result", "result", "fx", "envelope", "track"]
+        ["render", "result", "result", "result", "result", "track", "envelope", "track"]
     );
     // готовый файл проверяется только по кнопке «Проверить»
     assert_eq!(
@@ -404,7 +406,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     // мягкие непосчитанные проверки урок не останавливают
     assert_eq!(
         export[5].unsupported().as_deref(),
-        Some("эффектов в редакторе пока нет")
+        Some("посылов в редакторе пока нет")
     );
     assert_eq!(
         export[6].unsupported().as_deref(),
@@ -415,13 +417,13 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     assert!(lesson.blockers().is_empty());
 
     let hard = parse(&changed(
-        "        name: Эквалайзер\n        severity: soft\n",
-        "        name: Эквалайзер\n",
+        "        equals: 0\n        severity: soft\n        message: Посылов",
+        "        equals: 0\n        message: Посылов",
     ))
     .unwrap();
     assert_eq!(
         hard.blockers(),
-        ["шаг «export», проверка «export-6»: эффектов в редакторе пока нет"]
+        ["шаг «export», проверка «export-6»: посылов в редакторе пока нет"]
     );
 
     // у мастера редактор проверяет громкость и заглушение, а соло у мастера нет
@@ -462,9 +464,9 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
             "записи со входов",
         ),
         (
-            "prop: mute\n        equals: false",
-            "prop: fxCount\n        equals: 0",
-            "эффектов",
+            "track: 1\n        prop: mute\n        equals: false",
+            "track: master\n        prop: fxCount\n        equals: 0",
+            "эффектов у мастера",
         ),
         (
             "prop: mute\n        equals: false",
@@ -1032,6 +1034,162 @@ fn a_channel_mode_is_read_as_a_lesson_word_or_a_number() {
         );
         assert_eq!(check.cond.equals, Some(Equals::Number(number)), "{equals}");
         assert_eq!(check.unsupported(), None, "режим каналов редактор проверяет");
+    }
+}
+
+/// Урок, в котором вместо проверки посылов (export-6) стоит проверка эффекта с полями `fields`.
+fn with_fx(fields: &str) -> String {
+    changed(
+        "      - type: track\n        track: 1\n        prop: sends\n        equals: 0\n",
+        &format!("      - type: fx\n        track: 1\n{fields}"),
+    )
+}
+
+fn fx_check(fields: &str) -> Check {
+    let lesson = parse(&with_fx(fields)).unwrap_or_else(|e| panic!("{fields}: {e}"));
+    lesson.step("export").unwrap().checks[5].clone()
+}
+
+#[test]
+fn an_effect_check_reads_what_to_look_at() {
+    let plain = fx_check("        name: Parametric EQ\n");
+    assert_eq!(
+        plain.kind,
+        CheckKind::Fx {
+            track: TrackRef::Number(1),
+            name: "Parametric EQ".into(),
+            prop: FxProp::Exists,
+            param: None,
+            band: None,
+            field: BandField::Freq,
+            before: None,
+        }
+    );
+    assert_eq!(plain.unsupported(), None);
+    let band = fx_check("        name: EQ\n        prop: band\n        band: \"notch|peak\"\n        field: q\n        max: 0.5\n");
+    assert!(matches!(
+        &band.kind,
+        CheckKind::Fx { prop: FxProp::Band, band: Some(BandSel { kinds }), field: BandField::Q, .. }
+            if *kinds == [BandKind::Notch, BandKind::Peak]
+    ));
+    assert_eq!(band.cond.max, Some(0.5));
+    // номер вида — как у эквалайзера REAPER: 0 — ФВЧ, 5 — ФНЧ
+    let numbered = fx_check("        name: EQ\n        prop: band\n        band: 5\n");
+    assert!(matches!(
+        &numbered.kind,
+        CheckKind::Fx { band: Some(BandSel { kinds }), .. } if *kinds == [BandKind::LowPass]
+    ));
+    let param = fx_check(
+        "        name: Noise Gate\n        prop: param\n        param: Threshold\n        max: -25\n",
+    );
+    assert!(matches!(
+        &param.kind,
+        CheckKind::Fx { prop: FxProp::Param, param: Some(ParamRef::Name(name)), .. } if name == "Threshold"
+    ));
+    assert_eq!(param.unsupported(), None);
+    let order = fx_check("        name: EQ\n        prop: position\n        before: FIR\n");
+    assert!(matches!(
+        &order.kind,
+        CheckKind::Fx { prop: FxProp::Position, before: Some(before), .. } if before == "FIR"
+    ));
+    assert_eq!(order.unsupported(), None);
+
+    // чего в редакторе нет, урок читает, но не считает
+    for (fields, why) in [
+        (
+            "        name: Компрессор\n",
+            "эффекта «Компрессор» в редакторе нет",
+        ),
+        (
+            "        name: EQ\n        prop: position\n        before: Компрессор\n",
+            "эффекта «Компрессор»",
+        ),
+        (
+            "        name: Gate\n        prop: param\n        param: Ratio\n",
+            "нет параметра «Ratio»",
+        ),
+        (
+            "        name: Gate\n        prop: param\n        param: 4\n",
+            "по названию",
+        ),
+        (
+            "        name: Gate\n        prop: band\n        band: hpf\n",
+            "только у эквалайзера",
+        ),
+    ] {
+        let check = fx_check(fields);
+        let reason = check.unsupported().unwrap_or_default();
+        assert!(reason.contains(why), "{fields}: {reason}");
+    }
+    let master = parse(&changed(
+        "      - type: track\n        track: 1\n        prop: sends\n        equals: 0\n",
+        "      - type: fx\n        track: master\n        name: EQ\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        master.step("export").unwrap().checks[5].unsupported().as_deref(),
+        Some("эффектов у мастера в редакторе нет")
+    );
+
+    for (fields, parts) in [
+        (
+            "        name: EQ\n        prop: param\n",
+            &["fx prop: param без поля param"][..],
+        ),
+        (
+            "        name: EQ\n        prop: band\n",
+            &["fx prop: band без поля band"],
+        ),
+        (
+            "        name: EQ\n        prop: band\n        band: \"notch|bell\"\n",
+            &[
+                "незнакомый вид полосы «bell»",
+                "hpf, lowshelf, peak, notch, highshelf, lpf",
+            ],
+        ),
+        (
+            "        name: EQ\n        prop: band\n        band: 6\n",
+            &["номер от 0 до 5"],
+        ),
+        (
+            "        name: EQ\n        prop: bypass\n",
+            &[
+                "в поле prop стоит «bypass»",
+                "exists, enabled, position, param, band",
+            ],
+        ),
+        (
+            "        name: EQ\n        prop: band\n        band: hpf\n        field: width\n",
+            &["в поле field"],
+        ),
+        (
+            "        name: EQ\n        prop: param\n        param: [1, 2]\n",
+            &["название параметра или его номер"],
+        ),
+        ("        prop: exists\n", &["нет поля name"]),
+    ] {
+        let mut wanted = vec!["проверка «export-6»"];
+        wanted.extend_from_slice(parts);
+        refused(&with_fx(fields), &wanted);
+    }
+}
+
+#[test]
+fn effects_are_known_by_the_words_lessons_name_them_with() {
+    for (name, kind) in [
+        ("Parametric EQ", Some(EffectType::Equalizer)),
+        ("эквалайзер", Some(EffectType::Equalizer)),
+        ("FIR subtract", Some(EffectType::Denoise)),
+        ("Denoiser", Some(EffectType::Denoise)),
+        ("Noise reduction", Some(EffectType::Denoise)),
+        ("шумоподавление", Some(EffectType::Denoise)),
+        // гейт против шума — гейт
+        ("Noise Gate", Some(EffectType::Gate)),
+        ("гейт", Some(EffectType::Gate)),
+        ("Компрессор", None),
+        ("  ", None),
+    ] {
+        assert_eq!(effect_type_of(name), kind, "{name}");
     }
 }
 

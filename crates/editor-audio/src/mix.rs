@@ -1,15 +1,18 @@
 //! Сведение проекта в звук.
 //!
 //! Один и тот же расчёт служит и воспроизведению, и готовому файлу: по снимку проекта и номеру
-//! кадра он отдаёт стерео на нужной частоте. Расчёт ничего не помнит между вызовами, поэтому
-//! любой кусок проекта можно посчитать отдельно и получить те же сэмплы.
+//! кадра он отдаёт стерео на нужной частоте. Дорожки без эффектов сводятся без памяти между
+//! вызовами: любой кусок можно посчитать отдельно и получить те же сэмплы. Эффекты помнят звук
+//! между блоками (`fx`): их цепочки живут в сведении, и звук, посчитанный блоками любой длины
+//! подряд, выходит тем же до бита.
 //!
 //! Когда запись и выход на одной частоте, а элемент стоит на границе кадра, сэмплы записи идут в
 //! выход без пересчёта: при громкости 0 дБ это те же числа, что лежат в файле.
 
+use crate::fx::Chain;
 use crate::resample::Kernel;
 use crate::wav::WavFile;
-use mixpilot_editor_core::{Item, Project, SourceId, Time, Track, TICKS_PER_SECOND};
+use mixpilot_editor_core::{EffectId, Item, Project, SourceId, Time, Track, TrackId, TICKS_PER_SECOND};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -111,6 +114,20 @@ impl Library {
     }
 }
 
+/// Кадров за один проход разгона цепочки эффектов.
+const WARM_BLOCK: usize = 4096;
+
+/// Панорама как баланс: по центру оба канала в полную силу.
+fn pan_gains(track: &Track, gain: f32) -> (f32, f32) {
+    (
+        gain * (1.0 - track.pan).clamp(0.0, 1.0),
+        gain * (1.0 + track.pan).clamp(0.0, 1.0),
+    )
+}
+
+/// Сведение. Копия сведения продолжает звук с того же места с той же памятью эффектов: так
+/// воспроизведение доигрывает прежнее состояние проекта, не сбивая звук нового.
+#[derive(Clone)]
 pub struct Mixer {
     rate: u32,
     /// Кусок записи, из которого считается текущий блок.
@@ -118,6 +135,12 @@ pub struct Mixer {
     bytes: Vec<u8>,
     /// Множитель огибающей громкости дорожки на каждом кадре блока.
     envelope: Vec<f32>,
+    /// Цепочки эффектов дорожек.
+    chains: HashMap<TrackId, Chain>,
+    /// Звук дорожки с эффектами до её громкости и панорамы.
+    track_buf: Vec<f32>,
+    /// Звук перед блоком, на котором разгоняется цепочка, начатая заново.
+    warm_buf: Vec<f32>,
 }
 
 impl Mixer {
@@ -128,6 +151,9 @@ impl Mixer {
             source_buf: Vec::new(),
             bytes: Vec::new(),
             envelope: Vec::new(),
+            chains: HashMap::new(),
+            track_buf: Vec::new(),
+            warm_buf: Vec::new(),
         }
     }
 
@@ -136,12 +162,16 @@ impl Mixer {
     }
 
     /// Посчитать стерео начиная с кадра `start` (кадр 0 — начало проекта). `out` — пары
-    /// «левый, правый»; прежнее содержимое затирается. Всё сведённое проходит через мастер: его
-    /// громкость входит в громкость каждой дорожки, а заглушённый мастер даёт тишину. Огибающая
-    /// громкости дорожки считается на каждом кадре по его месту на ленте.
+    /// «левый, правый»; прежнее содержимое затирается. Звук дорожки идёт через её эффекты, потом
+    /// через огибающую, громкость и панораму. Всё сведённое проходит через мастер: его громкость
+    /// входит в громкость каждой дорожки, а заглушённый мастер даёт тишину. Огибающая громкости
+    /// дорожки считается на каждом кадре по его месту на ленте.
     pub fn render(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
         out.fill(0.0);
         let frames = (out.len() / 2) as i64;
+        // память эффектов, которых больше нет, не нужна
+        self.chains
+            .retain(|id, _| project.track(*id).is_some_and(Track::has_active_effects));
         if frames == 0 || project.master.mute {
             return;
         }
@@ -166,35 +196,137 @@ impl Mixer {
                         .map(|frame| db_to_gain(track.envelope_db(Time::from_frames(frame, self.rate)))),
                 );
             }
-            for item in &track.items {
-                if item.mute {
-                    continue;
+            let shape = shaped.then_some(&envelope[..]);
+            let (left, right) = pan_gains(track, gain);
+            if track.has_active_effects() {
+                let mut sound = std::mem::take(&mut self.track_buf);
+                sound.resize(out.len(), 0.0);
+                self.track_through_effects(track, bank, start, &mut sound);
+                for (k, (frame, wet)) in out.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
+                    let g = shape.map_or(1.0, |shape| shape[k]);
+                    frame[0] += wet[0] * g * left;
+                    frame[1] += wet[1] * g * right;
                 }
-                let first = item.pos.to_frames_ceil(self.rate).max(start);
-                let end = item.end().to_frames_ceil(self.rate).min(start + frames);
-                if first >= end {
-                    continue;
-                }
-                let Some(file) = bank.get(item.source) else {
-                    continue;
-                };
-                let slice = &mut out[((first - start) * 2) as usize..((end - start) * 2) as usize];
-                let shape = shaped.then(|| &envelope[(first - start) as usize..(end - start) as usize]);
-                self.add_item(track, item, file, gain, shape, first, slice);
+                self.track_buf = sound;
+            } else {
+                self.add_items(track, bank, start, (left, right), shape, out);
             }
             self.envelope = envelope;
         }
     }
 
-    /// Добавить в `out` звук элемента на кадрах выхода начиная с `first`. `shape` — множитель
-    /// огибающей дорожки на тех же кадрах, если у дорожки есть огибающая.
-    #[allow(clippy::too_many_arguments)]
-    fn add_item(
+    /// Звук, который приходит на вход эффекта `effect` дорожки `track`, на кадрах выхода с
+    /// `start`: записи дорожки через её включённые эффекты выше него, до огибающей, громкости и
+    /// панорамы. Заглушение дорожки и соло здесь не важны. Если такого эффекта нет — звук после
+    /// всей цепочки. Цепочка каждый раз начинается заново и сначала разгоняется на звуке перед
+    /// `start`, как при пуске воспроизведения с этого места.
+    pub fn effect_input(
         &mut self,
         track: &Track,
+        bank: &SourceBank,
+        effect: EffectId,
+        start: i64,
+        out: &mut [f32],
+    ) {
+        let upto = track.effect_index(effect).unwrap_or(track.fx.len());
+        let mut chain = Chain::new(&track.fx[..upto], self.rate);
+        self.run_chain(track, bank, &mut chain, start, out);
+    }
+
+    /// Звук дорожки через её эффекты: цепочка дорожки продолжает с прошлого блока или собирается
+    /// заново, если эффекты переставили, добавили или убрали.
+    fn track_through_effects(&mut self, track: &Track, bank: &SourceBank, start: i64, sound: &mut [f32]) {
+        let mut chain = match self.chains.remove(&track.id) {
+            Some(chain) if chain.fits(&track.fx) => chain,
+            _ => Chain::new(&track.fx, self.rate),
+        };
+        chain.update(&track.fx);
+        self.run_chain(track, bank, &mut chain, start, sound);
+        self.chains.insert(track.id, chain);
+    }
+
+    /// Пропустить через `chain` записи дорожки на кадрах выхода с `start`; `sound` затирается.
+    /// Цепочка, которая ждёт другой блок, начинается заново и разгоняется на полсекунде звука
+    /// перед `start` и ещё на своей задержке. Записи читаются на задержку цепочки вперёд: звук
+    /// выходит на своём месте ленты.
+    fn run_chain(
+        &mut self,
+        track: &Track,
+        bank: &SourceBank,
+        chain: &mut Chain,
+        start: i64,
+        sound: &mut [f32],
+    ) {
+        if chain.is_empty() {
+            self.track_dry(track, bank, start, sound);
+            return;
+        }
+        let frames = (sound.len() / 2) as i64;
+        let latency = chain.latency() as i64;
+        if chain.next() != Some(start) {
+            chain.restart();
+            let mut warm = std::mem::take(&mut self.warm_buf);
+            warm.resize(WARM_BLOCK * 2, 0.0);
+            let mut at = start - i64::from(self.rate / 2) - latency;
+            while at < start {
+                let n = (start - at).min(WARM_BLOCK as i64) as usize;
+                let part = &mut warm[..n * 2];
+                self.track_dry(track, bank, at + latency, part);
+                chain.process(part);
+                at += n as i64;
+            }
+            self.warm_buf = warm;
+        }
+        self.track_dry(track, bank, start + latency, sound);
+        chain.process(sound);
+        chain.set_next(start + frames);
+    }
+
+    /// Записи дорожки на кадрах выхода с `start` как есть: с громкостью и фейдами элементов, без
+    /// эффектов, огибающей, громкости и панорамы дорожки. `out` затирается.
+    fn track_dry(&mut self, track: &Track, bank: &SourceBank, start: i64, out: &mut [f32]) {
+        out.fill(0.0);
+        self.add_items(track, bank, start, (1.0, 1.0), None, out);
+    }
+
+    /// Добавить в `out` звук элементов дорожки на кадрах выхода с `start`, с множителями каналов
+    /// `gains`. `shape` — множитель огибающей дорожки на тех же кадрах, если она есть.
+    fn add_items(
+        &mut self,
+        track: &Track,
+        bank: &SourceBank,
+        start: i64,
+        gains: (f32, f32),
+        shape: Option<&[f32]>,
+        out: &mut [f32],
+    ) {
+        let frames = (out.len() / 2) as i64;
+        for item in &track.items {
+            if item.mute {
+                continue;
+            }
+            let first = item.pos.to_frames_ceil(self.rate).max(start);
+            let end = item.end().to_frames_ceil(self.rate).min(start + frames);
+            if first >= end {
+                continue;
+            }
+            let Some(file) = bank.get(item.source) else {
+                continue;
+            };
+            let slice = &mut out[((first - start) * 2) as usize..((end - start) * 2) as usize];
+            let shape = shape.map(|shape| &shape[(first - start) as usize..(end - start) as usize]);
+            self.add_item(item, file, gains, shape, first, slice);
+        }
+    }
+
+    /// Добавить в `out` звук элемента на кадрах выхода начиная с `first`, с множителями левого и
+    /// правого канала `gains`. `shape` — множитель огибающей дорожки на тех же кадрах, если у
+    /// дорожки есть огибающая.
+    fn add_item(
+        &mut self,
         item: &Item,
         file: &WavFile,
-        track_gain: f32,
+        (left_gain, right_gain): (f32, f32),
         shape: Option<&[f32]>,
         first: i64,
         out: &mut [f32],
@@ -213,9 +345,6 @@ impl Mixer {
         let whole = num.div_euclid(den);
         let frac = num.rem_euclid(den);
 
-        // панорама как баланс: по центру оба канала в полную силу
-        let left_gain = track_gain * (1.0 - track.pan).clamp(0.0, 1.0);
-        let right_gain = track_gain * (1.0 + track.pan).clamp(0.0, 1.0);
         let item_gain = db_to_gain(item.gain_db);
 
         // Громкость от фейдов. Кадры, на которые фейды не попадают, отсекаются по номеру; на

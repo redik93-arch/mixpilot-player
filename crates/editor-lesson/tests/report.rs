@@ -171,8 +171,8 @@ fn the_summary_has_what_mchat_reads() {
     assert_eq!(
         summary["unchecked"][0],
         json!({
-            "id": "export-6", "step": "export", "message": "Эквалайзер стоит на дорожке",
-            "why": "эффектов в редакторе пока нет",
+            "id": "export-6", "step": "export", "message": "Посылов с дорожки нет",
+            "why": "посылов в редакторе пока нет",
         })
     );
     assert_eq!(summary["unchecked"].as_array().unwrap().len(), 3);

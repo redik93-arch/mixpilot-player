@@ -136,7 +136,7 @@ fn a_lesson_is_walked_from_the_first_step_to_the_end() {
     assert_eq!(
         unchecked,
         [
-            ("export-6", "эффектов в редакторе пока нет"),
+            ("export-6", "посылов в редакторе пока нет"),
             (
                 "export-7",
                 "в редакторе у дорожки есть только огибающая громкости (Volume)"

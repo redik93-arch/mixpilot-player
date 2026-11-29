@@ -1306,7 +1306,7 @@ fn seconds_text(seconds: f64) -> String {
     format!("{seconds:.2} с").replace('.', ",")
 }
 
-/// Частота для показа: «440 Гц», «3,2 кГц».
+/// Частота для показа: «440 Гц», «2,5 кГц».
 fn hertz_text(hz: f64) -> String {
     if hz >= 1000.0 {
         format!("{:.1} кГц", hz / 1000.0).replace('.', ",")

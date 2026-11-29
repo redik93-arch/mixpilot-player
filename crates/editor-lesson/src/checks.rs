@@ -9,11 +9,14 @@
 
 use crate::fmt;
 use crate::lesson::{
-    pattern, Check, CheckKind, Cond, EnvelopeProp, Equals, ItemProp, ItemSel, MarkerProp, Near, ProjectProp,
-    RelativeProp, RenderProp, ResultProp, SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
+    effect_type_of, find_param, pattern, BandField, BandSel, Check, CheckKind, Cond, EnvelopeProp, Equals,
+    FxProp, ItemProp, ItemSel, MarkerProp, Near, ParamRef, ProjectProp, RelativeProp, RenderProp, ResultProp,
+    SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
 };
 use mixpilot_editor_audio::Measure;
-use mixpilot_editor_core::{Channels, EnvPoint, Item, Marker, Project, Track, TrackId};
+use mixpilot_editor_core::{
+    Band, Channels, Effect, EffectKind, EnvPoint, Item, Marker, Project, Track, TrackId,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -146,6 +149,8 @@ enum Unit {
     Channels,
     /// Уровень звона: «−38,0 дБFS», а без звона «звона нет».
     Ring,
+    /// Время параметра эффекта в миллисекундах: «1,0 мс», «200 мс».
+    Millis,
 }
 
 impl Unit {
@@ -169,6 +174,10 @@ impl Unit {
             Unit::Correlation => "—".into(),
             Unit::Ring if v == f64::NEG_INFINITY => "звона нет".into(),
             Unit::Ring => fmt::level(v, "дБFS"),
+            Unit::Millis if v.is_finite() => {
+                format!("{} мс", fmt::fixed(v, if v.abs() < 10.0 { 1 } else { 0 }))
+            }
+            Unit::Millis => "—".into(),
             Unit::Channels => Channels::ALL
                 .into_iter()
                 .find(|mode| f64::from(mode.number()) == v)
@@ -187,7 +196,7 @@ impl Unit {
             Unit::Level(_) | Unit::Gain | Unit::Spread | Unit::Ring => format!("{} дБ", fmt::fixed(v, 1)),
             Unit::Whole | Unit::SignedWhole | Unit::Channels => fmt::whole(v),
             Unit::Percent => format!("{}%", fmt::whole(v)),
-            Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation => self.show(v),
+            Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation | Unit::Millis => self.show(v),
         }
     }
 
@@ -808,6 +817,13 @@ fn eval_track(track_ref: Option<&TrackRef>, prop: TrackProp, cond: &Cond, ctx: &
             Unit::Whole,
             reference.map(|track| track.items.len() as f64),
         ),
+        // эффекты в обходе тоже стоят в цепочке
+        TrackProp::FxCount => judge(
+            track.fx.len() as f64,
+            cond,
+            Unit::Whole,
+            reference.map(|track| track.fx.len() as f64),
+        ),
         _ => Verdict::new(
             false,
             "—",
@@ -840,6 +856,269 @@ fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
             "—",
             format!("свойства {} у мастера редактора нет", prop.name()),
         ),
+    }
+}
+
+// ---------------------------------------------------------------- эффекты
+
+/// Эффект дорожки, который проверка ищет по имени: первый в цепочке эффект того же вида, и его
+/// место с единицы.
+fn find_effect<'a>(track: &'a Track, name: &str) -> Option<(usize, &'a Effect)> {
+    let kind = effect_type_of(name)?;
+    track
+        .fx
+        .iter()
+        .enumerate()
+        .find(|(_, effect)| effect.kind.kind() == kind)
+        .map(|(index, effect)| (index + 1, effect))
+}
+
+/// Как эффект называет экран: по-редакторски, а если такого в редакторе нет — как в уроке.
+fn effect_title(name: &str) -> String {
+    effect_type_of(name).map_or_else(|| name.to_string(), |kind| kind.title().to_string())
+}
+
+/// Слово параметра вида «вкл»: так плагины пишут включённый переключатель.
+fn is_on_text(text: &str) -> bool {
+    matches!(
+        text.trim().to_lowercase().as_str(),
+        "on" | "yes" | "true" | "1" | "вкл" | "да"
+    )
+}
+
+/// В чём измеряется параметр эффекта: по тому, как он написан в окне.
+fn param_unit(text: &str) -> Unit {
+    if text.ends_with(" дБ") {
+        Unit::Gain
+    } else if text.ends_with(" мс") {
+        Unit::Millis
+    } else {
+        Unit::Number
+    }
+}
+
+fn bands_of<'a>(effect: &'a Effect, sel: &BandSel) -> Vec<&'a Band> {
+    match &effect.kind {
+        EffectKind::Equalizer(eq) => eq
+            .bands
+            .iter()
+            .filter(|band| sel.kinds.contains(&band.kind))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Поле полосы как число и как оно пишется. `None` — у полосы такого вида этого поля нет.
+fn band_value(band: &Band, field: BandField) -> Option<(f64, Unit)> {
+    match field {
+        BandField::Freq => Some((f64::from(band.freq), Unit::Hertz)),
+        BandField::Gain => band
+            .kind
+            .has_gain()
+            .then(|| (f64::from(band.gain_db), Unit::Gain)),
+        BandField::Q => band
+            .kind
+            .has_width()
+            .then(|| (f64::from(band.width), Unit::Number)),
+        BandField::Enabled => None,
+    }
+}
+
+struct FxQuery<'a> {
+    name: &'a str,
+    prop: FxProp,
+    param: Option<&'a ParamRef>,
+    band: Option<&'a BandSel>,
+    field: BandField,
+    before: Option<&'a str>,
+}
+
+fn eval_fx(track_ref: &TrackRef, query: &FxQuery, cond: &Cond, ctx: &Context) -> Verdict {
+    let Some((_, track)) = find_track(ctx.project, track_ref) else {
+        return no_track(track_ref);
+    };
+    let title = effect_title(query.name);
+    let found = find_effect(track, query.name);
+    let reference = ctx
+        .reference
+        .and_then(|reference| find_track(reference, track_ref))
+        .and_then(|(_, track)| find_effect(track, query.name));
+    let needed = format!("в цепочке дорожки нужен эффект «{title}»");
+    if query.prop == FxProp::Exists {
+        let value = match found {
+            Some((_, effect)) if effect.enabled => effect.title().to_string(),
+            Some((_, effect)) => format!("{} (в обходе)", effect.title()),
+            None => "нет".into(),
+        };
+        let detail = if wants_absent(cond) {
+            format!("эффекта «{title}» быть не должно")
+        } else {
+            needed
+        };
+        return Verdict::new(holds_flag(found.is_some(), cond), value, detail);
+    }
+    let Some((place, effect)) = found else {
+        return Verdict::new(false, "нет", needed);
+    };
+    match query.prop {
+        FxProp::Exists => unreachable!("разобрано выше"),
+        FxProp::Enabled => Verdict::new(
+            holds_flag(effect.enabled, cond),
+            if effect.enabled {
+                "включён"
+            } else {
+                "в обходе"
+            },
+            if wants_absent(cond) {
+                "должен быть в обходе"
+            } else {
+                "должен быть включён"
+            },
+        ),
+        FxProp::Position => match query.before {
+            Some(before) => {
+                let other_title = effect_title(before);
+                let detail = format!("{title} раньше, чем {}", other_title.to_lowercase());
+                match find_effect(track, before) {
+                    None => Verdict::new(false, format!("{title} — {place}-й, {other_title} нет"), detail),
+                    Some((other, _)) => Verdict::new(
+                        place < other,
+                        format!("{title} {place}-й, {other_title} {other}-й"),
+                        detail,
+                    ),
+                }
+            }
+            None => judge(
+                place as f64,
+                cond,
+                Unit::Whole,
+                reference.map(|(place, _)| place as f64),
+            ),
+        },
+        FxProp::Param => {
+            let Some(ParamRef::Name(name)) = query.param else {
+                return Verdict::new(false, "—", "параметр ищется по названию");
+            };
+            let params = effect.kind.params();
+            let Some(param) = find_param(&params, name) else {
+                return Verdict::new(
+                    false,
+                    "нет параметра",
+                    format!("у эффекта «{title}» нет параметра «{name}»"),
+                );
+            };
+            match &cond.equals {
+                Some(Equals::Flag(flag)) => {
+                    return Verdict::new(
+                        is_on_text(&param.text) == *flag,
+                        param.text.clone(),
+                        format!(
+                            "{} {}",
+                            param.name,
+                            if *flag {
+                                "включён"
+                            } else {
+                                "выключен"
+                            }
+                        ),
+                    )
+                }
+                Some(Equals::Text(_)) => {}
+                _ if cond.matches.is_some() => {}
+                _ => {
+                    let reference = reference
+                        .map(|(_, effect)| effect.kind.params())
+                        .and_then(|params| find_param(&params, name).map(|param| param.value));
+                    let verdict = judge(param.value, cond, param_unit(&param.text), reference);
+                    return Verdict {
+                        value: format!("{}: {}", param.name, param.text),
+                        ..verdict
+                    };
+                }
+            }
+            // параметр словами: «Режим: вычитание шума по отпечатку»
+            Verdict::new(
+                holds_text(&param.text, cond),
+                format!("{}: {}", param.name, param.text),
+                describe_cond(cond, Unit::Number, None),
+            )
+        }
+        FxProp::Band => {
+            let Some(sel) = query.band else {
+                return Verdict::new(false, "—", "не названа полоса");
+            };
+            let label = sel.title();
+            let bands = bands_of(effect, sel);
+            if bands.is_empty() {
+                return Verdict::new(
+                    query.field == BandField::Enabled && wants_absent(cond),
+                    "полосы нет",
+                    format!("в эквалайзере нужна полоса {label}"),
+                );
+            }
+            if query.field == BandField::Enabled {
+                let on = bands.iter().any(|band| band.enabled);
+                let want = !wants_absent(cond);
+                let words = |on: bool| {
+                    format!(
+                        "{label} {}",
+                        if on {
+                            "включена"
+                        } else {
+                            "выключена"
+                        }
+                    )
+                };
+                return Verdict::new(on == want, words(on), words(want));
+            }
+            let reference = reference
+                .and_then(|(_, effect)| bands_of(effect, sel).first().copied())
+                .and_then(|band| band_value(band, query.field))
+                .map(|(value, _)| value);
+            let target = match (cond.near, cond.min, cond.max) {
+                (Some(Near::Reference), _, _) => reference,
+                (Some(Near::Value(value)), _, _) => Some(value),
+                (None, Some(min), Some(max)) => Some((min + max) / 2.0),
+                (None, min, max) => min.or(max),
+            };
+            // полос одного вида бывает несколько (два выреза на два звона): берётся та, что
+            // подходит, а если ни одна — ближайшая к нужному
+            let mut best: Option<(Verdict, &Band, f64)> = None;
+            for band in &bands {
+                let Some((value, unit)) = band_value(band, query.field) else {
+                    continue;
+                };
+                let verdict = judge(value, cond, unit, reference);
+                let distance = if verdict.ok == Some(true) {
+                    -1.0
+                } else {
+                    match target {
+                        Some(target) if value.is_finite() => (value - target).abs(),
+                        _ => f64::INFINITY,
+                    }
+                };
+                if best.as_ref().is_none_or(|(_, _, best)| distance < *best) {
+                    best = Some((verdict, band, distance));
+                }
+            }
+            let Some((verdict, band, _)) = best else {
+                return Verdict::new(
+                    false,
+                    "—",
+                    format!("у полосы {label} нет поля {}", query.field.name()),
+                );
+            };
+            let off = if band.enabled { "" } else { " (выкл)" };
+            let many = if bands.len() > 1 {
+                format!(" (полос {label}: {})", bands.len())
+            } else {
+                String::new()
+            };
+            Verdict {
+                value: format!("{label}{off}: {}{many}", verdict.value),
+                ..verdict
+            }
+        }
     }
 }
 
@@ -1552,10 +1831,29 @@ pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
             intervals,
             file,
         } => eval_source(track, *prop, intervals.as_deref(), file.as_deref(), cond, ctx),
-        // эффекты и настройки готового файла названы непосчитанными выше
-        CheckKind::Fx { .. } | CheckKind::Render { .. } => {
-            Verdict::new(None, "—", "редактор пока не проверяет это")
-        }
+        CheckKind::Fx {
+            track,
+            name,
+            prop,
+            param,
+            band,
+            field,
+            before,
+        } => eval_fx(
+            track,
+            &FxQuery {
+                name,
+                prop: *prop,
+                param: param.as_ref(),
+                band: band.as_ref(),
+                field: *field,
+                before: before.as_deref(),
+            },
+            cond,
+            ctx,
+        ),
+        // настройки готового файла названы непосчитанными выше
+        CheckKind::Render { .. } => Verdict::new(None, "—", "редактор пока не проверяет это"),
     }
 }
 
@@ -1577,7 +1875,7 @@ pub fn describe_target(check: &Check) -> String {
             overlap: false,
         } => format!("{}, стыки", track_label(track)),
         CheckKind::Gap { track, overlap: true } => format!("{}, перекрытия", track_label(track)),
-        CheckKind::Fx { track, name, .. } => format!("{name} {}", on_track(track)),
+        CheckKind::Fx { track, name, .. } => format!("{} {}", effect_title(name), on_track(track)),
         CheckKind::Envelope { track, name, .. } => format!("огибающая {name}, {}", track_label(track)),
         CheckKind::Marker { region, name, .. } => match (region, name) {
             (false, Some(name)) => format!("маркер «{name}»"),

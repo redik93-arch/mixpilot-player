@@ -8,6 +8,7 @@
 //! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки,
 //!   гул, звон, полоса речи;
 //! - `fft` — быстрое преобразование Фурье;
+//! - `fx` — эффекты дорожки в звуке: эквалайзер, шумоподавление по отпечатку, гейт;
 //! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
 //!   забирает готовое;
 //! - `output` — выход на звуковую карту.
@@ -15,6 +16,7 @@
 //! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
 
 pub mod fft;
+pub mod fx;
 pub mod measure;
 pub mod mix;
 pub mod output;
@@ -24,6 +26,9 @@ pub mod render;
 pub mod resample;
 pub mod wav;
 
+pub use fx::{
+    equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
+};
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{db_to_gain, item_peak, Library, Mixer, SourceBank};
 pub use peaks::{MinMax, Peaks};
