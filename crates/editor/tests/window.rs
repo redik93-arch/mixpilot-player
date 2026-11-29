@@ -346,6 +346,24 @@ fn the_edit_menu_says_what_will_be_undone() {
     harness.get_by_label("Отменить: Импорт записи Ctrl+Z");
     click(&mut harness, "Вернуть: Разрезать Ctrl+Shift+Z");
     assert_eq!(items(&harness), 2);
+
+    // «Переместить элементы к курсору» ждёт выделения, а с ним ставит элемент к курсору
+    let editor = &mut harness.state_mut().editor;
+    editor.clear_selection();
+    editor.go_start();
+    click(&mut harness, "Правка");
+    assert!(harness
+        .get_by_label("Переместить элементы к курсору")
+        .accesskit_node()
+        .is_disabled());
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    let right = harness.state().editor.project().tracks[0].items[1].id;
+    harness.state_mut().editor.click_item(right, false);
+    click(&mut harness, "Правка");
+    click(&mut harness, "Переместить элементы к курсору");
+    let project = harness.state().editor.project();
+    assert_eq!(project.item(right).map(|item| item.pos), Some(Time::ZERO));
 }
 
 #[test]

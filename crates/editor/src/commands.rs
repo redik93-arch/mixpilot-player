@@ -14,6 +14,8 @@ pub enum Command {
     Undo,
     Redo,
     Split,
+    /// Сдвинуть выделенные элементы так, чтобы первый из них начинался у курсора.
+    MoveToCursor,
     Delete,
     RippleDelete,
     SelectAll,
@@ -52,7 +54,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 23] = [
+    pub const ALL: [Command; 24] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -66,6 +68,7 @@ impl Command {
         Command::Delete,
         Command::SelectAll,
         Command::Split,
+        Command::MoveToCursor,
         Command::NamedMarker,
         Command::Marker,
         Command::StopReturn,
@@ -91,6 +94,7 @@ impl Command {
             Command::Undo => "Отменить",
             Command::Redo => "Вернуть",
             Command::Split => "Разрезать по курсору",
+            Command::MoveToCursor => "Переместить элементы к курсору",
             Command::Delete => "Удалить",
             Command::RippleDelete => "Удалить с подтягиванием",
             Command::SelectAll => "Выделить всё",
@@ -141,6 +145,7 @@ impl Command {
             Command::Undo => &UNDO,
             Command::Redo => &REDO,
             Command::Split => &SPLIT,
+            Command::MoveToCursor => &[],
             Command::Delete => &DELETE,
             Command::RippleDelete => &RIPPLE,
             Command::SelectAll => &SELECT_ALL,

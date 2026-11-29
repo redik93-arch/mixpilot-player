@@ -1328,6 +1328,17 @@ impl Timeline {
             editor.split();
             ui.close();
         }
+        let placed = item.pos == at;
+        if ui
+            .add_enabled(!placed, Button::new("Переместить элемент к курсору"))
+            .on_hover_text("Элемент начнётся там, где стоит курсор")
+            .on_disabled_hover_text("Элемент уже начинается у курсора")
+            .clicked()
+        {
+            editor.click_item(id, false);
+            editor.move_to_cursor();
+            ui.close();
+        }
         if ui.button("Удалить элемент").clicked() {
             editor.click_item(id, false);
             editor.delete(false);

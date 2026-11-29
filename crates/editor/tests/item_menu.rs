@@ -310,6 +310,34 @@ fn the_menu_mutes_splits_and_deletes_the_item() {
     assert!(!menu_is_open(&harness) && !fade_menu_is_open(&harness));
 }
 
+#[test]
+fn the_menu_moves_its_item_to_the_cursor() {
+    let (mut harness, _) = window_with_recording("item-menu-move", 2.0, vec![]);
+    let id = items(&harness)[0].id;
+    harness.state_mut().editor.set_cursor(Time::ZERO);
+    harness.run_steps(2);
+
+    // элемент и так начинается у курсора: переносить некуда
+    right_click_at(&mut harness, secs(1.0));
+    assert!(harness
+        .get_by_role_and_label(Role::Button, "Переместить элемент к курсору")
+        .accesskit_node()
+        .is_disabled());
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+
+    // курсор правее начала: элемент встаёт к нему одним шагом отмены
+    harness.state_mut().editor.set_cursor(secs(0.5));
+    harness.run_steps(2);
+    let before = steps(&harness);
+    right_click_at(&mut harness, secs(1.0));
+    click(&mut harness, "Переместить элемент к курсору");
+    assert!(!menu_is_open(&harness), "меню закрылось");
+    assert_eq!(recorded(&harness, id).pos, secs(0.5));
+    assert_eq!(steps(&harness), before + 1);
+    assert_eq!(undo_label(&harness), Some("Передвинуть"));
+}
+
 /// Сколько элементов на каждой дорожке.
 fn counts(harness: &Window) -> Vec<usize> {
     let project = harness.state().editor.project();
@@ -348,6 +376,17 @@ fn the_menu_belongs_to_one_item_whatever_else_is_selected() {
     click(&mut harness, "Удалить элемент");
     assert_eq!(counts(&harness), [1, 1]);
     assert_eq!(items(&harness)[0].id, first, "осталась левая половина");
+
+    // и «Переместить элемент к курсору» двигает один, свой: второй остаётся на месте
+    let second = harness.state().editor.project().tracks[1].items[0].clone();
+    harness.state_mut().editor.set_cursor(secs(0.3));
+    harness.run_steps(2);
+    right_click_at(&mut harness, secs(0.5));
+    key(&mut harness, CTRL, Key::A);
+    assert_eq!(selection(&harness).len(), 2);
+    click(&mut harness, "Переместить элемент к курсору");
+    assert_eq!(recorded(&harness, first).pos, secs(0.3));
+    assert_eq!(recorded(&harness, second.id).pos, second.pos);
 }
 
 #[test]

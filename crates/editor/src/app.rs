@@ -270,7 +270,7 @@ impl EditorApp {
             Command::Results => editor.last_export().is_some(),
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
-            Command::Delete | Command::RippleDelete => !editor.selection().is_empty(),
+            Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -323,6 +323,7 @@ impl EditorApp {
             Command::Undo => self.editor.undo(),
             Command::Redo => self.editor.redo(),
             Command::Split => self.editor.split(),
+            Command::MoveToCursor => self.editor.move_to_cursor(),
             Command::Delete => self.editor.delete(false),
             Command::RippleDelete => self.editor.delete(true),
             Command::SelectAll => self.editor.select_all(),
@@ -836,7 +837,12 @@ impl EditorApp {
                 self.menu_item(ui, Command::Undo);
                 self.menu_item(ui, Command::Redo);
                 ui.separator();
-                for command in [Command::Split, Command::Delete, Command::RippleDelete] {
+                for command in [
+                    Command::Split,
+                    Command::MoveToCursor,
+                    Command::Delete,
+                    Command::RippleDelete,
+                ] {
                     self.menu_item(ui, command);
                 }
                 ui.separator();

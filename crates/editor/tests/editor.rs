@@ -6,7 +6,7 @@ use common::{editor, scratch, secs, steady_tone, tone, wait, RATE};
 use mixpilot_editor::editor::{Editor, ExportStage, Exported, NoticeKind, Saved, DEFAULT_RATE};
 use mixpilot_editor::media::Wave;
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, FadeShape, MarkerId, Time};
+use mixpilot_editor_core::{file, Action, FadeShape, JournalEvent, MarkerId, Time};
 use std::fs;
 use std::sync::Arc;
 
@@ -214,6 +214,90 @@ fn split_cuts_at_the_cursor() {
     }
     assert_eq!(editor.project().item_count(), 7);
     assert_eq!(editor.session().serial(), steps);
+}
+
+#[test]
+fn selected_items_move_to_the_cursor_together() {
+    let dir = scratch("move-to-cursor");
+    let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+    tone(&a, RATE, 2, 2.0);
+    tone(&b, RATE, 2, 2.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[a, b]);
+    let top = editor.project().tracks[0].items[0].id;
+    let bottom = editor.project().tracks[1].items[0].id;
+    editor.apply(Action::Move {
+        items: vec![bottom],
+        delta: secs(1.0),
+        track_delta: 0,
+    });
+    let starts = |editor: &Editor| {
+        let project = editor.project();
+        (project.tracks[0].items[0].pos, project.tracks[1].items[0].pos)
+    };
+
+    // ничего не выделено: двигать нечего
+    editor.clear_selection();
+    editor.set_cursor(secs(2.5));
+    let before = editor.session().serial();
+    editor.move_to_cursor();
+    assert_eq!(starts(&editor), (Time::ZERO, secs(1.0)));
+    assert_eq!(editor.session().serial(), before);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Ничего не выделено: щёлкните по элементу, который нужно переместить".into()
+        )
+    );
+
+    // выделены оба: первый встаёт к курсору, второй едет за ним по своей дорожке
+    editor.click_item(top, false);
+    editor.click_item(bottom, true);
+    editor.move_to_cursor();
+    assert_eq!(starts(&editor), (secs(2.5), secs(3.5)));
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Элементы перемещены к курсору, на 0:02.500".into()
+        )
+    );
+    assert_eq!(editor.session().undo_label(), Some("Передвинуть"));
+    // урок видит в журнале обычный перенос элементов
+    let last = &editor.session().journal().last().expect("запись в журнале").event;
+    assert!(
+        matches!(last, JournalEvent::Do { code, error: None, .. } if code == "move"),
+        "{last:?}"
+    );
+
+    // уже у курсора: ни шага отмены, ни перемен
+    let moved = editor.session().serial();
+    editor.move_to_cursor();
+    assert_eq!(editor.session().serial(), moved);
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Элементы уже начинаются на 0:02.500".into())
+    );
+
+    // как в уроке: курсор в начало проекта, и элемент встаёт туда
+    editor.click_item(top, false);
+    editor.go_start();
+    editor.move_to_cursor();
+    assert_eq!(starts(&editor), (Time::ZERO, secs(3.5)));
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Элемент перемещён к курсору, на 0:00.000".into()
+        )
+    );
+
+    // каждый перенос отменяется отдельно
+    editor.undo();
+    assert_eq!(starts(&editor), (secs(2.5), secs(3.5)));
+    editor.undo();
+    assert_eq!(starts(&editor), (Time::ZERO, secs(1.0)));
 }
 
 #[test]
@@ -829,6 +913,13 @@ fn split_and_marker_follow_the_sound_while_it_plays() {
     let project = editor.project();
     assert_eq!(project.tracks[0].items[1].pos, secs(0.75));
     assert_eq!(project.markers[0].pos, secs(0.75));
+    // и элемент встаёт туда, где звучит, а не туда, откуда пустили
+    let left = project.tracks[0].items[0].id;
+    editor.click_item(left, false);
+    editor.move_to_cursor();
+    let project = editor.project();
+    assert_eq!(project.item(left).map(|item| item.pos), Some(secs(0.75)));
+    editor.undo();
 
     // звук идёт дальше с того же места, без перескока
     card.play(editor.player(), 480);

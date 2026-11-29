@@ -998,6 +998,45 @@ impl Editor {
         }
     }
 
+    /// «Переместить элементы к курсору»: выделенные элементы едут вместе, каждый по своей дорожке,
+    /// так что первый из них начинается у курсора (а во время звука — там, где звучит).
+    pub fn move_to_cursor(&mut self) {
+        let at = self.now();
+        let project = self.project();
+        let earliest = self
+            .selection
+            .iter()
+            .filter_map(|id| project.item(*id))
+            .map(|item| item.pos)
+            .min();
+        let Some(earliest) = earliest else {
+            self.info("Ничего не выделено: щёлкните по элементу, который нужно переместить");
+            return;
+        };
+        let items: Vec<ItemId> = self.selection.iter().copied().collect();
+        let count = items.len();
+        if earliest == at {
+            self.info(if count == 1 {
+                format!("Элемент уже начинается на {}", format_clock(at))
+            } else {
+                format!("Элементы уже начинаются на {}", format_clock(at))
+            });
+            return;
+        }
+        let action = Action::Move {
+            items,
+            delta: at - earliest,
+            track_delta: 0,
+        };
+        if self.apply(action).is_some() {
+            self.info(if count == 1 {
+                format!("Элемент перемещён к курсору, на {}", format_clock(at))
+            } else {
+                format!("Элементы перемещены к курсору, на {}", format_clock(at))
+            });
+        }
+    }
+
     /// Удалить выделенные элементы. С `ripple` всё, что правее на той же дорожке, подтягивается.
     pub fn delete(&mut self, ripple: bool) {
         if self.selection.is_empty() {
