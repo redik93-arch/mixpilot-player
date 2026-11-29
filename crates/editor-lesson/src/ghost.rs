@@ -221,5 +221,14 @@ pub fn describe(reference: &Project) -> Vec<String> {
             Some(end) => format!("Регион {name} с {} по {}.", clock(marker.pos), clock(end)),
         });
     }
+    // мастер называется, только когда его трогали
+    let master = &reference.master;
+    let gain = (master.gain_db != 0.0).then(|| fmt::decibels(f64::from(master.gain_db)));
+    match (master.mute, gain) {
+        (false, None) => {}
+        (false, Some(gain)) => lines.push(format!("Мастер: громкость {gain}.")),
+        (true, None) => lines.push("Мастер заглушён.".into()),
+        (true, Some(gain)) => lines.push(format!("Мастер заглушён, громкость {gain}.")),
+    }
     lines
 }

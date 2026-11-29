@@ -424,14 +424,21 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
         ["шаг «export», проверка «export-6»: эффектов в редакторе пока нет"]
     );
 
+    // у мастера редактор проверяет громкость и заглушение, а соло у мастера нет
     let master = parse(&changed(
         "track: 1\n        prop: mute",
         "track: master\n        prop: mute",
     ))
     .unwrap();
+    assert!(master.blockers().is_empty(), "{:?}", master.blockers());
+    let master_solo = parse(&changed(
+        "track: 1\n        prop: mute",
+        "track: master\n        prop: solo",
+    ))
+    .unwrap();
     assert_eq!(
-        master.blockers(),
-        ["шаг «cut», проверка «cut-10»: в редакторе пока нет мастер-дорожки"]
+        master_solo.blockers(),
+        ["шаг «cut», проверка «cut-10»: у мастера в редакторе только громкость и заглушение"]
     );
 
     // готовый файл, какого редактор не пишет

@@ -409,11 +409,12 @@ impl Check {
 
     /// Почему редактор пока не может посчитать эту проверку. `None` — может.
     ///
-    /// Формат урока описывает и то, чего в редакторе ещё нет: эффекты, огибающие, мастер-дорожку,
-    /// запись со входов. Такой урок читается, но пройти его в редакторе пока нельзя.
+    /// Формат урока описывает и то, чего в редакторе ещё нет: эффекты, огибающие, посылы, запись
+    /// со входов. Такой урок читается, но пройти его в редакторе пока нельзя.
     pub fn unsupported(&self) -> Option<String> {
         let master = |track: &TrackRef| {
-            (*track == TrackRef::Master).then(|| "в редакторе пока нет мастер-дорожки".to_string())
+            (*track == TrackRef::Master)
+                .then(|| "у мастера в редакторе только громкость и заглушение".to_string())
         };
         match &self.kind {
             CheckKind::Item { track, prop, .. } => master(track).or_else(|| match prop {
@@ -428,15 +429,16 @@ impl Check {
             CheckKind::Fx { .. } => Some("эффектов в редакторе пока нет".to_string()),
             CheckKind::Envelope { .. } => Some("огибающих в редакторе пока нет".to_string()),
             CheckKind::Marker { .. } | CheckKind::Action { .. } => None,
-            CheckKind::Track { track, prop, .. } => track.as_ref().and_then(master).or_else(|| match prop {
+            CheckKind::Track { track, prop, .. } => match prop {
                 TrackProp::Armed | TrackProp::RecInput | TrackProp::RecMon => {
                     Some("записи со входов в редакторе пока нет".to_string())
                 }
                 TrackProp::FolderDepth => Some("папок дорожек в редакторе пока нет".to_string()),
                 TrackProp::Sends | TrackProp::SendTo => Some("посылов в редакторе пока нет".to_string()),
                 TrackProp::FxCount => Some("эффектов в редакторе пока нет".to_string()),
-                _ => None,
-            }),
+                TrackProp::Exists | TrackProp::Vol | TrackProp::Mute => None,
+                _ => track.as_ref().and_then(master),
+            },
             CheckKind::Project { prop } => match prop {
                 ProjectProp::Tabs => Some("в редакторе открыт один проект, вкладок нет".to_string()),
                 ProjectProp::MediaInside => {
@@ -444,10 +446,11 @@ impl Check {
                 }
                 _ => None,
             },
-            CheckKind::Seen { what, track } => track.as_ref().and_then(master).or_else(|| match what {
+            CheckKind::Seen { what, track } => match what {
                 SeenWhat::Paused => Some("паузы в редакторе нет: стоп оставляет курсор на месте".to_string()),
-                _ => None,
-            }),
+                SeenWhat::Mute | SeenWhat::Vol => None,
+                _ => track.as_ref().and_then(master),
+            },
             CheckKind::Render { prop } => (*prop != RenderProp::Exists).then(|| {
                 "настроек готового файла в редакторе нет: он всегда WAV, стерео, 24 бита, весь проект"
                     .to_string()

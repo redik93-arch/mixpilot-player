@@ -896,6 +896,42 @@ fn track_settings_are_clamped() {
 }
 
 #[test]
+fn the_master_has_its_own_volume_and_mute() {
+    let (mut project, track, _) = one_minute();
+    assert!(project.master.is_default());
+    let step = apply(&mut project, Action::SetMasterGain { gain_db: -3.0 });
+    assert_eq!(step, mixpilot_editor_core::Outcome::default());
+    apply(&mut project, Action::SetMasterMute { mute: true });
+    assert_eq!((project.master.gain_db, project.master.mute), (-3.0, true));
+    // дорожки мастер не трогает
+    let t = project.track(track).unwrap();
+    assert_eq!((t.gain_db, t.mute), (0.0, false));
+    apply(&mut project, Action::SetMasterGain { gain_db: 100.0 });
+    assert_eq!(project.master.gain_db, 24.0);
+    let nan = Action::SetMasterGain { gain_db: f32::NAN };
+    assert!(matches!(project.applied(&nan), Err(ActionError::Invalid(_))));
+    for (action, code, label) in [
+        (
+            Action::SetMasterGain { gain_db: -6.0 },
+            "master-gain",
+            "Громкость мастера",
+        ),
+        (
+            Action::SetMasterMute { mute: true },
+            "master-mute",
+            "Заглушить мастер",
+        ),
+        (
+            Action::SetMasterMute { mute: false },
+            "master-mute",
+            "Включить мастер",
+        ),
+    ] {
+        assert_eq!((action.code(), action.label()), (code, label));
+    }
+}
+
+#[test]
 fn an_action_that_changes_nothing_is_reported() {
     let (project, track, item) = one_minute();
     for action in [
@@ -907,6 +943,8 @@ fn an_action_that_changes_nothing_is_reported() {
             track_delta: 0,
         },
         Action::SetTrackMute { track, mute: false },
+        Action::SetMasterMute { mute: false },
+        Action::SetMasterGain { gain_db: 0.0 },
         Action::RenameTrack {
             track,
             name: "проповедь".into(),

@@ -221,6 +221,35 @@ fn the_file_is_readable_text_with_a_stable_shape() {
 }
 
 #[test]
+fn the_master_is_written_only_when_it_was_touched() {
+    let dir = Path::new("/проекты");
+    let mut project = Project::new(48_000);
+    assert!(!file::to_text(&project, dir).contains("master"));
+    project = project
+        .applied(&Action::SetMasterGain { gain_db: -3.0 })
+        .unwrap()
+        .0;
+    project = project.applied(&Action::SetMasterMute { mute: true }).unwrap().0;
+    let text = file::to_text(&project, dir);
+    assert!(
+        text.contains("\"master\": {\n      \"gainDb\": -3.0,\n      \"mute\": true\n    }"),
+        "{text}"
+    );
+    assert_eq!(file::from_text(&text, dir).unwrap(), project);
+
+    // хватает чего-то одного: одной громкости или одного заглушения
+    for action in [
+        Action::SetMasterGain { gain_db: -3.0 },
+        Action::SetMasterMute { mute: true },
+    ] {
+        let touched = Project::new(48_000).applied(&action).unwrap().0;
+        let text = file::to_text(&touched, dir);
+        assert!(text.contains("\"master\""), "{action:?}: {text}");
+        assert_eq!(file::from_text(&text, dir).unwrap(), touched);
+    }
+}
+
+#[test]
 fn files_that_are_not_projects_are_refused_with_a_reason() {
     let dir = Path::new("/проекты");
     let reason = |text: &str| match file::from_text(text, dir) {
@@ -271,5 +300,6 @@ fn defaults_fill_in_fields_a_hand_written_file_leaves_out() {
     assert_eq!(item.fade_in.len, Time::ZERO);
     assert_eq!(project.tracks[0].gain_db, 0.0);
     assert!(project.markers.is_empty());
+    assert!(project.master.is_default(), "файл без мастера: мастер на 0 дБ");
     assert!(project.sources[0].path.ends_with("a.wav") && project.sources[0].path.contains("урок"));
 }

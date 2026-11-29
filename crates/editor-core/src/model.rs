@@ -196,6 +196,23 @@ impl Track {
     }
 }
 
+/// Мастер: общий звук проекта. Через него проходит всё, что слышно и что уходит в готовый файл.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Master {
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub mute: bool,
+}
+
+impl Master {
+    /// Мастер не трогали: 0 дБ и не заглушён.
+    pub fn is_default(&self) -> bool {
+        *self == Master::default()
+    }
+}
+
 /// Маркер (точка) или регион (отрезок, когда задан `end`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +244,10 @@ pub struct Project {
     /// Маркеры и регионы по порядку на ленте.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Общий звук: громкость и заглушение всего проекта. Нетронутый мастер в файл не пишется, и
+    /// файл проекта без него выглядит так же, как до мастера.
+    #[serde(default, skip_serializing_if = "Master::is_default")]
+    pub master: Master,
     /// Следующий свободный номер: один счётчик на записи, дорожки, элементы и маркеры.
     pub next_id: u64,
 }
@@ -244,6 +265,7 @@ impl Project {
             sources: Vec::new(),
             tracks: Vec::new(),
             markers: Vec::new(),
+            master: Master::default(),
             next_id: 1,
         }
     }

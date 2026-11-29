@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-/// Пределы громкости дорожки и элемента, дБ.
+/// Пределы громкости дорожки, элемента и мастера, дБ.
 pub const GAIN_MIN_DB: f32 = -150.0;
 pub const GAIN_MAX_DB: f32 = 24.0;
 
@@ -57,6 +57,14 @@ pub enum Action {
     SetTrackSolo {
         track: TrackId,
         solo: bool,
+    },
+    /// Громкость мастера: всего, что слышно и что уходит в готовый файл.
+    SetMasterGain {
+        gain_db: f32,
+    },
+    /// Заглушить мастер: не слышно ничего, и готовый файл выходит тихим.
+    SetMasterMute {
+        mute: bool,
     },
     /// Разрезать перечисленные элементы в момент `at`. Элементы, в которые момент не попадает,
     /// остаются как были.
@@ -159,6 +167,8 @@ impl Action {
             Action::SetTrackPan { .. } => "track-pan",
             Action::SetTrackMute { .. } => "track-mute",
             Action::SetTrackSolo { .. } => "track-solo",
+            Action::SetMasterGain { .. } => "master-gain",
+            Action::SetMasterMute { .. } => "master-mute",
             Action::Split { .. } => "split",
             Action::TrimStart { .. } => "trim-start",
             Action::TrimEnd { .. } => "trim-end",
@@ -194,6 +204,9 @@ impl Action {
             Action::SetTrackMute { mute: false, .. } => "Включить дорожку",
             Action::SetTrackSolo { solo: true, .. } => "Соло дорожки",
             Action::SetTrackSolo { solo: false, .. } => "Снять соло",
+            Action::SetMasterGain { .. } => "Громкость мастера",
+            Action::SetMasterMute { mute: true } => "Заглушить мастер",
+            Action::SetMasterMute { mute: false } => "Включить мастер",
             Action::Split { .. } => "Разрезать",
             Action::TrimStart { .. } => "Подрезать начало",
             Action::TrimEnd { .. } => "Подрезать конец",
@@ -478,6 +491,10 @@ impl Project {
             Action::SetTrackMute { track, mute } => self.track_mut(*track)?.mute = *mute,
 
             Action::SetTrackSolo { track, solo } => self.track_mut(*track)?.solo = *solo,
+
+            Action::SetMasterGain { gain_db } => self.master.gain_db = clamp_gain(*gain_db)?,
+
+            Action::SetMasterMute { mute } => self.master.mute = *mute,
 
             Action::Split { items, at } => {
                 let ids: BTreeSet<ItemId> = items.iter().copied().collect();

@@ -91,6 +91,49 @@ fn the_file_holds_exactly_what_the_mixer_gives() {
 }
 
 #[test]
+fn the_master_is_in_the_finished_file() {
+    let dir = scratch("render-master");
+    let mut project = sample_project(&dir);
+    let render = |project: &Project, name: &str| {
+        let spec = RenderSpec::whole_project(project, dir.join(name));
+        let report = render_to_file(
+            project,
+            &bank(project),
+            &spec,
+            &AtomicU32::new(0),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        (report, read_all(&spec.path).1)
+    };
+    let (loud, _) = render(&project, "loud.wav");
+    run(&mut project, Action::SetMasterGain { gain_db: -6.0 });
+    let (quiet, samples) = render(&project, "quiet.wav");
+    // в файле ровно то, что слышно: сведение вместе с мастером
+    let frames = project.end().to_frames_ceil(48_000) as usize;
+    let expected = mix(&project, &bank(&project), 48_000, 0, frames);
+    let step = 1.0 / 8_388_608.0;
+    assert!(samples
+        .iter()
+        .zip(&expected)
+        .all(|(got, want)| (got - want).abs() <= step));
+    assert!(
+        (quiet.peak / loud.peak - 0.501).abs() < 0.01,
+        "{} и {}",
+        quiet.peak,
+        loud.peak
+    );
+
+    // заглушённый мастер: готовый файл той же длины, но тихий
+    run(&mut project, Action::SetMasterMute { mute: true });
+    let (silent, samples) = render(&project, "silent.wav");
+    assert_eq!(silent.frames, quiet.frames);
+    assert_eq!(silent.peak, 0.0);
+    assert!(samples.iter().all(|&s| s == 0.0));
+}
+
+#[test]
 fn an_untouched_recording_comes_out_byte_for_byte() {
     let dir = scratch("render-identity");
     let samples = noise(9, 2 * 20_000, 24);

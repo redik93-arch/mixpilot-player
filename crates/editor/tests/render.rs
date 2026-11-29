@@ -441,6 +441,50 @@ fn repeat_and_a_typed_time_in_the_transport() {
     assert_eq!(harness.state().editor.cursor(), secs(754.0));
 }
 
+/// Мастер внизу ленты: громкость −3 дБ, M горит красным, а надпись на полосе говорит, что не
+/// слышно ничего.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_master_under_the_tracks() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-master");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.set_master_gain(-3.0);
+    editor.set_master_mute(true);
+    harness.run_steps(2);
+    let master = harness.get_by_label("M мастера").rect();
+    let track = harness.get_all_by_label("M").next().expect("M дорожки").rect();
+    let strip = egui::Rect::from_min_max(
+        egui::pos2(master.right() + 120.0, master.top() - 8.0),
+        egui::pos2(master.right() + 600.0, master.bottom() + 8.0),
+    );
+    let image = shoot(&mut harness, "41-мастер.png");
+    assert!(red_pixels(&image, master) > 200, "{}", red_pixels(&image, master));
+    assert_eq!(red_pixels(&image, track), 0, "M дорожки не горит");
+    assert!(
+        red_pixels(&image, strip) > 100,
+        "надпись о тишине: {}",
+        red_pixels(&image, strip)
+    );
+}
+
+/// Точка нарисована красным: кнопка заглушения горит, надпись предупреждает.
+fn red(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r - g >= 40 && r - b >= 40
+}
+
+fn red_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| red(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
 /// Точка нарисована цветом звучащего места: зелёным, в том числе вполсилы на тёмном.
 fn green(pixel: egui::Color32) -> bool {
     let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));

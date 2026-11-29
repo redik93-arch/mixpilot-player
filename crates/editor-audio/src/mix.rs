@@ -102,19 +102,22 @@ impl Mixer {
     }
 
     /// Посчитать стерео начиная с кадра `start` (кадр 0 — начало проекта). `out` — пары
-    /// «левый, правый»; прежнее содержимое затирается.
+    /// «левый, правый»; прежнее содержимое затирается. Всё сведённое проходит через мастер: его
+    /// громкость входит в громкость каждой дорожки, а заглушённый мастер даёт тишину.
     pub fn render(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
         out.fill(0.0);
         let frames = (out.len() / 2) as i64;
-        if frames == 0 {
+        if frames == 0 || project.master.mute {
             return;
         }
+        // мастер на 0 дБ — ровно единица: нетронутые куски записи по-прежнему идут бит в бит
+        let master = db_to_gain(project.master.gain_db);
         let any_solo = project.tracks.iter().any(|t| t.solo);
         for track in &project.tracks {
             if track.mute || (any_solo && !track.solo) {
                 continue;
             }
-            let gain = db_to_gain(track.gain_db);
+            let gain = db_to_gain(track.gain_db) * master;
             if gain == 0.0 {
                 continue;
             }

@@ -341,6 +341,62 @@ fn gain_pan_mute_and_solo() {
 }
 
 #[test]
+fn the_master_turns_everything_down_or_off() {
+    let dir = scratch("mix-master");
+    let stereo = noise(3, 2 * 1000, 24);
+    write_wav(&dir.join("a.wav"), 48_000, 2, SampleFormat::Pcm24, &stereo);
+    write_wav(
+        &dir.join("b.wav"),
+        48_000,
+        1,
+        SampleFormat::Float32,
+        &vec![0.25f32; 1000],
+    );
+    let mut project = Project::new(48_000);
+    let (_, track_a) = import(&mut project, &dir.join("a.wav"), Time::ZERO, None);
+    import(&mut project, &dir.join("b.wav"), Time::ZERO, None);
+    let plain = mix(&project, &bank(&project), 48_000, 0, 1000);
+
+    // мастер на −6 дБ: тише всё сразу, громкость дорожки с ним перемножается
+    let mut p = project.clone();
+    run(
+        &mut p,
+        Action::SetTrackGain {
+            track: track_a,
+            gain_db: 3.0,
+        },
+    );
+    let louder = mix(&p, &bank(&p), 48_000, 0, 1000);
+    run(&mut p, Action::SetMasterGain { gain_db: -6.0 });
+    let master = db_to_gain(-6.0);
+    let out = mix(&p, &bank(&p), 48_000, 0, 1000);
+    for (k, (got, was)) in out.iter().zip(&louder).enumerate() {
+        assert!(
+            (got - was * master).abs() < 1e-6,
+            "сэмпл {k}: {got} вместо {}",
+            was * master
+        );
+    }
+
+    // заглушённый мастер молчит, даже с соло на дорожке
+    run(
+        &mut p,
+        Action::SetTrackSolo {
+            track: track_a,
+            solo: true,
+        },
+    );
+    run(&mut p, Action::SetMasterMute { mute: true });
+    assert!(mix(&p, &bank(&p), 48_000, 0, 1000).iter().all(|&s| s == 0.0));
+
+    // мастер вернули на 0 дБ: звук ровно тот, что был, бит в бит
+    let mut p = project.clone();
+    run(&mut p, Action::SetMasterGain { gain_db: -6.0 });
+    run(&mut p, Action::SetMasterGain { gain_db: 0.0 });
+    assert_eq!(mix(&p, &bank(&p), 48_000, 0, 1000), plain);
+}
+
+#[test]
 fn fades_follow_their_shape() {
     let dir = scratch("mix-fades");
     write_wav(

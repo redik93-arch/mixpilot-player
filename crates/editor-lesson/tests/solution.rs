@@ -453,6 +453,24 @@ fn the_solution_is_told_in_words_and_numbers() {
     );
     assert_eq!(describe(&Project::new(48_000)), [] as [&str; 0]);
 
+    // мастер назван последним и только тогда, когда его трогали
+    let mut master = Desk::new();
+    master.apply(Action::SetMasterGain { gain_db: -3.0 });
+    assert_eq!(describe(master.project()), ["Мастер: громкость −3,0 дБ."]);
+    master.apply(Action::SetMasterMute { mute: true });
+    assert_eq!(
+        describe(master.project()),
+        ["Мастер заглушён, громкость −3,0 дБ."]
+    );
+    master.apply(Action::SetMasterGain { gain_db: 0.0 });
+    assert_eq!(describe(master.project()), ["Мастер заглушён."]);
+    let mut with_items = teacher.project().clone();
+    with_items.master.gain_db = -1.5;
+    assert_eq!(
+        describe(&with_items).last().map(String::as_str),
+        Some("Мастер: громкость −1,5 дБ.")
+    );
+
     // решение рассказано по порядку на ленте, в каком бы порядке оно ни лежало в файле
     let mut shuffled = teacher.project().clone();
     Arc::make_mut(&mut shuffled.tracks[0]).items.reverse();

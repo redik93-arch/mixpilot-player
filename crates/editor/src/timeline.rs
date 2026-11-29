@@ -29,6 +29,8 @@ pub const RULER_HEIGHT: f32 = 44.0;
 const MARKER_BAND: f32 = 17.0;
 pub const LANE_HEIGHT: f32 = 132.0;
 const SCROLLBAR_HEIGHT: f32 = 14.0;
+/// Полоса мастера внизу ленты.
+pub const MASTER_HEIGHT: f32 = 40.0;
 const TITLE_HEIGHT: f32 = 17.0;
 /// Мельче этого числа кадров на столбец экрана волна рисуется по самим сэмплам записи, а не
 /// по заранее посчитанным ячейкам: иначе были бы видны ступеньки.
@@ -94,6 +96,8 @@ pub struct Timeline {
     scroll_grab: Option<f32>,
     /// Тянут громкость дорожки: значение, которое запишется с концом жеста.
     gain_drag: Option<(TrackId, f32)>,
+    /// Тянут громкость мастера: значение, которое запишется с концом жеста.
+    master_drag: Option<f32>,
     /// Меню, открытое правой кнопкой на ленте дорожки: над чем оно открыто.
     menu: Option<(TrackId, MenuOn)>,
     /// В меню элемента меняют его громкость: значение, которое запишется, когда число отпустят.
@@ -485,7 +489,14 @@ impl Timeline {
         let corner = Rect::from_min_max(full.min, pos2(ruler.left(), ruler.bottom()));
         let bar = Rect::from_min_max(pos2(ruler.left(), full.bottom() - SCROLLBAR_HEIGHT), full.max);
         let bar_corner = Rect::from_min_max(pos2(full.left(), bar.top()), pos2(bar.left(), full.bottom()));
-        let body = Rect::from_min_max(pos2(full.left(), ruler.bottom()), pos2(full.right(), bar.top()));
+        let master = Rect::from_min_max(
+            pos2(full.left(), bar.top() - MASTER_HEIGHT),
+            pos2(full.right(), bar.top()),
+        );
+        let body = Rect::from_min_max(
+            pos2(full.left(), ruler.bottom()),
+            pos2(full.right(), master.top()),
+        );
 
         editor.lane_width = ruler.width().max(1.0) as f64;
         if editor.fit_pending {
@@ -521,6 +532,7 @@ impl Timeline {
         self.ghost = solution.map(|reference| ghost::ghost(&project, reference));
         self.menu_shown = false;
         self.tracks(ui, editor, &project, body);
+        self.master(ui, editor, &project, master);
         if !self.menu_shown {
             // меню пропало, пока в нём меняли громкость: её уже слышно, и она записывается, чтобы
             // на экране и в звуке не осталось того, чего нет в проекте
@@ -1321,6 +1333,12 @@ impl Timeline {
                         .custom_parser(parse_db),
                 )
                 .on_hover_text("Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число");
+            // экранный диктор и тесты отличают поле дорожки от поля мастера по имени
+            response.widget_info(|| {
+                let mut info = WidgetInfo::drag_value(true, f64::from(gain));
+                info.label = Some(format!("Громкость дорожки {}", index + 1));
+                info
+            });
             if response.changed() {
                 self.gain_drag = Some((track.id, gain));
                 editor.preview(&Action::SetTrackGain {
@@ -1349,6 +1367,104 @@ impl Timeline {
                 }
             }
         });
+    }
+
+    /// Мастер: полоса внизу ленты. Кнопка M и громкость, как у дорожки, только для всего звука
+    /// проекта сразу; с ним же собирается готовый файл.
+    fn master(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
+        let master = &project.master;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, theme::PANEL);
+        painter.hline(
+            rect.x_range(),
+            rect.top() + 0.5,
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
+        let header = Rect::from_min_max(rect.min, pos2(rect.left() + HEADER_WIDTH, rect.bottom()));
+        painter.vline(
+            header.right() - 0.5,
+            rect.y_range(),
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
+        let (note, color) = if master.mute {
+            (
+                "Мастер заглушён: не слышно ничего, и готовый файл выйдет тихим",
+                theme::ERROR,
+            )
+        } else {
+            (
+                "Общий звук проекта: всё, что слышно и что уходит в готовый файл",
+                theme::TEXT_FAINT,
+            )
+        };
+        painter.text(
+            pos2(header.right() + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            note,
+            FontId::proportional(11.5),
+            color,
+        );
+
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt("master")
+                .max_rect(header.shrink2(vec2(12.0, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.spacing_mut().item_spacing = vec2(6.0, 0.0);
+        child.label(RichText::new("Мастер").font(theme::strong(13.5)));
+        let mut mute = Button::new("M").min_size(vec2(28.0, 22.0));
+        if master.mute {
+            mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
+        }
+        let hint = if master.mute {
+            "Мастер заглушён. Нажмите, чтобы включить"
+        } else {
+            "Заглушить мастер: весь звук проекта"
+        };
+        let response = child.add(mute).on_hover_text(hint);
+        // у каждой дорожки своя кнопка M: эту экранный диктор и тесты зовут по имени мастера
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, master.mute, "M мастера"));
+        if response.clicked() {
+            editor.set_master_mute(!master.mute);
+        }
+
+        let mut gain = self.master_drag.unwrap_or(master.gain_db);
+        let response = child
+            .add(
+                DragValue::new(&mut gain)
+                    .range(GAIN_RANGE)
+                    .speed(0.1)
+                    .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
+                    .custom_parser(parse_db),
+            )
+            .on_hover_text(
+                "Громкость мастера: всего звука проекта сразу. Потяните в сторону или щёлкните, чтобы \
+                 ввести число",
+            );
+        response.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(true, f64::from(gain));
+            info.label = Some("Громкость мастера".into());
+            info
+        });
+        if response.changed() {
+            self.master_drag = Some(gain);
+            editor.preview(&Action::SetMasterGain { gain_db: gain });
+        }
+        let finished =
+            response.drag_stopped() || response.lost_focus() || !(response.dragged() || response.has_focus());
+        if finished {
+            if let Some(value) = self.master_drag.take() {
+                // Escape бросает набранное число, как у дорожки
+                let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                if !dropped && value != editor.project().master.gain_db {
+                    // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
+                    editor.apply(Action::SetMasterGain { gain_db: value });
+                } else {
+                    editor.end_preview();
+                }
+            }
+        }
     }
 
     fn lane(

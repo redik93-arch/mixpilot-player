@@ -1462,3 +1462,31 @@ fn the_cursor_goes_to_the_typed_time() {
         )
     );
 }
+
+#[test]
+fn the_master_is_heard_at_once() {
+    let dir = scratch("master-heard");
+    let wav = dir.join("a.wav");
+    // ровный тон: пик в любом куске записи один и тот же, −6 дБFS
+    steady_tone(&wav, RATE, 3.0, 1000.0, -6.0);
+    let (mut editor, mut card) = editor();
+    editor.import_files(&[wav]);
+    editor.toggle_play();
+    card.play(editor.player(), 4_800);
+    let full = card.peak;
+    assert!((full - 0.501).abs() < 0.001, "{full}");
+
+    // мастер на −6 дБ: вдвое тише, и слышно это сразу, без стопа
+    editor.set_master_gain(-6.0);
+    card.play(editor.player(), 12_000);
+    card.play(editor.player(), 4_800);
+    assert!((card.peak / full - 0.501).abs() < 0.01, "{} из {full}", card.peak);
+
+    // заглушённый мастер молчит, а дорожка при этом не заглушена
+    editor.set_master_mute(true);
+    card.play(editor.player(), 12_000);
+    card.play(editor.player(), 4_800);
+    assert_eq!(card.peak, 0.0);
+    assert!(!editor.project().tracks[0].mute);
+    assert!(editor.playing(), "звук идёт, просто его не слышно");
+}

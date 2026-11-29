@@ -1116,7 +1116,7 @@ fn checks_the_editor_cannot_count_say_so() {
     for fields in [
         "type: fx, track: 1, name: Эквалайзер",
         "type: envelope, track: 1",
-        "type: track, track: master, prop: vol, max: 0",
+        "type: track, track: master, prop: pan, max: 0",
         "type: item, track: 1, prop: chanMode, equals: 2",
         "type: project, prop: tabs, equals: 1",
         "type: project, prop: mediaInside, equals: true",
@@ -1194,4 +1194,73 @@ fn every_check_names_what_it_looks_at() {
     let (desk, _) = Desk::with_talk();
     let verdict = evaluate(&lesson.steps[0].checks[1], &desk.context());
     assert_eq!((verdict.ok, verdict.value.as_str()), (Some(true), "1"));
+}
+
+#[test]
+fn the_master_has_its_volume_and_mute_button() {
+    let (mut desk, _) = Desk::with_talk();
+    assert_eq!(desk.see("type: track, track: master, prop: exists"), yes("есть"));
+    assert_eq!(
+        desk.see("type: track, track: master, prop: vol, min: -0.5, max: 0.5"),
+        yes("0,0 дБ")
+    );
+    assert_eq!(
+        desk.see("type: track, track: master, prop: mute, equals: false"),
+        yes("нет")
+    );
+    desk.apply(Action::SetMasterGain { gain_db: -3.0 });
+    desk.apply(Action::SetMasterMute { mute: true });
+    let vol = desk.verdict("type: track, track: master, prop: vol, min: -4.5, max: -1.5");
+    assert_eq!((vol.ok, vol.value.as_str()), (Some(true), "−3,0 дБ"));
+    assert_eq!(
+        describe_target(&check("type: track, track: master, prop: vol")),
+        "мастер"
+    );
+    assert_eq!(desk.see("type: track, track: master, prop: mute"), yes("да"));
+    // дорожка при этом какой была, такой и осталась
+    assert_eq!(
+        desk.see("type: track, track: 1, prop: vol, min: -0.5, max: 0.5"),
+        yes("0,0 дБ")
+    );
+    assert_eq!(desk.see("type: track, track: 1, prop: mute"), no("нет"));
+
+    // что делали с мастером за шаг
+    let muted = desk.verdict("type: seen, what: mute, track: master");
+    assert_eq!(
+        (muted.ok, muted.detail.as_str()),
+        (Some(false), "кнопка M горела (мастер): хотя бы раз за этот шаг")
+    );
+    desk.seen.insert(Seen::MasterMute);
+    assert_eq!(desk.see("type: seen, what: mute, track: master"), yes("да"));
+    assert_eq!(desk.see("type: seen, what: mute, track: 1"), no("пока нет"));
+    assert_eq!(desk.see("type: seen, what: vol, track: master"), no("пока нет"));
+    desk.seen.insert(Seen::MasterVol);
+    assert_eq!(desk.see("type: seen, what: vol, track: master"), yes("да"));
+
+    // громкость мастера сравнивается с мастером преподавателя
+    let near = "type: track, track: master, prop: vol, near: ref, tolerance: 1.5";
+    assert_eq!(desk.verdict(near).ok, None, "решения ещё нет");
+    desk.keep_as_reference();
+    desk.apply(Action::SetMasterGain { gain_db: -4.0 });
+    let verdict = desk.verdict(near);
+    assert_eq!((verdict.ok, verdict.value.as_str()), (Some(true), "−4,0 дБ"));
+    assert_eq!(verdict.detail, "±1,5 дБ от эталона (−3,0 дБ)");
+    desk.apply(Action::SetMasterGain { gain_db: -6.0 });
+    assert_eq!(desk.see(near), no("−6,0 дБ"));
+
+    // соло и панорамы у мастера нет
+    for fields in [
+        "type: track, track: master, prop: solo",
+        "type: seen, what: pan, track: master",
+    ] {
+        let verdict = desk.verdict(fields);
+        assert_eq!(
+            (verdict.ok, verdict.detail.as_str()),
+            (
+                None,
+                "редактор пока не проверяет: у мастера в редакторе только громкость и заглушение"
+            ),
+            "{fields}"
+        );
+    }
 }

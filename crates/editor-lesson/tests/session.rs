@@ -750,6 +750,28 @@ fn repeat_is_noticed_by_the_journal_and_by_the_transport() {
 }
 
 #[test]
+fn the_master_buttons_are_noticed_like_a_tracks() {
+    // M мастера горела хотя бы раз за шаг: проверка помнит это и после того, как M погасили
+    let lesson = parse(&changed("what: playing", "what: mute\n        track: master")).unwrap();
+    let mut class = Class::with_lesson(lesson, Regime::Learn);
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    assert_eq!(class.status(0, 0), "watching", "M дорожки — не M мастера");
+    class.act(Action::SetMasterMute { mute: true });
+    class.act(Action::SetMasterMute { mute: false });
+    assert_eq!(class.status(0, 0), "ok");
+
+    // громкость мастера сдвигали больше чем на полдецибела
+    let lesson = parse(&changed("what: playing", "what: vol\n        track: master")).unwrap();
+    let mut class = Class::with_lesson(lesson, Regime::Learn);
+    class.act(Action::SetMasterGain { gain_db: -0.3 });
+    assert_eq!(class.status(0, 0), "watching");
+    class.act(Action::SetMasterGain { gain_db: -3.0 });
+    class.act(Action::SetMasterGain { gain_db: 0.0 });
+    assert_eq!(class.status(0, 0), "ok");
+}
+
+#[test]
 fn a_time_selection_is_noticed_and_remembered_for_the_step() {
     let lesson = parse(&changed("what: playing", "what: timeSel")).unwrap();
     let mut class = Class::with_lesson(lesson, Regime::Learn);

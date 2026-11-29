@@ -75,6 +75,10 @@ pub enum Seen {
     Pan(TrackId),
     /// Громкость дорожки была сдвинута.
     Vol(TrackId),
+    /// Кнопка M мастера горела.
+    MasterMute,
+    /// Громкость мастера была сдвинута.
+    MasterVol,
     /// Повтор был включён.
     Repeat,
 }
@@ -660,6 +664,9 @@ fn eval_track(track_ref: Option<&TrackRef>, prop: TrackProp, cond: &Cond, ctx: &
     let Some(track_ref) = track_ref else {
         return Verdict::new(false, "—", "в проверке не названа дорожка");
     };
+    if *track_ref == TrackRef::Master {
+        return eval_master(prop, cond, ctx);
+    }
     let found = find_track(ctx.project, track_ref);
     if prop == TrackProp::Exists {
         let value = match found {
@@ -723,6 +730,33 @@ fn eval_track(track_ref: Option<&TrackRef>, prop: TrackProp, cond: &Cond, ctx: &
             false,
             "—",
             format!("свойства {} у дорожки редактора нет", prop.name()),
+        ),
+    }
+}
+
+/// Мастер: у него в редакторе громкость и заглушение, и есть он в каждом проекте.
+fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
+    let master = &ctx.project.master;
+    match prop {
+        TrackProp::Exists => Verdict::new(holds_flag(true, cond), "есть", "мастер есть в каждом проекте"),
+        TrackProp::Vol => judge(
+            f64::from(master.gain_db),
+            cond,
+            Unit::Gain,
+            ctx.reference.map(|reference| f64::from(reference.master.gain_db)),
+        ),
+        TrackProp::Mute => {
+            let need = describe_cond(cond, Unit::Number, None);
+            Verdict::new(
+                holds_flag(master.mute, cond),
+                fmt::yes_no(master.mute),
+                if need.is_empty() { "= да".into() } else { need },
+            )
+        }
+        _ => Verdict::new(
+            false,
+            "—",
+            format!("свойства {} у мастера редактора нет", prop.name()),
         ),
     }
 }
@@ -869,10 +903,14 @@ fn eval_action(names: &[String], used: bool, ctx: &Context) -> Verdict {
 }
 
 fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Verdict {
-    let per_track = |make: fn(TrackId) -> Seen| -> Result<Seen, Verdict> {
+    // у мастера в редакторе есть кнопка M и громкость
+    let per_track = |make: fn(TrackId) -> Seen, master: Option<Seen>| -> Result<Seen, Verdict> {
         let Some(track_ref) = track_ref else {
             return Err(Verdict::new(false, "—", "в проверке не названа дорожка"));
         };
+        if *track_ref == TrackRef::Master {
+            return master.ok_or_else(|| Verdict::new(false, "—", "у мастера редактора этого нет"));
+        }
         match find_track(ctx.project, track_ref) {
             Some((_, track)) => Ok(make(track.id)),
             None => Err(no_track(track_ref)),
@@ -883,10 +921,10 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
         SeenWhat::CursorMoved => (Ok(Seen::CursorMoved), "курсор двигали"),
         SeenWhat::TimeSel => (Ok(Seen::TimeSel), "выделение времени было"),
         SeenWhat::Repeat => (Ok(Seen::Repeat), "повтор включали"),
-        SeenWhat::Mute => (per_track(Seen::Mute), "кнопка M горела"),
-        SeenWhat::Solo => (per_track(Seen::Solo), "кнопка S горела"),
-        SeenWhat::Pan => (per_track(Seen::Pan), "панораму сдвигали"),
-        SeenWhat::Vol => (per_track(Seen::Vol), "громкость меняли"),
+        SeenWhat::Mute => (per_track(Seen::Mute, Some(Seen::MasterMute)), "кнопка M горела"),
+        SeenWhat::Solo => (per_track(Seen::Solo, None), "кнопка S горела"),
+        SeenWhat::Pan => (per_track(Seen::Pan, None), "панораму сдвигали"),
+        SeenWhat::Vol => (per_track(Seen::Vol, Some(Seen::MasterVol)), "громкость меняли"),
         _ => return Verdict::new(false, "—", format!("редактор не следит за {}", what.name())),
     };
     let key = match key {

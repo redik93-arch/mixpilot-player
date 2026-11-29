@@ -1338,6 +1338,17 @@ impl Editor {
         self.apply(Action::SetTrackSolo { track, solo });
     }
 
+    /// Заглушить мастер или включить обратно: заглушённый не даёт ни звука, ни звука в готовом
+    /// файле.
+    pub fn set_master_mute(&mut self, mute: bool) {
+        self.apply(Action::SetMasterMute { mute });
+    }
+
+    /// Громкость мастера: всего, что слышно и что уходит в готовый файл.
+    pub fn set_master_gain(&mut self, gain_db: f32) {
+        self.apply(Action::SetMasterGain { gain_db });
+    }
+
     // ---- курсор и выделение ----
 
     /// Поставить курсор. Если звук идёт, он перескакивает на это место.

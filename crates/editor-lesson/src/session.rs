@@ -897,6 +897,12 @@ impl LessonSession {
                 self.seen.insert(Seen::Vol(track.id));
             }
         }
+        if world.project.master.mute {
+            self.seen.insert(Seen::MasterMute);
+        }
+        if world.project.master.gain_db.abs() > 0.5 {
+            self.seen.insert(Seen::MasterVol);
+        }
         changed |= self.actions.len() != before_actions || self.seen.len() != before_seen;
 
         // проект менялся после готового файла: его проверки ждут новой кнопки «Проверить»
