@@ -468,11 +468,13 @@ impl EffectsWindow {
         });
         ui.label(RichText::new(capitalize(effect.kind.kind().hint())).color(theme::TEXT_DIM));
         ui.add_space(4.0);
-        match &effect.kind {
+        // у полей каждого эффекта свои имена: жест над полем одного эффекта не переходит на такое же
+        // поле другого, когда в окне выбрали другой
+        ui.push_id(effect.id, |ui| match &effect.kind {
             EffectKind::Equalizer(eq) => self.equalizer(ui, editor, track, effect.id, eq, rate),
             EffectKind::Denoise(denoise) => self.denoise(ui, editor, track, effect.id, denoise),
             EffectKind::Gate(gate) => self.gate(ui, editor, track, effect.id, *gate),
-        }
+        });
     }
 
     // ---------------------------------------------------------------- эквалайзер

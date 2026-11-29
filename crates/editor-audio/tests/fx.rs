@@ -4,13 +4,14 @@
 mod common;
 
 use common::{bank, import, left, mix, mix_in_blocks, run, scratch, secs, write_wav};
+use mixpilot_editor_audio::fx::LEARN_MAX;
 use mixpilot_editor_audio::{
-    equalizer_response, learn_noise, noise_window, render_to_file, Mixer, RenderSpec, SampleFormat,
-    SourceBank, WavFile,
+    equalizer_response, learn_noise, noise_profile, noise_window, render_to_file, Chain, Mixer, NoiseLearner,
+    RenderSpec, SampleFormat, SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    Action, Band, BandKind, Denoise, EffectId, EffectKind, Equalizer, Gate, NoiseProfile, Project, Time,
-    TrackId,
+    Action, Band, BandKind, Denoise, Effect, EffectId, EffectKind, Equalizer, Gate, NoiseProfile, Project,
+    Time, TrackId,
 };
 use std::f64::consts::PI;
 use std::path::Path;
@@ -610,4 +611,466 @@ fn the_ready_file_carries_the_effects() {
     assert_eq!(file.read(0, &mut written, &mut Vec::new()).unwrap(), count);
     assert_eq!(written, mix(&project, &bank, RATE, 0, count));
     assert_ne!(left(&written), input);
+}
+
+/// Частоты от 20 Гц до 20 кГц, по 400 точек на три декады.
+fn sweep() -> Vec<f64> {
+    (0..=400)
+        .map(|i| 20.0 * 1000f64.powf(f64::from(i) / 400.0))
+        .collect()
+}
+
+#[test]
+fn notches_and_shelves_have_their_textbook_shapes() {
+    let graph = |bands: &[Band], freqs: &[f64]| {
+        equalizer_response(
+            &Equalizer {
+                bands: bands.to_vec(),
+            },
+            RATE,
+            freqs,
+        )
+    };
+    // ширина выреза — между точками −3 дБ, и высоко по частоте тоже
+    for (freq, width) in [(1000.0, 0.1), (1000.0, 1.0), (8000.0, 0.1)] {
+        let notch = Band {
+            width,
+            ..Band::new(BandKind::Notch, freq)
+        };
+        let half = 2f64.powf(f64::from(width) / 2.0);
+        let f = f64::from(freq);
+        let edges = graph(&[notch], &[f / half, f * half]);
+        let mean = (edges[0] + edges[1]) / 2.0;
+        assert!(
+            (mean + 3.0).abs() < 0.15,
+            "вырез {freq} Гц, {width} окт: края {edges:?}"
+        );
+    }
+    // полки с наклоном 1: на своей частоте половина усиления, без горба и провала по краям
+    let low = graph(&[band(BandKind::LowShelf, 200.0, 12.0)], &[20.0, 200.0, 10_000.0]);
+    assert!((low[0] - 12.0).abs() < 0.1, "{low:?}");
+    assert!((low[1] - 6.0).abs() < 0.1, "{low:?}");
+    assert!(low[2].abs() < 0.1, "{low:?}");
+    let high = graph(
+        &[band(BandKind::HighShelf, 5000.0, -9.0)],
+        &[100.0, 5000.0, 20_000.0],
+    );
+    assert!(high[0].abs() < 0.1, "{high:?}");
+    assert!((high[1] + 4.5).abs() < 0.1, "{high:?}");
+    assert!((high[2] + 9.0).abs() < 0.2, "{high:?}");
+    for (shelf, from, to) in [
+        (band(BandKind::LowShelf, 200.0, 12.0), 0.0, 12.0),
+        (band(BandKind::HighShelf, 5000.0, -9.0), -9.0, 0.0),
+    ] {
+        let curve = graph(&[shelf], &sweep());
+        let (lowest, highest) = curve
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        assert!(
+            lowest > from - 0.05 && highest < to + 0.05,
+            "{:?}: от {lowest:.3} до {highest:.3} дБ",
+            shelf.kind
+        );
+    }
+    // выключенная полоса на графике не видна
+    let off = Band {
+        enabled: false,
+        ..band(BandKind::Peak, 1000.0, -12.0)
+    };
+    assert!(graph(&[off], &sweep()).iter().all(|db| *db == 0.0));
+}
+
+/// Моно как стерео: одно и то же в обоих каналах.
+fn stereo(mono: &[f32]) -> Vec<f32> {
+    mono.iter().flat_map(|v| [*v, *v]).collect()
+}
+
+/// Пропустить моно через один гейт с этими настройками.
+fn gated(gate: Gate, mono: &[f32]) -> Vec<f32> {
+    let effect = Effect {
+        id: EffectId(1),
+        enabled: true,
+        kind: EffectKind::Gate(gate),
+    };
+    let mut chain = Chain::new([&effect], RATE);
+    let mut io = stereo(mono);
+    chain.process(&mut io);
+    left(&io)
+}
+
+#[test]
+fn the_gate_keeps_its_state_between_waves_and_after_the_sound() {
+    let quick = Gate {
+        attack_ms: 0.1,
+        hold_ms: 0.0,
+        release_ms: 5.0,
+        ..Gate::default()
+    };
+    let change = |input: &[f32], out: &[f32], range: std::ops::Range<usize>| {
+        rms_db(&out[range.clone()]) - rms_db(&input[range])
+    };
+    // открытый гейт закрывается на 3 дБ ниже порога: звук чуть тише порога проходит как есть
+    let count = frames(1.5);
+    let input: Vec<f32> = tone(1000.0, count, 0.0)
+        .iter()
+        .enumerate()
+        .map(|(n, v)| v * if n < frames(0.5) { 0.0316 } else { 0.005 })
+        .collect();
+    let out = gated(quick, &input);
+    let under = change(&input, &out, span(0.6, 1.5));
+    assert!(under.abs() < 0.05, "звук на 1 дБ под порогом: {under:.2} дБ");
+
+    // удержание: после звука гейт ещё столько открыт, сколько велено, и только потом закрывается
+    let count = frames(1.5);
+    let input = sum(&[
+        &tone(1000.0, count, -20.0)
+            .iter()
+            .enumerate()
+            .map(|(n, v)| if n < frames(0.5) { *v } else { 0.0 })
+            .collect::<Vec<f32>>(),
+        &hiss(21, count, -70.0)
+            .iter()
+            .enumerate()
+            .map(|(n, v)| if n < frames(0.5) { 0.0 } else { *v })
+            .collect::<Vec<f32>>(),
+    ]);
+    let out = gated(
+        Gate {
+            hold_ms: 150.0,
+            ..quick
+        },
+        &input,
+    );
+    let held = change(&input, &out, span(0.52, 0.62));
+    assert!(held > -1.0, "в удержании фон тише на {:.1} дБ", -held);
+    let closed = change(&input, &out, span(0.8, 1.5));
+    assert!((closed + 40.0).abs() < 1.0, "закрытый: {closed:.1} дБ");
+
+    // уровень держится между вершинами волны: низкий тон не рвётся у каждого нуля
+    let input = tone(50.0, frames(1.0), -20.0);
+    let out = gated(
+        Gate {
+            attack_ms: 10.0,
+            ..quick
+        },
+        &input,
+    );
+    let torn = max_difference(&out[span(0.2, 1.0)], &input[span(0.2, 1.0)]);
+    assert!(torn < 1e-4, "низкий тон искажён на {torn}");
+}
+
+#[test]
+fn settings_are_heard_while_the_sound_goes() {
+    let dir = scratch("fx-live");
+    let count = frames(4.0);
+    let input = sum(&[&tone(1000.0, count, -20.0), &hiss(22, count, -60.0)]);
+    let (mut project, track) = project_of(&dir, "a.wav", &input);
+    let bank = bank(&project);
+    let eq = add_effect(
+        &mut project,
+        track,
+        equalizer(&[band(BandKind::Peak, 1000.0, 0.0)]),
+    );
+    let gate = add_effect(&mut project, track, EffectKind::Gate(Gate::default()));
+    // одно сведение играет секунду за секундой, а проект между ними меняют
+    let mut mixer = Mixer::new(RATE);
+    let mut out = vec![0.0f32; count * 2];
+    let mut play = |project: &Project, second: usize| {
+        let block = frames(1.0);
+        mixer.render(
+            project,
+            &bank,
+            (second * block) as i64,
+            &mut out[second * block * 2..(second + 1) * block * 2],
+        );
+    };
+    play(&project, 0);
+    run(
+        &mut project,
+        Action::SetEqualizer {
+            track,
+            effect: eq,
+            bands: vec![band(BandKind::Peak, 1000.0, -12.0)],
+        },
+    );
+    play(&project, 1);
+    run(
+        &mut project,
+        Action::SetGate {
+            track,
+            effect: gate,
+            gate: Gate {
+                threshold_db: -20.0,
+                release_ms: 20.0,
+                ..Gate::default()
+            },
+        },
+    );
+    play(&project, 2);
+    run(
+        &mut project,
+        Action::SetEffectEnabled {
+            track,
+            effect: gate,
+            enabled: false,
+        },
+    );
+    play(&project, 3);
+    let out = left(&out);
+    let change = |range: std::ops::Range<usize>| rms_db(&out[range.clone()]) - rms_db(&input[range]);
+    let eq_cut = change(span(1.2, 2.0));
+    assert!((eq_cut + 12.0).abs() < 0.2, "эквалайзер: {eq_cut:.2} дБ");
+    let shut = change(span(2.5, 3.0));
+    assert!((shut + 52.0).abs() < 1.5, "гейт с новым порогом: {shut:.1} дБ");
+    let bypassed = change(span(3.2, 4.0));
+    assert!((bypassed + 12.0).abs() < 0.2, "гейт в обходе: {bypassed:.2} дБ");
+}
+
+#[test]
+fn a_new_band_leaves_the_sound_of_the_others_undisturbed() {
+    let dir = scratch("fx-new-band");
+    let count = frames(2.0);
+    let input = tone(100.0, count, -20.0);
+    let (mut project, track) = project_of(&dir, "a.wav", &input);
+    let bank = bank(&project);
+    let boost = band(BandKind::Peak, 100.0, 6.0);
+    let eq = add_effect(&mut project, track, equalizer(&[boost]));
+    let half = frames(1.0);
+    let play = |second: &Project| {
+        let mut mixer = Mixer::new(RATE);
+        let mut out = vec![0.0f32; count * 2];
+        mixer.render(&project, &bank, 0, &mut out[..half * 2]);
+        mixer.render(second, &bank, half as i64, &mut out[half * 2..]);
+        out
+    };
+    let mut with_band = project.clone();
+    run(
+        &mut with_band,
+        Action::SetEqualizer {
+            track,
+            effect: eq,
+            bands: vec![boost, Band::new(BandKind::Peak, 5000.0)],
+        },
+    );
+    // ровная полоса звук не меняет, а память прежних полос остаётся: ни щелчка на стыке
+    let diff = max_difference(&play(&with_band), &play(&project));
+    assert!(diff < 1e-6, "{diff}");
+}
+
+#[test]
+fn the_denoiser_subtracts_noise_power_down_to_its_depth() {
+    let dir = scratch("fx-subtract");
+    // отпечаток снят с тона, а дальше тот же тон вдвое громче: в каждой полосе мощность звука
+    // вчетверо больше отпечатка, и полоса тише на корень из 3/4
+    let count = frames(3.0);
+    let input: Vec<f32> = tone(1000.0, count, -20.0)
+        .iter()
+        .enumerate()
+        .map(|(n, v)| if n < frames(1.0) { *v } else { v * 2.0 })
+        .collect();
+    let (mut project, track) = project_of(&dir, "a.wav", &input);
+    let bank = bank(&project);
+    let denoise = add_effect(&mut project, track, EffectKind::Denoise(Denoise::default()));
+    learn(&mut project, &bank, track, denoise, &[(0.1, 0.9)]);
+    run(
+        &mut project,
+        Action::SetDenoise {
+            track,
+            effect: denoise,
+            reduction_db: 40.0,
+            threshold_db: 0.0,
+        },
+    );
+    let out = left(&mix(&project, &bank, RATE, 0, count));
+    let change = rms_db(&out[span(2.0, 2.8)]) - rms_db(&input[span(2.0, 2.8)]);
+    let expected = 20.0 * 0.75f64.sqrt().log10();
+    assert!(
+        (change - expected).abs() < 0.2,
+        "{change:.2} дБ, а нужно {expected:.2}"
+    );
+
+    // шум, который весь под линией шума, тише на глубину, но не больше
+    let count = frames(3.0);
+    let noise = hiss(23, count, -50.0);
+    let (mut project, track) = project_of(&dir, "b.wav", &noise);
+    let bank = common::bank(&project);
+    let denoise = add_effect(&mut project, track, EffectKind::Denoise(Denoise::default()));
+    learn(&mut project, &bank, track, denoise, &[(0.2, 1.0)]);
+    let set = |project: &mut Project, reduction_db: f32| {
+        run(
+            project,
+            Action::SetDenoise {
+                track,
+                effect: denoise,
+                reduction_db,
+                // линия шума так высоко над отпечатком, что весь шум под ней
+                threshold_db: 9.0,
+            },
+        );
+    };
+    set(&mut project, 10.0);
+    let mut mixer = Mixer::new(RATE);
+    let mut out = vec![0.0f32; count * 2];
+    let (first, rest) = out.split_at_mut(frames(2.0) * 2);
+    mixer.render(&project, &bank, 0, first);
+    // глубину меняют во время звука: новую слышно сразу
+    set(&mut project, 30.0);
+    mixer.render(&project, &bank, frames(2.0) as i64, rest);
+    let out = left(&out);
+    let quieter = |range: std::ops::Range<usize>| rms_db(&noise[range.clone()]) - rms_db(&out[range]);
+    let shallow = quieter(span(1.2, 2.0));
+    assert!(
+        (8.0..10.5).contains(&shallow),
+        "на глубине 10 дБ фон тише на {shallow:.1} дБ"
+    );
+    let deep = quieter(span(2.4, 3.0));
+    assert!(deep > shallow + 15.0, "на глубине 30 дБ фон тише на {deep:.1} дБ");
+}
+
+#[test]
+fn a_tone_a_quarter_wave_apart_in_the_channels_stays_whole() {
+    let dir = scratch("fx-phase");
+    let count = frames(3.0);
+    let (left_hiss, right_hiss) = (hiss(24, count, -60.0), hiss(25, count, -60.0));
+    let amp = 0.1;
+    // с первой секунды тон, у которого правый канал на четверть волны впереди левого, со второй —
+    // позади
+    let interleaved: Vec<f32> = (0..count)
+        .flat_map(|n| {
+            let t = n as f64 / f64::from(RATE);
+            let phase = 2.0 * PI * 1000.0 * t;
+            let (l, r) = if t < 1.0 {
+                (0.0, 0.0)
+            } else if t < 2.0 {
+                (amp * phase.sin(), amp * phase.cos())
+            } else {
+                (amp * phase.cos(), amp * phase.sin())
+            };
+            [l as f32 + left_hiss[n], r as f32 + right_hiss[n]]
+        })
+        .collect();
+    let path = dir.join("a.wav");
+    write_wav(&path, RATE, 2, SampleFormat::Float32, &interleaved);
+    let mut project = Project::new(RATE);
+    let (_, track) = import(&mut project, &path, Time::ZERO, None);
+    let bank = bank(&project);
+    let denoise = add_effect(&mut project, track, EffectKind::Denoise(Denoise::default()));
+    learn(&mut project, &bank, track, denoise, &[(0.1, 0.9)]);
+    let out = mix(&project, &bank, RATE, 0, count);
+    for (channel, name) in [(0, "левый"), (1, "правый")] {
+        let take = |stereo: &[f32]| -> Vec<f32> { stereo.iter().skip(channel).step_by(2).copied().collect() };
+        let (dry, wet) = (take(&interleaved), take(&out));
+        for range in [span(1.3, 1.9), span(2.3, 2.9)] {
+            let change = rms_db(&wet[range.clone()]) - rms_db(&dry[range.clone()]);
+            assert!(change.abs() < 0.5, "{name} канал, {range:?}: {change:.2} дБ");
+        }
+    }
+}
+
+#[test]
+fn the_print_takes_at_most_thirty_seconds_from_the_tape_start_on() {
+    let dir = scratch("fx-learn-limits");
+    let rate = 8000;
+    let path = dir.join("a.wav");
+    write_wav(
+        &path,
+        rate,
+        1,
+        SampleFormat::Float32,
+        &hiss(26, 40 * rate as usize, -50.0),
+    );
+    let mut project = Project::new(rate);
+    let (_, track) = import(&mut project, &path, Time::ZERO, None);
+    let bank = bank(&project);
+    let denoise = add_effect(&mut project, track, EffectKind::Denoise(Denoise::default()));
+    let print = |ranges: &[(f64, f64)]| {
+        let ranges: Vec<(Time, Time)> = ranges.iter().map(|&(a, b)| (secs(a), secs(b))).collect();
+        learn_noise(&project, &bank, track, denoise, &ranges).unwrap()
+    };
+    assert_eq!(print(&[(0.0, 40.0)]).len, LEARN_MAX);
+    assert_eq!(print(&[(0.0, 20.0), (25.0, 40.0)]).len, LEARN_MAX);
+    // отрезок, начатый раньше ленты, берётся с её начала
+    let early = print(&[(-1.0, 1.0)]);
+    assert_eq!((early.from, early.len), (Time::ZERO, secs(1.0)));
+    assert_eq!(early.bins, print(&[(0.0, 1.0)]).bins);
+}
+
+#[test]
+fn jumping_to_another_place_sounds_like_starting_there() {
+    let dir = scratch("fx-jump");
+    let count = frames(4.0);
+    let input = sum(&[&voice(27, count, 0.5, 3.6, -18.0), &hiss(28, count, -55.0)]);
+    let (mut project, track) = project_of(&dir, "a.wav", &input);
+    let bank = bank(&project);
+    add_effect(
+        &mut project,
+        track,
+        equalizer(&[Band::new(BandKind::HighPass, 80.0)]),
+    );
+    let denoise = add_effect(&mut project, track, EffectKind::Denoise(Denoise::default()));
+    learn(&mut project, &bank, track, denoise, &[(0.0, 0.45)]);
+    add_effect(&mut project, track, EffectKind::Gate(Gate::default()));
+    // играли первую секунду и перескочили дальше: звук там тот же, что при пуске с того места
+    let mut mixer = Mixer::new(RATE);
+    let mut played = vec![0.0f32; frames(1.0) * 2];
+    mixer.render(&project, &bank, 0, &mut played);
+    let (start, len) = (frames(2.5), frames(0.5));
+    let mut jumped = vec![0.0f32; len * 2];
+    mixer.render(&project, &bank, start as i64, &mut jumped);
+    let fresh = mix(&project, &bank, RATE, start as i64, len);
+    let diff = max_difference(&jumped, &fresh);
+    assert!(diff < 1e-6, "{diff}");
+}
+
+/// Отпечаток снимается окнами через четверть окна, как их считает шумоподавление: с короткой
+/// паузы выходит вчетверо больше окон, и отпечаток ровнее. Кусок короче окна не даёт ничего,
+/// каждый кусок считается сам по себе.
+#[test]
+fn the_print_is_taken_by_windows_a_quarter_window_apart() {
+    let n = noise_window(RATE);
+    let quiet = stereo(&hiss(31, n + 3 * n / 4, -50.0));
+    let mut learner = NoiseLearner::new(RATE);
+    learner.add(&quiet);
+    assert_eq!(learner.windows(), 4);
+    learner.add(&quiet[..2 * (n - 1)]);
+    assert_eq!(learner.windows(), 4);
+    learner.add(&quiet[..2 * n]);
+    assert_eq!(learner.windows(), 5);
+}
+
+/// Полоса над линией шума, у которой обе соседние под линией, звучит тише, чем дал бы её
+/// собственный множитель: соседние полосы сглаживают друг друга, и одиночные всплески шума не
+/// «звенят».
+#[test]
+fn a_lone_band_over_the_noise_line_is_softened_by_its_neighbours() {
+    let n = noise_window(RATE);
+    let bin = f64::from(RATE) / n as f64;
+    let count = frames(2.0);
+    // «шум» — два тона в соседних полосах; в полосу между ними они дают девятую часть мощности
+    let k = 100.0;
+    let around = sum(&[
+        &tone((k - 1.0) * bin, count, -20.0),
+        &tone((k + 1.0) * bin, count, -20.0),
+    ]);
+    let print = NoiseProfile {
+        rate: RATE,
+        bins: noise_profile(&stereo(&around), RATE).unwrap(),
+        from: Time::ZERO,
+        len: secs(2.0),
+    };
+    let denoise = Effect {
+        id: EffectId(1),
+        enabled: true,
+        kind: EffectKind::Denoise(Denoise {
+            reduction_db: 40.0,
+            threshold_db: 0.0,
+            profile: Some(print),
+        }),
+    };
+    let input = tone(k * bin, count, -20.0);
+    let mut io = stereo(&input);
+    Chain::new([&denoise], RATE).process(&mut io);
+    let change = rms_db(&left(&io)[span(1.0, 1.9)]) - rms_db(&input[span(1.0, 1.9)]);
+    // одним своим множителем тон стал бы тише примерно на 3 дБ, а со сглаживанием почти на 8
+    assert!((-9.5..-5.5).contains(&change), "тон изменился на {change:.1} дБ");
 }

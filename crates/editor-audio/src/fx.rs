@@ -844,5 +844,8 @@ mod tests {
         let long = noise_bins(&profile, 0.0, 4096, 48_000.0);
         assert_eq!(long.len(), 2049);
         assert!((long[20] / bins[10] - 2.0).abs() < 1e-3);
+        // полоса между полосами отпечатка берёт уровень по прямой между ними
+        let between = 10.0 * (long[21] / 2.0).log10();
+        assert!((between - (-60.0 - 10.5 * 0.02)).abs() < 1e-4, "{between}");
     }
 }

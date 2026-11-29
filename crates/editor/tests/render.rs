@@ -695,6 +695,49 @@ fn the_effects_window_of_a_track() {
     harness.state_mut().editor.choose_effect(gate);
     harness.run_steps(3);
     shoot(&mut harness, "49-эффекты-гейт.png");
+
+    // закрытая кнопка FX подсвечена, пока на дорожке есть включённые эффекты, а эффекты в обходе
+    // её не зажигают
+    harness.state_mut().editor.close_effects();
+    harness.run_steps(3);
+    let button = harness.get_by_label("Эффекты дорожки 1").rect();
+    let lit = bluish_pixels(&picture(&mut harness), button);
+    for effect in [eq, denoise, gate] {
+        harness
+            .state_mut()
+            .editor
+            .set_effect_enabled(track, effect, false);
+    }
+    harness.run_steps(3);
+    let bypassed = bluish_pixels(&picture(&mut harness), button);
+    assert!(
+        lit * 2 > (button.width() * button.height()) as usize && bypassed == 0,
+        "подсвечено {lit} точек из {}, в обходе {bypassed}",
+        (button.width() * button.height()) as usize
+    );
+}
+
+/// Нарисовать окно и вернуть картинку, не сохраняя её.
+fn picture(harness: &mut Window) -> egui::ColorImage {
+    let image = harness.render().expect("окно нарисовалось");
+    egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    )
+}
+
+/// Точки с заметной синевой: подсветка кнопки FX цветом выделения.
+fn bluish_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let pixel = image.pixels[y * image.size[0] + x];
+            i32::from(pixel.b()) - i32::from(pixel.r()) >= 60 && pixel.b() >= 120
+        })
+        .count()
 }
 
 /// Решение преподавателя с огибающей: «Показать решение» само открывает полосу огибающей, и на

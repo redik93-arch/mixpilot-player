@@ -276,6 +276,66 @@ fn learning_the_noise_ends_with_the_window_or_the_effect() {
     assert_eq!(editor.noise_learning(), None);
 }
 
+#[test]
+fn the_chosen_effect_and_the_f_key_follow_what_is_there() {
+    let (mut editor, _card, track) = noisy_editor("fx-choice");
+    editor.open_effects(track);
+    let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+    let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
+    let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    // убрали не тот эффект, что выбран: выбор остаётся
+    editor.choose_effect(eq);
+    assert!(editor.remove_effect(track, gate));
+    assert_eq!(editor.chosen_effect(), Some(eq));
+    // выбранного эффекта не стало от повтора шага: выбран первый в цепочке
+    editor.undo();
+    assert_eq!(chain(&editor), [eq, denoise, gate]);
+    editor.choose_effect(gate);
+    editor.redo();
+    assert_eq!(chain(&editor), [eq, denoise]);
+    assert_eq!(editor.chosen_effect(), Some(eq));
+
+    // клавиша F без выбранной дорожки: окно дорожки выделенного элемента
+    editor.close_effects();
+    editor.unselect_track();
+    let item = editor.project().tracks[0].items[0].id;
+    editor.click_item(item, false);
+    editor.toggle_chosen_effects();
+    assert_eq!(editor.effects_track(), Some(track));
+}
+
+#[test]
+fn only_what_was_heard_goes_into_the_print() {
+    let (mut editor, mut card, track) = noisy_editor("fx-learn-heard");
+    let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
+    let other = editor.add_effect(track, EffectType::Denoise).unwrap();
+    editor.open_effects(track);
+    editor.set_noise_learning(track, denoise, true);
+    editor.set_cursor(secs(0.1));
+    editor.toggle_play();
+    listen(&mut editor, &mut card, 0.3);
+    // галочку сняли у другого шумоподавления: это запоминание идёт дальше
+    editor.set_noise_learning(track, other, false);
+    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.3))));
+
+    // экран замер дольше секунды: такой шаг не отличить от перескока, в отпечаток он не идёт
+    let stall = RATE as usize * 3 / 2;
+    assert_eq!(card.play(editor.player(), stall), stall);
+    editor.tick();
+    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.3))));
+    listen(&mut editor, &mut card, 0.2);
+    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.5))));
+
+    // звук после последнего кадра тоже прозвучал, а окно другой дорожки кончает запоминание
+    let tail = RATE as usize / 5;
+    assert_eq!(card.play(editor.player(), tail), tail);
+    let second = editor.add_track(true).unwrap();
+    editor.open_effects(second);
+    assert_eq!(editor.noise_learning(), None);
+    let taken = profile(&editor, denoise).expect("отпечаток снят, когда открыли окно другой дорожки");
+    assert_eq!(taken.len, secs(0.7));
+}
+
 // ---------------------------------------------------------------- окно
 
 fn track_of(harness: &Window) -> TrackId {
@@ -534,4 +594,179 @@ fn the_noise_print_and_the_gate_are_set_in_the_window() {
     click(&mut harness, "Убрать эффект 1");
     assert!(matches!(effects(&harness)[..], [EffectKind::Gate(_)]));
     assert_eq!(fx_button(&harness).0, "Гейт");
+}
+
+#[test]
+fn the_band_table_and_the_chain_buttons_do_what_they_say() {
+    let (mut harness, _) = window_with_recording("fx-table", 2.0, vec![]);
+    let track = track_of(&harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(track);
+    let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+    let cut = Band {
+        gain_db: -6.0,
+        ..Band::new(BandKind::Peak, 1000.0)
+    };
+    let off = Band {
+        enabled: false,
+        ..Band::new(BandKind::Peak, 4000.0)
+    };
+    editor.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![cut, off],
+    });
+    harness.run_steps(3);
+
+    // галочка полосы выключает её и включает снова
+    click(&mut harness, "Полоса 1 включена");
+    assert!(!bands(&harness)[0].enabled);
+    click(&mut harness, "Полоса 1 включена");
+    assert!(bands(&harness)[0].enabled);
+    // другой вид полосы: усиление и выключенность остаются
+    harness.get_by_label("Вид полосы 1").click();
+    harness.run_steps(2);
+    click(&mut harness, "Низкая полка");
+    let shelf = bands(&harness)[0];
+    assert_eq!((shelf.kind, shelf.gain_db), (BandKind::LowShelf, -6.0));
+    harness.get_by_label("Вид полосы 2").click();
+    harness.run_steps(2);
+    click(&mut harness, "Вырез");
+    let notch = bands(&harness)[1];
+    assert_eq!((notch.kind, notch.enabled), (BandKind::Notch, false));
+    // крестик убирает свою полосу
+    click(&mut harness, "Убрать полосу 1");
+    assert_eq!(bands(&harness), [notch]);
+    // частоту тянут тем быстрее, чем она выше: от 4 кГц за 50 точек уходят далеко
+    let field = harness.get_by_label("Частота полосы 1").rect().center();
+    down(&mut harness, field, Modifiers::NONE);
+    for step in 1..=5 {
+        move_to(&mut harness, field + vec2(10.0 * step as f32, 0.0));
+    }
+    up(&mut harness, field + vec2(50.0, 0.0));
+    harness.run_steps(2);
+    let dragged = bands(&harness)[0].freq;
+    assert!(dragged > 4400.0, "{dragged}");
+    // больше 16 полос не бывает: кнопка «Добавить полосу» погашена
+    let editor = &mut harness.state_mut().editor;
+    editor.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![Band::new(BandKind::Peak, 500.0); 16],
+    });
+    harness.run_steps(3);
+    assert!(harness
+        .get_by_label("Добавить полосу")
+        .accesskit_node()
+        .is_disabled());
+
+    // цепочка: «ниже» и «выше» двигают на одно место, галочка ставит в обход и возвращает
+    let editor = &mut harness.state_mut().editor;
+    let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
+    let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    harness.run_steps(3);
+    click(&mut harness, "Ниже эффект 1");
+    assert_eq!(chain(&harness.state().editor), [denoise, eq, gate]);
+    click(&mut harness, "Выше эффект 3");
+    assert_eq!(chain(&harness.state().editor), [denoise, gate, eq]);
+    click(&mut harness, "Эффект 1 включён");
+    assert!(!harness.state().editor.project().tracks[0].fx[0].enabled);
+    click(&mut harness, "Эффект 1 включён");
+    assert!(harness.state().editor.project().tracks[0].fx[0].enabled);
+
+    // кнопка FX закрывает открытое окно
+    click(&mut harness, "Эффекты дорожки 1");
+    assert_eq!(harness.state().editor.effects_track(), None);
+}
+
+#[test]
+fn handles_are_taken_where_they_are_seen_and_only_there() {
+    let (mut harness, _) = live_window(vec![]);
+    add_recording(&mut harness, "fx-handles", 2.0);
+    let track = track_of(&harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(track);
+    let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+    let cut = Band {
+        gain_db: -12.0,
+        width: 2.0,
+        ..Band::new(BandKind::Peak, 2000.0)
+    };
+    let filter = Band::new(BandKind::HighPass, 1000.0);
+    editor.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![filter, cut],
+    });
+    harness.run_steps(3);
+    let graph = harness.get_by_label("График эквалайзера").rect();
+    let before = bands(&harness);
+    let steps = harness.state().editor.session().serial();
+
+    // мимо ручек протяжка ничего не берёт
+    let empty = Pos2::new(graph_x(graph, 100.0), graph_y(graph, 12.0));
+    down(&mut harness, empty, Modifiers::NONE);
+    move_to(&mut harness, empty + vec2(20.0, 0.0));
+    move_to(&mut harness, empty + vec2(40.0, -10.0));
+    up(&mut harness, empty + vec2(40.0, -10.0));
+    assert_eq!(bands(&harness), before);
+    assert_eq!(harness.state().editor.session().serial(), steps);
+
+    // ручка фильтра стоит на кривой: там её и берут; у фильтра нет усиления, тянется частота
+    let on_curve = mixpilot_editor_audio::equalizer_response(
+        &mixpilot_editor_core::Equalizer {
+            bands: before.clone(),
+        },
+        RATE,
+        &[1000.0],
+    )[0] as f32;
+    assert!(on_curve < -8.0, "{on_curve}");
+    let handle = Pos2::new(graph_x(graph, 1000.0), graph_y(graph, on_curve));
+    let to = Pos2::new(graph_x(graph, 500.0), graph_y(graph, 6.0));
+    down(&mut harness, handle, Modifiers::NONE);
+    move_to(&mut harness, handle + (to - handle) * 0.5);
+    move_to(&mut harness, to);
+    up(&mut harness, to);
+    let moved = bands(&harness)[0];
+    assert!((moved.freq - 500.0).abs() < 10.0, "{}", moved.freq);
+    assert_eq!(moved.freq.fract(), 0.0, "частота с графика — в целых герцах");
+    assert_eq!(moved.gain_db, 0.0);
+
+    // двойной щелчок по ручке новой полосы не ставит
+    let at = Pos2::new(graph_x(graph, 2000.0), graph_y(graph, -12.0));
+    double_click(&mut harness, at);
+    assert_eq!(bands(&harness).len(), 2);
+}
+
+#[test]
+fn the_noise_buttons_belong_to_their_own_denoiser() {
+    let (mut harness, _) = window_with_recording("fx-two-denoisers", 2.0, vec![]);
+    let track = track_of(&harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(track);
+    let first = editor.add_effect(track, EffectType::Denoise).unwrap();
+    let second = editor.add_effect(track, EffectType::Denoise).unwrap();
+    editor.choose_effect(first);
+    harness.run_steps(3);
+    // без отпечатка сбрасывать нечего
+    assert!(harness.get_by_label("Сбросить").accesskit_node().is_disabled());
+    click(&mut harness, "Запоминать шум");
+    assert_eq!(
+        harness.state().editor.noise_learning(),
+        Some((track, first, Time::ZERO))
+    );
+    // у второго шумоподавления галочка своя: она не стоит
+    harness.state_mut().editor.choose_effect(second);
+    harness.run_steps(3);
+    let check = harness.get_by_label("Запоминать шум");
+    assert_eq!(check.accesskit_node().toggled(), Some(Toggled::False));
+
+    // поле с незаконченным жестом пропало (выбрали другой эффект): жест брошен
+    let field = harness.get_by_label("Глубина шумоподавления").rect().center();
+    press(&mut harness, field, Modifiers::NONE);
+    type_text(&mut harness, "30");
+    assert_ne!(harness.state().editor.shown(), harness.state().editor.project());
+    harness.state_mut().editor.choose_effect(first);
+    harness.run_steps(3);
+    assert_eq!(harness.state().editor.shown(), harness.state().editor.project());
 }

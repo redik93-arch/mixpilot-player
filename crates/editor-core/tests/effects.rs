@@ -2,8 +2,8 @@
 
 use mixpilot_editor_core::effect::{BAND_GAIN_MAX_DB, FREQ_MAX, FREQ_MIN, WIDTH_MIN};
 use mixpilot_editor_core::{
-    file, Action, ActionError, Band, BandKind, Denoise, EffectId, EffectKind, EffectType, Gate, NoiseProfile,
-    Project, Time, TrackId,
+    file, Action, ActionError, Band, BandKind, Denoise, EffectId, EffectKind, EffectType, Equalizer, Gate,
+    NoiseProfile, Project, Time, TrackId,
 };
 use std::path::Path;
 
@@ -465,5 +465,117 @@ fn a_fresh_effect_has_the_usual_settings() {
         })
         .describe(),
         "отпечаток снят (1,5 с), глубина 18,0 дБ, порог +6,0 дБ"
+    );
+}
+
+#[test]
+fn a_new_band_and_a_new_effect_keep_their_limits() {
+    // частота новой полосы в пределах слышимого, а без названного места — своя у каждого вида
+    assert_eq!(Band::new(BandKind::Peak, 5.0).freq, FREQ_MIN);
+    assert_eq!(Band::new(BandKind::LowPass, 96_000.0).freq, FREQ_MAX);
+    let defaults: Vec<(BandKind, f32)> = BandKind::ALL
+        .iter()
+        .map(|kind| (*kind, Band::default_freq(*kind)))
+        .collect();
+    assert_eq!(
+        defaults,
+        [
+            (BandKind::HighPass, 100.0),
+            (BandKind::LowShelf, 200.0),
+            (BandKind::Peak, 1000.0),
+            (BandKind::Notch, 1000.0),
+            (BandKind::HighShelf, 5000.0),
+            (BandKind::LowPass, 10_000.0),
+        ]
+    );
+
+    // эффект, который кладут в цепочку уже настроенным, тоже встаёт в пределы
+    let (mut project, track) = with_track();
+    let mut loud = Band::new(BandKind::Peak, 1000.0);
+    loud.gain_db = 60.0;
+    apply(
+        &mut project,
+        Action::AddEffect {
+            track,
+            effect: EffectKind::Equalizer(Equalizer { bands: vec![loud] }),
+            index: None,
+        },
+    );
+    let EffectKind::Equalizer(eq) = &project.track(track).unwrap().fx[0].kind else {
+        panic!("не эквалайзер");
+    };
+    assert_eq!(eq.bands[0].gain_db, BAND_GAIN_MAX_DB);
+    let deep = Gate {
+        range_db: 500.0,
+        ..Gate::default()
+    };
+    apply(
+        &mut project,
+        Action::AddEffect {
+            track,
+            effect: EffectKind::Gate(deep),
+            index: None,
+        },
+    );
+    let EffectKind::Gate(gate) = project.track(track).unwrap().fx[1].kind else {
+        panic!("не гейт");
+    };
+    assert_eq!(gate.range_db, 80.0);
+}
+
+#[test]
+fn broken_numbers_and_wrong_targets_are_refused() {
+    let (mut project, track) = with_track();
+    let gate = add(&mut project, track, EffectType::Gate, None);
+    let denoise = add(&mut project, track, EffectType::Denoise, None);
+    let set_gate = |effect, gate| Action::SetGate { track, effect, gate };
+    let broken = Gate {
+        hold_ms: f32::NAN,
+        ..Gate::default()
+    };
+    assert!(matches!(
+        fails(&project, set_gate(gate, broken)),
+        ActionError::Invalid(_)
+    ));
+    // настройки гейта ставятся только гейту
+    assert!(matches!(
+        fails(&project, set_gate(denoise, Gate::default())),
+        ActionError::Invalid(_)
+    ));
+    // в отпечатке шума только числа
+    for spoiled in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad = profile();
+        bad.bins[100] = spoiled;
+        assert!(bad.validate().is_err(), "{spoiled}");
+        assert!(matches!(
+            fails(
+                &project,
+                Action::SetNoiseProfile {
+                    track,
+                    effect: denoise,
+                    profile: Some(bad)
+                }
+            ),
+            ActionError::Invalid(_)
+        ));
+    }
+    assert!(profile().validate().is_ok());
+}
+
+#[test]
+fn the_bands_of_an_equalizer_are_told_apart_in_its_description() {
+    let mut cut = Band::new(BandKind::Peak, 400.0);
+    cut.gain_db = -4.0;
+    let eq = EffectKind::Equalizer(Equalizer {
+        bands: vec![
+            Band::new(BandKind::HighPass, 100.0),
+            cut,
+            Band::new(BandKind::Notch, 2500.0),
+        ],
+    });
+    // в описании полосы через точку с запятой: внутри полосы уже есть запятая
+    assert_eq!(
+        eq.describe(),
+        "ФВЧ 100 Гц; Полоса 400 Гц −4,0 дБ, 1,00 окт; Вырез 2,5 кГц, 0,10 окт"
     );
 }

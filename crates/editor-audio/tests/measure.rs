@@ -642,6 +642,54 @@ fn a_whistle_standing_on_one_frequency_is_a_ring() {
     }
 }
 
+/// Тон, который с `at` секунды `len` секунд плавно идёт от `from` до `to` Гц, сразу на полной
+/// громкости. При `from == to` — ровный свист.
+fn glide(seconds: f64, at: f64, len: f64, from: f64, to: f64, peak_db: f64) -> Vec<f32> {
+    let amp = 10f64.powf(peak_db / 20.0);
+    let mut out = silence(RATE, seconds);
+    let first = (at * RATE as f64).round() as usize;
+    let count = (len * RATE as f64).round() as usize;
+    let mut phase = 0.0;
+    for i in 0..count.min(out.len().saturating_sub(first)) {
+        phase += 2.0 * PI * (from + (to - from) * i as f64 / count as f64) / RATE as f64;
+        out[first + i] = (amp * phase.sin()) as f32;
+    }
+    out
+}
+
+#[test]
+fn a_ring_starts_with_its_whistle_and_a_gliding_tone_is_no_ring() {
+    let bed = noise(51, RATE, 8.0, -60.0);
+    // свист сразу на полную громкость: звон начинается с первого окна, целиком лежащего в свисте
+    let abrupt = measure(
+        RATE,
+        &[&mix(&[&bed, &glide(8.0, 3.0, 1.0, 2500.0, 2500.0, -20.0)])],
+    );
+    assert_eq!(abrupt.ring_count, 1, "{:?}", abrupt.rings);
+    assert_near(abrupt.rings[0].at, 3.0, 0.03);
+    assert_near(abrupt.rings[0].hz, 2500.0, 1.0);
+
+    // второй свист громче первого: уровень звона в файле — по самому громкому
+    let two = measure(
+        RATE,
+        &[&mix(&[
+            &bed,
+            &glide(8.0, 1.0, 1.0, 1500.0, 1500.0, -30.0),
+            &glide(8.0, 4.0, 1.0, 2500.0, 2500.0, -20.0),
+        ])],
+    );
+    assert_eq!(two.ring_count, 2, "{:?}", two.rings);
+    assert!(two.rings[1].db > two.rings[0].db + 5.0, "{:?}", two.rings);
+    assert_eq!(two.ring_db, two.rings[1].db);
+
+    // тон, который плывёт по частоте (голос, сирена), не звон, даже если плывёт ровно
+    for speed in [50.0, 100.0, 200.0, 300.0] {
+        let sliding = glide(8.0, 3.0, 1.5, 2000.0, 2000.0 + speed * 1.5, -28.0);
+        let m = measure(RATE, &[&mix(&[&bed, &sliding])]);
+        assert_eq!(m.ring_count, 0, "{speed} Гц в секунду: {:?}", m.rings);
+    }
+}
+
 #[test]
 fn the_speech_band_is_the_share_of_one_to_four_kilohertz() {
     // тон посреди полосы почти весь в ней; на краях фильтры полосы срезают по 3 дБ

@@ -1256,6 +1256,11 @@ fn an_effect_is_found_by_its_name_and_its_place_in_the_chain() {
         desk.see("type: fx, track: 1, name: EQ, prop: enabled, equals: false"),
         yes("в обходе")
     );
+    assert_eq!(
+        desk.see("type: track, track: 1, prop: fxCount, equals: 2"),
+        yes("2"),
+        "эффект в обходе в цепочке считается"
+    );
     // эффект в обходе стоит в цепочке: он есть
     assert_eq!(
         desk.see("type: fx, track: 1, name: EQ"),
@@ -1321,6 +1326,11 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
     assert_eq!(
         (hold.ok, hold.value.as_str(), hold.detail.as_str()),
         (Some(false), "Удержание: 50 мс", "не больше 30 мс")
+    );
+    // точное название берёт верх над частью другого: Hold — удержание, а не порог (Threshold)
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: Gate, prop: param, param: Hold, max: 60"),
+        yes("Удержание: 50 мс")
     );
     assert_eq!(
         desk.see("type: fx, track: 1, name: denoise, prop: param, param: глуб, min: 12"),
@@ -1445,6 +1455,20 @@ fn bands_of_the_equalizer_are_found_by_kind() {
     assert_eq!(
         (near.ok, near.value.as_str(), near.detail.as_str()),
         (Some(false), "ФВЧ: 160 Гц", "±30 Гц от эталона (100 Гц)")
+    );
+    // полоса есть, но выключена: она не работает
+    desk.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands: vec![Band {
+            enabled: false,
+            ..Band::new(BandKind::HighPass, 100.0)
+        }],
+    });
+    assert_eq!(desk.see(&format!("{filter}, equals: true")), no("ФВЧ выключена"));
+    assert_eq!(
+        desk.see(&format!("{filter}, equals: false")),
+        yes("ФВЧ выключена")
     );
 }
 
