@@ -221,8 +221,9 @@ impl Mixer {
                 .enumerate()
             {
                 let g = item_gain * envelope(k);
-                frame[0] += source[0] * g * left_gain;
-                frame[1] += source[right] * g * right_gain;
+                let (l, r) = item.channels.route(source[0], source[right]);
+                frame[0] += l * g * left_gain;
+                frame[1] += r * g * right_gain;
             }
             return;
         }
@@ -256,6 +257,7 @@ impl Mixer {
                 (at - read_from) as i64,
                 rest as f64 / den as f64,
             );
+            let (l, r) = item.channels.route(l, r);
             let g = item_gain * envelope(k);
             frame[0] += l * g * left_gain;
             frame[1] += r * g * right_gain;

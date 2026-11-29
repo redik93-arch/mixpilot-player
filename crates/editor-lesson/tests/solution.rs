@@ -4,7 +4,7 @@
 mod common;
 
 use common::{changed, cut, parse, secs, teacher_project, Class, Desk};
-use mixpilot_editor_core::{Action, Fade, FadeShape, ItemId, Project};
+use mixpilot_editor_core::{Action, Channels, Fade, FadeShape, ItemId, Project};
 use mixpilot_editor_lesson::ghost::{describe, ghost, GhostItem, GhostMarker};
 use mixpilot_editor_lesson::session::{failed_checks, Hint, Regime};
 use std::sync::Arc;
@@ -409,6 +409,10 @@ fn the_solution_is_told_in_words_and_numbers() {
         item: items[1],
         gain_db: -3.0,
     });
+    teacher.apply(Action::SetItemChannels {
+        item: items[1],
+        channels: Channels::MonoLeft,
+    });
     teacher.apply(Action::AddRegion {
         from: secs(1.5),
         to: secs(5.0),
@@ -427,7 +431,7 @@ fn the_solution_is_told_in_words_and_numbers() {
         [
             "Из записи взято с 0:01,5 по 0:10,0. На ленте стоит с 0:01,5. Фейд в начале 20 мс. Заглушён.",
             "Из записи взято с 0:12,0 по 0:20,5. На ленте стоит с 0:10,0. Фейд в конце 1,50 с (форма «Плавная»). \
-             Громкость −3,0 дБ.",
+             Громкость −3,0 дБ. Каналы: моно L.",
             "Регион «вступление» с 0:01,5 по 0:05,0.",
             "Маркер «начало» на 0:01,5.",
             "Маркер без имени на 0:07,0.",
@@ -445,7 +449,8 @@ fn the_solution_is_told_in_words_and_numbers() {
     assert_eq!(
         lines[1],
         "Дорожка 1. Из записи talk.wav взято с 0:12,0 по 0:20,5. На ленте стоит с 0:10,0. \
-         Фейд в начале 500 мс (форма «Быстрая»), в конце 1,50 с (форма «Плавная»). Громкость −3,0 дБ."
+         Фейд в начале 500 мс (форма «Быстрая»), в конце 1,50 с (форма «Плавная»). Громкость −3,0 дБ. \
+         Каналы: моно L."
     );
     assert_eq!(
         lines[2],

@@ -13,7 +13,7 @@ use crate::lesson::{
     RenderProp, ResultProp, SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
 };
 use mixpilot_editor_audio::Measure;
-use mixpilot_editor_core::{Item, Marker, Project, Track, TrackId};
+use mixpilot_editor_core::{Channels, Item, Marker, Project, Track, TrackId};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -142,6 +142,8 @@ enum Unit {
     Share,
     /// Похожесть каналов: «0,98».
     Correlation,
+    /// Режим каналов элемента по номеру: «моно L».
+    Channels,
 }
 
 impl Unit {
@@ -163,6 +165,13 @@ impl Unit {
             Unit::Share => format!("{}%", fmt::fixed(v * 100.0, 2)),
             Unit::Correlation if v.is_finite() => fmt::fixed(v, 2),
             Unit::Correlation => "—".into(),
+            Unit::Channels => Channels::ALL
+                .into_iter()
+                .find(|mode| f64::from(mode.number()) == v)
+                .map_or_else(
+                    || format!("режим {}", fmt::number(v)),
+                    |mode| mode.short().to_string(),
+                ),
         }
     }
 
@@ -172,7 +181,7 @@ impl Unit {
             Unit::Position | Unit::Duration => fmt::seconds(v),
             Unit::Level("LUFS") | Unit::SignedLu | Unit::Lu => format!("{} LU", fmt::fixed(v, 1)),
             Unit::Level(_) | Unit::Gain | Unit::Spread => format!("{} дБ", fmt::fixed(v, 1)),
-            Unit::Whole | Unit::SignedWhole => fmt::whole(v),
+            Unit::Whole | Unit::SignedWhole | Unit::Channels => fmt::whole(v),
             Unit::Percent => format!("{}%", fmt::whole(v)),
             Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation => self.show(v),
         }
@@ -459,6 +468,7 @@ fn item_value(item: &Item, prop: ItemProp) -> f64 {
         ItemProp::FadeIn => item.fade_in.len.as_secs_f64(),
         ItemProp::FadeOut => item.fade_out.len.as_secs_f64(),
         ItemProp::Vol => f64::from(item.gain_db),
+        ItemProp::ChanMode => f64::from(item.channels.number()),
         // у элемента редактора одна запись, и играет она как записана
         ItemProp::Takes | ItemProp::Rate => 1.0,
         _ => f64::NAN,
@@ -471,6 +481,7 @@ fn item_unit(prop: ItemProp) -> Unit {
         ItemProp::Length | ItemProp::FadeIn | ItemProp::FadeOut => Unit::Duration,
         ItemProp::Vol | ItemProp::TakeVol => Unit::Gain,
         ItemProp::Rate => Unit::Number,
+        ItemProp::ChanMode => Unit::Channels,
         _ => Unit::Whole,
     }
 }

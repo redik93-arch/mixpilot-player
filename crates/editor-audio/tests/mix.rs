@@ -6,7 +6,7 @@ use common::{
     bank, import, left, mix, mix_in_blocks, noise, peak, right, run, scratch, secs, sine, write_wav,
 };
 use mixpilot_editor_audio::{db_to_gain, Library, SampleFormat, SourceBank};
-use mixpilot_editor_core::{Action, FadeShape, Project, Time};
+use mixpilot_editor_core::{Action, Channels, FadeShape, Project, Time};
 
 fn frames_time(frames: i64, rate: u32) -> Time {
     Time::from_frames(frames, rate)
@@ -624,4 +624,63 @@ fn the_library_opens_a_file_once() {
     let second = library.open(&path).unwrap();
     assert!(std::sync::Arc::ptr_eq(&first, &second));
     assert!(library.open(&dir.join("нет.wav").to_string_lossy()).is_err());
+}
+
+#[test]
+fn the_channel_mode_picks_what_plays_in_each_ear() {
+    let dir = scratch("mix-channels");
+    let stereo = noise(7, 2 * 3000, 24);
+    let mono = noise(8, 3000, 24);
+    write_wav(&dir.join("st.wav"), 48_000, 2, SampleFormat::Pcm24, &stereo);
+    write_wav(&dir.join("mono.wav"), 48_000, 1, SampleFormat::Pcm24, &mono);
+    let pair = |a: &[f32], b: &[f32]| a.iter().zip(b).flat_map(|(x, y)| [*x, *y]).collect::<Vec<f32>>();
+    let half = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x + y) * 0.5).collect::<Vec<f32>>();
+    // что должно звучать при каждом режиме, когда без режима звучит `plain`
+    let routed = |plain: &[f32], mode: Channels| {
+        let (l, r) = (left(plain), right(plain));
+        match mode {
+            Channels::Stereo => plain.to_vec(),
+            Channels::Reverse => pair(&r, &l),
+            Channels::Mono => {
+                let both = half(&l, &r);
+                pair(&both, &both)
+            }
+            Channels::MonoLeft => pair(&l, &l),
+            Channels::MonoRight => pair(&r, &r),
+        }
+    };
+
+    let mut project = Project::new(48_000);
+    let (item, _) = import(&mut project, &dir.join("st.wav"), Time::ZERO, None);
+    // с пересчётом частоты режим берёт уже пересчитанные каналы
+    let resampled = mix(&project, &bank(&project), 44_100, 0, 2700);
+    for mode in Channels::ALL {
+        let mut p = project.clone();
+        if mode != Channels::Stereo {
+            run(&mut p, Action::SetItemChannels { item, channels: mode });
+        }
+        // без пересчёта кадры записи идут бит в бит, только по своим каналам
+        assert_eq!(
+            mix(&p, &bank(&p), 48_000, 0, 3000),
+            routed(&stereo, mode),
+            "{mode:?}"
+        );
+        assert_eq!(
+            mix(&p, &bank(&p), 44_100, 0, 2700),
+            routed(&resampled, mode),
+            "{mode:?} с пересчётом"
+        );
+    }
+
+    // у одноканальной записи режим ничего не меняет
+    let mut project = Project::new(48_000);
+    let (item, _) = import(&mut project, &dir.join("mono.wav"), Time::ZERO, None);
+    let plain = mix(&project, &bank(&project), 48_000, 0, 3000);
+    for mode in Channels::ALL {
+        let mut p = project.clone();
+        if mode != Channels::Stereo {
+            run(&mut p, Action::SetItemChannels { item, channels: mode });
+        }
+        assert_eq!(mix(&p, &bank(&p), 48_000, 0, 3000), plain, "{mode:?}");
+    }
 }

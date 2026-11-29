@@ -202,6 +202,9 @@ pub fn describe(reference: &Project) -> Vec<String> {
             if item.gain_db != 0.0 {
                 line += &format!(" Громкость {}.", fmt::decibels(f64::from(item.gain_db)));
             }
+            if !item.channels.is_stereo() {
+                line += &format!(" Каналы: {}.", item.channels.short());
+            }
             if item.mute {
                 line += " Заглушён.";
             }

@@ -3,7 +3,7 @@
 mod common;
 
 use common::{check, measure, rendered, secs, Desk};
-use mixpilot_editor_core::{Action, FadeShape, Time};
+use mixpilot_editor_core::{Action, Channels, FadeShape, Time};
 use mixpilot_editor_lesson::checks::{describe_target, evaluate, ActionDone, RenderOutcome, Seen};
 use std::path::PathBuf;
 
@@ -1117,7 +1117,6 @@ fn checks_the_editor_cannot_count_say_so() {
         "type: fx, track: 1, name: Эквалайзер",
         "type: envelope, track: 1",
         "type: track, track: master, prop: pan, max: 0",
-        "type: item, track: 1, prop: chanMode, equals: 2",
         "type: project, prop: tabs, equals: 1",
         "type: seen, what: paused",
         "type: render, prop: format, equals: wav",
@@ -1352,4 +1351,38 @@ fn a_lesson_for_reaper_knows_the_editors_project_by_its_name() {
             no(name)
         );
     }
+}
+
+#[test]
+fn the_channel_mode_of_an_item_is_checked_by_word_or_number() {
+    let (mut desk, talk) = Desk::with_talk();
+    let mode = |equals: &str| format!("type: item, track: 1, prop: chanMode, equals: {equals}");
+    assert_eq!(desk.see("type: item, track: 1, prop: chanMode"), yes("стерео"));
+    assert_eq!(desk.see(&mode("mono-l")), no("стерео"));
+    assert_eq!(desk.verdict(&mode("mono-l")).detail, "= моно L");
+    desk.apply(Action::SetItemChannels {
+        item: talk,
+        channels: Channels::MonoLeft,
+    });
+    for equals in ["mono-l", "Mono-L", "3"] {
+        assert_eq!(desk.see(&mode(equals)), yes("моно L"), "{equals}");
+    }
+    assert_eq!(desk.see(&mode("mono")), no("моно L"));
+    assert_eq!(desk.verdict(&mode("mono")).detail, "= моно (сумма)");
+    assert_eq!(desk.verdict(&mode("7")).detail, "= режим 7");
+
+    // проверка всех элементов называет тот, у которого режим другой
+    let right = desk.apply(Action::Split {
+        items: vec![talk],
+        at: secs(20.0),
+    });
+    assert_eq!(desk.see(&mode("mono-l")), yes("все 2 в норме"));
+    desk.apply(Action::SetItemChannels {
+        item: right.items[0],
+        channels: Channels::Mono,
+    });
+    assert_eq!(
+        desk.see(&mode("mono-l")),
+        no("не в норме: элемент 2 моно (сумма)")
+    );
 }

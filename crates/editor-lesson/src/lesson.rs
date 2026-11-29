@@ -422,7 +422,6 @@ impl Check {
                     Some("формы фейдов в редакторе названы иначе, чем в REAPER".to_string())
                 }
                 ItemProp::TakeVol => Some("у элемента в редакторе одна громкость (vol)".to_string()),
-                ItemProp::ChanMode => Some("режима каналов у элемента в редакторе пока нет".to_string()),
                 _ => None,
             }),
             CheckKind::Gap { track, .. } | CheckKind::Source { track, .. } => master(track),
@@ -1406,6 +1405,17 @@ impl Reader<'_> {
                     ));
                 };
                 cond = self.cond(&mut f, &place)?;
+                if prop == ItemProp::ChanMode {
+                    // режим каналов словом, как в уроках: mono-l — режим номер 3
+                    if let Some(Equals::Text(word)) = &cond.equals {
+                        let Some(mode) = mixpilot_editor_core::Channels::from_code(word) else {
+                            return fail(format!(
+                                "{place}: режима каналов «{word}» нет; есть stereo, reverse, mono, mono-l, mono-r"
+                            ));
+                        };
+                        cond.equals = Some(Equals::Number(f64::from(mode.number())));
+                    }
+                }
                 CheckKind::Item { track, item, prop }
             }
             "gap" | "overlap" => {

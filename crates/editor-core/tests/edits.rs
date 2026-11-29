@@ -1,7 +1,7 @@
 //! Правки проекта: что именно делает каждое действие и где оно останавливается.
 
 use mixpilot_editor_core::{
-    Action, ActionError, Fade, FadeShape, ItemId, Project, SourceId, Time, TrackId, MIN_ITEM_LEN,
+    Action, ActionError, Channels, Fade, FadeShape, ItemId, Project, SourceId, Time, TrackId, MIN_ITEM_LEN,
 };
 
 const RATE: u32 = 48_000;
@@ -1150,4 +1150,110 @@ fn collected_recordings_are_taken_from_their_new_place() {
         (action.code(), action.label()),
         ("collect-media", "Собрать записи в папку проекта")
     );
+}
+
+#[test]
+fn the_channel_mode_of_an_item_is_set_kept_by_a_cut_and_named() {
+    let (mut project, track, item) = one_minute();
+    assert_eq!(project.item(item).unwrap().channels, Channels::Stereo);
+    let action = Action::SetItemChannels {
+        item,
+        channels: Channels::MonoLeft,
+    };
+    assert_eq!(
+        (action.code(), action.label()),
+        ("item-channels", "Режим каналов")
+    );
+    assert_eq!(
+        apply(&mut project, action.clone()),
+        mixpilot_editor_core::Outcome::default()
+    );
+    assert_eq!(project.item(item).unwrap().channels, Channels::MonoLeft);
+    // тот же режим ещё раз ничего не меняет, а элемента, которого нет, не найти
+    assert!(matches!(project.applied(&action), Err(ActionError::Nothing(_))));
+    let ghost = Action::SetItemChannels {
+        item: ItemId(999),
+        channels: Channels::Mono,
+    };
+    assert_eq!(
+        project.applied(&ghost).unwrap_err(),
+        ActionError::NoItem(ItemId(999))
+    );
+    // разрез оставляет режим обоим кускам, остальное у элемента прежнее
+    apply(
+        &mut project,
+        Action::Split {
+            items: vec![item],
+            at: secs(20.0),
+        },
+    );
+    let pieces = &project.track(track).unwrap().items;
+    let modes: Vec<Channels> = pieces.iter().map(|it| it.channels).collect();
+    assert_eq!(modes, [Channels::MonoLeft, Channels::MonoLeft]);
+    assert_eq!((pieces[0].gain_db, pieces[0].mute), (0.0, false));
+    // в журнале режим записан словом урока
+    let json = serde_json::to_string(&action).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            r#"{{"do":"set-item-channels","item":{},"channels":"mono-l"}}"#,
+            item.0
+        )
+    );
+    assert_eq!(serde_json::from_str::<Action>(&json).unwrap(), action);
+}
+
+#[test]
+fn channel_modes_have_lesson_words_numbers_names_and_routes() {
+    let words: Vec<(&str, u8)> = Channels::ALL
+        .iter()
+        .map(|mode| (mode.code(), mode.number()))
+        .collect();
+    assert_eq!(
+        words,
+        [
+            ("stereo", 0),
+            ("reverse", 1),
+            ("mono", 2),
+            ("mono-l", 3),
+            ("mono-r", 4)
+        ]
+    );
+    for mode in Channels::ALL {
+        assert_eq!(Channels::from_code(mode.code()), Some(mode));
+        let shouted = format!(" {} ", mode.code().to_uppercase());
+        assert_eq!(Channels::from_code(&shouted), Some(mode), "{shouted}");
+    }
+    for word in ["", "mono-x", "моно", "left"] {
+        assert_eq!(Channels::from_code(word), None, "{word}");
+    }
+    assert_eq!(Channels::default(), Channels::Stereo);
+    assert!(Channels::Stereo.is_stereo() && !Channels::Reverse.is_stereo());
+    let names: Vec<(&str, &str)> = Channels::ALL
+        .iter()
+        .map(|mode| (mode.title(), mode.short()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Стерео", "стерео"),
+            ("Каналы местами", "каналы местами"),
+            ("Моно (сумма)", "моно (сумма)"),
+            ("Моно (левый)", "моно L"),
+            ("Моно (правый)", "моно R"),
+        ]
+    );
+    let routes: Vec<(f32, f32)> = Channels::ALL.iter().map(|mode| mode.route(0.5, -0.25)).collect();
+    assert_eq!(
+        routes,
+        [
+            (0.5, -0.25),
+            (-0.25, 0.5),
+            (0.125, 0.125),
+            (0.5, 0.5),
+            (-0.25, -0.25)
+        ]
+    );
+    // одинаковый звук в двух каналах от суммы громче не становится
+    assert_eq!(Channels::Mono.route(0.3, 0.3), (0.3, 0.3));
 }

@@ -3,14 +3,14 @@
 mod common;
 
 use common::window::{
-    add_recording, click, down, key, move_to, press, right_click, stroke, type_text, up,
+    add_recording, click, down, key, move_to, press, right_click, settle, stroke, type_text, up, window,
     window_with_recording, Window, CTRL,
 };
-use common::{secs, RATE};
-use egui::accesskit::Role;
+use common::{scratch, secs, tone, RATE};
+use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_editor_core::{Action, FadeShape, Item, ItemId, Time};
+use mixpilot_editor_core::{Action, Channels, FadeShape, Item, ItemId, Time};
 
 fn lane(harness: &Window) -> Rect {
     harness.get_by_label("Лента дорожки 1").rect()
@@ -477,4 +477,73 @@ fn a_fade_too_short_to_see_still_has_its_menu_at_the_edge() {
     let end = at(&harness, secs(2.0));
     right_click(&mut harness, end - egui::vec2(5.0, 0.0));
     assert!(menu_is_open(&harness) && !fade_menu_is_open(&harness));
+}
+
+/// Отмечен ли в подменю «Режим каналов» этот режим.
+fn marked(harness: &Window, title: &str) -> bool {
+    harness.get_by_label(title).accesskit_node().toggled() == Some(Toggled::True)
+}
+
+#[test]
+fn the_menu_chooses_which_channels_of_the_recording_play() {
+    let (mut harness, _) = window_with_recording("item-menu-channels", 2.0, vec![]);
+    let id = items(&harness)[0].id;
+    right_click_at(&mut harness, secs(1.0));
+    click(&mut harness, "Режим каналов");
+    assert!(marked(&harness, "Стерео"), "отмечен режим элемента");
+    assert!(!marked(&harness, "Моно (левый)"));
+    click(&mut harness, "Моно (левый)");
+    assert_eq!(recorded(&harness, id).channels, Channels::MonoLeft);
+    assert!(!menu_is_open(&harness), "меню закрылось вместе с подменю");
+    assert_eq!(undo_label(&harness), Some("Режим каналов"));
+
+    // тот же режим ещё раз: меню закрывается, шага отмены нет
+    let before = steps(&harness);
+    right_click_at(&mut harness, secs(1.0));
+    click(&mut harness, "Режим каналов");
+    assert!(marked(&harness, "Моно (левый)") && !marked(&harness, "Стерео"));
+    click(&mut harness, "Моно (левый)");
+    assert_eq!(steps(&harness), before);
+    let said = harness.state().editor.notice().map(|notice| notice.text.clone());
+    assert_ne!(
+        said.as_deref(),
+        Some("Ничего не изменилось"),
+        "тот же режим выбран молча"
+    );
+    assert!(!menu_is_open(&harness));
+
+    // каждый режим выбирается своей строкой, отмена возвращает прежний
+    for mode in [
+        Channels::MonoRight,
+        Channels::Mono,
+        Channels::Reverse,
+        Channels::Stereo,
+    ] {
+        right_click_at(&mut harness, secs(1.0));
+        click(&mut harness, "Режим каналов");
+        click(&mut harness, mode.title());
+        assert_eq!(recorded(&harness, id).channels, mode);
+    }
+    harness.state_mut().editor.undo();
+    assert_eq!(recorded(&harness, id).channels, Channels::Reverse);
+}
+
+#[test]
+fn a_one_channel_recording_has_no_channel_mode_to_choose() {
+    let (mut harness, _) = window(vec![]);
+    let dir = scratch("item-menu-channels-mono");
+    let wav = dir.join("голос.wav");
+    tone(&wav, RATE, 1, 2.0);
+    assert_eq!(harness.state_mut().editor.import_files(&[wav]), 1);
+    settle(&mut harness);
+    let id = items(&harness)[0].id;
+    right_click_at(&mut harness, secs(1.0));
+    let entry = harness.get_by_label("Режим каналов");
+    assert!(entry.accesskit_node().is_disabled());
+    click(&mut harness, "Режим каналов");
+    assert!(
+        harness.query_by_label("Моно (левый)").is_none(),
+        "подменю не открылось"
+    );
+    assert_eq!(recorded(&harness, id).channels, Channels::Stereo);
 }

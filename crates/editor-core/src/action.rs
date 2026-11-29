@@ -6,7 +6,8 @@
 //! и из автотеста, попадает в журнал под своим именем и отменяется одним шагом.
 
 use crate::model::{
-    Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track, TrackId, MIN_ITEM_LEN,
+    Channels, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId, Track, TrackId,
+    MIN_ITEM_LEN,
 };
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,12 @@ pub enum Action {
         item: ItemId,
         mute: bool,
     },
+    /// Какие каналы записи звучат у элемента: стерео, каналы местами, моно из обоих каналов, из
+    /// левого или из правого.
+    SetItemChannels {
+        item: ItemId,
+        channels: Channels,
+    },
     RenameItem {
         item: ItemId,
         name: String,
@@ -184,6 +191,7 @@ impl Action {
             Action::DeleteRange { ripple: true, .. } => "delete-range-ripple",
             Action::SetItemGain { .. } => "item-gain",
             Action::SetItemMute { .. } => "item-mute",
+            Action::SetItemChannels { .. } => "item-channels",
             Action::RenameItem { .. } => "rename-item",
             Action::SetFadeIn { .. } => "fade-in",
             Action::SetFadeOut { .. } => "fade-out",
@@ -224,6 +232,7 @@ impl Action {
             Action::SetItemGain { .. } => "Громкость элемента",
             Action::SetItemMute { mute: true, .. } => "Заглушить элемент",
             Action::SetItemMute { mute: false, .. } => "Включить элемент",
+            Action::SetItemChannels { .. } => "Режим каналов",
             Action::RenameItem { .. } => "Переименовать элемент",
             Action::SetFadeIn { .. } => "Фейд в начале",
             Action::SetFadeOut { .. } => "Фейд в конце",
@@ -443,6 +452,7 @@ impl Project {
                     offset: Time::ZERO,
                     gain_db: 0.0,
                     mute: false,
+                    channels: Channels::Stereo,
                     fade_in: Fade::default(),
                     fade_out: Fade::default(),
                 };
@@ -750,6 +760,11 @@ impl Project {
             Action::SetItemMute { item, mute } => {
                 let (track, i) = self.item_mut(*item)?;
                 track.items[i].mute = *mute;
+            }
+
+            Action::SetItemChannels { item, channels } => {
+                let (track, i) = self.item_mut(*item)?;
+                track.items[i].channels = *channels;
             }
 
             Action::RenameItem { item, name } => {

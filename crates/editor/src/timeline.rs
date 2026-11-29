@@ -5,6 +5,7 @@ use crate::editor::{db_text, Editor};
 use crate::media::Wave;
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
+use egui::containers::menu::SubMenuButton;
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, Label,
     LayerId, Layout, Mesh, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
@@ -14,7 +15,8 @@ use egui::{
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
 use mixpilot_editor_core::{
-    format_clock, Action, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId,
+    format_clock, Action, Channels, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time,
+    Track, TrackId,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use std::collections::{HashMap, HashSet};
@@ -255,6 +257,78 @@ impl MenuOn {
         match self {
             MenuOn::Item(item) | MenuOn::FadeIn(item) | MenuOn::FadeOut(item) => item,
         }
+    }
+}
+
+/// Режимы каналов в меню элемента с английскими названиями для подсказки.
+const CHANNEL_MODES: [(Channels, &str); 5] = [
+    (Channels::Stereo, "Normal"),
+    (Channels::Reverse, "Reverse stereo"),
+    (Channels::Mono, "Mono (downmix)"),
+    (Channels::MonoLeft, "Mono (left)"),
+    (Channels::MonoRight, "Mono (right)"),
+];
+
+/// Что рисует одна полоса волны элемента: канал записи или оба канала вместе.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Channel(usize),
+    Both,
+}
+
+impl Lane {
+    /// Размах на полосе по размаху каналов (`of` даёт размах канала). Сумма двух каналов
+    /// вполовину не выходит за половину их размахов вместе: так она и рисуется. Пустой размах
+    /// канала (бесконечности) оставляет пустой и сумму.
+    fn range(self, of: impl Fn(usize) -> MinMax) -> MinMax {
+        match self {
+            Lane::Channel(channel) => of(channel),
+            Lane::Both => {
+                let (left, right) = (of(0), of(1));
+                MinMax {
+                    min: (left.min + right.min) * 0.5,
+                    max: (left.max + right.max) * 0.5,
+                }
+            }
+        }
+    }
+
+    /// Значение на полосе в кадре `frame`.
+    fn sample(self, window: &SampleWindow, frame: u64) -> Option<f32> {
+        let last = window.channels - 1;
+        match self {
+            Lane::Channel(channel) => window.sample(channel.min(last), frame),
+            Lane::Both => Some((window.sample(0, frame)? + window.sample(last.min(1), frame)?) * 0.5),
+        }
+    }
+}
+
+/// Подпись на элементе: имя, а рядом режим каналов и громкость, если их меняли.
+fn item_caption(item: &Item) -> String {
+    let mode = (!item.channels.is_stereo()).then(|| item.channels.short().to_string());
+    let gain = (item.gain_db != 0.0).then(|| format!("{} дБ", db_text(item.gain_db)));
+    [
+        Some(item.name.clone()).filter(|name| !name.is_empty()),
+        mode,
+        gain,
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("  ")
+}
+
+/// Полосы волны элемента: у стерео записи их две, а режим каналов показывает то, что звучит.
+fn wave_lanes(source_channels: u16, mode: Channels) -> &'static [Lane] {
+    if source_channels < 2 {
+        return &[Lane::Channel(0)];
+    }
+    match mode {
+        Channels::Stereo => &[Lane::Channel(0), Lane::Channel(1)],
+        Channels::Reverse => &[Lane::Channel(1), Lane::Channel(0)],
+        Channels::Mono => &[Lane::Both],
+        Channels::MonoLeft => &[Lane::Channel(0)],
+        Channels::MonoRight => &[Lane::Channel(1)],
     }
 }
 
@@ -2078,6 +2152,7 @@ impl Timeline {
             editor.apply(Action::SetItemMute { item: id, mute });
             ui.close();
         }
+        self.channels_menu(ui, editor, item);
         if ui
             .add(Button::new("Переименовать элемент…").shortcut_text("F2"))
             .clicked()
@@ -2116,6 +2191,40 @@ impl Timeline {
             editor.delete(false);
             ui.close();
         }
+    }
+
+    /// Подменю «Режим каналов»: какие каналы записи звучат у элемента. У одноканальной записи
+    /// выбирать нечего, и строка меню погашена.
+    fn channels_menu(&mut self, ui: &mut Ui, editor: &mut Editor, item: &Item) {
+        let stereo = editor
+            .project()
+            .source(item.source)
+            .is_some_and(|source| source.channels > 1);
+        if !stereo {
+            ui.add_enabled(
+                false,
+                Button::new("Режим каналов").right_text(SubMenuButton::arrow_atom(None)),
+            )
+            .on_disabled_hover_text("Запись одноканальная: она и так звучит одинаково слева и справа");
+            return;
+        }
+        ui.menu_button("Режим каналов", |ui| {
+            for (mode, english) in CHANNEL_MODES {
+                if ui
+                    .radio(item.channels == mode, mode.title())
+                    .on_hover_text(english)
+                    .clicked()
+                {
+                    if item.channels != mode {
+                        editor.apply(Action::SetItemChannels {
+                            item: item.id,
+                            channels: mode,
+                        });
+                    }
+                    ui.close();
+                }
+            }
+        });
     }
 
     /// Записать громкость элемента, которую набрали или накрутили в меню. Слышно её уже было:
@@ -2330,12 +2439,7 @@ impl Timeline {
         if rect.width() > 20.0 {
             // имя остаётся на виду, даже когда начало элемента ушло за левый край
             let x = title.left().max(lane.left()) + 6.0;
-            // громкость элемента, если её меняли, написана рядом с именем
-            let caption = if item.gain_db == 0.0 {
-                item.name.clone()
-            } else {
-                format!("{}  {} дБ", item.name, db_text(item.gain_db))
-            };
+            let caption = item_caption(item);
             painter.with_clip_rect(title.shrink2(vec2(4.0, 0.0))).text(
                 pos2(x, title.center().y),
                 Align2::LEFT_CENTER,
@@ -2510,7 +2614,8 @@ impl Timeline {
         }
         let view = editor.view;
         let rate = source.sample_rate as f64;
-        let shown_channels = (source.channels as usize).clamp(1, 2);
+        let lanes = wave_lanes(source.channels, item.channels);
+        let shown_channels = lanes.len();
         let step = 1.0 / painter.pixels_per_point();
         let frames_per_column = rate / view.px_per_sec * step as f64;
         let x_from = area.left().max(lane.left());
@@ -2585,14 +2690,14 @@ impl Timeline {
                 return;
             };
             let px_per_frame = view.px_per_sec / rate;
-            for channel in 0..shown_channels {
+            for (row, shown) in lanes.iter().enumerate() {
                 let mut points = Vec::new();
                 for frame in first_frame.saturating_sub(1)..last_frame {
-                    let Some(sample) = window.sample(channel.min(window.channels - 1), frame) else {
+                    let Some(sample) = shown.sample(window, frame) else {
                         continue;
                     };
                     let x = x_of_frame(frame as f64);
-                    let y = middle(channel) - (sample * envelope(x)).clamp(-1.0, 1.0) * half;
+                    let y = middle(row) - (sample * envelope(x)).clamp(-1.0, 1.0) * half;
                     points.push(pos2(x, y));
                 }
                 if px_per_frame >= 5.0 {
@@ -2613,8 +2718,8 @@ impl Timeline {
         mesh.reserve_triangles(columns * 2 * shown_channels);
         // столбцы стоят на сетке точек экрана
         let x_start = (x_from / step).floor() * step;
-        for channel in 0..shown_channels {
-            let center = middle(channel);
+        for (row, shown) in lanes.iter().enumerate() {
+            let center = middle(row);
             for column in 0..=columns {
                 let x = x_start + column as f32 * step;
                 let (fa, fb) = (frame_at(x), frame_at(x + step));
@@ -2624,11 +2729,11 @@ impl Timeline {
                 // кадр слева добавлен, чтобы соседние столбцы смыкались по высоте
                 let from = (fa.floor().max(0.0) as u64).saturating_sub(1);
                 let to = (fb.ceil().max(0.0) as u64).max(from + 1).min(source.frames);
-                let range = match (&window, &peaks) {
+                let range = shown.range(|channel| match (&window, &peaks) {
                     (Some(window), _) => window.range(channel.min(window.channels - 1), from, to),
                     (None, Some(peaks)) => peaks.range(channel, from, to),
                     (None, None) => MinMax::EMPTY,
-                };
+                });
                 if range.is_empty() {
                     continue;
                 }
@@ -2710,6 +2815,73 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wave_shows_what_the_channel_mode_plays() {
+        use Lane::{Both, Channel};
+        for mode in Channels::ALL {
+            assert_eq!(
+                wave_lanes(1, mode),
+                [Channel(0)],
+                "одноканальная запись, {mode:?}"
+            );
+        }
+        for (mode, lanes) in [
+            (Channels::Stereo, &[Channel(0), Channel(1)][..]),
+            (Channels::Reverse, &[Channel(1), Channel(0)]),
+            (Channels::Mono, &[Both]),
+            (Channels::MonoLeft, &[Channel(0)]),
+            (Channels::MonoRight, &[Channel(1)]),
+        ] {
+            assert_eq!(wave_lanes(2, mode), lanes, "{mode:?}");
+        }
+        // сумма вполовину: размах между размахами каналов
+        let range = |channel: usize| match channel {
+            0 => MinMax { min: -0.8, max: 0.6 },
+            _ => MinMax { min: -0.2, max: 0.0 },
+        };
+        assert_eq!(Both.range(range), MinMax { min: -0.5, max: 0.3 });
+        assert_eq!(Channel(1).range(range), MinMax { min: -0.2, max: 0.0 });
+        let silent = |channel: usize| if channel == 0 { MinMax::EMPTY } else { range(1) };
+        assert!(Both.range(silent).is_empty());
+
+        // крупно, по сэмплам: два кадра стерео и кадр одноканальной записи
+        let stereo = SampleWindow {
+            from: 10,
+            to: 12,
+            channels: 2,
+            data: vec![0.5, -0.25, 0.1, 0.3],
+        };
+        assert_eq!(Both.sample(&stereo, 10), Some(0.125));
+        assert_eq!(Channel(1).sample(&stereo, 11), Some(0.3));
+        assert_eq!(Channel(0).sample(&stereo, 11), Some(0.1));
+        assert_eq!(Both.sample(&stereo, 12), None, "за краем куска");
+        let mono = SampleWindow {
+            from: 0,
+            to: 1,
+            channels: 1,
+            data: vec![0.4],
+        };
+        assert_eq!(Both.sample(&mono, 0), Some(0.4));
+        assert_eq!(Channel(1).sample(&mono, 0), Some(0.4));
+    }
+
+    #[test]
+    fn the_item_caption_names_the_channel_mode_and_the_volume() {
+        let mut item: Item = serde_json::from_str(
+            r#"{"id": 1, "source": 1, "name": "интервью", "pos": 0, "len": 1, "offset": 0}"#,
+        )
+        .unwrap();
+        assert_eq!(item_caption(&item), "интервью");
+        item.channels = Channels::MonoLeft;
+        assert_eq!(item_caption(&item), "интервью  моно L");
+        item.gain_db = -6.0;
+        assert_eq!(item_caption(&item), "интервью  моно L  −6,0 дБ");
+        item.channels = Channels::Stereo;
+        assert_eq!(item_caption(&item), "интервью  −6,0 дБ");
+        item.name.clear();
+        assert_eq!(item_caption(&item), "−6,0 дБ");
+    }
 
     #[test]
     fn the_pan_is_written_in_words() {

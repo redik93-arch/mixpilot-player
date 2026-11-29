@@ -15,8 +15,8 @@ pub mod time;
 
 pub use action::{Action, ActionError, Outcome};
 pub use model::{
-    Fade, FadeShape, Item, ItemId, Marker, MarkerId, Master, Project, Source, SourceId, Track, TrackId,
-    MIN_ITEM_LEN,
+    Channels, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Master, Project, Source, SourceId, Track,
+    TrackId, MIN_ITEM_LEN,
 };
 pub use session::{JournalEntry, JournalEvent, Session};
 pub use time::{format_clock, parse_clock, Time, TICKS_PER_SECOND};

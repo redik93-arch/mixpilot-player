@@ -122,6 +122,111 @@ pub struct Fade {
     pub shape: FadeShape,
 }
 
+/// Какие каналы записи звучат у элемента и в каком ухе. Слова режимов те же, что в уроках
+/// MixPilot: `stereo`, `reverse`, `mono`, `mono-l`, `mono-r`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Channels {
+    /// Как в записи: левый канал слева, правый справа.
+    #[default]
+    #[serde(rename = "stereo")]
+    Stereo,
+    /// Каналы местами: левый звучит справа, правый слева.
+    #[serde(rename = "reverse")]
+    Reverse,
+    /// Оба канала вместе, поровну в оба уха. Каждый берётся вполовину, поэтому одинаковый звук
+    /// в двух каналах громче не становится.
+    #[serde(rename = "mono")]
+    Mono,
+    /// Левый канал в оба уха, правый не звучит.
+    #[serde(rename = "mono-l")]
+    MonoLeft,
+    /// Правый канал в оба уха, левый не звучит.
+    #[serde(rename = "mono-r")]
+    MonoRight,
+}
+
+impl Channels {
+    /// Все режимы по порядку их номеров в уроках: 0 — стерео, 3 — моно из левого канала.
+    pub const ALL: [Channels; 5] = [
+        Channels::Stereo,
+        Channels::Reverse,
+        Channels::Mono,
+        Channels::MonoLeft,
+        Channels::MonoRight,
+    ];
+
+    pub fn is_stereo(&self) -> bool {
+        *self == Channels::Stereo
+    }
+
+    /// Номер режима, как в уроках MixPilot и в REAPER.
+    pub fn number(self) -> u8 {
+        match self {
+            Channels::Stereo => 0,
+            Channels::Reverse => 1,
+            Channels::Mono => 2,
+            Channels::MonoLeft => 3,
+            Channels::MonoRight => 4,
+        }
+    }
+
+    /// Слово режима: так он записан в уроке и в файле проекта.
+    pub fn code(self) -> &'static str {
+        match self {
+            Channels::Stereo => "stereo",
+            Channels::Reverse => "reverse",
+            Channels::Mono => "mono",
+            Channels::MonoLeft => "mono-l",
+            Channels::MonoRight => "mono-r",
+        }
+    }
+
+    /// Режим по слову из урока; регистр не важен.
+    pub fn from_code(word: &str) -> Option<Channels> {
+        let word = word.trim();
+        Channels::ALL
+            .into_iter()
+            .find(|mode| mode.code().eq_ignore_ascii_case(word))
+    }
+
+    /// Название в меню элемента.
+    pub fn title(self) -> &'static str {
+        match self {
+            Channels::Stereo => "Стерео",
+            Channels::Reverse => "Каналы местами",
+            Channels::Mono => "Моно (сумма)",
+            Channels::MonoLeft => "Моно (левый)",
+            Channels::MonoRight => "Моно (правый)",
+        }
+    }
+
+    /// Коротко: подпись на элементе и значение в проверке урока.
+    pub fn short(self) -> &'static str {
+        match self {
+            Channels::Stereo => "стерео",
+            Channels::Reverse => "каналы местами",
+            Channels::Mono => "моно (сумма)",
+            Channels::MonoLeft => "моно L",
+            Channels::MonoRight => "моно R",
+        }
+    }
+
+    /// Что звучит слева и справа, когда в записи слева `left`, а справа `right`. У
+    /// одноканальной записи оба канала одинаковые, и режим ничего не меняет.
+    pub fn route(self, left: f32, right: f32) -> (f32, f32) {
+        match self {
+            Channels::Stereo => (left, right),
+            Channels::Reverse => (right, left),
+            Channels::Mono => {
+                let both = (left + right) * 0.5;
+                (both, both)
+            }
+            Channels::MonoLeft => (left, left),
+            Channels::MonoRight => (right, right),
+        }
+    }
+}
+
 /// Элемент: кусок записи на дорожке.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +243,10 @@ pub struct Item {
     pub gain_db: f32,
     #[serde(default)]
     pub mute: bool,
+    /// Какие каналы записи звучат. Стерео в файл не пишется: файл проекта, где режим не
+    /// меняли, выглядит так же, как до режимов каналов.
+    #[serde(default, skip_serializing_if = "Channels::is_stereo")]
+    pub channels: Channels,
     #[serde(default)]
     pub fade_in: Fade,
     #[serde(default)]

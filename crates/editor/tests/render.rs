@@ -25,7 +25,8 @@ use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::view::TimeView;
-use mixpilot_editor_core::{file, Action, FadeShape, Session, Time};
+use mixpilot_editor_audio::{SampleFormat, WavWriter};
+use mixpilot_editor_core::{file, Action, Channels, FadeShape, Session, Time};
 use mixpilot_editor_lesson::session::Regime;
 use std::path::{Path, PathBuf};
 
@@ -500,6 +501,85 @@ fn the_track_panels() {
         accent_pixels(&image, chosen)
     );
     assert_eq!(accent_pixels(&image, other), 0, "другая дорожка не выбрана");
+}
+
+/// Режим каналов: одна и та же запись, у которой звучит только левый канал, на двух дорожках.
+/// Сверху стерео (две волны, правая пустая), снизу моно из левого канала (одна волна посередине
+/// и подпись «моно L» у имени). Потом меню элемента с подменю «Режим каналов».
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_channel_mode_on_the_tape() {
+    let mut harness = window(1.0);
+    let dir = scratch("render-channels");
+    let wav = dir.join("интервью.wav");
+    let frames = 6 * RATE as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / f64::from(RATE);
+        let voice =
+            0.6 * (2.0 * std::f64::consts::PI * 220.0 * t).sin() * (0.3 + 0.7 * (t * 3.0).sin().abs());
+        samples.extend_from_slice(&[voice as f32, 0.0]);
+    }
+    let mut writer = WavWriter::create(&wav, RATE, 2, SampleFormat::Pcm16).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav.clone(), wav]), 2);
+    let second = editor.project().tracks[1].items[0].id;
+    editor.apply(Action::SetItemChannels {
+        item: second,
+        channels: Channels::MonoLeft,
+    });
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    settle(&mut harness);
+
+    // полоса посередине волны: у стерео там промежуток между волнами каналов, у моно — сама волна
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let middle = |harness: &Window, number: usize| {
+        let lane = lane(harness, number);
+        // волна лежит под заголовком элемента (17 точек) от верхнего края до нижнего
+        let (top, bottom) = (lane.top() + 5.0 + 17.0 + 1.0, lane.bottom() - 7.0);
+        let end = lane.left() + harness.state().editor.view.x_of(Time::from_secs_f64(6.0)) as f32;
+        egui::Rect::from_x_y_ranges(
+            lane.left() + 10.0..=end.min(lane.right()) - 10.0,
+            (top + bottom) / 2.0 - 3.0..=(top + bottom) / 2.0 + 3.0,
+        )
+    };
+    let (stereo, mono) = (middle(&harness, 1), middle(&harness, 2));
+    let image = shoot(&mut harness, "43-режим-каналов.png");
+    looks_right(&image).unwrap();
+    let (stereo_columns, mono_columns) = (wave_columns(&image, stereo), wave_columns(&image, mono));
+    let width = mono.width() as usize;
+    assert!(width > 300, "{width}");
+    assert!(
+        stereo_columns * 20 < width,
+        "у стерео посередине промежуток: {stereo_columns} из {width}"
+    );
+    assert!(
+        mono_columns * 10 > width * 9,
+        "у моно посередине волна: {mono_columns} из {width}"
+    );
+
+    // меню элемента и подменю: отмечен режим элемента
+    let at = Pos2::new(lane(&harness, 2).left() + 120.0, lane(&harness, 2).center().y);
+    right_click(&mut harness, at);
+    click(&mut harness, "Режим каналов");
+    harness.get_by_label("Моно (левый)");
+    shoot(&mut harness, "44-меню-режима-каналов.png");
+}
+
+/// Сколько столбцов области задевает волна: точки цвета волны в любой строке столбца.
+fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let wave = |pixel: egui::Color32| {
+        let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+        (r - 169).abs() <= 14 && (g - 208).abs() <= 14 && b >= 235
+    };
+    let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
+    (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
+        .filter(|&x| ys.clone().any(|y| wave(image.pixels[y * image.size[0] + x])))
+        .count()
 }
 
 /// Точка нарисована цветом выбора: полоса выбранной дорожки.

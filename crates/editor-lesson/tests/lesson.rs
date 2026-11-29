@@ -456,7 +456,6 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     for (from, to, why) in [
         ("prop: srcStart", "prop: fadeInShape", "формы фейдов"),
         ("prop: srcStart", "prop: takeVol", "одна громкость"),
-        ("prop: srcStart", "prop: chanMode", "режима каналов"),
         (
             "prop: mute\n        equals: false",
             "prop: armed\n        equals: false",
@@ -767,6 +766,13 @@ fn broken_checks_are_refused_with_the_place() {
         &["не сказано, что проверять у элемента"],
     );
     refused(
+        &changed(
+            "prop: srcStart\n        near: ref\n        tolerance: 0.25",
+            "prop: chanMode\n        equals: mono-x",
+        ),
+        &["проверка «src-start»: режима каналов «mono-x» нет; есть stereo, reverse, mono, mono-l, mono-r"],
+    );
+    refused(
         &changed("item: first", "item: middle"),
         &["в поле item нужен номер элемента с единицы или first, last, all"],
     );
@@ -993,4 +999,38 @@ fn the_lessons_of_the_course_are_read() {
         read += 1;
     }
     assert!(read > 0, "в папке {} нет уроков редактора", root.display());
+}
+
+#[test]
+fn a_channel_mode_is_read_as_a_lesson_word_or_a_number() {
+    for (equals, number) in [
+        ("stereo", 0.0),
+        ("reverse", 1.0),
+        ("mono", 2.0),
+        ("mono-l", 3.0),
+        ("MONO-R", 4.0),
+        ("3", 3.0),
+    ] {
+        let lesson = parse(&changed(
+            "prop: srcStart\n        near: ref\n        tolerance: 0.25",
+            &format!("prop: chanMode\n        equals: {equals}"),
+        ))
+        .unwrap_or_else(|e| panic!("{equals}: {e}"));
+        let check = lesson
+            .steps
+            .iter()
+            .flat_map(|step| &step.checks)
+            .find(|check| check.id == "src-start")
+            .unwrap();
+        assert_eq!(
+            check.kind,
+            CheckKind::Item {
+                track: TrackRef::Name("Речь".into()),
+                item: ItemSel::First,
+                prop: ItemProp::ChanMode,
+            }
+        );
+        assert_eq!(check.cond.equals, Some(Equals::Number(number)), "{equals}");
+        assert_eq!(check.unsupported(), None, "режим каналов редактор проверяет");
+    }
 }

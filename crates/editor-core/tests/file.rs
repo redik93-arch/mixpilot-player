@@ -1,7 +1,7 @@
 //! Файл проекта: что в нём написано, как он сохраняется и что не открывается.
 
 use mixpilot_editor_core::file::{self, FileError};
-use mixpilot_editor_core::{Action, FadeShape, Project, Time};
+use mixpilot_editor_core::{Action, Channels, FadeShape, Project, Time};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -247,6 +247,44 @@ fn the_master_is_written_only_when_it_was_touched() {
         assert!(text.contains("\"master\""), "{action:?}: {text}");
         assert_eq!(file::from_text(&text, dir).unwrap(), touched);
     }
+}
+
+#[test]
+fn the_channel_mode_is_written_only_when_it_was_changed() {
+    let dir = Path::new("/проекты");
+    // запись вне папки проекта: путь к ней в файле один и тот же в Linux и в Windows
+    let (project, _) = Project::new(48_000)
+        .applied(&Action::ImportFile {
+            path: "/записи/запись.wav".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            frames: 48_000,
+            track: None,
+            pos: Time::ZERO,
+        })
+        .unwrap();
+    assert!(!file::to_text(&project, dir).contains("channels\": \"stereo"));
+    let item = project.tracks[0].items[0].id;
+    for mode in [Channels::MonoLeft, Channels::Reverse] {
+        let (changed, _) = project
+            .applied(&Action::SetItemChannels { item, channels: mode })
+            .unwrap();
+        let text = file::to_text(&changed, dir);
+        assert!(
+            text.contains(&format!(
+                "\"mute\": false,\n            \"channels\": \"{}\",",
+                mode.code()
+            )),
+            "{text}"
+        );
+        assert_eq!(file::from_text(&text, dir).unwrap(), changed);
+    }
+    // файл, где режима нет, открывается со стерео
+    let text = file::to_text(&project, dir);
+    assert_eq!(
+        file::from_text(&text, dir).unwrap().tracks[0].items[0].channels,
+        Channels::Stereo
+    );
 }
 
 #[test]
