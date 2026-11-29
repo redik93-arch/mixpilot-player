@@ -4,6 +4,9 @@
 //! единого окна — на нём держатся тесты. [`app::EditorApp`] рисует окно и переводит мышь, клавиши
 //! и меню в команды [`commands::Command`]. Звук читает, сводит и играет `mixpilot-editor-audio`,
 //! сам проект с отменой и сохранением живёт в `mixpilot-editor-core`.
+//!
+//! Урок: [`lesson::LessonRun`] связывает ход занятия из `mixpilot-editor-lesson` с открытым
+//! проектом, экспортом и папкой ученика, тоже без окна. Его показывает панель [`pane::Pane`].
 
 pub mod app;
 pub mod commands;
@@ -11,7 +14,9 @@ pub mod dialogs;
 pub mod drag;
 pub mod editor;
 pub mod lesson;
+pub mod markdown;
 pub mod media;
+pub mod pane;
 pub mod probe;
 pub mod smoke;
 pub mod theme;

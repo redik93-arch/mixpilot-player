@@ -7,9 +7,14 @@ use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::Scripted;
-use std::cell::RefCell;
-use std::path::PathBuf;
+use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, MOCK_ENV};
+use mixpilot_editor::probe;
+use mixpilot_editor_lesson::session::Regime;
+use mixpilot_editor_lesson::stamp::Civil;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Window = Harness<'static, EditorApp>;
@@ -41,6 +46,97 @@ fn build(answers: Vec<PathBuf>, frame_secs: Option<f32>) -> (Window, Asked) {
         builder.build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
     harness.run_steps(2);
     (harness, asked)
+}
+
+/// Начало занятий в тестах: 28 ноября 2026 года, 12:05:00 по Гринвичу; на часах ученика 19:05.
+pub const LESSON_START_MS: i64 = 1_795_867_500_000;
+
+/// Окно с пробным уроком.
+pub struct LessonWindow {
+    pub harness: Window,
+    /// Папка теста: в ней урок (`lessons`) и работы учеников (`students`).
+    pub dir: PathBuf,
+    pub lesson_dir: PathBuf,
+    /// Часы занятия: идут, только когда их двигает тест.
+    pub now: Rc<Cell<i64>>,
+    /// Что окно просило открыть в системе: отчёт, папку ученика.
+    pub opened: Rc<RefCell<Vec<PathBuf>>>,
+}
+
+/// Окно редактора с пробным уроком в пробном режиме. `regime` — режим, названный при запуске;
+/// без него режим выбирают на первом экране. `data` — папка данных MixPilot, если она нужна.
+pub fn lesson_window(name: &str, regime: Option<Regime>, size: Vec2, scale: f32) -> LessonWindow {
+    let dir = scratch(name);
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    lesson_window_in(&dir, &lesson_dir, regime, None, size, scale)
+}
+
+pub fn lesson_window_in(
+    dir: &Path,
+    lesson_dir: &Path,
+    regime: Option<Regime>,
+    data: Option<PathBuf>,
+    size: Vec2,
+    scale: f32,
+) -> LessonWindow {
+    let options = LessonOptions {
+        lesson: lesson_dir.to_path_buf(),
+        students: Some(dir.join("students")),
+        regime,
+        student: Some("Иван Петров".into()),
+        data,
+    };
+    let mock = |name: &str| (name == MOCK_ENV).then(|| "1".to_string());
+    let setup = prepare(&options, &mock, None, "0.0.0-test").unwrap();
+    let now = Rc::new(Cell::new(LESSON_START_MS));
+    let (universal, local) = (now.clone(), now.clone());
+    let clock = Clock {
+        now_ms: Box::new(move || universal.get()),
+        local: Box::new(move || Civil::from_unix_ms(local.get() + 7 * 3_600_000)),
+    };
+    let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let seen = opened.clone();
+    let mut harness = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(scale)
+        .build_eframe(|cc| {
+            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default()));
+            let wake = cc.egui_ctx.clone();
+            app.set_lesson(LessonRun::new(
+                setup,
+                clock,
+                Arc::new(move || wake.request_repaint()),
+            ));
+            app.set_opener(Box::new(move |path| seen.borrow_mut().push(path.to_path_buf())));
+            app
+        });
+    harness.run_steps(2);
+    LessonWindow {
+        harness,
+        dir: dir.to_path_buf(),
+        lesson_dir: lesson_dir.to_path_buf(),
+        now,
+        opened,
+    }
+}
+
+/// Дать окну дорисоваться и дождаться всего, чего ждёт урок: готового файла и измерений.
+pub fn settle_lesson(harness: &mut Window) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        harness.run_steps(2);
+        let app = harness.state();
+        let lesson = app.lesson().expect("в окне идёт урок");
+        if !app.editor.busy() && !lesson.busy() && lesson.awaiting().is_none() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "урок не дождался готового файла за минуту"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    harness.run_steps(2);
 }
 
 /// Окно с одной записью на ленте длиной `seconds`.

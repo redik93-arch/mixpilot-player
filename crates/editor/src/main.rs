@@ -1,6 +1,7 @@
 //! Редактор звука MixPilot: запуск окна.
 //!
 //! * `mixpilot-editor [файлы]` — открыть проект или положить записи WAV на ленту;
+//! * `mixpilot-editor --lesson <папка>` — провести урок: справа открывается его панель;
 //! * `mixpilot-editor --version` — версия;
 //! * `mixpilot-editor --smoke` — проверка сборки: окно само проходит короткий сценарий и
 //!   закрывается, итог уходит в стандартный вывод и в код завершения.
@@ -10,10 +11,13 @@
 
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
+use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
 use mixpilot_editor::smoke::{Outcome, Smoke};
 use mixpilot_editor_audio::Player;
+use mixpilot_editor_lesson::session::Regime;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const TITLE: &str = "Редактор MixPilot";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,12 +28,27 @@ const HELP: &str = "\
 
   mixpilot-editor [файлы]     открыть проект (.mixproj) или положить записи WAV на ленту
   mixpilot-editor --version   показать версию
-  mixpilot-editor --smoke     проверить сборку: окно само пройдёт короткий сценарий и закроется";
+  mixpilot-editor --smoke     проверить сборку: окно само пройдёт короткий сценарий и закроется
+
+Урок:
+
+  mixpilot-editor --lesson <папка урока>
+      --regime learn|practice|exam   режим урока; без ключа его выбирают в окне
+      --data <папка>                 папка данных MixPilot: кто вошёл через MChat, очередь итогов
+      --students <папка>             куда класть работы и отчёты учеников
+      --student \"Имя\"               имя ученика в пробном режиме (MIXPILOT_MOCK=1)";
+
+/// Ключи, после которых идёт значение.
+const LESSON_KEYS: [&str; 5] = ["--lesson", "--regime", "--data", "--students", "--student"];
 
 fn main() -> ExitCode {
     let mut paths = Vec::new();
     let mut smoke = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut lesson = LessonOptions::default();
+    // ключи урока, которые назвали: без `--lesson` остальные ничего не значат
+    let mut lesson_keys = Vec::new();
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--version" | "-V") => {
                 println!("mixpilot-editor {VERSION}");
@@ -40,6 +59,26 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--smoke") => smoke = true,
+            Some(key) if LESSON_KEYS.contains(&key) => {
+                let Some(value) = args.next() else {
+                    eprintln!("После ключа {key} нужно значение\n\n{HELP}");
+                    return ExitCode::from(2);
+                };
+                lesson_keys.push(key.to_string());
+                match key {
+                    "--lesson" => lesson.lesson = PathBuf::from(value),
+                    "--data" => lesson.data = Some(PathBuf::from(value)),
+                    "--students" => lesson.students = Some(PathBuf::from(value)),
+                    "--student" => lesson.student = Some(value.to_string_lossy().into_owned()),
+                    _ => match value.to_str().and_then(Regime::parse) {
+                        Some(regime) => lesson.regime = Some(regime),
+                        None => {
+                            eprintln!("Режим урока бывает learn, practice или exam\n\n{HELP}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                }
+            }
             Some(key) if key.starts_with("--") => {
                 eprintln!("Неизвестный ключ запуска: {key}\n\n{HELP}");
                 return ExitCode::from(2);
@@ -47,10 +86,24 @@ fn main() -> ExitCode {
             _ => paths.push(PathBuf::from(arg)),
         }
     }
+    let with_lesson = lesson_keys.iter().any(|key| key == "--lesson");
+    if let (Some(key), false) = (lesson_keys.first(), with_lesson) {
+        eprintln!("Ключ {key} работает только вместе с --lesson\n\n{HELP}");
+        return ExitCode::from(2);
+    }
     // при проверке сборки за компьютером никого нет: окно с сообщением некому закрыть
     let quiet = smoke;
     watch_for_panics(quiet);
-    let result = if smoke { run_smoke() } else { run(paths) };
+    let result = if smoke {
+        run_smoke()
+    } else if with_lesson {
+        let program = std::env::current_exe().ok();
+        let program_dir = program.as_deref().and_then(std::path::Path::parent);
+        prepare(&lesson, &|name| std::env::var(name).ok(), program_dir, VERSION)
+            .and_then(|setup| run(paths, Some(setup)))
+    } else {
+        run(paths, None)
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
@@ -63,13 +116,20 @@ fn main() -> ExitCode {
     }
 }
 
-fn options() -> eframe::NativeOptions {
+/// Размер окна редактора и окна с панелью урока: ленте рядом с панелью нужно место.
+const SIZE: [f32; 2] = [1280.0, 760.0];
+const LESSON_SIZE: [f32; 2] = [1500.0, 820.0];
+
+/// `maximized` — открыть окно во весь экран: так открывается урок, чтобы панель урока не ушла за
+/// край небольшого экрана.
+fn options(size: [f32; 2], maximized: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_app_id("mixpilot-editor")
-            .with_inner_size([1280.0, 760.0])
+            .with_inner_size(size)
             .with_min_inner_size([820.0, 420.0])
+            .with_maximized(maximized)
             .with_drag_and_drop(true),
         ..Default::default()
     }
@@ -83,13 +143,22 @@ fn window_error(error: eframe::Error) -> String {
     )
 }
 
-fn run(paths: Vec<PathBuf>) -> Result<(), String> {
+fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
+    let with_lesson = lesson.is_some();
     eframe::run_native(
         "mixpilot-editor",
-        options(),
+        options(if with_lesson { LESSON_SIZE } else { SIZE }, with_lesson),
         Box::new(move |cc| {
             let dialogs = Box::new(SystemDialogs::new(cc));
             let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
+            if let Some(setup) = lesson {
+                let wake = cc.egui_ctx.clone();
+                app.set_lesson(LessonRun::new(
+                    setup,
+                    Clock::system(),
+                    Arc::new(move || wake.request_repaint()),
+                ));
+            }
             app.open_paths(&paths, &cc.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -114,7 +183,7 @@ fn run_smoke() -> Result<(), String> {
     eprintln!("mixpilot-editor {VERSION}: проверка сборки, открываю окно");
     eframe::run_native(
         "mixpilot-editor",
-        options(),
+        options(SIZE, false),
         Box::new(move |cc| {
             let graphics = cc.wgpu_render_state.as_ref().map(|state| {
                 let info = state.adapter.get_info();

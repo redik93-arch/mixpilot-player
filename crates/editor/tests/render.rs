@@ -12,13 +12,14 @@
 
 mod common;
 
-use common::window::{down, move_to, settle, up, Window};
+use common::window::{click, down, lesson_window, move_to, settle, settle_lesson, up, Window};
 use common::{deaf_player, scratch, secs, steady_tone, tone, RATE};
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::Scripted;
+use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor_core::{Action, FadeShape, Time};
 use std::path::{Path, PathBuf};
@@ -325,4 +326,84 @@ fn markers_are_named_and_carried_by_their_flags() {
     harness.run_steps(3);
     harness.get_by_label("Удалить маркер");
     shoot(&mut harness, "17-меню-флажка.png");
+}
+
+/// Панель урока на всех её экранах: первый экран, шаг со схемой и подсказкой, мини-тест, шаг с
+/// готовым файлом, итог.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_lesson_pane() {
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window("render-lesson", None, size, 1.0);
+    let harness = &mut window.harness;
+    // часы занятия в тесте двигает тест: так в итоге видно время шагов
+    let pass = |seconds: i64| window.now.set(window.now.get() + seconds * 1000);
+    let image = shoot(harness, "18-урок-первый-экран.png");
+    assert_eq!(image.size, [1500, 820]);
+    // урок ещё не начат: на ленте пусто
+    assert!(looks_right(&image).is_err());
+
+    click(harness, "Начать урок");
+    settle(harness);
+    click(harness, "Подсказка (2)");
+    let image = shoot(harness, "19-урок-шаг-со-схемой-и-подсказкой.png");
+    // панель урока ленту не закрывает: запись урока и её волна на месте
+    looks_right(&image).unwrap();
+
+    {
+        let editor = &mut harness.state_mut().editor;
+        editor.set_cursor(secs(1.0));
+        let marker = editor.add_marker().unwrap();
+        editor.rename_marker(marker, "начало");
+    }
+    pass(95);
+    harness.run_steps(2);
+    click(harness, "Проверить");
+    click(harness, "Дальше");
+    harness.run_steps(2);
+    shoot(harness, "20-урок-мини-тест.png");
+    click(harness, "Пробелом");
+    click(harness, "Ответить");
+    shoot(harness, "21-урок-мини-тест-с-разбором.png");
+    click(harness, "Дальше");
+
+    // второй шаг: край подрезан мало, «Проверить» показывает ошибку
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.2) });
+    }
+    pass(40);
+    click(harness, "Проверить");
+    shoot(harness, "22-урок-ошибка-на-шаге.png");
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.7) });
+        editor.apply(Action::Move {
+            items: vec![item],
+            delta: secs(-0.7),
+            track_delta: 0,
+        });
+    }
+    pass(75);
+    harness.run_steps(2);
+    click(harness, "Дальше");
+    pass(20);
+    click(harness, "Проверить");
+    settle_lesson(harness);
+    shoot(harness, "23-урок-готовый-файл.png");
+
+    pass(10);
+    click(harness, "Закончить урок");
+    harness.run_steps(2);
+    let image = shoot(harness, "24-урок-итог.png");
+    looks_right(&image).unwrap();
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .act(PaneAction::AnswerQuiz(vec![Some(0)]), &ctx);
+    harness.run_steps(2);
+    shoot(harness, "25-урок-итог-с-тестом.png");
+    assert!(window.opened.borrow().is_empty());
 }

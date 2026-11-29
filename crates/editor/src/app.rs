@@ -1,8 +1,10 @@
-//! Окно редактора: меню, панель команд, лента, строка транспорта.
+//! Окно редактора: меню, панель команд, лента, строка транспорта, панель урока.
 
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
 use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved};
+use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
+use crate::pane::{Pane, PaneAction};
 use crate::theme;
 use crate::timeline::Timeline;
 use egui::{
@@ -11,7 +13,8 @@ use egui::{
 };
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_core::{format_clock, MarkerId, Time};
-use std::path::PathBuf;
+use mixpilot_editor_lesson::session::Hint;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +25,46 @@ enum Pending {
     /// Открыть проект: названный или тот, что выберут в окне.
     Open(Option<PathBuf>),
     Close,
+    /// Начать урок: он соберёт и откроет проект ученика.
+    Lesson,
+}
+
+/// Действие преподавателя в уроке. Если в MixPilot задан PIN, сначала спрашивается он.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Teacher {
+    /// Записать открытый проект как решение урока.
+    SaveReference,
+    /// Пустить ученика на следующий шаг без проверок.
+    Skip,
+}
+
+/// Вопрос урока, который ждёт ответа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LessonAsk {
+    /// PIN преподавателя: что набрано, подошёл ли он в прошлый раз, и что сделать, когда подойдёт.
+    Pin {
+        text: String,
+        wrong: bool,
+        fresh: bool,
+        then: Teacher,
+    },
+    /// В папке урока уже есть решение: заменить его?
+    Replace,
+    /// Закончить урок раньше последнего шага? `close` — после этого закрыть окно.
+    Finish { close: bool },
+}
+
+/// Открыть файл или папку тем, чем их открывает система: отчёт — в браузере, папку — в проводнике.
+fn open_in_system(path: &Path) {
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // чем кончилось, не важно: проводник Windows отвечает кодом 1 и при удаче
+    let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
 enum Answer {
@@ -43,6 +86,12 @@ pub struct EditorApp {
     results_open: bool,
     /// Который по счёту готовый файл в нём уже показан: новый открывает окно сам.
     results_seen: u64,
+    /// Урок, если редактор запущен с уроком, и его панель.
+    lesson: Option<LessonRun>,
+    pane: Pane,
+    lesson_ask: Option<LessonAsk>,
+    /// Чем открывается отчёт и папка ученика. Тесты ставят своё, чтобы не запускать браузер.
+    opener: Box<dyn FnMut(&Path)>,
 }
 
 impl EditorApp {
@@ -62,7 +111,44 @@ impl EditorApp {
             title: String::new(),
             results_open: false,
             results_seen: 0,
+            lesson: None,
+            pane: Pane::default(),
+            lesson_ask: None,
+            opener: Box::new(open_in_system),
         }
+    }
+
+    /// Провести в этом окне урок: справа появляется его панель.
+    pub fn set_lesson(&mut self, run: LessonRun) {
+        self.lesson = Some(run);
+        self.pane.reset();
+    }
+
+    pub fn lesson(&self) -> Option<&LessonRun> {
+        self.lesson.as_ref()
+    }
+
+    pub fn lesson_mut(&mut self) -> Option<&mut LessonRun> {
+        self.lesson.as_mut()
+    }
+
+    pub fn pane(&self) -> &Pane {
+        &self.pane
+    }
+
+    /// Чем открывать отчёт и папку ученика.
+    pub fn set_opener(&mut self, opener: Box<dyn FnMut(&Path)>) {
+        self.opener = opener;
+    }
+
+    fn lesson_running(&self) -> bool {
+        self.lesson
+            .as_ref()
+            .is_some_and(|lesson| lesson.stage() == Stage::Running)
+    }
+
+    fn recording_reference(&self) -> bool {
+        self.lesson.as_ref().is_some_and(LessonRun::recording_reference)
     }
 
     /// Открыть то, что назвали при запуске или бросили в окно: проект или записи.
@@ -86,7 +172,18 @@ impl EditorApp {
     /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
     pub fn background(&mut self, ctx: &egui::Context) {
         self.editor.tick();
-        if !self.editor.busy() {
+        let mut measuring = false;
+        if let Some(lesson) = &mut self.lesson {
+            let waited = lesson.awaiting().is_some();
+            lesson.tick(&mut self.editor);
+            if waited && lesson.awaiting().is_none() {
+                // этот готовый файл собирал урок: его числа показывает панель урока, и окно
+                // измерений само не открывается
+                self.results_seen = self.editor.export_count();
+            }
+            measuring = lesson.busy();
+        }
+        if !self.editor.busy() && !measuring {
             return;
         }
         // пока идёт звук или фоновая работа, окно перерисовывается само, без движения мыши
@@ -111,23 +208,42 @@ impl EditorApp {
         });
         self.open_paths(&dropped, &ctx);
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing && self.editor.session().is_dirty()
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.question = Some(Pending::Close);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            if self.recording_reference() {
+                // окно закрылось бы посреди записи решения: в папке урока остались бы готовый
+                // файл от нового решения и проект от старого
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
+            } else if self.lesson_running() {
+                // урок идёт: закрыть окно значит закончить его раньше времени
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.lesson_ask = Some(LessonAsk::Finish { close: true });
+            } else if self.editor.session().is_dirty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.question = Some(Pending::Close);
+            }
         }
-        if self.question.is_none() {
+        if self.question.is_none() && self.lesson_ask.is_none() {
             self.shortcuts(&ctx);
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        if self.lesson.is_some() {
+            egui::Panel::right("lesson")
+                .resizable(true)
+                .default_size(400.0)
+                .size_range(330.0..=640.0)
+                .show(ui, |ui| self.lesson_pane(ui));
+        }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.timeline.show(ui, &mut self.editor));
         self.results(&ctx);
+        self.pane.windows(&ctx);
         self.ask(&ctx);
+        self.ask_lesson(&ctx);
 
         let title = self.editor.title();
         if title != self.title {
@@ -273,6 +389,294 @@ impl EditorApp {
                 self.closing = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            Pending::Lesson => {
+                if let Some(lesson) = &mut self.lesson {
+                    if let Err(why) = lesson.start(&mut self.editor) {
+                        self.editor
+                            .notify(NoticeKind::Error, format!("Урок не начался. {why}"));
+                    }
+                    self.pane.reset();
+                }
+            }
+        }
+    }
+
+    // ---- урок ----
+
+    fn lesson_pane(&mut self, ui: &mut Ui) {
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let actions = self.pane.show(ui, lesson, &self.editor);
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            self.act(action, &ctx);
+        }
+    }
+
+    /// Выполнить то, что нажали на панели урока.
+    pub fn act(&mut self, action: PaneAction, ctx: &egui::Context) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        match action {
+            PaneAction::Regime(regime) => lesson.set_regime(regime),
+            PaneAction::Start => self.guard(Pending::Lesson, ctx),
+            PaneAction::Check => lesson.check(&mut self.editor),
+            PaneAction::Hint => {
+                if let Some(Hint::Theory(file)) = lesson.hint(&self.editor) {
+                    self.pane.open_theory(lesson, &file);
+                }
+            }
+            PaneAction::Next => {
+                lesson.next(&mut self.editor, false);
+            }
+            PaneAction::AnswerStepQuiz(answers) => {
+                lesson.answer_step_quiz(&self.editor, &answers);
+            }
+            PaneAction::AnswerQuiz(answers) => {
+                lesson.answer_quiz(&self.editor, &answers);
+            }
+            PaneAction::Finish => self.lesson_ask = Some(LessonAsk::Finish { close: false }),
+            PaneAction::OpenProject => {
+                let file = lesson
+                    .session()
+                    .and_then(|session| session.project_file())
+                    .map(Path::to_path_buf);
+                if let Some(file) = file {
+                    self.guard(Pending::Open(Some(file)), ctx);
+                }
+            }
+            PaneAction::OpenReport => {
+                if let Some(report) = lesson.report() {
+                    (self.opener)(report);
+                }
+            }
+            PaneAction::OpenFolder => {
+                if let Some(places) = lesson.places() {
+                    (self.opener)(&places.student_dir);
+                }
+            }
+            PaneAction::Again | PaneAction::Close if lesson.recording_reference() => {
+                self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
+            }
+            PaneAction::Again => {
+                lesson.again();
+                self.pane.reset();
+            }
+            PaneAction::Close => {
+                self.lesson = None;
+                self.pane.reset();
+            }
+        }
+    }
+
+    /// Действие преподавателя. С PIN-ом в настройках MixPilot сначала спрашивается он.
+    fn teacher(&mut self, action: Teacher) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        if !lesson.teacher_allowed() {
+            self.lesson_ask = Some(LessonAsk::Pin {
+                text: String::new(),
+                wrong: false,
+                fresh: true,
+                then: action,
+            });
+            return;
+        }
+        match action {
+            Teacher::SaveReference if lesson.has_reference() => self.lesson_ask = Some(LessonAsk::Replace),
+            Teacher::SaveReference => self.save_reference(),
+            Teacher::Skip => {
+                lesson.next(&mut self.editor, true);
+            }
+        }
+    }
+
+    fn save_reference(&mut self) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        match lesson.save_reference(&mut self.editor) {
+            Ok(()) => self.editor.notify(
+                NoticeKind::Info,
+                "Записываю решение преподавателя: собираю его готовый файл",
+            ),
+            Err(why) => self.editor.notify(NoticeKind::Warning, why),
+        }
+    }
+
+    /// Ждёт ли окно ответа на вопрос урока.
+    pub fn lesson_asking(&self) -> bool {
+        self.lesson_ask.is_some()
+    }
+
+    /// Окно решило закрыться: вопросов больше нет, система его убирает.
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    fn ask_lesson(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &mut self.lesson_ask else {
+            return;
+        };
+        // что ответили: `Some(true)` — согласие, `Some(false)` — отказ
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("lesson-ask")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            match ask {
+                LessonAsk::Pin {
+                    text, wrong, fresh, ..
+                } => {
+                    ui.heading("PIN преподавателя");
+                    ui.add_space(4.0);
+                    ui.label("Это действие преподавателя. Наберите PIN из настроек MixPilot.");
+                    ui.add_space(6.0);
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .password(true)
+                            .hint_text("PIN")
+                            .desired_width(160.0),
+                    );
+                    if *fresh {
+                        *fresh = false;
+                        field.request_focus();
+                    }
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        answer = Some(true);
+                    }
+                    if *wrong {
+                        ui.label(RichText::new("PIN не подошёл.").color(theme::ERROR));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Готово").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+                LessonAsk::Replace => {
+                    ui.heading("Заменить решение?");
+                    ui.add_space(4.0);
+                    ui.label(
+                        "В папке урока уже есть решение преподавателя. Открытый проект и его готовый файл \
+                         встанут на его место.",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Заменить").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+                LessonAsk::Finish { .. } => {
+                    ui.heading("Закончить урок?");
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Урок пройден не до конца. Шаги, до которых дело не дошло, попадут в отчёт как \
+                         пропущенные.",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Закончить урок").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Продолжить урок").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+            }
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(agreed) = answer else {
+            return;
+        };
+        let Some(ask) = self.lesson_ask.take() else {
+            return;
+        };
+        if !agreed {
+            return;
+        }
+        match ask {
+            LessonAsk::Pin { text, then, .. } => {
+                if self.lesson.as_mut().is_some_and(|lesson| lesson.unlock(&text)) {
+                    self.teacher(then);
+                } else {
+                    self.lesson_ask = Some(LessonAsk::Pin {
+                        text: String::new(),
+                        wrong: true,
+                        fresh: true,
+                        then,
+                    });
+                }
+            }
+            LessonAsk::Replace => self.save_reference(),
+            LessonAsk::Finish { close } => {
+                if let Some(lesson) = &mut self.lesson {
+                    lesson.finish(&mut self.editor, "урок закрыт");
+                }
+                if close {
+                    self.guard(Pending::Close, ctx);
+                }
+            }
+        }
+    }
+
+    fn lesson_menu(&mut self, ui: &mut Ui) {
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let running = lesson.stage() == Stage::Running;
+        let exporting = lesson.awaiting().is_some() || self.editor.export_progress().is_some();
+        let in_project = lesson.in_project(&self.editor);
+        let (has_report, started) = (lesson.report().is_some(), lesson.places().is_some());
+        let ctx = ui.ctx().clone();
+        if ui.add_enabled(has_report, Button::new("Открыть отчёт")).clicked() {
+            ui.close();
+            self.act(PaneAction::OpenReport, &ctx);
+        }
+        if ui
+            .add_enabled(started, Button::new("Открыть папку ученика"))
+            .clicked()
+        {
+            ui.close();
+            self.act(PaneAction::OpenFolder, &ctx);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                in_project && !exporting,
+                Button::new("Преподавателю: записать решение…"),
+            )
+            .on_hover_text(
+                "Открытый проект и его готовый файл станут решением урока: с ним сравниваются работы учеников.",
+            )
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::SaveReference);
+        }
+        if ui
+            .add_enabled(running, Button::new("Преподавателю: пропустить шаг"))
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::Skip);
+        }
+        ui.separator();
+        if ui.add_enabled(running, Button::new("Закончить урок…")).clicked() {
+            ui.close();
+            self.act(PaneAction::Finish, &ctx);
         }
     }
 
@@ -425,6 +829,9 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
             });
+            if self.lesson.is_some() {
+                ui.menu_button("Урок", |ui| self.lesson_menu(ui));
+            }
         });
     }
 
@@ -444,8 +851,14 @@ impl EditorApp {
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
+        /// Кнопки масштаба: они стоят у правого края панели.
+        const ZOOM: [(Command, &str); 3] = [
+            (Command::ZoomOut, "Мельче"),
+            (Command::ZoomIn, "Крупнее"),
+            (Command::ZoomFit, "Весь проект"),
+        ];
         ui.add_space(3.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             self.tool(ui, Command::Import, "Импорт");
             self.tool(ui, Command::Export, "Экспорт");
             ui.separator();
@@ -455,11 +868,26 @@ impl EditorApp {
             self.tool(ui, Command::Split, "Разрезать");
             self.tool(ui, Command::Delete, "Удалить");
             self.tool(ui, Command::Marker, "Маркер");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.tool(ui, Command::ZoomFit, "Весь проект");
-                self.tool(ui, Command::ZoomIn, "Крупнее");
-                self.tool(ui, Command::ZoomOut, "Мельче");
-            });
+            // в узком окне (или рядом с панелью урока) кнопкам масштаба у правого края места нет:
+            // тогда они переходят на вторую строку, а не ложатся поверх соседних
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let (gap, padding) = (ui.spacing().item_spacing.x, ui.spacing().button_padding.x);
+            let labels: f32 = ZOOM
+                .iter()
+                .map(|(_, label)| {
+                    let text = ui
+                        .painter()
+                        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+                    text.size().x + 2.0 * padding
+                })
+                .sum();
+            let room = ui.available_size_before_wrap().x - labels - gap * (ZOOM.len() - 1) as f32;
+            if room > 1.0 {
+                ui.add_space(room - 1.0);
+            }
+            for (command, label) in ZOOM {
+                self.tool(ui, command, label);
+            }
         });
         ui.add_space(3.0);
     }
@@ -673,6 +1101,20 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
         ui.label(RichText::new(format!("Измерения нет: {why}.")).color(theme::WARNING));
     }
     jump
+}
+
+impl Drop for EditorApp {
+    /// Окно закрылось посреди урока: занятие кончается, сохраняет работу ученика и оставляет
+    /// отчёт. После внутренней ошибки этого не делается: проекту в памяти уже нельзя верить, а
+    /// всё, что ученик успел сделать, есть в логе занятия.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(lesson) = &mut self.lesson {
+            lesson.finish(&mut self.editor, "окно закрыто");
+        }
+    }
 }
 
 impl eframe::App for EditorApp {
