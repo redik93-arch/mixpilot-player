@@ -1431,6 +1431,16 @@ impl Timeline {
                 editor.add_region();
                 ui.close();
             }
+            let split = ui
+                .add_enabled(some, Button::new("Разрезать по выделению"))
+                .on_hover_text(
+                    "Элементы режутся по обоим краям выделения, куски внутри становятся выделенными",
+                )
+                .on_disabled_hover_text("Сначала выделите время: протяните мышью по линейке");
+            if split.clicked() {
+                editor.split_at_time_selection();
+                ui.close();
+            }
             let delete = ui
                 .add_enabled(some, Button::new("Удалить выделенную область"))
                 .on_hover_text("Выделенное время уходит, всё правее подтягивается к его началу")

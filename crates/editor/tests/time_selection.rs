@@ -342,3 +342,82 @@ fn ctrl_delete_the_toolbar_and_the_edit_menu_cut_the_selection() {
     click(&mut harness, "Удалить выделенную область Ctrl+Delete");
     assert_eq!(starts(&harness), vec![Time::ZERO, xfade_start]);
 }
+
+#[test]
+fn shift_s_and_the_menus_split_at_both_edges_of_the_selection() {
+    let mut harness = tape("span-split");
+    let before = harness.state().editor.session().serial();
+    let selected = |harness: &Window| -> Vec<Time> {
+        let editor = &harness.state().editor;
+        let project = editor.project();
+        let items = project.tracks[0].items.iter();
+        items
+            .filter(|item| editor.is_selected(item.id))
+            .map(|item| item.pos)
+            .collect()
+    };
+    let cut = vec![Time::ZERO, secs(1.0), secs(2.0)];
+
+    // без выделения Shift+S подсказывает, как выделить время, а по курсору не режет
+    stroke(&mut harness, Modifiers::SHIFT, Key::S, "S");
+    assert_eq!(starts(&harness), vec![Time::ZERO]);
+    assert_eq!(
+        notice(&harness),
+        (
+            NoticeKind::Info,
+            "Выделения времени нет: протяните мышью по линейке над дорожками".into()
+        )
+    );
+    assert_eq!(harness.state().editor.session().serial(), before);
+
+    // Shift+S режет по обоим краям одним шагом; выделен кусок внутри, выделение времени стоит
+    harness.state_mut().editor.select_time(secs(1.0), secs(2.0));
+    stroke(&mut harness, Modifiers::SHIFT, Key::S, "S");
+    assert_eq!(starts(&harness), cut);
+    assert_eq!(selected(&harness), vec![secs(1.0)]);
+    assert_eq!(selection(&harness), Some((secs(1.0), secs(2.0))));
+    assert_eq!(
+        notice(&harness),
+        (
+            NoticeKind::Info,
+            "Разрезано по краям выделения 0:01.000–0:02.000, кусок внутри выделен".into()
+        )
+    );
+    key(&mut harness, CTRL, Key::Z);
+    assert_eq!(starts(&harness), vec![Time::ZERO]);
+
+    // в меню «Правка» команда стоит с клавишами и без выделения серая
+    harness.state_mut().editor.clear_time_selection();
+    harness.run_steps(2);
+    click(&mut harness, "Правка");
+    assert!(harness
+        .get_by_label("Разрезать по выделению Shift+S")
+        .accesskit_node()
+        .is_disabled());
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    harness.state_mut().editor.select_time(secs(1.0), secs(2.0));
+    click(&mut harness, "Правка");
+    click(&mut harness, "Разрезать по выделению Shift+S");
+    assert_eq!(starts(&harness), cut);
+    key(&mut harness, CTRL, Key::Z);
+
+    // меню линейки: без выделения пункт серый, с выделением режет и закрывается
+    harness.state_mut().editor.clear_time_selection();
+    harness.run_steps(2);
+    let inside = on_ruler(&harness, 1.5);
+    right_click(&mut harness, inside);
+    assert!(harness
+        .get_by_label("Разрезать по выделению")
+        .accesskit_node()
+        .is_disabled());
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    harness.state_mut().editor.select_time(secs(1.0), secs(2.0));
+    right_click(&mut harness, inside);
+    click(&mut harness, "Разрезать по выделению");
+    assert_eq!(starts(&harness), cut);
+    assert_eq!(selected(&harness), vec![secs(1.0)]);
+    assert!(
+        harness.query_by_label("Снять выделение").is_none(),
+        "меню закрылось"
+    );
+}

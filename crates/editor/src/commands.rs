@@ -18,6 +18,8 @@ pub enum Command {
     Undo,
     Redo,
     Split,
+    /// Разрезать элементы по обоим краям выделения времени.
+    SplitAtSelection,
     /// Сдвинуть выделенные элементы так, чтобы первый из них начинался у курсора.
     MoveToCursor,
     Delete,
@@ -90,7 +92,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 38] = [
+    pub const ALL: [Command; 39] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -106,6 +108,7 @@ impl Command {
         Command::Delete,
         Command::DeleteTimeSelection,
         Command::SelectAll,
+        Command::SplitAtSelection,
         Command::Split,
         Command::MoveToCursor,
         Command::RenameItem,
@@ -146,6 +149,7 @@ impl Command {
             Command::Undo => "Отменить",
             Command::Redo => "Вернуть",
             Command::Split => "Разрезать по курсору",
+            Command::SplitAtSelection => "Разрезать по выделению",
             Command::MoveToCursor => "Переместить элементы к курсору",
             Command::Delete => "Удалить",
             Command::RippleDelete => "Удалить с подтягиванием",
@@ -188,6 +192,7 @@ impl Command {
         const UNDO: [KeyboardShortcut; 1] = [key(CTRL, Key::Z)];
         const REDO: [KeyboardShortcut; 2] = [key(CTRL_SHIFT, Key::Z), key(CTRL, Key::Y)];
         const SPLIT: [KeyboardShortcut; 1] = [key(NONE, Key::S)];
+        const SPLIT_SELECTION: [KeyboardShortcut; 1] = [key(SHIFT, Key::S)];
         const DELETE: [KeyboardShortcut; 2] = [key(NONE, Key::Delete), key(NONE, Key::Backspace)];
         const RIPPLE: [KeyboardShortcut; 2] = [key(SHIFT, Key::Delete), key(SHIFT, Key::Backspace)];
         const DELETE_TIME: [KeyboardShortcut; 2] = [key(CTRL, Key::Delete), key(CTRL, Key::Backspace)];
@@ -223,6 +228,7 @@ impl Command {
             Command::Undo => &UNDO,
             Command::Redo => &REDO,
             Command::Split => &SPLIT,
+            Command::SplitAtSelection => &SPLIT_SELECTION,
             Command::MoveToCursor => &[],
             Command::Delete => &DELETE,
             Command::RippleDelete => &RIPPLE,
@@ -364,6 +370,10 @@ mod tests {
             Some("Shift+Пробел")
         );
         assert_eq!(Command::Split.shortcut_text().as_deref(), Some("S"));
+        assert_eq!(
+            Command::SplitAtSelection.shortcut_text().as_deref(),
+            Some("Shift+S")
+        );
         assert_eq!(
             Command::DeleteTimeSelection.shortcut_text().as_deref(),
             Some("Ctrl+Delete")

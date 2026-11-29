@@ -353,6 +353,30 @@ fn the_menu_of_a_region_moves_the_cursor_selects_and_removes() {
 }
 
 #[test]
+fn a_region_is_cut_out_through_the_selection_of_its_time() {
+    let (mut harness, _) = tape_with_region("regions-split");
+
+    // время региона выделяют из его меню, Shift+S режет запись по краям региона
+    harness.get_by_label("Регион 1").click_secondary();
+    harness.run_steps(3);
+    click(&mut harness, "Выделить время региона");
+    stroke(&mut harness, Modifiers::SHIFT, Key::S, "S");
+    let editor = &harness.state().editor;
+    let items = &editor.project().tracks[0].items;
+    let spans: Vec<(Time, Time)> = items.iter().map(|item| (item.pos, item.end())).collect();
+    assert_eq!(
+        spans,
+        vec![
+            (Time::ZERO, secs(1.0)),
+            (secs(1.0), secs(2.0)),
+            (secs(2.0), secs(4.0))
+        ]
+    );
+    assert!(editor.is_selected(items[1].id) && editor.selection().len() == 1);
+    assert_eq!(undo_label(&harness), Some("Разрезать"));
+}
+
+#[test]
 fn dragging_a_region_moves_it_whole() {
     let (mut harness, region) = tape_with_region("regions-drag");
     let before = steps(&harness);

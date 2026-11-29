@@ -330,7 +330,9 @@ impl EditorApp {
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
             Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
-            Command::DeleteTimeSelection | Command::Region => editor.time_selection().is_some(),
+            Command::DeleteTimeSelection | Command::Region | Command::SplitAtSelection => {
+                editor.time_selection().is_some()
+            }
             Command::RenameItem => editor.selection().len() == 1,
             Command::Normalize => !editor.selection().is_empty(),
             Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
@@ -402,6 +404,7 @@ impl EditorApp {
             Command::Undo => self.editor.undo(),
             Command::Redo => self.editor.redo(),
             Command::Split => self.editor.split(),
+            Command::SplitAtSelection => self.editor.split_at_time_selection(),
             Command::MoveToCursor => self.editor.move_to_cursor(),
             Command::Delete => self.editor.delete(false),
             Command::RippleDelete => self.editor.delete(true),
@@ -934,6 +937,7 @@ impl EditorApp {
                     command,
                     Command::DeleteTimeSelection
                         | Command::Region
+                        | Command::SplitAtSelection
                         | Command::RenameItem
                         | Command::VolumeEnvelope
                         | Command::Effects
@@ -989,6 +993,7 @@ impl EditorApp {
                 ui.separator();
                 for command in [
                     Command::Split,
+                    Command::SplitAtSelection,
                     Command::MoveToCursor,
                     Command::Delete,
                     Command::RippleDelete,

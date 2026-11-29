@@ -493,6 +493,29 @@ fn escape_or_a_command_drops_the_gesture() {
     assert_eq!(editor.project().tracks[0].items[0].pos, Time::ZERO);
     key(&mut harness, CTRL, Key::Z);
     assert_eq!(steps(&harness), before, "и отменяется команда одним шагом");
+
+    // так же с разрезом по выделению времени, где действий два
+    harness.state_mut().editor.select_time(secs(1.0), secs(1.5));
+    harness.run_steps(2);
+    down(&mut harness, grab, Modifiers::ALT);
+    move_to(&mut harness, grab + egui::vec2(100.0, 0.0));
+    assert!(harness.state().editor.drag().is_some());
+    key(&mut harness, Modifiers::SHIFT, Key::S);
+    let editor = &harness.state().editor;
+    assert!(editor.drag().is_none());
+    assert_eq!(editor.shown(), editor.project());
+    let starts: Vec<Time> = editor.project().tracks[0]
+        .items
+        .iter()
+        .map(|item| item.pos)
+        .collect();
+    assert_eq!(starts, vec![Time::ZERO, secs(1.0), secs(1.5)]);
+    let split = steps(&harness);
+    move_to(&mut harness, grab + egui::vec2(140.0, 0.0));
+    up(&mut harness, grab + egui::vec2(140.0, 0.0));
+    assert_eq!(steps(&harness), split, "после команды жест уже ничего не записал");
+    key(&mut harness, CTRL, Key::Z);
+    assert_eq!(steps(&harness), before);
 }
 
 #[test]

@@ -217,6 +217,250 @@ fn split_cuts_at_the_cursor() {
 }
 
 #[test]
+fn the_selected_time_splits_items_at_both_edges() {
+    use std::collections::BTreeSet;
+    let dir = scratch("split-at-selection");
+    let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+    tone(&a, RATE, 2, 2.0);
+    tone(&b, RATE, 2, 4.0);
+    let (mut editor, _card) = editor();
+    editor.import_files(&[a, b]);
+    let top = editor.project().tracks[0].items[0].id;
+    let bottom = editor.project().tracks[1].items[0].id;
+    let spans = |editor: &Editor, track: usize| -> Vec<(Time, Time)> {
+        editor.project().tracks[track]
+            .items
+            .iter()
+            .map(|item| (item.pos, item.end()))
+            .collect()
+    };
+    let piece = |editor: &Editor, track: usize, index: usize| editor.project().tracks[track].items[index].id;
+    let selected = |editor: &Editor| editor.selection().clone();
+    let (whole_top, whole_bottom) = (vec![(Time::ZERO, secs(2.0))], vec![(Time::ZERO, secs(4.0))]);
+
+    // без выделения времени резать негде: редактор подсказывает, как выделить
+    editor.clear_selection();
+    let before = editor.session().serial();
+    editor.split_at_time_selection();
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Выделения времени нет: протяните мышью по линейке над дорожками".into()
+        )
+    );
+    assert_eq!(editor.session().serial(), before);
+
+    // ничего не выделено: режется всё, что пересекает края, одним шагом истории
+    editor.select_time(secs(0.5), secs(1.5));
+    editor.split_at_time_selection();
+    assert_eq!(
+        spans(&editor, 0),
+        vec![
+            (Time::ZERO, secs(0.5)),
+            (secs(0.5), secs(1.5)),
+            (secs(1.5), secs(2.0))
+        ]
+    );
+    assert_eq!(
+        spans(&editor, 1),
+        vec![
+            (Time::ZERO, secs(0.5)),
+            (secs(0.5), secs(1.5)),
+            (secs(1.5), secs(4.0))
+        ]
+    );
+    let middle = &editor.project().tracks[0].items[1];
+    assert_eq!(middle.offset, secs(0.5), "кусок играет своё место записи");
+    assert_eq!(piece(&editor, 0, 0), top, "левый кусок остался тем же элементом");
+    assert_eq!(
+        selected(&editor),
+        BTreeSet::from([piece(&editor, 0, 1), piece(&editor, 1, 1)]),
+        "выделены куски внутри"
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Разрезано по краям выделения 0:00.500–0:01.500, куски внутри выделены".into()
+        )
+    );
+    assert_eq!(
+        editor.time_selection(),
+        Some((secs(0.5), secs(1.5))),
+        "выделение времени остаётся"
+    );
+    assert_eq!(editor.session().undo_label(), Some("Разрезать"));
+    // урок видит в журнале два разреза: сначала по правому краю, потом по левому
+    let cuts: Vec<Time> = editor
+        .session()
+        .journal()
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            JournalEvent::Do {
+                code,
+                action: Action::Split { at, .. },
+                error: None,
+            } if code == "split" => Some(*at),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cuts, vec![secs(1.5), secs(0.5)]);
+    editor.undo();
+    assert_eq!(
+        (spans(&editor, 0), spans(&editor, 1)),
+        (whole_top.clone(), whole_bottom.clone())
+    );
+
+    // выделен верхний элемент: режется только он
+    editor.click_item(top, false);
+    editor.select_time(secs(0.5), secs(1.5));
+    editor.split_at_time_selection();
+    assert_eq!(spans(&editor, 0).len(), 3);
+    assert_eq!(spans(&editor, 1), whole_bottom);
+    assert_eq!(selected(&editor), BTreeSet::from([piece(&editor, 0, 1)]));
+    assert_eq!(
+        notice_of(&editor).1,
+        "Разрезано по краям выделения 0:00.500–0:01.500, кусок внутри выделен"
+    );
+    editor.undo();
+
+    // выделенный элемент кончается там, где выделение времени начинается: режется всё, что
+    // в выделение заходит
+    editor.click_item(top, false);
+    editor.select_time(secs(2.0), secs(3.0));
+    editor.split_at_time_selection();
+    assert_eq!(spans(&editor, 0), whole_top);
+    assert_eq!(
+        spans(&editor, 1),
+        vec![
+            (Time::ZERO, secs(2.0)),
+            (secs(2.0), secs(3.0)),
+            (secs(3.0), secs(4.0))
+        ]
+    );
+    assert_eq!(selected(&editor), BTreeSet::from([piece(&editor, 1, 1)]));
+    editor.undo();
+
+    // второй край за концом элемента: он режется только по первому
+    editor.clear_selection();
+    editor.select_time(secs(1.0), secs(3.0));
+    editor.split_at_time_selection();
+    assert_eq!(
+        spans(&editor, 0),
+        vec![(Time::ZERO, secs(1.0)), (secs(1.0), secs(2.0))]
+    );
+    assert_eq!(
+        spans(&editor, 1),
+        vec![
+            (Time::ZERO, secs(1.0)),
+            (secs(1.0), secs(3.0)),
+            (secs(3.0), secs(4.0))
+        ]
+    );
+    assert_eq!(
+        selected(&editor),
+        BTreeSet::from([piece(&editor, 0, 1), piece(&editor, 1, 1)])
+    );
+    // выделенный кусок начинается там, где выделение времени кончается: тоже режется всё
+    let tail = piece(&editor, 1, 2);
+    editor.click_item(tail, false);
+    editor.select_time(secs(2.5), secs(3.0));
+    editor.split_at_time_selection();
+    assert_eq!(
+        spans(&editor, 1),
+        vec![
+            (Time::ZERO, secs(1.0)),
+            (secs(1.0), secs(2.5)),
+            (secs(2.5), secs(3.0)),
+            (secs(3.0), secs(4.0))
+        ]
+    );
+    assert_eq!(selected(&editor), BTreeSet::from([piece(&editor, 1, 2)]));
+    editor.undo();
+    editor.undo();
+
+    // выделение с самого начала: слева резать нечего, внутри остаются левые куски
+    editor.select_time(Time::ZERO, secs(0.5));
+    editor.split_at_time_selection();
+    assert_eq!(
+        spans(&editor, 0),
+        vec![(Time::ZERO, secs(0.5)), (secs(0.5), secs(2.0))]
+    );
+    assert_eq!(selected(&editor), BTreeSet::from([top, bottom]));
+    editor.undo();
+
+    // целый элемент внутри выделения не режется, но выделяется вместе с кусками
+    editor.select_time(Time::ZERO, secs(3.0));
+    editor.split_at_time_selection();
+    assert_eq!(spans(&editor, 0), whole_top);
+    assert_eq!(
+        spans(&editor, 1),
+        vec![(Time::ZERO, secs(3.0)), (secs(3.0), secs(4.0))]
+    );
+    assert_eq!(selected(&editor), BTreeSet::from([top, bottom]));
+    assert_eq!(
+        notice_of(&editor).1,
+        "Разрезано по краям выделения 0:00.000–0:03.000, куски внутри выделены"
+    );
+    editor.undo();
+
+    // края не задевают середину ни одного элемента: проект, история и выделение стоят
+    editor.click_item(bottom, false);
+    let steps = editor.session().serial();
+    for (from, to) in [(0.0, 4.0), (5.0, 6.0), (0.0005, 4.0)] {
+        editor.select_time(secs(from), secs(to));
+        editor.split_at_time_selection();
+        assert_eq!(
+            notice_of(&editor),
+            (
+                NoticeKind::Info,
+                "На краях выделения нет элемента, который можно разрезать".into()
+            ),
+            "{from}–{to}"
+        );
+    }
+    assert_eq!(editor.session().serial(), steps);
+    assert_eq!(selected(&editor), BTreeSet::from([bottom]));
+
+    // выделение короче 1 мс: куску между краями не поместиться
+    editor.select_time(secs(1.0), secs(1.0005));
+    editor.split_at_time_selection();
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Выделение короче 1 мс: между его краями не поместится ни один кусок".into()
+        )
+    );
+    assert_eq!(editor.session().serial(), steps);
+
+    // элемент заходит в выделение меньше чем на 1 мс: его не режут и не выделяют
+    editor.clear_selection();
+    editor.select_time(secs(1.9995), secs(3.0));
+    editor.split_at_time_selection();
+    assert_eq!(spans(&editor, 0), whole_top);
+    assert_eq!(spans(&editor, 1).len(), 3);
+    assert_eq!(selected(&editor), BTreeSet::from([piece(&editor, 1, 1)]));
+    assert!(notice_of(&editor).1.ends_with(", кусок внутри выделен"));
+    // так же справа: кусок с 3 с начинается за полмиллисекунды до конца выделения
+    editor.clear_selection();
+    let tail = piece(&editor, 1, 2);
+    editor.select_time(secs(2.5), secs(3.0005));
+    editor.split_at_time_selection();
+    assert_eq!(
+        spans(&editor, 1)[1..],
+        [
+            (secs(1.9995), secs(2.5)),
+            (secs(2.5), secs(3.0)),
+            (secs(3.0), secs(4.0))
+        ]
+    );
+    assert_eq!(piece(&editor, 1, 3), tail);
+    assert_eq!(selected(&editor), BTreeSet::from([piece(&editor, 1, 2)]));
+}
+
+#[test]
 fn the_selected_time_is_cut_out_and_the_rest_moves_up() {
     let dir = scratch("delete-time");
     let path = dir.join("проповедь.wav");

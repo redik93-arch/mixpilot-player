@@ -13,8 +13,9 @@ use mixpilot_editor_audio::{
     RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, parse_clock, Action, ActionError, EffectId, EffectKind, EffectType, ItemGain, ItemId,
-    Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB, TICKS_PER_SECOND,
+    file, format_clock, parse_clock, Action, ActionError, EffectId, EffectKind, EffectType, Item, ItemGain,
+    ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB, MIN_ITEM_LEN,
+    TICKS_PER_SECOND,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1315,6 +1316,21 @@ impl Editor {
         }
     }
 
+    /// Несколько действий одним шагом отмены. Ошибка уходит в строку состояния.
+    fn apply_all(&mut self, actions: Vec<Action>) -> Option<Vec<Outcome>> {
+        match self.session.apply_all(actions) {
+            Ok(outcomes) => {
+                self.sync();
+                Some(outcomes)
+            }
+            Err(e) => {
+                self.end_preview();
+                self.report(e);
+                None
+            }
+        }
+    }
+
     fn report(&mut self, error: ActionError) {
         match error {
             // «ничего не изменилось» — не ошибка: команда просто не нашла, что делать
@@ -1409,6 +1425,96 @@ impl Editor {
             }
             self.info(format!("Разрезано на {}", format_clock(at)));
         }
+    }
+
+    /// Разрезать элементы по обоим краям выделения времени (Shift+S) одним шагом отмены. Режутся
+    /// выделенные элементы, которые задевает выделение, а если таких нет, все задетые им. Куски
+    /// внутри выделения становятся выделенными: их можно сразу назвать, перенести или удалить.
+    /// Выделение времени остаётся.
+    pub fn split_at_time_selection(&mut self) {
+        let Some((from, to)) = self.time_sel else {
+            self.info("Выделения времени нет: протяните мышью по линейке над дорожками");
+            return;
+        };
+        if to - from < MIN_ITEM_LEN {
+            self.info("Выделение короче 1 мс: между его краями не поместится ни один кусок");
+            return;
+        }
+        let project = self.project();
+        let touched = |item: &&Item| item.pos < to && item.end() > from;
+        let all = || {
+            project
+                .tracks
+                .iter()
+                .flat_map(|track| &track.items)
+                .filter(touched)
+        };
+        let mut targets: Vec<(ItemId, Time, Time)> = all()
+            .filter(|item| self.selection.contains(&item.id))
+            .map(|item| (item.id, item.pos, item.end()))
+            .collect();
+        if targets.is_empty() {
+            targets = all().map(|item| (item.id, item.pos, item.end())).collect();
+        }
+        // у самого края элемента разреза нет, как и у разреза по курсору
+        let cuts = |pos: Time, end: Time, at: Time| pos + MIN_ITEM_LEN <= at && at <= end - MIN_ITEM_LEN;
+        let at_end: Vec<ItemId> = targets
+            .iter()
+            .filter(|(_, pos, end)| cuts(*pos, *end, to))
+            .map(|(id, ..)| *id)
+            .collect();
+        // выделение не короче 1 мс: разрезанный по правому краю элемент режется и по левому, если
+        // резался бы по нему целым
+        let at_start: Vec<ItemId> = targets
+            .iter()
+            .filter(|(_, pos, end)| cuts(*pos, *end, from))
+            .map(|(id, ..)| *id)
+            .collect();
+        if at_end.is_empty() && at_start.is_empty() {
+            self.info("На краях выделения нет элемента, который можно разрезать");
+            return;
+        }
+        // внутри остаются нетронутые элементы, левые половины разрезанных только справа и правые
+        // половины разреза по левому краю; элемент, который заходит в выделение меньше чем на
+        // 1 мс, лежит снаружи
+        let mut inside: BTreeSet<ItemId> = targets
+            .iter()
+            .filter(|(id, pos, end)| {
+                !at_start.contains(id) && (*end).min(to) - (*pos).max(from) >= MIN_ITEM_LEN
+            })
+            .map(|(id, ..)| *id)
+            .collect();
+        let split_start = !at_start.is_empty();
+        let mut actions = Vec::new();
+        if !at_end.is_empty() {
+            actions.push(Action::Split {
+                items: at_end,
+                at: to,
+            });
+        }
+        if split_start {
+            actions.push(Action::Split {
+                items: at_start,
+                at: from,
+            });
+        }
+        let Some(outcomes) = self.apply_all(actions) else {
+            return;
+        };
+        if split_start {
+            inside.extend(outcomes.last().into_iter().flat_map(|o| o.items.iter().copied()));
+        }
+        let pieces = if inside.len() == 1 {
+            "кусок внутри выделен"
+        } else {
+            "куски внутри выделены"
+        };
+        self.selection = inside;
+        self.info(format!(
+            "Разрезано по краям выделения {}–{}, {pieces}",
+            format_clock(from),
+            format_clock(to)
+        ));
     }
 
     /// Нормализовать выделенные элементы, по порядку на ленте.
@@ -2431,5 +2537,35 @@ mod tests {
         assert!(same_file("C:/a/b.wav", "C:\\a\\b.wav"));
         assert!(!same_file("/a/b.wav", "/a/c.wav"));
         assert_eq!(capitalize("ничего не изменилось"), "Ничего не изменилось");
+    }
+
+    #[test]
+    fn a_refused_batch_changes_nothing_and_says_why() {
+        let (player, _card) = Player::new(DEFAULT_RATE);
+        let mut editor = Editor::new(player);
+        let before = editor.session().serial();
+        let said = |editor: &Editor| editor.notice().map(|notice| (notice.kind, notice.text.clone()));
+
+        // ядро отказало: шага нет, ошибка названа
+        let split = |items: Vec<ItemId>| Action::Split {
+            items,
+            at: Time::from_secs_f64(1.0),
+        };
+        assert!(editor.apply_all(vec![split(vec![ItemId(7)])]).is_none());
+        assert_eq!(editor.session().serial(), before);
+        assert_eq!(
+            said(&editor),
+            Some((NoticeKind::Error, "Элемента с номером 7 нет".into()))
+        );
+        // делать было нечего: это не ошибка, а подсказка
+        assert!(editor.apply_all(vec![split(Vec::new())]).is_none());
+        assert_eq!(
+            said(&editor),
+            Some((
+                NoticeKind::Info,
+                "В этом месте нет элемента, который можно разрезать".into()
+            ))
+        );
+        assert_eq!(editor.session().serial(), before);
     }
 }
