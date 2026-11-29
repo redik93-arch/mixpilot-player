@@ -10,6 +10,8 @@ pub enum Command {
     SaveAs,
     /// Скопировать записи, что лежат вне папки проекта, в неё, и сохранить проект с копиями.
     CollectMedia,
+    /// Окно «Параметры проекта»: частота проекта и то, с какой частотой его записи.
+    ProjectSettings,
     Import,
     Export,
     Quit,
@@ -53,6 +55,8 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    /// Показать или убрать микшер: полосу внизу окна с фейдерами и индикаторами дорожек.
+    Mixer,
     /// Показать или убрать окно с измерениями готового файла.
     Results,
 }
@@ -66,6 +70,14 @@ const CTRL_SHIFT: Modifiers = Modifiers {
     mac_cmd: false,
     command: true,
 };
+const CTRL_ALT: Modifiers = Modifiers {
+    alt: true,
+    ctrl: false,
+    shift: false,
+    mac_cmd: false,
+    command: true,
+};
+const ALT: Modifiers = Modifiers::ALT;
 const NONE: Modifiers = Modifiers::NONE;
 
 const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
@@ -76,14 +88,15 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 }
 
 impl Command {
-    /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
-    /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 36] = [
+    /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
+    /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
+    pub const ALL: [Command; 38] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
         Command::Open,
         Command::CollectMedia,
+        Command::ProjectSettings,
         Command::Import,
         Command::Export,
         Command::Quit,
@@ -114,6 +127,7 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomFit,
+        Command::Mixer,
         Command::Results,
     ];
 
@@ -125,6 +139,7 @@ impl Command {
             Command::Save => "Сохранить",
             Command::SaveAs => "Сохранить как…",
             Command::CollectMedia => "Собрать записи в папку проекта",
+            Command::ProjectSettings => "Параметры проекта…",
             Command::Import => "Импорт записи…",
             Command::Export => "Экспорт в WAV…",
             Command::Quit => "Выход",
@@ -155,6 +170,7 @@ impl Command {
             Command::ZoomIn => "Крупнее",
             Command::ZoomOut => "Мельче",
             Command::ZoomFit => "Весь проект",
+            Command::Mixer => "Микшер",
             Command::Results => "Измерения готового файла",
         }
     }
@@ -164,7 +180,9 @@ impl Command {
         const NEW: [KeyboardShortcut; 1] = [key(CTRL, Key::N)];
         const OPEN: [KeyboardShortcut; 1] = [key(CTRL, Key::O)];
         const SAVE: [KeyboardShortcut; 1] = [key(CTRL, Key::S)];
-        const SAVE_AS: [KeyboardShortcut; 1] = [key(CTRL_SHIFT, Key::S)];
+        // Ctrl+Alt+S — как в REAPER: кто к нему привык, нажимает её
+        const SAVE_AS: [KeyboardShortcut; 2] = [key(CTRL_SHIFT, Key::S), key(CTRL_ALT, Key::S)];
+        const PROJECT_SETTINGS: [KeyboardShortcut; 1] = [key(ALT, Key::Enter)];
         const IMPORT: [KeyboardShortcut; 1] = [key(CTRL, Key::I)];
         const EXPORT: [KeyboardShortcut; 1] = [key(CTRL, Key::E)];
         const UNDO: [KeyboardShortcut; 1] = [key(CTRL, Key::Z)];
@@ -191,12 +209,14 @@ impl Command {
         const ZOOM_OUT: [KeyboardShortcut; 1] = [key(NONE, Key::Minus)];
         // Ctrl+PgDn — как в REAPER, по нему этой клавише учат уроки
         const ZOOM_FIT: [KeyboardShortcut; 2] = [key(CTRL, Key::Num0), key(CTRL, Key::PageDown)];
+        const MIXER: [KeyboardShortcut; 1] = [key(CTRL, Key::M)];
         match self {
             Command::New => &NEW,
             Command::Open => &OPEN,
             Command::Save => &SAVE,
             Command::SaveAs => &SAVE_AS,
             Command::CollectMedia => &[],
+            Command::ProjectSettings => &PROJECT_SETTINGS,
             Command::Import => &IMPORT,
             Command::Export => &EXPORT,
             Command::Quit => &[],
@@ -226,6 +246,7 @@ impl Command {
             Command::ZoomIn => &ZOOM_IN,
             Command::ZoomOut => &ZOOM_OUT,
             Command::ZoomFit => &ZOOM_FIT,
+            Command::Mixer => &MIXER,
             Command::Results => &[],
         }
     }
@@ -318,6 +339,23 @@ mod tests {
     }
 
     #[test]
+    fn every_shortcut_reaches_its_own_command() {
+        // клавиши проверяются по порядку, и лишние Shift и Alt им не мешают: команда, которая
+        // стоит раньше, не должна забирать чужое сочетание, например «Ctrl+Alt+S» у «Сохранить как»
+        for command in Command::ALL {
+            for pressed in command.shortcuts() {
+                let first = Command::ALL.iter().find(|other| {
+                    other.shortcuts().iter().any(|s| {
+                        s.logical_key == pressed.logical_key
+                            && pressed.modifiers.matches_logically(s.modifiers)
+                    })
+                });
+                assert_eq!(first, Some(&command), "{pressed:?}");
+            }
+        }
+    }
+
+    #[test]
     fn shortcuts_are_written_for_people() {
         assert_eq!(Command::Redo.shortcut_text().as_deref(), Some("Ctrl+Shift+Z"));
         assert_eq!(Command::PlayStop.shortcut_text().as_deref(), Some("Пробел"));
@@ -338,6 +376,11 @@ mod tests {
         assert_eq!(Command::NewTrack.shortcut_text().as_deref(), Some("Ctrl+T"));
         assert_eq!(Command::VolumeEnvelope.shortcut_text().as_deref(), Some("V"));
         assert_eq!(Command::Effects.shortcut_text().as_deref(), Some("F"));
+        assert_eq!(Command::Mixer.shortcut_text().as_deref(), Some("Ctrl+M"));
+        assert_eq!(
+            Command::ProjectSettings.shortcut_text().as_deref(),
+            Some("Alt+Enter")
+        );
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());
     }

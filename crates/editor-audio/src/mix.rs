@@ -117,6 +117,82 @@ impl Library {
 /// Кадров за один проход разгона цепочки эффектов.
 const WARM_BLOCK: usize = 4096;
 
+/// У скольких дорожек есть индикаторы уровня: у остальных индикатор стоит.
+pub const METER_TRACKS: usize = 64;
+
+/// Пики звука за отрезок воспроизведения: что дала каждая дорожка после своих эффектов,
+/// огибающей, громкости и панорамы (до мастера), и что вышло из мастера. Пик — наибольший по
+/// модулю сэмпл, по каналам: левый и правый. Дорожки, которые не звучали (заглушены, без соло,
+/// громкость в ноль), в пики не попадают. Размер постоянный: пики идут в обработчик звуковой
+/// карты и обратно без выделения памяти.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Levels {
+    /// Пики мастера: то, что ушло в карту.
+    pub master: [f32; 2],
+    count: usize,
+    tracks: [(TrackId, [f32; 2]); METER_TRACKS],
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Levels {
+            master: [0.0; 2],
+            count: 0,
+            tracks: [(TrackId(0), [0.0; 2]); METER_TRACKS],
+        }
+    }
+}
+
+impl Levels {
+    /// Пики дорожек, которые звучали.
+    pub fn tracks(&self) -> &[(TrackId, [f32; 2])] {
+        &self.tracks[..self.count]
+    }
+
+    /// Пики дорожки `id`, если она звучала.
+    pub fn track(&self, id: TrackId) -> Option<[f32; 2]> {
+        self.tracks()
+            .iter()
+            .find(|(track, _)| *track == id)
+            .map(|(_, peak)| *peak)
+    }
+
+    /// Добавить пики дорожки: по каждому каналу остаётся наибольшее. Сверх `METER_TRACKS`
+    /// дорожек пики не берутся.
+    pub fn add_track(&mut self, id: TrackId, peak: [f32; 2]) {
+        if let Some((_, have)) = self.tracks[..self.count]
+            .iter_mut()
+            .find(|(track, _)| *track == id)
+        {
+            have[0] = have[0].max(peak[0]);
+            have[1] = have[1].max(peak[1]);
+        } else if self.count < METER_TRACKS {
+            self.tracks[self.count] = (id, peak);
+            self.count += 1;
+        }
+    }
+
+    /// Пики за оба отрезка: по каждой дорожке и каналу наибольшее.
+    pub fn merge(&mut self, other: &Levels) {
+        self.master[0] = self.master[0].max(other.master[0]);
+        self.master[1] = self.master[1].max(other.master[1]);
+        for (id, peak) in other.tracks() {
+            self.add_track(*id, *peak);
+        }
+    }
+}
+
+/// Наибольший по модулю сэмпл каждого канала в паре буферов «левый, правый»: в `now` против
+/// `was`. Так из суммы дорожек выделяется то, что добавила одна.
+fn added_peak(now: &[f32], was: &[f32]) -> [f32; 2] {
+    let mut peak = [0.0f32; 2];
+    for (now, was) in now.chunks_exact(2).zip(was.chunks_exact(2)) {
+        peak[0] = peak[0].max((now[0] - was[0]).abs());
+        peak[1] = peak[1].max((now[1] - was[1]).abs());
+    }
+    peak
+}
+
 /// Панорама как баланс: по центру оба канала в полную силу.
 fn pan_gains(track: &Track, gain: f32) -> (f32, f32) {
     (
@@ -141,6 +217,14 @@ pub struct Mixer {
     track_buf: Vec<f32>,
     /// Звук перед блоком, на котором разгоняется цепочка, начатая заново.
     warm_buf: Vec<f32>,
+    /// Считать пики для индикаторов уровня.
+    metering: bool,
+    /// Пики с тех пор, как их забрали.
+    levels: Levels,
+    /// Сумма дорожек до очередной дорожки: по разности видно, что она добавила.
+    before: Vec<f32>,
+    /// Сумма дорожек, пока мастер молчит: её слышат только индикаторы дорожек.
+    unheard: Vec<f32>,
 }
 
 impl Mixer {
@@ -154,7 +238,22 @@ impl Mixer {
             chains: HashMap::new(),
             track_buf: Vec::new(),
             warm_buf: Vec::new(),
+            metering: false,
+            levels: Levels::default(),
+            before: Vec::new(),
+            unheard: Vec::new(),
         }
+    }
+
+    /// Считать пики для индикаторов уровня (`take_levels`). Так считает воспроизведение; готовый
+    /// файл пиков не считает. Звук от этого не меняется.
+    pub fn set_metering(&mut self, on: bool) {
+        self.metering = on;
+    }
+
+    /// Пики всего, что сведено с прошлого раза.
+    pub fn take_levels(&mut self) -> Levels {
+        std::mem::take(&mut self.levels)
     }
 
     pub fn rate(&self) -> u32 {
@@ -166,25 +265,50 @@ impl Mixer {
     /// через огибающую, громкость и панораму. Всё сведённое проходит через мастер: его громкость
     /// входит в громкость каждой дорожки, а заглушённый мастер даёт тишину. Огибающая громкости
     /// дорожки считается на каждом кадре по его месту на ленте.
+    ///
+    /// С пиками (`set_metering`) дорожки считаются и тогда, когда мастер молчит: индикаторы
+    /// дорожек живут, хотя в выход ничего не идёт.
     pub fn render(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
         out.fill(0.0);
         let frames = (out.len() / 2) as i64;
         // память эффектов, которых больше нет, не нужна
         self.chains
             .retain(|id, _| project.track(*id).is_some_and(Track::has_active_effects));
-        if frames == 0 || project.master.mute {
+        if frames == 0 {
             return;
         }
         // мастер на 0 дБ — ровно единица: нетронутые куски записи по-прежнему идут бит в бит
-        let master = db_to_gain(project.master.gain_db);
+        let master = if project.master.mute {
+            0.0
+        } else {
+            db_to_gain(project.master.gain_db)
+        };
+        let metering = self.metering;
+        if master == 0.0 && !metering {
+            return;
+        }
+        // пока мастер молчит, дорожки сводятся мимо выхода: их слышат только индикаторы
+        let mut unheard = std::mem::take(&mut self.unheard);
+        let (target, through): (&mut [f32], f32) = if master == 0.0 {
+            unheard.clear();
+            unheard.resize(out.len(), 0.0);
+            (&mut unheard, 1.0)
+        } else {
+            (&mut *out, master)
+        };
+        let mut before = std::mem::take(&mut self.before);
         let any_solo = project.tracks.iter().any(|t| t.solo);
         for track in &project.tracks {
             if track.mute || (any_solo && !track.solo) {
                 continue;
             }
-            let gain = db_to_gain(track.gain_db) * master;
+            let gain = db_to_gain(track.gain_db) * through;
             if gain == 0.0 {
                 continue;
+            }
+            if metering {
+                before.clear();
+                before.extend_from_slice(target);
             }
             // буфер огибающей берётся из сведения на время дорожки: элементы пишутся через `self`
             let mut envelope = std::mem::take(&mut self.envelope);
@@ -200,18 +324,32 @@ impl Mixer {
             let (left, right) = pan_gains(track, gain);
             if track.has_active_effects() {
                 let mut sound = std::mem::take(&mut self.track_buf);
-                sound.resize(out.len(), 0.0);
+                sound.resize(target.len(), 0.0);
                 self.track_through_effects(track, bank, start, &mut sound);
-                for (k, (frame, wet)) in out.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
+                for (k, (frame, wet)) in target.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
                     let g = shape.map_or(1.0, |shape| shape[k]);
                     frame[0] += wet[0] * g * left;
                     frame[1] += wet[1] * g * right;
                 }
                 self.track_buf = sound;
             } else {
-                self.add_items(track, bank, start, (left, right), shape, out);
+                self.add_items(track, bank, start, (left, right), shape, target);
             }
             self.envelope = envelope;
+            if metering {
+                // индикатор дорожки стоит до мастера: громкость мастера из пика убирается
+                let [l, r] = added_peak(target, &before);
+                self.levels.add_track(track.id, [l / through, r / through]);
+            }
+        }
+        self.before = before;
+        self.unheard = unheard;
+        // при заглушённом мастере выход — тишина, и пик мастера остаётся нулём
+        if metering {
+            for frame in out.chunks_exact(2) {
+                self.levels.master[0] = self.levels.master[0].max(frame[0].abs());
+                self.levels.master[1] = self.levels.master[1].max(frame[1].abs());
+            }
         }
     }
 

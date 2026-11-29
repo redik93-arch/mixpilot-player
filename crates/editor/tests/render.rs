@@ -13,7 +13,8 @@
 mod common;
 
 use common::window::{
-    click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up, Window,
+    click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
+    window_with_card, Window,
 };
 use common::{deaf_player, scratch, secs, steady_tone, tone, write_solution, RATE};
 use egui::{Key, Modifiers, Pos2, Vec2};
@@ -1547,4 +1548,177 @@ fn the_spectrogram_shows_a_ringing_whistle_as_a_line() {
         hot_columns(&image, strip(2.2, 2.8)),
     );
     assert_eq!((before, after), (0, 0), "до свиста и после него черты нет");
+}
+
+/// Две дорожки ровного тона: первая на −12 дБFS, вторая на −3 дБFS и с громкостью +6 дБ, то есть
+/// громче полной шкалы. Мастер на −6 дБ. Звук «сыгран» картой полсекунды.
+fn loud_and_quiet(harness: &mut Window, card: &mut common::Card, name: &str) {
+    let dir = scratch(name);
+    let (quiet, loud) = (dir.join("голос.wav"), dir.join("музыка.wav"));
+    steady_tone(&quiet, RATE, 4.0, 440.0, -12.0);
+    steady_tone(&loud, RATE, 4.0, 220.0, -3.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[quiet, loud]), 2);
+    editor.clear_selection();
+    let (first, second) = (editor.project().tracks[0].id, editor.project().tracks[1].id);
+    editor.apply(Action::SetTrackGain {
+        track: second,
+        gain_db: 6.0,
+    });
+    // тихая дорожка уведена влево: правый столбик её индикатора пуст
+    editor.apply(Action::SetTrackPan {
+        track: first,
+        pan: -1.0,
+    });
+    editor.set_master_gain(-6.0);
+    editor.set_cursor(secs(0.5));
+    settle(harness);
+    harness.state_mut().editor.toggle_play();
+    let played = card.play(harness.state().editor.player(), RATE as usize / 2);
+    assert_eq!(played, RATE as usize / 2);
+    harness.run_steps(1);
+}
+
+/// Индикаторы уровня во время звука: у дорожек справа на их панелях, у мастера на его полосе.
+/// Тихая дорожка зелёная, громкая дошла до красного, и её цифра пика красная. Потом то же в
+/// микшере (Ctrl+M) и окно «Параметры проекта» (Alt+Enter).
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_meters_the_mixer_and_the_project_settings() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    loud_and_quiet(&mut harness, &mut card, "render-meters");
+    let column = |harness: &Window, label: &str| {
+        let number = harness.get_by_label(label).rect();
+        egui::Rect::from_min_max(
+            Pos2::new(number.right() - 12.0, number.bottom() + 4.0),
+            Pos2::new(number.right() - 3.0, number.bottom() + 90.0),
+        )
+    };
+    let (quiet, loud) = (
+        column(&harness, "Пик дорожки 1"),
+        column(&harness, "Пик дорожки 2"),
+    );
+    let loud_number = harness.get_by_label("Пик дорожки 2").rect();
+    let master_number = harness.get_by_label("Пик левого канала мастера").rect();
+    let master = egui::Rect::from_min_max(
+        Pos2::new(master_number.left() - 340.0, master_number.top() + 12.0),
+        Pos2::new(master_number.left() - 4.0, master_number.top() + 36.0),
+    );
+    let image = shoot(&mut harness, "51-индикаторы.png");
+    assert!(
+        green_pixels(&image, quiet) > 200,
+        "{}",
+        green_pixels(&image, quiet)
+    );
+    assert_eq!(
+        alarm_pixels(&image, quiet),
+        0,
+        "тихая дорожка до красного не дошла"
+    );
+    assert_eq!(amber_pixels(&image, quiet), 0, "и до жёлтого тоже");
+    // левый канал — левый столбик, правый — правый
+    let middle = quiet.center().x;
+    let (left_half, right_half) = (
+        egui::Rect::from_x_y_ranges(quiet.left()..=middle - 0.5, quiet.y_range()),
+        egui::Rect::from_x_y_ranges(middle + 0.5..=quiet.right(), quiet.y_range()),
+    );
+    assert!(
+        green_pixels(&image, left_half) > 100,
+        "{}",
+        green_pixels(&image, left_half)
+    );
+    assert_eq!(
+        green_pixels(&image, right_half),
+        0,
+        "тихая дорожка уведена влево: справа пусто"
+    );
+    assert!(alarm_pixels(&image, loud) > 20, "{}", alarm_pixels(&image, loud));
+    assert!(amber_pixels(&image, loud) > 40, "{}", amber_pixels(&image, loud));
+    assert!(
+        alarm_pixels(&image, loud_number) > 10,
+        "цифра пика громкой дорожки красная"
+    );
+    assert!(
+        amber_pixels(&image, master) > 40,
+        "{}",
+        amber_pixels(&image, master)
+    );
+    assert_eq!(alarm_pixels(&image, master), 0, "мастер не перегружен");
+
+    // микшер: у каждой дорожки фейдер и индикатор, справа мастер
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::M);
+    harness.run_steps(2);
+    let played = card.play(harness.state().editor.player(), RATE as usize / 4);
+    assert_eq!(played, RATE as usize / 4);
+    harness.run_steps(2);
+    let (first, second) = (
+        harness.get_by_label("Фейдер дорожки 1").rect(),
+        harness.get_by_label("Фейдер дорожки 2").rect(),
+    );
+    let loud_peak = harness.get_by_label("Пик дорожки 2 в микшере").rect();
+    harness.get_by_label("Фейдер мастера");
+    let image = shoot(&mut harness, "52-микшер.png");
+    looks_right(&image).unwrap();
+    // индикатор столбика стоит справа от фейдера, на высоту его хода: у тихой дорожки, уведённой
+    // влево, светится только левый столбик
+    let meter = egui::Rect::from_x_y_ranges(
+        first.right() + 6.0..=first.right() + 18.0,
+        first.top() + 6.0..=first.bottom() - 6.0,
+    );
+    let middle = meter.center().x;
+    let (left_half, right_half) = (
+        egui::Rect::from_x_y_ranges(meter.left()..=middle - 0.5, meter.y_range()),
+        egui::Rect::from_x_y_ranges(middle + 0.5..=meter.right(), meter.y_range()),
+    );
+    assert!(
+        green_pixels(&image, left_half) > 200,
+        "{}",
+        green_pixels(&image, left_half)
+    );
+    assert_eq!(green_pixels(&image, right_half), 0);
+    assert!(
+        alarm_pixels(&image, loud_peak) > 10,
+        "цифра пика громкой дорожки и в микшере красная"
+    );
+    // ручка фейдера: светлая плашка; у громкой дорожки (+6 дБ) она выше, чем у тихой (0 дБ)
+    let knob = |area: egui::Rect| {
+        let ys = area.top() as usize..area.bottom() as usize;
+        let x = area.center().x as usize;
+        let light: Vec<usize> = ys
+            .filter(|y| {
+                let pixel = image.pixels[y * image.size[0] + x];
+                pixel.r() >= 160 && pixel.g() >= 160 && pixel.b() >= 160
+            })
+            .collect();
+        light.iter().sum::<usize>() / light.len().max(1)
+    };
+    assert!(
+        knob(second) + 10 < knob(first),
+        "{} {}",
+        knob(second),
+        knob(first)
+    );
+
+    // параметры проекта
+    harness.state_mut().editor.toggle_play();
+    harness.key_press_modifiers(Modifiers::ALT, Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.state().project_settings_open());
+    harness.get_by_label("48 кГц");
+    shoot(&mut harness, "53-параметры-проекта.png");
+}
+
+/// Точка нарисована красным цветом перегруза, а не жёлтым: у жёлтого зелёного много.
+fn alarm(pixel: egui::Color32) -> bool {
+    pixel.r() >= 200 && pixel.g() <= 130 && pixel.b() <= 130
+}
+
+fn alarm_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| alarm(image.pixels[y * image.size[0] + x]))
+        .count()
 }

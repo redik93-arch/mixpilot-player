@@ -3,6 +3,7 @@
 use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::{Spectrum, Wave};
+use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::containers::menu::SubMenuButton;
@@ -26,7 +27,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Ширина заголовков дорожек.
-pub const HEADER_WIDTH: f32 = 196.0;
+pub const HEADER_WIDTH: f32 = 228.0;
+/// Полоса у правого края панели дорожки под её индикатор уровня.
+const METER_STRIP: f32 = 40.0;
 /// Высота линейки: сверху полоса маркеров, под ней время.
 pub const RULER_HEIGHT: f32 = 44.0;
 /// Высота полосы маркеров в линейке. У маркеров своя полоса, чтобы их флажки не закрывали
@@ -48,7 +51,7 @@ const TITLE_HEIGHT: f32 = 17.0;
 /// по заранее посчитанным ячейкам: иначе были бы видны ступеньки.
 const SAMPLES_BELOW: f64 = 64.0;
 /// Громкость дорожки в заголовке: от тишины до +24 дБ.
-const GAIN_RANGE: std::ops::RangeInclusive<f32> = -60.0..=24.0;
+pub(crate) const GAIN_RANGE: std::ops::RangeInclusive<f32> = -60.0..=24.0;
 /// Ширина полосы у края элемента, за которую его подрезают.
 const EDGE_PX: f32 = 6.0;
 /// На каком расстоянии от ручки фейда указатель её берёт.
@@ -531,7 +534,7 @@ const NEW_TRACK_STRIP: f32 = 44.0;
 
 /// Панорама словами: «центр», «30% Л», «100% П». Значение в процентах: −100 — только левая
 /// колонка, 100 — только правая.
-fn pan_text(value: f64) -> String {
+pub(crate) fn pan_text(value: f64) -> String {
     let percent = value.abs().round();
     if percent == 0.0 {
         "центр".into()
@@ -543,7 +546,7 @@ fn pan_text(value: f64) -> String {
 }
 
 /// Прочитать набранную панораму: «центр», «30 л», «30% П», «-30» (минус — влево).
-fn parse_pan(text: &str) -> Option<f64> {
+pub(crate) fn parse_pan(text: &str) -> Option<f64> {
     let text = text.trim().to_lowercase().replace(',', ".").replace('−', "-");
     if text.is_empty() {
         return None;
@@ -590,6 +593,104 @@ struct SpectrumTiles {
     /// Картинки слоя: с какого его столбца, сколько столбцов, картинка. `None` — слой ещё не
     /// понадобился.
     levels: Vec<Option<Vec<(usize, usize, TextureHandle)>>>,
+}
+
+/// Кнопка M дорожки: заглушить её или включить снова. `name` — имя кнопки для экранного диктора
+/// и тестов, если одной буквы мало: в микшере у кнопки своё имя.
+pub(crate) fn mute_button(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    track: &Track,
+    size: egui::Vec2,
+    name: Option<String>,
+) {
+    let mut mute = Button::new("M").min_size(size);
+    if track.mute {
+        mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
+    }
+    let hint = if track.mute {
+        "Дорожка заглушена. Нажмите, чтобы включить"
+    } else {
+        "Заглушить дорожку"
+    };
+    let response = ui.add(mute).on_hover_text(hint);
+    if let Some(name) = name {
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, track.mute, name.clone()));
+    }
+    if response.clicked() {
+        editor.set_track_mute(track.id, !track.mute);
+    }
+}
+
+/// Кнопка S дорожки: соло. `name` — как у кнопки M.
+pub(crate) fn solo_button(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    track: &Track,
+    size: egui::Vec2,
+    name: Option<String>,
+) {
+    let mut solo = Button::new("S").min_size(size);
+    if track.solo {
+        solo = solo.fill(theme::WARNING.gamma_multiply(0.6));
+    }
+    let hint = if track.solo {
+        "Соло включено: слышны только дорожки с соло"
+    } else {
+        "Соло: слушать только эту дорожку"
+    };
+    let response = ui.add(solo).on_hover_text(hint);
+    if let Some(name) = name {
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, track.solo, name.clone()));
+    }
+    if response.clicked() {
+        editor.set_track_solo(track.id, !track.solo);
+    }
+}
+
+/// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
+/// `name` — имя кнопки для экранного диктора и тестов.
+pub(crate) fn effects_button(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    track: &Track,
+    size: egui::Vec2,
+    name: String,
+) {
+    let open = editor.effects_track() == Some(track.id);
+    let mut button = Button::new("FX").min_size(size);
+    if open {
+        button = button.selected(true);
+    } else if track.has_active_effects() {
+        button = button.fill(theme::ACCENT.gamma_multiply(0.55));
+    }
+    let chain: Vec<String> = track
+        .fx
+        .iter()
+        .map(|effect| {
+            if effect.enabled {
+                effect.title().to_string()
+            } else {
+                format!("{} (в обходе)", effect.title())
+            }
+        })
+        .collect();
+    let summary = if chain.is_empty() {
+        "эффектов нет".to_string()
+    } else {
+        chain.join(", ")
+    };
+    let response = ui.add(button).on_hover_text(format!(
+        "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт. Сейчас: {summary}"
+    ));
+    response.widget_info(|| {
+        let mut info = WidgetInfo::selected(Role::Button, true, open, name.clone());
+        info.current_text_value = Some(summary.clone());
+        info
+    });
+    if response.clicked() {
+        editor.toggle_effects(track.id);
+    }
 }
 
 /// Цвет каждого уровня спектрограммы: от тёмного фона через фиолетовый и красный к светло-жёлтому.
@@ -829,6 +930,20 @@ impl Timeline {
         );
 
         editor.lane_width = ruler.width().max(1.0) as f64;
+        // дорожку, громкость или панораму которой тянут или набирают, удалили посреди жеста
+        // (например, отменой): число бросается, иначе оно записалось бы, когда дорожка вернётся
+        let project = editor.project();
+        let gone = |held: Option<(TrackId, f32)>| held.is_some_and(|(id, _)| project.track(id).is_none());
+        let (gain_gone, pan_gone) = (gone(self.gain_drag), gone(self.pan_drag));
+        if gain_gone {
+            self.gain_drag = None;
+        }
+        if pan_gone {
+            self.pan_drag = None;
+        }
+        if gain_gone || pan_gone {
+            editor.end_preview();
+        }
         if editor.spectrogram() {
             // картинки держатся, пока их запись в проекте и спектрограмма у неё та же
             let shown = editor.shown_snapshot();
@@ -1924,10 +2039,14 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
+        self.track_meter(ui, editor, index, track, rect);
         let mut child = ui.new_child(
             UiBuilder::new()
                 .id_salt(("header", track.id.0))
-                .max_rect(rect.shrink2(vec2(12.0, 10.0)))
+                .max_rect(Rect::from_min_max(
+                    rect.min + vec2(12.0, 10.0),
+                    pos2(rect.right() - METER_STRIP, rect.bottom() - 10.0),
+                ))
                 .layout(Layout::top_down(Align::Min)),
         );
         child.spacing_mut().item_spacing = vec2(6.0, 8.0);
@@ -1937,31 +2056,9 @@ impl Timeline {
         });
         child.horizontal(|ui| {
             let size = vec2(28.0, 22.0);
-            let mut mute = Button::new("M").min_size(size);
-            if track.mute {
-                mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
-            }
-            let hint = if track.mute {
-                "Дорожка заглушена. Нажмите, чтобы включить"
-            } else {
-                "Заглушить дорожку"
-            };
-            if ui.add(mute).on_hover_text(hint).clicked() {
-                editor.set_track_mute(track.id, !track.mute);
-            }
-            let mut solo = Button::new("S").min_size(size);
-            if track.solo {
-                solo = solo.fill(theme::WARNING.gamma_multiply(0.6));
-            }
-            let hint = if track.solo {
-                "Соло включено: слышны только дорожки с соло"
-            } else {
-                "Соло: слушать только эту дорожку"
-            };
-            if ui.add(solo).on_hover_text(hint).clicked() {
-                editor.set_track_solo(track.id, !track.solo);
-            }
-            self.effects_button(ui, editor, index, track, size);
+            mute_button(ui, editor, track, size, None);
+            solo_button(ui, editor, track, size, None);
+            effects_button(ui, editor, track, size, format!("Эффекты дорожки {}", index + 1));
 
             let mut gain = match self.gain_drag {
                 Some((id, value)) if id == track.id => value,
@@ -2058,50 +2155,30 @@ impl Timeline {
         });
     }
 
-    /// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
-    fn effects_button(
-        &mut self,
-        ui: &mut Ui,
-        editor: &mut Editor,
-        index: usize,
-        track: &Track,
-        size: egui::Vec2,
-    ) {
-        let open = editor.effects_track() == Some(track.id);
-        let mut button = Button::new("FX").min_size(size);
-        if open {
-            button = button.selected(true);
-        } else if track.has_active_effects() {
-            button = button.fill(theme::ACCENT.gamma_multiply(0.55));
-        }
-        let chain: Vec<String> = track
-            .fx
-            .iter()
-            .map(|effect| {
-                if effect.enabled {
-                    effect.title().to_string()
-                } else {
-                    format!("{} (в обходе)", effect.title())
-                }
-            })
-            .collect();
-        let summary = if chain.is_empty() {
-            "эффектов нет".to_string()
-        } else {
-            chain.join(", ")
-        };
-        let response = ui.add(button).on_hover_text(format!(
-            "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт. Сейчас: {summary}"
-        ));
-        response.widget_info(|| {
-            let mut info =
-                WidgetInfo::selected(Role::Button, true, open, format!("Эффекты дорожки {}", index + 1));
-            info.current_text_value = Some(summary.clone());
-            info
-        });
-        if response.clicked() {
-            editor.toggle_effects(track.id);
-        }
+    /// Индикатор уровня у правого края панели дорожки: два столбика, левый и правый канал, того,
+    /// что дорожка даёт после своей громкости и панорамы. Над ними цифра самого громкого пика с
+    /// момента сброса; красная — был перегруз. Щелчок по цифре её сбрасывает.
+    fn track_meter(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
+        let channels = editor.meters().track(track.id);
+        let number = Rect::from_min_max(
+            pos2(rect.right() - METER_STRIP, rect.top() + 6.0),
+            pos2(rect.right() - 5.0, rect.top() + 22.0),
+        );
+        let column = Rect::from_min_max(
+            pos2(rect.right() - 17.0, number.bottom() + 4.0),
+            pos2(rect.right() - 8.0, rect.bottom() - 10.0),
+        );
+        let painter = ui.painter_at(rect);
+        meters::draw(&painter, column, channels, true);
+        peak_number(
+            ui,
+            editor,
+            number,
+            &channels,
+            PeakOf::Track(track.id),
+            format!("Пик дорожки {}", index + 1),
+            Align2::RIGHT_CENTER,
+        );
     }
 
     /// Панорама дорожки: куда в стерео уходит её звук. Её тянут или набирают, как громкость;
@@ -2578,11 +2655,55 @@ impl Timeline {
                 theme::TEXT_FAINT,
             )
         };
-        painter.text(
-            pos2(header.right() + 12.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            note,
+        // справа индикатор мастера: два столбика, левый и правый канал, и цифры их пиков
+        let lane_width = rect.right() - header.right();
+        let meter_width = (lane_width * 0.4).clamp(120.0, 320.0);
+        let numbers = Rect::from_min_max(
+            pos2(rect.right() - 52.0, rect.top() + 3.0),
+            pos2(rect.right() - 10.0, rect.bottom() - 3.0),
+        );
+        let meter = Rect::from_min_max(
+            pos2(numbers.left() - 8.0 - meter_width, rect.top() + 17.0),
+            pos2(numbers.left() - 8.0, rect.bottom() - 5.0),
+        );
+        let channels = editor.meters().master();
+        meters::draw(&painter, meter, channels, false);
+        for mark in meters::MARKS {
+            let x = meter.left() + meters::share(mark) * meter.width();
+            painter.text(
+                pos2(x, meter.top() - 2.0),
+                Align2::CENTER_BOTTOM,
+                meters::mark_text(mark),
+                FontId::proportional(9.5),
+                theme::TEXT_FAINT,
+            );
+        }
+        for (k, (channel, name)) in channels.iter().zip(["левого", "правого"]).enumerate() {
+            let row = if k == 0 {
+                Rect::from_min_max(numbers.min, pos2(numbers.right(), numbers.center().y))
+            } else {
+                Rect::from_min_max(pos2(numbers.left(), numbers.center().y), numbers.max)
+            };
+            peak_number(
+                ui,
+                editor,
+                row,
+                std::slice::from_ref(channel),
+                PeakOf::Master,
+                format!("Пик {name} канала мастера"),
+                Align2::RIGHT_CENTER,
+            );
+        }
+        // слова о мастере переносятся, чтобы не зайти на индикатор
+        let galley = painter.layout(
+            note.to_string(),
             FontId::proportional(11.5),
+            color,
+            (meter.left() - 24.0 - header.right() - 12.0).max(60.0),
+        );
+        painter.galley(
+            pos2(header.right() + 12.0, rect.center().y - galley.size().y / 2.0),
+            galley,
             color,
         );
 

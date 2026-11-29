@@ -2,9 +2,10 @@
 
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
-use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
+use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::effects::EffectsWindow;
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
+use crate::mixer::{Mixer, MIXER_HEIGHT};
 use crate::pane::{Pane, PaneAction};
 use crate::theme;
 use crate::timeline::Timeline;
@@ -100,7 +101,28 @@ pub struct EditorApp {
     clock: Option<ClockEdit>,
     /// Окно эффектов дорожки.
     effects: EffectsWindow,
+    /// Микшер: полоса внизу окна с фейдерами и индикаторами (Ctrl+M).
+    mixer: Mixer,
+    /// Окно «Параметры проекта», пока оно открыто.
+    settings: Option<ProjectSettings>,
 }
+
+/// Окно «Параметры проекта» (Alt+Enter).
+struct ProjectSettings {
+    /// Частота, которую в нём выбрали. В проект она пишется по «ОК».
+    rate: u32,
+}
+
+/// Частоты, которые предлагает окно «Параметры проекта», и для чего каждая.
+const RATES: [(u32, &str); 4] = [
+    (44_100, "как на компакт-диске и у музыки в интернете"),
+    (
+        48_000,
+        "как в видео и на радио; на ней работают многие звуковые карты и пульты",
+    ),
+    (88_200, "вдвое выше 44,1 кГц: для записи с запасом"),
+    (96_000, "вдвое выше 48 кГц: для записи с запасом"),
+];
 
 /// Время курсора, которое набирают в часах транспорта.
 struct ClockEdit {
@@ -133,6 +155,8 @@ impl EditorApp {
             lesson_ask: None,
             clock: None,
             effects: EffectsWindow::default(),
+            mixer: Mixer::default(),
+            settings: None,
             opener: Box::new(open_in_system),
         }
     }
@@ -203,6 +227,10 @@ impl EditorApp {
             measuring = lesson.busy();
         }
         if !self.editor.busy() && !measuring {
+            if self.editor.meters().moving() {
+                // звук кончился, а столбики индикаторов ещё опускаются
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
             return;
         }
         // пока идёт звук или фоновая работа, окно перерисовывается само, без движения мыши
@@ -242,7 +270,7 @@ impl EditorApp {
                 self.question = Some(Pending::Close);
             }
         }
-        if self.question.is_none() && self.lesson_ask.is_none() {
+        if self.question.is_none() && self.lesson_ask.is_none() && self.settings.is_none() {
             self.shortcuts(&ctx);
         }
 
@@ -256,6 +284,16 @@ impl EditorApp {
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        if self.editor.mixer_open() {
+            egui::Panel::bottom("mixer")
+                .resizable(true)
+                .default_size(MIXER_HEIGHT)
+                .size_range(220.0..=640.0)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.mixer.show(ui, &mut self.editor));
+        } else {
+            self.mixer.close(&mut self.editor);
+        }
         let solution = self
             .lesson
             .as_ref()
@@ -268,6 +306,7 @@ impl EditorApp {
         self.pane.windows(&ctx);
         self.ask(&ctx);
         self.ask_lesson(&ctx);
+        self.project_settings(&ctx);
 
         let title = self.editor.title();
         if title != self.title {
@@ -335,6 +374,7 @@ impl EditorApp {
             Command::SaveAs => {
                 self.save_as();
             }
+            Command::ProjectSettings => self.open_project_settings(),
             Command::CollectMedia => {
                 // записи собираются в папку проекта: проект без файла сначала сохраняют
                 if self.editor.session().file().is_some() || self.save_as() {
@@ -412,6 +452,7 @@ impl EditorApp {
             Command::ZoomIn => self.editor.zoom(1.5),
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
+            Command::Mixer => self.editor.set_mixer_open(!self.editor.mixer_open()),
             Command::Results => self.results_open = !self.results_open,
         }
     }
@@ -912,6 +953,9 @@ impl EditorApp {
         if let Some(keys) = command.shortcut_text() {
             button = button.shortcut_text(keys);
         }
+        if command == Command::Mixer {
+            button = button.selected(self.editor.mixer_open());
+        }
         if ui.add_enabled(self.enabled(command), button).clicked() {
             ui.close();
             let ctx = ui.ctx().clone();
@@ -931,6 +975,8 @@ impl EditorApp {
                 ] {
                     self.menu_item(ui, command);
                 }
+                ui.separator();
+                self.menu_item(ui, Command::ProjectSettings);
                 ui.separator();
                 self.menu_item(ui, Command::Import);
                 self.menu_item(ui, Command::Export);
@@ -977,6 +1023,7 @@ impl EditorApp {
                 ui.separator();
                 self.spectrogram_switch(ui);
                 ui.separator();
+                self.menu_item(ui, Command::Mixer);
                 self.menu_item(ui, Command::Results);
             });
             ui.menu_button("Транспорт", |ui| {
@@ -1131,6 +1178,108 @@ impl EditorApp {
         }
     }
 
+    /// Микшер: кнопка в строке транспорта, которая горит, пока он открыт.
+    fn mixer_switch(&mut self, ui: &mut Ui) {
+        let on = self.editor.mixer_open();
+        let response = ui.add(Button::selectable(on, "Микшер")).on_hover_text(
+            "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, справа мастер",
+        );
+        if response.clicked() {
+            self.editor.set_mixer_open(!on);
+        }
+    }
+
+    /// Открыть окно «Параметры проекта» (Alt+Enter). Что его открывали, видно в журнале занятия.
+    fn open_project_settings(&mut self) {
+        self.settings = Some(ProjectSettings {
+            rate: self.editor.project().sample_rate,
+        });
+        self.editor.note("project-settings");
+    }
+
+    /// Открыто ли окно «Параметры проекта».
+    pub fn project_settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Окно «Параметры проекта»: частота проекта, с которой выходит готовый файл, и частоты его
+    /// записей. «ОК» или Enter записывают выбранное, «Отмена» или Escape закрывают окно как было.
+    fn project_settings(&mut self, ctx: &egui::Context) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        let project = self.editor.project();
+        let mut rates: Vec<(u32, &str)> = RATES.to_vec();
+        if !rates.iter().any(|(rate, _)| *rate == project.sample_rate) {
+            // частота, которую дала первая запись, а в списке её нет
+            rates.push((project.sample_rate, "как у первой записи проекта"));
+            rates.sort_unstable();
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("project-settings")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Параметры проекта");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Частота дискретизации").strong());
+            for (rate, why) in &rates {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut settings.rate, *rate, rate_text(*rate));
+                    ui.label(RichText::new(*why).color(theme::TEXT_DIM));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "С этой частотой выходит готовый файл: WAV, 24 бита, стерео. Записи с другой частотой \
+                     пересчитываются при сведении, на ленте ничего не сдвигается.",
+                )
+                .color(theme::TEXT_DIM),
+            );
+            if !project.sources.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Записи проекта").strong());
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for source in &project.sources {
+                        let name = Path::new(&source.path)
+                            .file_name()
+                            .map_or_else(|| source.path.clone(), |n| n.to_string_lossy().into_owned());
+                        let how = if source.sample_rate == settings.rate {
+                            "как у проекта"
+                        } else {
+                            "пересчитывается"
+                        };
+                        ui.label(format!("{name}: {}, {how}", rate_text(source.sample_rate)));
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("ОК").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Отмена").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() {
+            if modal.should_close() {
+                answer = Some(false);
+            } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                answer = Some(true);
+            }
+        }
+        match answer {
+            Some(true) => {
+                let rate = settings.rate;
+                self.settings = None;
+                self.editor.set_project_rate(rate);
+            }
+            Some(false) => self.settings = None,
+            None => {}
+        }
+    }
+
     /// Привязка: кнопка на панели или галочка в меню «Правка».
     fn snap_switch(&mut self, ui: &mut Ui, in_menu: bool) {
         let on = self.editor.snap();
@@ -1230,6 +1379,8 @@ impl EditorApp {
             self.repeat_switch(ui, false);
             ui.add_space(8.0);
             self.clock(ui, playing);
+            ui.add_space(8.0);
+            self.mixer_switch(ui);
             ui.add_space(12.0);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1241,8 +1392,15 @@ impl EditorApp {
                     .to_string();
                 ui.label(RichText::new(output).color(theme::TEXT_FAINT))
                     .on_hover_text("Куда идёт звук");
-                ui.label(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
-                    .on_hover_text("Частота проекта и его длина");
+                let summary = ui
+                    .add(
+                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
+                if summary.clicked() {
+                    self.open_project_settings();
+                }
                 ui.separator();
                 if let Some(progress) = self.editor.export_progress() {
                     if ui.button("Отмена").clicked() {

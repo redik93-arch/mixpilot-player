@@ -16,8 +16,12 @@
 //! Повтор тоже не прерывает звук: дойдя до конца отрезка повтора, поток сведения продолжает с его
 //! начала, а о перескоке сообщает обработчику карты отдельной очередью, чтобы место
 //! воспроизведения перескочило вместе со звуком.
+//!
+//! Пики для индикаторов уровня поток сведения считает вместе со звуком и кладёт в свою очередь
+//! по блоку. Обработчик карты передаёт пики блока дальше, к экрану, когда отдал карте весь блок:
+//! индикатор показывает то, что звучит, а не то, что лежит в очереди наготове.
 
-use crate::mix::{Mixer, SourceBank};
+use crate::mix::{Levels, Mixer, SourceBank};
 use mixpilot_editor_core::{Project, Time};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -49,6 +53,23 @@ fn min_loop_frames(rate: u32) -> i64 {
 /// Сколько перескоков повтора помещается в их очередь. Перескоков в очереди звука не больше, чем
 /// в ней помещается самых коротких отрезков повтора, а это меньше десятка на любой частоте.
 const JUMPS: usize = 64;
+
+/// Сколько блоков пиков ждёт своего звука: по одному на каждый блок в очереди и запас.
+fn meter_blocks(rate: u32) -> usize {
+    ring_frames(rate) / BLOCK + 4
+}
+
+/// Сколько отрезков пиков ждёт, пока экран их заберёт: экран забирает их на каждом кадре, а
+/// очередь вмещает больше секунды звука.
+const HEARD: usize = 64;
+
+/// Пики блока, который лежит в очереди звука: их отдают экрану, когда карта получила весь блок.
+#[derive(Clone, Copy)]
+struct BlockLevels {
+    /// Сколько кадров эпохи будет в очереди вместе с этим блоком.
+    end: u64,
+    levels: Levels,
+}
 
 /// Открытый выход на звуковую карту. Пока значение живо, карта просит звук.
 pub trait Output: Send {
@@ -166,6 +187,8 @@ pub struct PlayerState {
 pub struct Player {
     shared: Arc<Shared>,
     rate: u32,
+    /// Пики того, что прозвучало: их кладёт обработчик карты.
+    heard: Mutex<Consumer<Levels>>,
     worker: Option<JoinHandle<()>>,
     output: Option<Box<dyn Output>>,
     /// Почему у плеера нет выхода совсем.
@@ -179,6 +202,8 @@ impl Player {
         let rate = rate.max(1);
         let (producer, consumer) = RingBuffer::new(ring_frames(rate) * 2);
         let (jump_producer, jumps) = RingBuffer::new(JUMPS);
+        let (meter_producer, meters) = RingBuffer::new(meter_blocks(rate));
+        let (heard_producer, heard) = RingBuffer::new(HEARD);
         let shared = Arc::new(Shared {
             control: Mutex::new(Control {
                 project: Arc::new(Project::default()),
@@ -209,11 +234,13 @@ impl Player {
         let worker_shared = shared.clone();
         let worker = std::thread::Builder::new()
             .name("mixpilot-editor-mix".into())
-            .spawn(move || run(worker_shared, producer, jump_producer, rate))
+            .spawn(move || run(worker_shared, producer, jump_producer, meter_producer, rate))
             .expect("поток сведения запускается");
         let callback = AudioCallback {
             consumer,
             jumps,
+            meters,
+            heard: heard_producer,
             consumed: 0,
             shared: shared.clone(),
             next: 0,
@@ -225,6 +252,7 @@ impl Player {
             Player {
                 shared,
                 rate,
+                heard: Mutex::new(heard),
                 worker: Some(worker),
                 output: None,
                 fault: None,
@@ -409,6 +437,22 @@ impl Player {
     }
 }
 
+impl Player {
+    /// Пики того, что прозвучало с прошлого раза: по каждой дорожке и мастеру наибольшее.
+    /// `None` — с прошлого раза в карту не ушло ни одного блока звука.
+    pub fn take_levels(&self) -> Option<Levels> {
+        let mut heard = self.heard.lock().ok()?;
+        let mut sum: Option<Levels> = None;
+        while let Ok(levels) = heard.pop() {
+            match sum.as_mut() {
+                Some(sum) => sum.merge(&levels),
+                None => sum = Some(levels),
+            }
+        }
+        sum
+    }
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
         // сначала закрываем звуковую карту: её обработчик больше не придёт за звуком
@@ -454,8 +498,15 @@ fn render_round(
 }
 
 /// Поток сведения: держит очередь полной.
-fn run(shared: Arc<Shared>, mut producer: Producer<f32>, mut jumps: Producer<(u64, i64)>, rate: u32) {
+fn run(
+    shared: Arc<Shared>,
+    mut producer: Producer<f32>,
+    mut jumps: Producer<(u64, i64)>,
+    mut meters: Producer<BlockLevels>,
+    rate: u32,
+) {
     let mut mixer = Mixer::new(rate);
+    mixer.set_metering(true);
     let mut block = vec![0.0f32; BLOCK * 2];
     let mut before = vec![0.0f32; BLOCK * 2];
     let fade = fade_frames(rate);
@@ -551,6 +602,7 @@ fn run(shared: Arc<Shared>, mut producer: Producer<f32>, mut jumps: Producer<(u6
         // прежнее состояние доигрывает копия сведения: память эффектов нового звука не сбивается
         let mut old_mixer = (previous.is_some() && !fade_in).then(|| mixer.clone());
         let (after, jump) = render_round(&mut mixer, &project, &bank, pos, looping, &mut block);
+        let levels = mixer.take_levels();
         if let Some((old_project, old_bank)) = previous.take() {
             if let Some(old_mixer) = old_mixer.as_mut() {
                 render_round(old_mixer, &old_project, &old_bank, pos, looping, &mut before);
@@ -582,6 +634,12 @@ fn run(shared: Arc<Shared>, mut producer: Producer<f32>, mut jumps: Producer<(u6
         }
         let _ = producer.push_entire_slice(&block);
         produced += BLOCK as u64;
+        // пики блока ждут, пока карта получит его целиком; очередь пиков длиннее очереди звука,
+        // а если всё же полна, индикатор пропустит один блок
+        let _ = meters.push(BlockLevels {
+            end: produced,
+            levels,
+        });
         pos = after;
     }
 }
@@ -591,6 +649,10 @@ pub struct AudioCallback {
     consumer: Consumer<f32>,
     /// Перескоки повтора: сколько кадров эпохи пройдёт до перескока и на какой кадр проекта.
     jumps: Consumer<(u64, i64)>,
+    /// Пики блоков, которые лежат в очереди звука.
+    meters: Consumer<BlockLevels>,
+    /// Пики того, что карта уже получила: их забирает экран.
+    heard: Producer<Levels>,
     /// Сколько кадров эпохи забрано из очереди.
     consumed: u64,
     shared: Arc<Shared>,
@@ -617,8 +679,10 @@ impl AudioCallback {
             if let Ok(chunk) = self.consumer.read_chunk(queued) {
                 chunk.commit_all();
             }
-            // перескоки сброшенного звука: поток сведения кладёт новые только после подтверждения
+            // перескоки и пики сброшенного звука: поток сведения кладёт новые только после
+            // подтверждения
             while self.jumps.pop().is_ok() {}
+            while self.meters.pop().is_ok() {}
             self.consumed = 0;
             self.next = self.shared.origin.load(SeqCst);
             self.started = false;
@@ -679,6 +743,16 @@ impl AudioCallback {
         self.next = mark_frame + (self.consumed - mark) as i64;
         if ready > 0 {
             self.started = true;
+        }
+        // блоки, которые карта получила целиком: их пики — то, что звучит сейчас. Экран, который
+        // не успевает забирать, пропускает пики, а карта не ждёт
+        while let Ok(block) = self.meters.peek() {
+            if block.end > self.consumed {
+                break;
+            }
+            let levels = block.levels;
+            let _ = self.meters.pop();
+            let _ = self.heard.push(levels);
         }
         if ready < frames {
             if self.started && self.shared.audible.load(Relaxed) {

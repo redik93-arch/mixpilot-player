@@ -6,6 +6,7 @@
 use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
 use crate::media::{Media, Spectrum, Wave};
+use crate::meters::Meters;
 use crate::view::TimeView;
 use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
@@ -254,6 +255,10 @@ pub struct Editor {
     learning: Option<NoiseLearning>,
     /// Лента показывает спектрограммы записей вместо волн.
     spectrogram: bool,
+    /// Индикаторы уровня дорожек и мастера.
+    meters: Meters,
+    /// Открыт ли микшер.
+    mixer: bool,
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
@@ -293,13 +298,11 @@ pub fn seconds_text(time: Time) -> String {
     format!("{:.1}", time.as_secs_f64()).replace('.', ",")
 }
 
-fn rate_text(rate: u32) -> String {
-    let khz = rate as f64 / 1000.0;
-    if rate.is_multiple_of(1000) {
-        format!("{khz:.0} кГц")
-    } else {
-        format!("{khz:.1} кГц").replace('.', ",")
-    }
+pub(crate) fn rate_text(rate: u32) -> String {
+    // все знаки, что есть: 22 050 Гц — это «22,05 кГц», а не «22,1 кГц»
+    let khz = format!("{:.3}", f64::from(rate) / 1000.0);
+    let khz = khz.trim_end_matches('0').trim_end_matches('.');
+    format!("{} кГц", khz.replace('.', ","))
 }
 
 impl Editor {
@@ -342,6 +345,8 @@ impl Editor {
             chosen_effect: None,
             learning: None,
             spectrogram: false,
+            meters: Meters::default(),
+            mixer: false,
             epoch: 1,
             started: Instant::now(),
         };
@@ -439,6 +444,64 @@ impl Editor {
     pub fn spectrum_of(&self, source: SourceId) -> Option<&Spectrum> {
         let source = self.shown().source(source)?;
         self.media.spectrum(&source.path)
+    }
+
+    /// Индикаторы уровня дорожек и мастера.
+    pub fn meters(&self) -> &Meters {
+        &self.meters
+    }
+
+    /// Сбросить цифру пика на индикаторе дорожки.
+    pub fn reset_track_peak(&mut self, track: TrackId) {
+        self.meters.reset_track(track);
+    }
+
+    /// Сбросить цифры пиков на индикаторе мастера.
+    pub fn reset_master_peak(&mut self) {
+        self.meters.reset_master();
+    }
+
+    /// Записать в журнал занятия то, что проект не меняет: например, что открыли окно
+    /// «Параметры проекта». По журналу урок видит, что ученик делал.
+    pub fn note(&mut self, code: &str) {
+        self.session.note(code);
+    }
+
+    /// Открыт ли микшер.
+    pub fn mixer_open(&self) -> bool {
+        self.mixer
+    }
+
+    /// Открыть или закрыть микшер (Ctrl+M): полосу внизу окна, в которой у каждой дорожки свой
+    /// фейдер и индикатор уровня. В проект это не пишется, а в журнал занятия идёт.
+    pub fn set_mixer_open(&mut self, open: bool) {
+        if self.mixer == open {
+            return;
+        }
+        self.mixer = open;
+        if open {
+            self.session.note("mixer");
+            self.info(
+                "Микшер: у каждой дорожки свой фейдер громкости и индикатор уровня, справа мастер. \
+                 Ctrl+M закрывает его",
+            );
+        } else {
+            self.info("Микшер закрыт");
+        }
+    }
+
+    /// Поставить частоту проекта («Параметры проекта», Alt+Enter). С ней выходит готовый файл;
+    /// записи с другой частотой пересчитываются при сведении, на ленте ничего не сдвигается.
+    pub fn set_project_rate(&mut self, rate: u32) {
+        if rate == self.project().sample_rate {
+            return;
+        }
+        if self.apply(Action::SetSampleRate { rate }).is_some() {
+            self.info(format!(
+                "Частота проекта: {}. С ней выйдет готовый файл",
+                rate_text(rate)
+            ));
+        }
     }
 
     /// Лента показывает спектрограммы записей вместо волн.
@@ -559,6 +622,11 @@ impl Editor {
         if let Some(learning) = &mut self.learning {
             learning.listen(state);
         }
+        self.meters
+            .feed(self.player.take_levels().as_ref(), Instant::now());
+        // индикаторы удалённых дорожек не нужны
+        let project = self.session.project();
+        self.meters.retain(|id| project.track(id).is_some());
         if state.playing && state.at_end {
             self.player.stop();
             self.cursor = self.on_grid(self.project().end());
@@ -713,6 +781,7 @@ impl Editor {
         self.chosen_effect = None;
         self.learning = None;
         self.time_sel = None;
+        self.meters.clear();
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
         // уже остановлен, потоки волн останавливает `clear`, а поток сведения дожидаемся в конце
@@ -2352,6 +2421,9 @@ mod tests {
     fn rates_read_naturally() {
         assert_eq!(rate_text(48_000), "48 кГц");
         assert_eq!(rate_text(44_100), "44,1 кГц");
+        assert_eq!(rate_text(22_050), "22,05 кГц");
+        assert_eq!(rate_text(11_025), "11,025 кГц");
+        assert_eq!(rate_text(100_000), "100 кГц");
     }
 
     #[test]

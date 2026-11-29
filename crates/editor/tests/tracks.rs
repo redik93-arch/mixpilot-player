@@ -487,3 +487,33 @@ fn a_double_click_puts_the_volume_to_0_db_and_the_pan_to_the_centre() {
     );
     assert_eq!(notice(&harness.state().editor), before, "и ничего не говорит");
 }
+
+#[test]
+fn a_number_typed_on_a_removed_track_is_not_written_when_the_track_comes_back() {
+    let (mut harness, _) = window(vec![]);
+    let (first, second) = recordings("tracks-removed-number");
+    assert_eq!(harness.state_mut().editor.import_files(&[first, second]), 2);
+    settle(&mut harness);
+    let id = harness.state().editor.project().tracks[1].id;
+    for (label, text) in [("Громкость дорожки 2", "-7"), ("Панорама дорожки 2", "30 п")]
+    {
+        let at = harness.get_by_label(label).rect().center();
+        press(&mut harness, at, Modifiers::NONE);
+        type_text(&mut harness, text);
+        assert!(harness.state().editor.previewing(), "{label}");
+        // дорожку удалили, пока в её поле набирали число, и вернули отменой
+        assert!(harness.state_mut().editor.remove_track(id));
+        harness.run_steps(2);
+        harness.state_mut().editor.undo();
+        harness.run_steps(3);
+        // щелчок мимо поля: если бы поле ещё ждало набора, он бы его закончил
+        let spot = panel_spot(&harness, 1);
+        press(&mut harness, spot, Modifiers::NONE);
+        harness.run_steps(2);
+        let editor = &harness.state().editor;
+        let track = &editor.project().tracks[1];
+        assert_eq!((track.gain_db, track.pan), (0.0, 0.0), "{label}");
+        assert_eq!(editor.session().redo_label(), Some("Удалить дорожку"), "{label}");
+        assert!(!editor.previewing(), "{label}");
+    }
+}

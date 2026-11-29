@@ -32,7 +32,7 @@ pub use fx::{
     equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
 };
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
-pub use mix::{db_to_gain, item_peak, Library, Mixer, SourceBank};
+pub use mix::{db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_TRACKS};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};
 pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};

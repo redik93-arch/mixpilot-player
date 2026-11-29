@@ -770,3 +770,61 @@ fn an_edit_at_the_turn_of_the_loop_fades_over_the_turn() {
     assert!(heard[(switch + FADE) * 2..] == new[(switch + FADE) * 2..]);
     assert_eq!(player.state().underruns, 0);
 }
+
+/// Индикаторы показывают то, что карта уже получила, а не то, что лежит в очереди наготове:
+/// громкий кусок после секунды тишины видно, только когда до него дошёл звук.
+#[test]
+fn the_meters_show_what_the_card_got_and_not_what_waits_in_the_queue() {
+    let dir = scratch("playback-meters");
+    let frames = (RATE as f64 * 1.5) as usize;
+    let tone = common::sine(RATE, 1000.0, frames, 0.5);
+    let late: Vec<f32> = (0..frames)
+        .flat_map(|n| {
+            // тон звучит с 1 до 1,2 с, до и после него тишина
+            let loud = (RATE as usize..RATE as usize * 6 / 5).contains(&n);
+            let v = if loud { tone[n] } else { 0.0 };
+            [v, v]
+        })
+        .collect();
+    write_wav(&dir.join("late.wav"), RATE, 2, SampleFormat::Float32, &late);
+    let mut project = Project::new(RATE);
+    let (_, track) = import(&mut project, &dir.join("late.wav"), Time::ZERO, None);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(Arc::new(project), bank);
+    player.play(Time::ZERO);
+    settle(&player, &mut callback);
+    assert_eq!(player.take_levels(), None, "карта ещё ничего не получила");
+
+    // почти секунда тишины ушла в карту, а сведение уже дошло до громкого
+    pull(&player, &mut callback, (RATE as f64 * 0.95) as usize);
+    let quiet = player.take_levels().expect("пики тишины");
+    assert_eq!(quiet.track(track), Some([0.0, 0.0]));
+    assert_eq!(quiet.master, [0.0, 0.0]);
+    // пока карта не получила новый блок целиком, новых пиков нет
+    assert_eq!(player.take_levels(), None);
+
+    pull(&player, &mut callback, (RATE as f64 * 0.2) as usize);
+    let loud = player.take_levels().expect("пики громкого");
+    assert_eq!(loud.track(track), Some([0.5, 0.5]));
+    assert_eq!(loud.master, [0.5, 0.5]);
+    // за один раз экран забирает пики многих блоков: остаётся самый громкий, хотя последние
+    // блоки уже тихие
+    pull(&player, &mut callback, (RATE as f64 * 0.3) as usize);
+    let tail = player.take_levels().expect("пики конца");
+    assert_eq!(tail.track(track), Some([0.5, 0.5]));
+    assert_eq!(tail.master, [0.5, 0.5]);
+
+    // стоп сбрасывает очередь: пики того, что так и не прозвучало, к экрану не приходят и не
+    // задерживают пики нового пуска
+    player.stop();
+    settle(&player, &mut callback);
+    for _ in 0..20 {
+        callback.fill(&mut [0.0; CARD_BLOCK * 2], 2);
+    }
+    assert_eq!(player.take_levels(), None);
+    player.play(Time::ZERO);
+    pull(&player, &mut callback, (RATE as f64 * 0.1) as usize);
+    let again = player.take_levels().expect("пики нового пуска");
+    assert_eq!(again.track(track), Some([0.0, 0.0]));
+}

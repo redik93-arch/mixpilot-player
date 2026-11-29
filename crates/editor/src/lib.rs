@@ -18,6 +18,8 @@ pub mod effects;
 pub mod lesson;
 pub mod markdown;
 pub mod media;
+pub mod meters;
+pub mod mixer;
 pub mod pane;
 pub mod probe;
 pub mod smoke;

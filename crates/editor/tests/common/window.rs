@@ -1,7 +1,7 @@
 //! Окно редактора в тестах. Настоящего окна нет: кадры считаются в памяти, а щелчки и клавиши
 //! приходят в них так же, как пришли бы от мыши и клавиатуры. Видеокарта этому не нужна.
 
-use super::{deaf_player, scratch, tone, RATE};
+use super::{deaf_player, scratch, tone, Card, RATE};
 use egui::{Key, Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -9,6 +9,7 @@ use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, MOCK_ENV};
 use mixpilot_editor::probe;
+use mixpilot_editor_audio::Player;
 use mixpilot_editor_lesson::session::Regime;
 use mixpilot_editor_lesson::stamp::Civil;
 use std::cell::{Cell, RefCell};
@@ -46,6 +47,18 @@ fn build(answers: Vec<PathBuf>, frame_secs: Option<f32>) -> (Window, Asked) {
         builder.build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
     harness.run_steps(2);
     (harness, asked)
+}
+
+/// Окно редактора, звук из которого забирает карта теста: индикаторы уровня в нём живут, пока
+/// тест «играет» звук картой. `scale` — плотность точек экрана.
+pub fn window_with_card(scale: f32) -> (Window, Card) {
+    let (player, callback) = Player::new(RATE);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 760.0))
+        .with_pixels_per_point(scale)
+        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, player, Box::new(Scripted::default())));
+    harness.run_steps(2);
+    (harness, Card { callback, peak: 0.0 })
 }
 
 /// Начало занятий в тестах: 28 ноября 2026 года, 12:05:00 по Гринвичу; на часах ученика 19:05.
