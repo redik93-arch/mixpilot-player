@@ -1,5 +1,6 @@
 //! Окно редактора: меню, панель команд, лента, строка транспорта, панель урока.
 
+use crate::autosave::Leftover;
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
 use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
@@ -19,7 +20,7 @@ use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Что собирались сделать, когда выяснилось, что в проекте есть несохранённые правки.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +79,35 @@ enum Answer {
     Cancel,
 }
 
+/// Автосохранение, о котором спрашивают, вернуть ли его.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recovery {
+    /// Открывают проект, а рядом с ним копия новее его файла.
+    Project(Leftover),
+    /// Осталась копия проекта, у которого так и не было файла.
+    Unsaved(Leftover),
+}
+
+/// Что выбрали в вопросе об автосохранении.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// Открыть проект из копии.
+    Copy,
+    /// Открыть файл проекта, копию не трогать.
+    File,
+    /// Удалить копию.
+    Forget,
+    /// Ничего не делать.
+    Cancel,
+}
+
 pub struct EditorApp {
     pub editor: Editor,
     timeline: Timeline,
     dialogs: Box<dyn Dialogs>,
     question: Option<Pending>,
+    /// Вопрос, вернуть ли автосохранение.
+    recovery: Option<Recovery>,
     /// На вопрос о несохранённом уже ответили: окно можно закрывать.
     closing: bool,
     /// Заголовок, который сейчас стоит у окна.
@@ -146,6 +171,7 @@ impl EditorApp {
             timeline: Timeline::default(),
             dialogs,
             question: None,
+            recovery: None,
             closing: false,
             title: String::new(),
             results_open: false,
@@ -194,6 +220,22 @@ impl EditorApp {
         self.lesson.as_ref().is_some_and(LessonRun::recording_reference)
     }
 
+    /// Предложить вернуть проект без файла, если его копия осталась после сбоя. Так окно делает
+    /// при запуске без проекта и без урока.
+    pub fn offer_leftovers(&mut self) {
+        if let Some(newest) = self.editor.leftovers().into_iter().next() {
+            self.recovery = Some(Recovery::Unsaved(newest));
+        }
+    }
+
+    /// Автосохранение, о котором сейчас спрашивают.
+    pub fn recovery(&self) -> Option<&Leftover> {
+        match &self.recovery {
+            Some(Recovery::Project(copy) | Recovery::Unsaved(copy)) => Some(copy),
+            None => None,
+        }
+    }
+
     /// Открыть то, что назвали при запуске или бросили в окно: проект или записи.
     pub fn open_paths(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
         if paths.is_empty() {
@@ -215,6 +257,10 @@ impl EditorApp {
     /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
     pub fn background(&mut self, ctx: &egui::Context) {
         self.editor.tick();
+        // правки ждут автосохранения: окно проснётся к сроку, даже если его никто не трогает
+        if let Some(due) = self.editor.autosave().due() {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
         let mut measuring = false;
         if let Some(lesson) = &mut self.lesson {
             let waited = lesson.awaiting().is_some();
@@ -270,7 +316,11 @@ impl EditorApp {
                 self.question = Some(Pending::Close);
             }
         }
-        if self.question.is_none() && self.lesson_ask.is_none() && self.settings.is_none() {
+        if self.question.is_none()
+            && self.recovery.is_none()
+            && self.lesson_ask.is_none()
+            && self.settings.is_none()
+        {
             self.shortcuts(&ctx);
         }
 
@@ -305,6 +355,7 @@ impl EditorApp {
         self.effects.show(&ctx, &mut self.editor);
         self.pane.windows(&ctx);
         self.ask(&ctx);
+        self.ask_recovery(&ctx);
         self.ask_lesson(&ctx);
         self.project_settings(&ctx);
 
@@ -502,9 +553,13 @@ impl EditorApp {
         match pending {
             Pending::New => self.editor.new_project(),
             Pending::Open(path) => match path.or_else(|| self.dialogs.open_project()) {
-                Some(path) => {
-                    self.editor.open_project(&path);
-                }
+                // в прошлый раз редактор закрылся, не сохранив правки: спросить, что открыть
+                Some(path) => match self.editor.newer_copy(&path) {
+                    Some(copy) => self.recovery = Some(Recovery::Project(copy)),
+                    None => {
+                        self.editor.open_project(&path);
+                    }
+                },
                 None => self.no_dialogs("Перетащите файл проекта в окно редактора."),
             },
             Pending::Close => {
@@ -893,6 +948,90 @@ impl EditorApp {
             }
             Some(Answer::Cancel) => self.question = None,
             None => {}
+        }
+    }
+
+    fn ask_recovery(&mut self, ctx: &egui::Context) {
+        let Some(recovery) = self.recovery.clone() else {
+            return;
+        };
+        let mut chosen = None;
+        let modal = egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Есть автосохранение");
+            ui.add_space(4.0);
+            match &recovery {
+                Recovery::Project(copy) => {
+                    let name = copy
+                        .project
+                        .as_deref()
+                        .and_then(Path::file_stem)
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ui.label(format!(
+                        "У проекта «{name}» есть автосохранение от {}: в нём правки, которых нет в \
+                         файле проекта. Так бывает, когда редактор закрылся, не сохранив их.",
+                        copy.when()
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Открыть автосохранение").clicked() {
+                            chosen = Some(Choice::Copy);
+                        }
+                        let file = ui.button("Открыть файл проекта").on_hover_text(
+                            "Автосохранение останется, пока в проекте не появятся новые правки: \
+                             тогда на его место ляжет их копия",
+                        );
+                        if file.clicked() {
+                            chosen = Some(Choice::File);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            chosen = Some(Choice::Cancel);
+                        }
+                    });
+                }
+                Recovery::Unsaved(copy) => {
+                    ui.label(format!(
+                        "Осталось автосохранение от {}: проект так и не сохранили, редактор \
+                         закрылся раньше.",
+                        copy.when()
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Восстановить").clicked() {
+                            chosen = Some(Choice::Copy);
+                        }
+                        if ui.button("Удалить его").clicked() {
+                            chosen = Some(Choice::Forget);
+                        }
+                        let later = ui
+                            .button("Не сейчас")
+                            .on_hover_text("Редактор спросит о нём при следующем запуске");
+                        if later.clicked() {
+                            chosen = Some(Choice::Cancel);
+                        }
+                    });
+                }
+            }
+        });
+        if modal.should_close() && chosen.is_none() {
+            chosen = Some(Choice::Cancel);
+        }
+        let Some(choice) = chosen else {
+            return;
+        };
+        self.recovery = None;
+        match (recovery, choice) {
+            (Recovery::Project(copy) | Recovery::Unsaved(copy), Choice::Copy) => {
+                self.editor.restore(&copy);
+            }
+            (Recovery::Project(copy), Choice::File) => {
+                if let Some(path) = &copy.project {
+                    self.editor.open_project(path);
+                }
+            }
+            (Recovery::Unsaved(copy), Choice::Forget) => self.editor.forget_leftover(&copy),
+            _ => {}
         }
     }
 
@@ -1663,6 +1802,8 @@ impl Drop for EditorApp {
         if let Some(lesson) = &mut self.lesson {
             lesson.finish(&mut self.editor, "окно закрыто");
         }
+        // окно закрыли как обычно: о несохранённом уже спросили, копия больше не нужна
+        self.editor.discard_copy();
     }
 }
 

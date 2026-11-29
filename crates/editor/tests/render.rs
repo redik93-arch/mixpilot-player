@@ -21,7 +21,9 @@ use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
+use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
+use mixpilot_editor::editor::Editor;
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
@@ -1706,6 +1708,65 @@ fn the_meters_the_mixer_and_the_project_settings() {
     assert!(harness.state().project_settings_open());
     harness.get_by_label("48 кГц");
     shoot(&mut harness, "53-параметры-проекта.png");
+}
+
+/// Редактор с записью `голос.wav` из `dir`, который пишет копию через минуту после правки.
+fn crashing_editor(dir: &Path) -> Editor {
+    let wav = dir.join("голос.wav");
+    tone(&wav, RATE, 1, 4.0);
+    let (mut editor, _card) = common::editor();
+    editor.set_autosave(Autosave::new(
+        Some(dir.join("копии")),
+        std::time::Duration::from_secs(60),
+    ));
+    editor.import_files(&[wav]);
+    editor
+}
+
+/// Довести дело до копии и бросить редактор, ничего не убрав: так выглядит сбой.
+fn crash(mut editor: Editor) {
+    let now = std::time::Instant::now();
+    editor.autosave_tick(now);
+    editor.autosave_tick(now + std::time::Duration::from_secs(60));
+    assert!(editor.autosave().copy().is_some());
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_autosave_questions() {
+    let dir = scratch("render-autosave");
+    // проект сохранили, потом правили, и редактор пропал
+    let project = dir.join("песня.mixproj");
+    let mut editor = crashing_editor(&dir);
+    assert!(editor.save_as(&project));
+    editor.apply(Action::AddMarker {
+        pos: secs(1.0),
+        name: "куплет".into(),
+    });
+    crash(editor);
+    let mut harness = window(1.0);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open_paths(&[project], &ctx);
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label_contains("У проекта «песня» есть автосохранение от ")
+        .is_some());
+    shoot(&mut harness, "54-автосохранение-проекта.png");
+
+    // проект так и не сохранили
+    crash(crashing_editor(&dir));
+    let mut harness = window(1.0);
+    let state = harness.state_mut();
+    state.editor.set_autosave(Autosave::new(
+        Some(dir.join("копии")),
+        std::time::Duration::from_secs(60),
+    ));
+    state.offer_leftovers();
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label_contains("Осталось автосохранение от ")
+        .is_some());
+    shoot(&mut harness, "55-автосохранение-без-файла.png");
 }
 
 /// Точка нарисована красным цветом перегруза, а не жёлтым: у жёлтого зелёного много.

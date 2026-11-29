@@ -3,6 +3,7 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+use crate::autosave::{self, Autosave, Leftover};
 use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
 use crate::media::{Media, Spectrum, Wave};
@@ -263,6 +264,8 @@ pub struct Editor {
     /// Номер открытого проекта: растёт, когда открывают другой проект или новый.
     epoch: u64,
     started: Instant,
+    /// Копия проекта на случай сбоя.
+    autosave: Autosave,
 }
 
 fn file_name(path: &Path) -> String {
@@ -350,6 +353,7 @@ impl Editor {
             mixer: false,
             epoch: 1,
             started: Instant::now(),
+            autosave: Autosave::off(),
         };
         editor.show_drawn_envelopes();
         if let Some(problem) = editor.player.output_problem() {
@@ -635,6 +639,80 @@ impl Editor {
         }
         self.poll_export();
         self.poll_collect();
+        self.autosave_tick(Instant::now());
+    }
+
+    /// Записать копию проекта на случай сбоя, если пора. Это делает `tick`; время здесь
+    /// названо явно, чтобы тесты не ждали минуту.
+    pub fn autosave_tick(&mut self, now: Instant) {
+        let key = (self.epoch, self.session.serial());
+        let (project, file) = (self.session.project(), self.session.file());
+        if let Some(why) = self
+            .autosave
+            .tick(now, project, file, self.session.is_dirty(), key)
+        {
+            self.warn(format!(
+                "Автосохранение не записалось: {why}. Сохраните проект сами"
+            ));
+        }
+    }
+
+    /// Включить автосохранение или выключить его (`Autosave::off()`).
+    pub fn set_autosave(&mut self, autosave: Autosave) {
+        self.autosave.discard();
+        self.autosave = autosave;
+    }
+
+    pub fn autosave(&self) -> &Autosave {
+        &self.autosave
+    }
+
+    /// Копия проекта из файла `path`, которая новее этого файла: в прошлый раз редактор
+    /// закрылся, не сохранив правки. Её предлагают открыть вместо файла.
+    pub fn newer_copy(&self, path: &Path) -> Option<Leftover> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        autosave::newer_copy(&path)
+    }
+
+    /// Брошенные копии проектов без файла, самая новая первой.
+    pub fn leftovers(&self) -> Vec<Leftover> {
+        self.autosave.dir().map(autosave::leftovers).unwrap_or_default()
+    }
+
+    /// Открыть проект из копии. Правок из неё нет в файле проекта, поэтому проект открывается
+    /// несохранённым. Возвращает `false`, если копия не прочиталась.
+    pub fn restore(&mut self, leftover: &Leftover) -> bool {
+        let project = match file::load(&leftover.copy) {
+            Ok(project) => project,
+            Err(e) => {
+                self.error(format!("Автосохранение не открылось. {e}"));
+                return false;
+            }
+        };
+        let when = leftover.when();
+        self.replace_session(Session::restored(project, leftover.project.clone()));
+        self.autosave.adopt(leftover);
+        self.fit_pending = true;
+        self.report_opened(match &leftover.project {
+            Some(_) => format!(
+                "Открыто автосохранение от {when}: сохраните проект, чтобы правки остались в его файле"
+            ),
+            None => {
+                format!("Восстановлен проект из автосохранения от {when}: сохраните его, чтобы он остался")
+            }
+        });
+        true
+    }
+
+    /// Удалить брошенную копию: её решили не возвращать.
+    pub fn forget_leftover(&mut self, leftover: &Leftover) {
+        autosave::remove(leftover);
+        self.info("Автосохранение удалено");
+    }
+
+    /// Окно закрывается как обычно: копия открытого проекта больше не нужна.
+    pub fn discard_copy(&mut self) {
+        self.autosave.discard();
     }
 
     /// Звуковая карта не работает: открыть выход заново. Сломавшуюся карту меняем сразу, а потом
@@ -761,6 +839,8 @@ impl Editor {
     }
 
     fn replace_session(&mut self, session: Session) {
+        // прежний проект либо сохранён, либо его правки решили не сохранять: копия не нужна
+        self.autosave.discard();
         self.player.stop();
         self.cancel_export();
         // записи прежнего проекта новому не нужны: то, что уже скопировано, остаётся в его папке
@@ -799,26 +879,31 @@ impl Editor {
             Ok(project) => {
                 self.replace_session(Session::opened(project, path.clone()));
                 self.fit_pending = true;
-                if self.missing.is_empty() {
-                    self.info(format!("Открыт проект «{}»", self.project_name()));
-                } else {
-                    let names: Vec<String> = self
-                        .missing
-                        .iter()
-                        .filter_map(|(id, _)| self.project().source(*id))
-                        .map(|source| file_name(Path::new(&source.path)))
-                        .collect();
-                    self.warn(format!(
-                        "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
-                        names.join(", ")
-                    ));
-                }
+                self.report_opened(format!("Открыт проект «{}»", self.project_name()));
                 true
             }
             Err(e) => {
                 self.error(format!("Проект не открылся. {e}"));
                 false
             }
+        }
+    }
+
+    /// Сказать, что проект открыт, или предупредить о записях, которые не открылись.
+    fn report_opened(&mut self, done: String) {
+        if self.missing.is_empty() {
+            self.info(done);
+        } else {
+            let names: Vec<String> = self
+                .missing
+                .iter()
+                .filter_map(|(id, _)| self.project().source(*id))
+                .map(|source| file_name(Path::new(&source.path)))
+                .collect();
+            self.warn(format!(
+                "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
+                names.join(", ")
+            ));
         }
     }
 
@@ -844,6 +929,7 @@ impl Editor {
         }
         match file::save(&path, self.session.project()) {
             Ok(()) => {
+                self.autosave.saved(&path);
                 self.session.mark_saved(path.clone());
                 self.info(format!("Сохранено: {}", file_name(&path)));
                 true

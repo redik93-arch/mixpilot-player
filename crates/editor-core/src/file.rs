@@ -148,6 +148,18 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Сохранить проект. Прежний файл остаётся рядом с окончанием `.bak`.
 pub fn save(path: &Path, project: &Project) -> Result<(), FileError> {
+    write(path, project, true)
+}
+
+/// Записать копию проекта на случай сбоя (автосохранение). Пишется так же надёжно, как сам
+/// проект, только прежняя копия в `.bak` не остаётся: нужна одна последняя. Пути записей в копии
+/// считаются от её папки, как в проекте, поэтому копия, которая лежит рядом с проектом, читается
+/// так же, как он.
+pub fn save_copy(path: &Path, project: &Project) -> Result<(), FileError> {
+    write(path, project, false)
+}
+
+fn write(path: &Path, project: &Project, keep_old: bool) -> Result<(), FileError> {
     let text = to_text(project, parent_of(path));
     let tmp = with_suffix(path, ".tmp");
     let io_err = |p: &Path| {
@@ -160,7 +172,7 @@ pub fn save(path: &Path, project: &Project) -> Result<(), FileError> {
         // данные должны дойти до диска раньше, чем новый файл встанет на место старого
         file.sync_all().map_err(io_err(&tmp))?;
     }
-    if path.exists() {
+    if keep_old && path.exists() {
         let bak = with_suffix(path, ".bak");
         fs::copy(path, &bak).map_err(io_err(&bak))?;
     }

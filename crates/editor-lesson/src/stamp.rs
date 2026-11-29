@@ -123,6 +123,25 @@ impl Civil {
             millis: (rest % 1000) as u32,
         }
     }
+
+    /// Сколько миллисекунд от 1 января 1970 года до этой даты, если считать её всемирным
+    /// временем. Обратно к `from_unix_ms`.
+    pub fn unix_ms(&self) -> i64 {
+        // тот же счёт эрами по 400 лет от 1 марта
+        let year = self.year - i64::from(self.month <= 2);
+        let era = year.div_euclid(400);
+        let year_of_era = year.rem_euclid(400);
+        let month = i64::from(self.month);
+        let shifted_month = if month > 2 { month - 3 } else { month + 9 };
+        let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(self.day) - 1;
+        let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+        let days = era * 146_097 + day_of_era - 719_468;
+        days * 86_400_000
+            + i64::from(self.hour) * 3_600_000
+            + i64::from(self.minute) * 60_000
+            + i64::from(self.second) * 1000
+            + i64::from(self.millis)
+    }
 }
 
 /// Время, как его пишут MixPilot и MChat: `2026-11-28T19:05:12.000Z`.
@@ -272,6 +291,34 @@ mod tests {
         assert_eq!(iso(1_735_689_599_999), "2024-12-31T23:59:59.999Z");
         assert_eq!(iso(951_782_400_000), "2000-02-29T00:00:00.000Z");
         assert_eq!(iso(-1), "1969-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn a_date_turns_back_into_the_same_moment() {
+        for ms in [
+            0,
+            -1,
+            1_795_892_712_120,
+            1_709_164_800_000,
+            1_735_689_599_999,
+            951_782_400_000,
+            // 1 марта: первый день года в счёте эрами
+            1_709_251_200_000,
+            // за 1900 год: високосных столетий в нём нет
+            -2_203_891_200_001,
+        ] {
+            assert_eq!(Civil::from_unix_ms(ms).unix_ms(), ms, "{}", iso(ms));
+        }
+        let hour = Civil {
+            year: 2026,
+            month: 11,
+            day: 29,
+            hour: 21,
+            minute: 15,
+            second: 0,
+            millis: 0,
+        };
+        assert_eq!(iso(hour.unix_ms()), "2026-11-29T21:15:00.000Z");
     }
 
     #[test]

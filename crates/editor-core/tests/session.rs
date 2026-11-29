@@ -121,6 +121,33 @@ fn dirty_flag_follows_the_saved_state() {
 }
 
 #[test]
+fn a_restored_project_is_unsaved_from_the_start() {
+    let (project, _) = Project::new(48_000).applied(&import()).unwrap();
+    let mut session = Session::restored(project.clone(), Some(PathBuf::from("/проекты/урок.mixproj")));
+    assert!(session.is_dirty(), "правок из копии нет в файле проекта");
+    assert_eq!(*session.project(), project);
+    assert_eq!(
+        session.file(),
+        Some(PathBuf::from("/проекты/урок.mixproj").as_path())
+    );
+    assert!(!session.can_undo(), "копия — начало истории");
+    assert!(
+        matches!(session.journal().last().map(|entry| &entry.event), Some(JournalEvent::Note { code }) if code == "restore")
+    );
+    // и никакая отмена не делает его сохранённым: сохранённым его делает только файл
+    let item = project.tracks[0].items[0].id;
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    session.undo();
+    assert!(session.is_dirty());
+    session.mark_saved(PathBuf::from("/проекты/урок.mixproj"));
+    assert!(!session.is_dirty());
+
+    let unsaved = Session::restored(project, None);
+    assert!(unsaved.is_dirty());
+    assert_eq!(unsaved.file(), None);
+}
+
+#[test]
 fn a_failed_action_changes_nothing_but_is_written_down() {
     let (mut session, item) = session_with_recording();
     let before = session.project().clone();

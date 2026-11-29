@@ -9,6 +9,7 @@
 //! проектом, экспортом и папкой ученика, тоже без окна. Его показывает панель [`pane::Pane`].
 
 pub mod app;
+pub mod autosave;
 pub mod collect;
 pub mod commands;
 pub mod dialogs;

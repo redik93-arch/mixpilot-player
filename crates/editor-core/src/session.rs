@@ -94,6 +94,17 @@ impl Session {
         session
     }
 
+    /// Проект, восстановленный из автосохранения. Его правок нет ни в каком файле, поэтому он
+    /// с самого начала считается несохранённым. `file` — файл проекта, куда его сохранит
+    /// «Сохранить», если он у проекта уже был.
+    pub fn restored(project: Project, file: Option<PathBuf>) -> Session {
+        let mut session = Session::new(project);
+        session.file = file;
+        session.saved_serial = None;
+        session.note("restore");
+        session
+    }
+
     pub fn project(&self) -> &Project {
         &self.project
     }

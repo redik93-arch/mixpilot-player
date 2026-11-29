@@ -10,6 +10,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use mixpilot_editor::app::EditorApp;
+use mixpilot_editor::autosave::{self, Autosave};
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
 use mixpilot_editor::smoke::{Outcome, Smoke};
@@ -153,6 +154,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
             let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
             // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
             app.editor.follow_output(Player::open_default);
+            let dir = autosave::default_dir(&|name| std::env::var(name).ok());
+            app.editor.set_autosave(Autosave::new(dir, autosave::EVERY));
             if let Some(setup) = lesson {
                 let wake = cc.egui_ctx.clone();
                 app.set_lesson(LessonRun::new(
@@ -162,6 +165,10 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
                 ));
             }
             app.open_paths(&paths, &cc.egui_ctx);
+            // запустили просто так: может быть, после сбоя остался несохранённый проект
+            if paths.is_empty() && !with_lesson {
+                app.offer_leftovers();
+            }
             Ok(Box::new(app))
         }),
     )
@@ -237,7 +244,9 @@ fn watch_for_panics(quiet: bool) {
                 format!("Ошибка: {info}")
             };
             message(&format!(
-                "Редактор остановился из-за внутренней ошибки. Несохранённые правки проекта потеряны.\n\n{place}"
+                "Редактор остановился из-за внутренней ошибки. Несохранённые правки он копирует раз в минуту: \
+                 откройте проект снова, и редактор предложит вернуть копию. Проект, который ни разу не сохраняли, \
+                 он предложит сам при следующем запуске. Правки последней минуты могли пропасть.\n\n{place}"
             ));
         }
     }));

@@ -143,6 +143,27 @@ fn saving_again_keeps_the_previous_file_as_backup() {
 }
 
 #[test]
+fn a_copy_is_written_like_the_project_but_keeps_no_backup() {
+    let dir = scratch("copy");
+    let path = dir.join("урок.mixproj.autosave");
+    let first = sample_project(&dir.join("media").join("проповедь.wav"));
+    file::save_copy(&path, &first).unwrap();
+    let (second, _) = first
+        .applied(&Action::AddMarker {
+            pos: secs(60.0),
+            name: "конец".into(),
+        })
+        .unwrap();
+    file::save_copy(&path, &second).unwrap();
+    assert_eq!(file::load(&path).unwrap(), second);
+    // записи в папке копии записаны от неё, как в проекте
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(r#""path": "media/проповедь.wav""#), "{text}");
+    assert!(!dir.join("урок.mixproj.autosave.bak").exists());
+    assert!(!dir.join("урок.mixproj.autosave.tmp").exists());
+}
+
+#[test]
 fn the_file_is_readable_text_with_a_stable_shape() {
     let mut project = Project::new(48_000);
     let (next, outcome) = project
