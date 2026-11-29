@@ -7,12 +7,14 @@ use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, Label,
-    LayerId, Layout, Mesh, Order, Painter, PointerButton, Pos2, Rect, Response, RichText, Role, ScrollArea,
-    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    LayerId, Layout, Mesh, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response,
+    RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
 };
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, WavFile};
-use mixpilot_editor_core::{Action, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId};
+use mixpilot_editor_core::{
+    Action, FadeShape, Item, ItemId, Marker, MarkerId, Project, SourceId, Time, Track, TrackId,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,6 +39,9 @@ const EDGE_PX: f32 = 6.0;
 const HANDLE_PX: f32 = 7.0;
 /// Ручка фейда не подходит к краю элемента ближе этого: её видно целиком, даже когда фейда нет.
 const HANDLE_INSET: f32 = 7.0;
+/// Правая кнопка открывает меню фейда не только на самом фейде, но и на таком расстоянии от его
+/// края элемента: короткий фейд на мелком масштабе уже одной точки, и в него не попасть.
+const FADE_MENU_PX: f32 = 14.0;
 /// Насколько указатель должен уйти от места нажатия, чтобы щелчок стал протяжкой.
 const DRAG_START_PX: f32 = 6.0;
 /// Ширина поля, в котором набирают имя маркера.
@@ -82,6 +87,15 @@ pub struct Timeline {
     scroll_grab: Option<f32>,
     /// Тянут громкость дорожки: значение, которое запишется с концом жеста.
     gain_drag: Option<(TrackId, f32)>,
+    /// Меню, открытое правой кнопкой на ленте дорожки: над чем оно открыто.
+    menu: Option<(TrackId, MenuOn)>,
+    /// В меню элемента меняют его громкость: значение, которое запишется, когда число отпустят.
+    item_gain: Option<(ItemId, f32)>,
+    /// Меню элемента в этом кадре нарисовано.
+    menu_shown: bool,
+    /// Правую кнопку нажали в другом месте ленты этой дорожки, пока меню было открыто: в
+    /// следующем кадре оно откроется там.
+    menu_reopen: Option<TrackId>,
     /// В прошлом кадре звучащее место было видно: тогда лента перелистывается вслед за ним.
     playhead_was_visible: bool,
     /// На элемент или флажок маркера нажали. Жест начнётся, когда указатель сдвинется.
@@ -161,6 +175,35 @@ fn flag_text(marker: &Marker, number: usize) -> String {
     }
 }
 
+/// Над чем открыто меню правой кнопки.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuOn {
+    /// Над элементом: громкость, заглушение, разрез, удаление.
+    Item(ItemId),
+    /// Над фейдом в начале элемента: его форма.
+    FadeIn(ItemId),
+    /// Над фейдом в конце элемента.
+    FadeOut(ItemId),
+}
+
+impl MenuOn {
+    fn item(self) -> ItemId {
+        match self {
+            MenuOn::Item(item) | MenuOn::FadeIn(item) | MenuOn::FadeOut(item) => item,
+        }
+    }
+}
+
+/// Формы фейда в том порядке, в каком они стоят в меню: имя и общепринятое английское название
+/// для подсказки.
+const FADE_SHAPES: [(FadeShape, &str, &str); 5] = [
+    (FadeShape::Linear, "Прямая", "Linear"),
+    (FadeShape::Smooth, "Плавная", "S-curve"),
+    (FadeShape::Slow, "Медленная", "Slow start"),
+    (FadeShape::Fast, "Быстрая", "Fast start"),
+    (FadeShape::EqualPower, "Равная мощность", "Equal power"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GrabState {
     /// Кнопка нажата, указатель ещё на месте.
@@ -179,6 +222,16 @@ enum Mark {
     Hover(Grip),
     /// Элемент тянут за это место.
     Held(Grip),
+}
+
+/// Прочитать набранную громкость: «-3», «−3,5», «+2 дБ».
+fn parse_db(text: &str) -> Option<f64> {
+    text.replace(',', ".")
+        .replace('−', "-")
+        .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Место на экране для момента времени. Далёкие значения прижаты, чтобы не терять точность.
@@ -248,6 +301,32 @@ fn pressed_on(response: &Response, ui: &Ui) -> bool {
     ui.input(|i| i.pointer.primary_pressed()) && (response.is_pointer_button_down_on() || response.clicked())
 }
 
+/// Над чем откроется меню, если нажать правую кнопку в точке `pos`: над фейдом элемента (там,
+/// где волна затемнена, но не уже `FADE_MENU_PX` от края) или над самим элементом.
+fn menu_at(view: &TimeView, item: &Item, lane: Rect, pos: Pos2) -> Option<MenuOn> {
+    let rect = item_rect(view, item, lane);
+    if !rect.contains(pos) {
+        return None;
+    }
+    let zone = |len: Time| {
+        if len.is_zero() {
+            0.0
+        } else {
+            ((len.as_secs_f64() * view.px_per_sec) as f32).max(FADE_MENU_PX)
+        }
+    };
+    let (from_start, from_end) = (pos.x - rect.left(), rect.right() - pos.x);
+    let on_in = from_start < zone(item.fade_in.len);
+    let on_out = from_end < zone(item.fade_out.len);
+    Some(match (on_in, on_out) {
+        // фейды сошлись под указателем: берётся тот, чей край ближе
+        (true, true) if from_start <= from_end => MenuOn::FadeIn(item.id),
+        (true, false) => MenuOn::FadeIn(item.id),
+        (_, true) => MenuOn::FadeOut(item.id),
+        (false, false) => MenuOn::Item(item.id),
+    })
+}
+
 /// Нажатие или протяжка по линейке либо ленте: куда поставить курсор.
 fn press_or_scrub(response: &Response, ui: &Ui, playing: bool) -> Option<Pos2> {
     let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -293,7 +372,13 @@ impl Timeline {
         }
 
         let project = editor.shown_snapshot();
+        self.menu_shown = false;
         self.tracks(ui, editor, &project, body);
+        if !self.menu_shown {
+            // меню пропало, пока в нём меняли громкость: её уже слышно, и она записывается, чтобы
+            // на экране и в звуке не осталось того, чего нет в проекте
+            self.commit_item_gain(editor);
+        }
         self.ruler(ui, editor, &project, ruler);
         let painter = ui.painter_at(full);
         painter.rect_filled(corner, 0.0, theme::PANEL);
@@ -758,14 +843,7 @@ impl Timeline {
                         .range(GAIN_RANGE)
                         .speed(0.1)
                         .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
-                        .custom_parser(|text| {
-                            text.replace(',', ".")
-                                .replace('−', "-")
-                                .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
-                                .trim()
-                                .parse()
-                                .ok()
-                        }),
+                        .custom_parser(parse_db),
                 )
                 .on_hover_text("Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число");
             if response.changed() {
@@ -781,7 +859,10 @@ impl Timeline {
             if finished {
                 if let Some((id, value)) = self.gain_drag.filter(|(id, _)| *id == track.id) {
                     self.gain_drag = None;
-                    if value != editor.project().track(id).map(|t| t.gain_db).unwrap_or(value) {
+                    // Escape бросает набранное число, как бросает имя маркера и протяжку на ленте
+                    let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                    let recorded = editor.project().track(id).map(|t| t.gain_db).unwrap_or(value);
+                    if !dropped && value != recorded {
                         // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
                         editor.apply(Action::SetTrackGain {
                             track: id,
@@ -822,6 +903,51 @@ impl Timeline {
                 .find_map(|item| grip_at(&view, item, rect, pos).map(|grip| (item.id, grip)))
         };
         let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+
+        // правая кнопка: меню элемента или его фейда. Курсор при этом не двигается
+        let was_open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&response));
+        let command = if response.secondary_clicked() {
+            let target = response.interact_pointer_pos().and_then(|pos| {
+                track
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|item| menu_at(&view, item, rect, pos))
+            });
+            if let Some(target) = target {
+                // меню принадлежит одному элементу: он и остаётся выделенным, чтобы было видно,
+                // к чему относятся его строки
+                editor.click_item(target.item(), false);
+            }
+            self.commit_item_gain(editor);
+            self.menu = target.map(|target| (track.id, target));
+            if was_open && target.is_some() {
+                // щелчок мимо открытого меню его закрывает, каким бы он ни был: на новом месте
+                // меню откроется следующим кадром
+                self.menu_reopen = Some(track.id);
+                ui.ctx().request_repaint();
+            }
+            // мимо элементов меню нет: открытое закрывается
+            Some(SetOpenCommand::Bool(target.is_some()))
+        } else if self.menu_reopen == Some(track.id) {
+            self.menu_reopen = None;
+            Some(SetOpenCommand::Bool(true))
+        } else {
+            // щелчок мимо меню и Escape закрывают его сами
+            None
+        };
+        let target = self
+            .menu
+            .filter(|(owner, _)| *owner == track.id)
+            .map(|(_, target)| target);
+        Popup::context_menu(&response)
+            .open_memory(command)
+            // число громкости тянут и набирают: меню при этом остаётся открытым
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| match target {
+                Some(target) => self.item_menu(ui, editor, target),
+                None => ui.close(),
+            });
 
         // нажатие: на элементе — выделить его и приготовиться тянуть, мимо — снять выделение.
         // Берётся точка, где кнопку нажали: к этому кадру указатель мог уже уйти дальше
@@ -906,6 +1032,142 @@ impl Timeline {
             self.item(&painter, editor, project, track, item, rect, mark);
         }
         self.lines(&painter, editor, project, rect);
+    }
+
+    /// Меню элемента или его фейда.
+    fn item_menu(&mut self, ui: &mut Ui, editor: &mut Editor, target: MenuOn) {
+        let id = target.item();
+        let Some(item) = editor.shown().item(id).cloned() else {
+            // элемента больше нет (отмена, удаление клавишей): меню не о чем
+            ui.close();
+            return;
+        };
+        self.menu_shown = true;
+        ui.set_min_width(190.0);
+        let rising = match target {
+            MenuOn::Item(_) => {
+                self.item_menu_rows(ui, editor, &item);
+                return;
+            }
+            MenuOn::FadeIn(_) => true,
+            MenuOn::FadeOut(_) => false,
+        };
+        let fade = if rising { item.fade_in } else { item.fade_out };
+        ui.label(
+            RichText::new(if rising {
+                "Форма фейда в начале"
+            } else {
+                "Форма фейда в конце"
+            })
+            .size(11.5)
+            .color(theme::TEXT_DIM),
+        );
+        for (shape, name, english) in FADE_SHAPES {
+            if ui
+                .radio(fade.shape == shape, name)
+                .on_hover_text(english)
+                .clicked()
+            {
+                if fade.shape != shape {
+                    editor.apply(if rising {
+                        Action::SetFadeIn {
+                            item: id,
+                            len: fade.len,
+                            shape,
+                        }
+                    } else {
+                        Action::SetFadeOut {
+                            item: id,
+                            len: fade.len,
+                            shape,
+                        }
+                    });
+                }
+                ui.close();
+            }
+        }
+    }
+
+    fn item_menu_rows(&mut self, ui: &mut Ui, editor: &mut Editor, item: &Item) {
+        let id = item.id;
+        ui.horizontal(|ui| {
+            ui.label("Громкость");
+            // у кнопок в меню фона нет, а число должно выглядеть полем, которое тянут и набирают
+            let field = ui.ctx().global_style().visuals.widgets.inactive.weak_bg_fill;
+            ui.visuals_mut().button_frame = true;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = field;
+            let mut gain = match self.item_gain {
+                Some((held, value)) if held == id => value,
+                _ => item.gain_db,
+            };
+            let response = ui
+                .add(
+                    DragValue::new(&mut gain)
+                        .range(GAIN_RANGE)
+                        .speed(0.1)
+                        .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
+                        .custom_parser(parse_db),
+                )
+                .on_hover_text("Громкость элемента. Потяните в сторону или щёлкните, чтобы ввести число");
+            if response.changed() {
+                self.item_gain = Some((id, gain));
+                editor.preview(&Action::SetItemGain {
+                    item: id,
+                    gain_db: gain,
+                });
+            }
+            let finished = response.drag_stopped()
+                || response.lost_focus()
+                || !(response.dragged() || response.has_focus());
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                // Escape закрывает меню и бросает число, которое не успели принять
+                self.item_gain = None;
+                editor.end_preview();
+            } else if finished {
+                self.commit_item_gain(editor);
+            }
+        });
+        let mut mute = item.mute;
+        if ui.checkbox(&mut mute, "Заглушить элемент").clicked() {
+            editor.apply(Action::SetItemMute { item: id, mute });
+            ui.close();
+        }
+        ui.separator();
+        let at = editor.now();
+        let under_cursor = item.pos < at && at < item.end();
+        if ui
+            .add_enabled(under_cursor, Button::new("Разрезать по курсору"))
+            .on_disabled_hover_text("Разрез проходит по курсору: поставьте его на этот элемент")
+            .clicked()
+        {
+            // пока меню открыто, выделение могли поменять клавишами: строки меню всё равно
+            // относятся к его элементу
+            editor.click_item(id, false);
+            editor.split();
+            ui.close();
+        }
+        if ui.button("Удалить элемент").clicked() {
+            editor.click_item(id, false);
+            editor.delete(false);
+            ui.close();
+        }
+    }
+
+    /// Записать громкость элемента, которую набрали или накрутили в меню. Слышно её уже было:
+    /// возвращать прежнюю перед записью незачем.
+    fn commit_item_gain(&mut self, editor: &mut Editor) {
+        let Some((id, value)) = self.item_gain.take() else {
+            return;
+        };
+        match editor.project().item(id).map(|item| item.gain_db) {
+            Some(recorded) if recorded != value => {
+                editor.apply(Action::SetItemGain {
+                    item: id,
+                    gain_db: value,
+                });
+            }
+            _ => editor.end_preview(),
+        }
     }
 
     /// Жест над элементом или маркером, на который нажали: протяжка, отпускание, отмена.
@@ -1067,10 +1329,16 @@ impl Timeline {
         if rect.width() > 20.0 {
             // имя остаётся на виду, даже когда начало элемента ушло за левый край
             let x = title.left().max(lane.left()) + 6.0;
+            // громкость элемента, если её меняли, написана рядом с именем
+            let caption = if item.gain_db == 0.0 {
+                item.name.clone()
+            } else {
+                format!("{}  {} дБ", item.name, db_text(item.gain_db))
+            };
             painter.with_clip_rect(title.shrink2(vec2(4.0, 0.0))).text(
                 pos2(x, title.center().y),
                 Align2::LEFT_CENTER,
-                &item.name,
+                caption,
                 FontId::proportional(11.0),
                 if silent { theme::TEXT_DIM } else { theme::TEXT },
             );

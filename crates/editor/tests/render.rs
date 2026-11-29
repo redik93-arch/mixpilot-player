@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::window::{click, down, lesson_window, move_to, settle, settle_lesson, up, Window};
+use common::window::{click, down, lesson_window, move_to, right_click, settle, settle_lesson, up, Window};
 use common::{deaf_player, scratch, secs, steady_tone, tone, RATE};
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -326,6 +326,36 @@ fn markers_are_named_and_carried_by_their_flags() {
     harness.run_steps(3);
     harness.get_by_label("Удалить маркер");
     shoot(&mut harness, "17-меню-флажка.png");
+}
+
+/// Меню правой кнопки: у элемента — громкость, заглушение, разрез и удаление, у фейда — форма.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_item_menu_and_the_fade_shapes() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-item-menu");
+    settle(&mut harness);
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let x_of = |harness: &Window, time: Time| {
+        lane(harness, 1).left() + harness.state().editor.view.x_of(time) as f32
+    };
+
+    // правая кнопка на нижнем элементе: его меню. Громкость элемента написана и в меню, и рядом
+    // с его именем на ленте
+    let at = Pos2::new(x_of(&harness, secs(4.6)), lane(&harness, 2).center().y);
+    right_click(&mut harness, at);
+    harness.get_by_label("Заглушить элемент");
+    shoot(&mut harness, "26-меню-элемента.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Заглушить элемент").is_none());
+
+    // правая кнопка на фейде в начале верхнего элемента: формы фейда, нынешняя отмечена
+    let at = Pos2::new(x_of(&harness, secs(0.4)), lane(&harness, 1).center().y);
+    right_click(&mut harness, at);
+    harness.get_by_label("Форма фейда в начале");
+    shoot(&mut harness, "27-меню-формы-фейда.png");
 }
 
 /// Панель урока на всех её экранах: первый экран, шаг со схемой и подсказкой, мини-тест, шаг с

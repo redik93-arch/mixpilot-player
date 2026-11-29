@@ -261,6 +261,22 @@ fn tab_leaves_the_keys_with_the_editor_but_a_typed_number_takes_them() {
     // число принято: клавиши снова командуют редактором
     stroke(&mut harness, Modifiers::NONE, Key::M, "m");
     assert_eq!(harness.state().editor.project().markers.len(), 2);
+
+    // Escape бросает число, которое набрали, но не приняли: пока его набирали, оно было слышно,
+    // а в проекте осталась прежняя громкость
+    let steps = harness.state().editor.session().serial();
+    let gain = harness.get_by_role(Role::SpinButton).rect().center();
+    press(&mut harness, gain, Modifiers::NONE);
+    stroke(&mut harness, CTRL, Key::A, "");
+    stroke(&mut harness, Modifiers::NONE, Key::Minus, "-");
+    stroke(&mut harness, Modifiers::NONE, Key::Num9, "9");
+    assert_eq!(harness.state().editor.shown().tracks[0].gain_db, -9.0);
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    harness.run_steps(2);
+    assert_eq!(harness.state().editor.shown().tracks[0].gain_db, -6.0);
+    assert_eq!(harness.state().editor.project().tracks[0].gain_db, -6.0);
+    assert_eq!(harness.state().editor.session().serial(), steps);
+    assert!(!harness.get_by_role(Role::SpinButton).is_focused());
 }
 
 #[test]

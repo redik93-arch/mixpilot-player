@@ -195,6 +195,20 @@ pub fn press(harness: &mut Window, pos: Pos2, modifiers: Modifiers) {
     harness.run_steps(2);
 }
 
+/// Нажать и отпустить правую кнопку мыши в точке окна.
+pub fn right_click(harness: &mut Window, pos: Pos2) {
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.event(button(true));
+    harness.event(button(false));
+    harness.run_steps(3);
+}
+
 /// Одно событие и кадр, в котором окно его увидело.
 pub fn send(harness: &mut Window, event: egui::Event) {
     harness.event(event);
