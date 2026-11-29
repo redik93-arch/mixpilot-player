@@ -4,7 +4,10 @@
 mod common;
 
 use common::{changed, cut, parse, secs, teacher_project, Class, Desk};
-use mixpilot_editor_core::{Action, Channels, EnvPoint, Fade, FadeShape, ItemId, Project};
+use mixpilot_editor_core::{
+    Action, Band, BandKind, Channels, EffectKind, EffectType, EnvPoint, Equalizer, Fade, FadeShape, ItemId,
+    Project,
+};
 use mixpilot_editor_lesson::ghost::{describe, ghost, GhostEnvelope, GhostItem, GhostMarker};
 use mixpilot_editor_lesson::session::{failed_checks, Hint, Regime};
 use std::sync::Arc;
@@ -481,6 +484,71 @@ fn the_solution_is_told_in_words_and_numbers() {
     Arc::make_mut(&mut shuffled.tracks[0]).items.reverse();
     shuffled.markers.reverse();
     assert_eq!(describe(&shuffled), lines);
+}
+
+#[test]
+fn the_teachers_effects_are_told_in_chain_order() {
+    let (mut teacher, _) = student();
+    let track = teacher.track(0);
+    let eq = EffectKind::Equalizer(Equalizer {
+        bands: vec![
+            Band::new(BandKind::HighPass, 100.0),
+            Band::new(BandKind::Notch, 2870.0),
+        ],
+    });
+    teacher.apply(Action::AddEffect {
+        track,
+        effect: eq,
+        index: None,
+    });
+    let gate = teacher
+        .apply(Action::AddEffect {
+            track,
+            effect: EffectType::Gate.fresh(),
+            index: None,
+        })
+        .effect
+        .unwrap();
+    teacher.apply(Action::SetEffectEnabled {
+        track,
+        effect: gate,
+        enabled: false,
+    });
+    teacher.apply(Action::AddEffect {
+        track,
+        effect: EffectType::Denoise.fresh(),
+        index: Some(1),
+    });
+    assert_eq!(
+        describe(teacher.project()),
+        [
+            "Из записи взято с 0:00,0 по 1:00,0. На ленте стоит с 0:00,0. Фейдов нет.",
+            "Эффект 1, Эквалайзер: ФВЧ 100 Гц; Вырез 2,87 кГц, 0,10 окт.",
+            "Эффект 2, Шумоподавление: без отпечатка, глубина 18,0 дБ, порог +6,0 дБ.",
+            "Эффект 3, Гейт (в обходе): порог −45,0 дБ, восстановление 200 мс.",
+        ]
+    );
+
+    // дорожка без элементов, но с эффектом, тоже в счёт: строки называют дорожку
+    teacher.apply(Action::AddTrack {
+        name: String::new(),
+        index: None,
+    });
+    let empty = teacher.track(1);
+    teacher.apply(Action::AddEffect {
+        track: empty,
+        effect: EffectType::Equalizer.fresh(),
+        index: None,
+    });
+    let lines = describe(teacher.project());
+    assert_eq!(
+        lines[1],
+        "Дорожка 1. Эффект 1, Эквалайзер: ФВЧ 100 Гц; Вырез 2,87 кГц, 0,10 окт."
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("Дорожка 2. Эффект 1, Эквалайзер: без полос.")
+    );
 }
 
 #[test]

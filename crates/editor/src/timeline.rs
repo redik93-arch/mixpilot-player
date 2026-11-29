@@ -558,7 +558,7 @@ fn parse_pan(text: &str) -> Option<f64> {
 }
 
 /// Прочитать набранную громкость: «-3», «−3,5», «+2 дБ».
-fn parse_db(text: &str) -> Option<f64> {
+pub(crate) fn parse_db(text: &str) -> Option<f64> {
     text.replace(',', ".")
         .replace('−', "-")
         .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
@@ -1778,6 +1778,10 @@ impl Timeline {
             editor.add_track(false);
             ui.close();
         }
+        if ui.button("Эффекты дорожки (FX)…").clicked() {
+            editor.open_effects(track);
+            ui.close();
+        }
         ui.separator();
         if ui.button("Удалить дорожку").clicked() {
             editor.remove_track(track);
@@ -1884,6 +1888,7 @@ impl Timeline {
             if ui.add(solo).on_hover_text(hint).clicked() {
                 editor.set_track_solo(track.id, !track.solo);
             }
+            self.effects_button(ui, editor, index, track, size);
 
             let mut gain = match self.gain_drag {
                 Some((id, value)) if id == track.id => value,
@@ -1978,6 +1983,52 @@ impl Timeline {
                 editor.toggle_envelope(track.id);
             }
         });
+    }
+
+    /// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
+    fn effects_button(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut Editor,
+        index: usize,
+        track: &Track,
+        size: egui::Vec2,
+    ) {
+        let open = editor.effects_track() == Some(track.id);
+        let mut button = Button::new("FX").min_size(size);
+        if open {
+            button = button.selected(true);
+        } else if track.has_active_effects() {
+            button = button.fill(theme::ACCENT.gamma_multiply(0.55));
+        }
+        let chain: Vec<String> = track
+            .fx
+            .iter()
+            .map(|effect| {
+                if effect.enabled {
+                    effect.title().to_string()
+                } else {
+                    format!("{} (в обходе)", effect.title())
+                }
+            })
+            .collect();
+        let summary = if chain.is_empty() {
+            "эффектов нет".to_string()
+        } else {
+            chain.join(", ")
+        };
+        let response = ui.add(button).on_hover_text(format!(
+            "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт. Сейчас: {summary}"
+        ));
+        response.widget_info(|| {
+            let mut info =
+                WidgetInfo::selected(Role::Button, true, open, format!("Эффекты дорожки {}", index + 1));
+            info.current_text_value = Some(summary.clone());
+            info
+        });
+        if response.clicked() {
+            editor.toggle_effects(track.id);
+        }
     }
 
     /// Панорама дорожки: куда в стерео уходит её звук. Её тянут или набирают, как громкость;

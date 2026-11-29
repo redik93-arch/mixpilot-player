@@ -1,8 +1,8 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
-//! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез во время звука,
-//! маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие проекта,
-//! пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют там,
+//! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез и эквалайзер во
+//! время звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное
+//! открытие проекта, пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют там,
 //! где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
 
 use crate::app::EditorApp;
@@ -13,7 +13,7 @@ use crate::pane::{counts, PaneAction};
 use crate::{probe, theme};
 use egui::{Color32, ColorImage, ViewportCommand};
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, Time};
+use mixpilot_editor_core::{file, Action, Band, BandKind, EffectKind, EffectType, Time};
 use mixpilot_editor_lesson::report::completed;
 use mixpilot_editor_lesson::session::{Regime, Status};
 use mixpilot_editor_lesson::Severity;
@@ -211,6 +211,20 @@ impl Smoke {
                         editor.project().item_count()
                     ));
                 }
+                // эквалайзер с фильтром низа ставится тоже во время звука: дальше звук и готовый
+                // файл идут через него
+                let track = editor.project().tracks[0].id;
+                let eq = editor
+                    .add_effect(track, EffectType::Equalizer)
+                    .ok_or("эквалайзер не встал на дорожку")?;
+                let filter = Action::SetEqualizer {
+                    track,
+                    effect: eq,
+                    bands: vec![Band::new(BandKind::HighPass, 80.0)],
+                };
+                if editor.apply(filter).is_none() {
+                    return Err("фильтр низа не встал в эквалайзер".into());
+                }
                 let marker = editor.add_marker().ok_or("маркер не встал")?;
                 // имя с русскими буквами должно пережить файл проекта
                 if !editor.rename_marker(marker, MARKER_NAME) || editor.project().markers.len() != 1 {
@@ -287,7 +301,11 @@ impl Smoke {
                 }
                 let opened = editor.project();
                 let named = opened.markers.len() == 1 && opened.markers[0].name == MARKER_NAME;
-                if opened.item_count() != 2 || !named || editor.session().is_dirty() {
+                let filtered = matches!(
+                    opened.tracks.first().and_then(|track| track.fx.first()).map(|e| &e.kind),
+                    Some(EffectKind::Equalizer(eq)) if eq.bands.len() == 1
+                );
+                if opened.item_count() != 2 || !named || !filtered || editor.session().is_dirty() {
                     return Err("проект открылся не таким, каким был сохранён".into());
                 }
                 Ok(Some(Step::Lesson))
@@ -490,8 +508,9 @@ impl Smoke {
         }
         let report = result.map(|()| {
             let mut lines = vec![
-                "Проверка пройдена: запись импортирована, звук шёл, разрез, маркер с именем, экспорт, \
-                 сохранение и открытие проекта сработали, пробный урок пройден до отчёта."
+                "Проверка пройдена: запись импортирована, звук шёл, разрез, эквалайзер, маркер с \
+                 именем, экспорт, сохранение и открытие проекта сработали, пробный урок пройден до \
+                 отчёта."
                     .to_string(),
             ];
             lines.append(&mut self.notes);

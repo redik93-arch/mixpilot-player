@@ -40,6 +40,8 @@ pub enum Command {
     RemoveTrack,
     /// Показать или скрыть полосу огибающей громкости выбранной дорожки.
     VolumeEnvelope,
+    /// Открыть или закрыть окно эффектов выбранной дорожки.
+    Effects,
     PlayStop,
     StopReturn,
     /// Включить или выключить повтор: звук по кругу в выделенном времени или по всему проекту.
@@ -76,7 +78,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift раньше того
     /// же сочетания без него, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 35] = [
+    pub const ALL: [Command; 36] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -102,6 +104,7 @@ impl Command {
         Command::RenameTrack,
         Command::RemoveTrack,
         Command::VolumeEnvelope,
+        Command::Effects,
         Command::Repeat,
         Command::StopReturn,
         Command::PlayStop,
@@ -142,6 +145,7 @@ impl Command {
             Command::RenameTrack => "Переименовать дорожку…",
             Command::RemoveTrack => "Удалить дорожку",
             Command::VolumeEnvelope => "Огибающая громкости",
+            Command::Effects => "Эффекты дорожки (FX)…",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
             Command::Repeat => "Повтор",
@@ -176,6 +180,7 @@ impl Command {
         const REGION: [KeyboardShortcut; 1] = [key(SHIFT, Key::R)];
         const NEW_TRACK: [KeyboardShortcut; 1] = [key(CTRL, Key::T)];
         const ENVELOPE: [KeyboardShortcut; 1] = [key(NONE, Key::V)];
+        const EFFECTS: [KeyboardShortcut; 1] = [key(NONE, Key::F)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
         const REPEAT: [KeyboardShortcut; 1] = [key(NONE, Key::R)];
@@ -211,6 +216,7 @@ impl Command {
             Command::NewTrack => &NEW_TRACK,
             Command::RenameTrack | Command::RemoveTrack => &[],
             Command::VolumeEnvelope => &ENVELOPE,
+            Command::Effects => &EFFECTS,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
             Command::Repeat => &REPEAT,
@@ -331,6 +337,7 @@ mod tests {
         assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));
         assert_eq!(Command::NewTrack.shortcut_text().as_deref(), Some("Ctrl+T"));
         assert_eq!(Command::VolumeEnvelope.shortcut_text().as_deref(), Some("V"));
+        assert_eq!(Command::Effects.shortcut_text().as_deref(), Some("F"));
         assert_eq!(Command::Quit.shortcut_text(), None);
         assert!(Command::Split.is_plain_key() && !Command::Save.is_plain_key());
     }

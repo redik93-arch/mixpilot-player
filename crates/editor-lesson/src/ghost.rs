@@ -197,14 +197,15 @@ fn fade_words(fade: Fade) -> String {
 }
 
 /// Решение словами, для панели урока: что преподаватель оставил от записи, какие у него фейды,
-/// огибающие и где его маркеры. Строка на элемент, на огибающую дорожки и на маркер.
+/// огибающие, эффекты и где его маркеры. Строка на элемент, на огибающую дорожки, на эффект и на
+/// маркер.
 pub fn describe(reference: &Project) -> Vec<String> {
     let mut lines = Vec::new();
     let all = || reference.tracks.iter().flat_map(|track| track.items.iter());
     let busy_tracks = reference
         .tracks
         .iter()
-        .filter(|track| !track.items.is_empty() || !track.volume_envelope.is_empty())
+        .filter(|track| !track.items.is_empty() || !track.volume_envelope.is_empty() || !track.fx.is_empty())
         .count();
     // запись называется по имени, только когда их в решении несколько
     let files: BTreeSet<_> = all().map(|item| item.source).collect();
@@ -258,6 +259,21 @@ pub fn describe(reference: &Project) -> Vec<String> {
                 "Огибающая громкости, {}: {}.",
                 fmt::count(points.len(), "точка", "точки", "точек"),
                 envelope_words(points)
+            );
+            lines.push(line);
+        }
+        // эффекты по порядку цепочки: в нём звук их и проходит
+        for (place, effect) in track.fx.iter().enumerate() {
+            let mut line = String::new();
+            if busy_tracks > 1 {
+                line += &format!("Дорожка {}. ", index + 1);
+            }
+            let bypass = if effect.enabled { "" } else { " (в обходе)" };
+            line += &format!(
+                "Эффект {}, {}{bypass}: {}.",
+                place + 1,
+                effect.title(),
+                effect.kind.describe()
             );
             lines.push(line);
         }

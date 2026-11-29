@@ -14,6 +14,7 @@ pub mod commands;
 pub mod dialogs;
 pub mod drag;
 pub mod editor;
+pub mod effects;
 pub mod lesson;
 pub mod markdown;
 pub mod media;

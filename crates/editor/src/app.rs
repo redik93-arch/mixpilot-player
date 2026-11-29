@@ -3,6 +3,7 @@
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
 use crate::editor::{db_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
+use crate::effects::EffectsWindow;
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::pane::{Pane, PaneAction};
 use crate::theme;
@@ -97,6 +98,8 @@ pub struct EditorApp {
     opener: Box<dyn FnMut(&Path)>,
     /// Поле в часах транспорта, пока в нём набирают время курсора.
     clock: Option<ClockEdit>,
+    /// Окно эффектов дорожки.
+    effects: EffectsWindow,
 }
 
 /// Время курсора, которое набирают в часах транспорта.
@@ -129,6 +132,7 @@ impl EditorApp {
             pane: Pane::default(),
             lesson_ask: None,
             clock: None,
+            effects: EffectsWindow::default(),
             opener: Box::new(open_in_system),
         }
     }
@@ -260,6 +264,7 @@ impl EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.timeline.show(ui, &mut self.editor, solution));
         self.results(&ctx);
+        self.effects.show(&ctx, &mut self.editor);
         self.pane.windows(&ctx);
         self.ask(&ctx);
         self.ask_lesson(&ctx);
@@ -290,7 +295,7 @@ impl EditorApp {
             Command::RenameItem => editor.selection().len() == 1,
             Command::Normalize => !editor.selection().is_empty(),
             Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
-            Command::VolumeEnvelope => editor.envelope_target().is_some(),
+            Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             _ => true,
@@ -311,6 +316,10 @@ impl EditorApp {
             Command::VolumeEnvelope => match self.editor.envelope_target() {
                 Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
                 _ => "Показать огибающую громкости".into(),
+            },
+            Command::Effects => match self.editor.envelope_target() {
+                Some(track) if self.editor.effects_track() == Some(track) => "Закрыть эффекты дорожки".into(),
+                _ => command.label().into(),
             },
             other => other.label().into(),
         }
@@ -393,6 +402,7 @@ impl EditorApp {
                 }
             }
             Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
+            Command::Effects => self.editor.toggle_chosen_effects(),
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
@@ -885,6 +895,7 @@ impl EditorApp {
                         | Command::Region
                         | Command::RenameItem
                         | Command::VolumeEnvelope
+                        | Command::Effects
                 )
             {
                 // клавиша есть, а выделения или выбранной дорожки нет: редактор подскажет, как их
@@ -957,6 +968,7 @@ impl EditorApp {
                 }
                 ui.separator();
                 self.menu_item(ui, Command::VolumeEnvelope);
+                self.menu_item(ui, Command::Effects);
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {

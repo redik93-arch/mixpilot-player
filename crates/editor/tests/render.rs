@@ -26,7 +26,7 @@ use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{SampleFormat, WavWriter};
-use mixpilot_editor_core::{file, Action, Channels, FadeShape, Session, Time};
+use mixpilot_editor_core::{file, Action, Band, BandKind, Channels, EffectType, FadeShape, Session, Time};
 use mixpilot_editor_lesson::session::Regime;
 use std::path::{Path, PathBuf};
 
@@ -616,6 +616,85 @@ fn the_volume_envelope_under_the_track() {
     assert!(seen.iter().all(|&count| count >= 3), "{seen:?}");
     let missing = [line(0.5, -9.0), line(2.0, 0.0), line(4.5, -9.0)];
     assert_eq!(missing, [0, 0, 0], "линия там, где её быть не должно");
+}
+
+/// Запись с фоном: шипение и гул 50 Гц всю дорогу, а со второй секунды поверх них тон.
+fn hum_and_hiss(path: &Path, seconds: f64) {
+    let frames = (RATE as f64 * seconds).round() as usize;
+    let mut seed: u32 = 7;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / RATE as f64;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let white = (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0;
+        let mut sample = 0.01 * white + 0.03 * (2.0 * std::f64::consts::PI * 50.0 * t).sin();
+        if t >= 1.0 {
+            sample += 0.3 * (2.0 * std::f64::consts::PI * 330.0 * t).sin() * (t * 2.0).sin().abs();
+        }
+        samples.extend_from_slice(&[sample as f32, sample as f32]);
+    }
+    let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Float32).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+}
+
+/// Окно эффектов дорожки: цепочка из эквалайзера, шумоподавления и гейта, график эквалайзера
+/// с ручками полос, отпечаток шума, настройки гейта. Кнопка FX дорожки нажата.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_effects_window_of_a_track() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-effects").join("проповедь.wav");
+    hum_and_hiss(&wav, 6.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    let track = editor.project().tracks[0].id;
+    editor.open_effects(track);
+    let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+    let mut body = Band::new(BandKind::Peak, 400.0);
+    body.gain_db = -4.0;
+    let mut air = Band::new(BandKind::HighShelf, 8000.0);
+    air.gain_db = 3.0;
+    let bands = vec![
+        Band::new(BandKind::HighPass, 100.0),
+        body,
+        Band::new(BandKind::Notch, 2870.0),
+        air,
+    ];
+    editor.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands,
+    });
+    let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
+    editor.select_time(secs(0.1), secs(0.9));
+    assert!(editor.learn_noise_from_selection(track, denoise));
+    let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    editor.clear_selection();
+    editor.choose_effect(eq);
+    settle(&mut harness);
+    let graph = harness.get_by_label("График эквалайзера").rect();
+    // указатель над вырезом: в углу графика его частота и глубина
+    let x = graph.left() + graph.width() * (2870f32 / 20.0).ln() / 1000f32.ln();
+    harness.event(egui::Event::PointerMoved(Pos2::new(x, graph.center().y)));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "47-эффекты-эквалайзер.png");
+    looks_right(&image).unwrap();
+    assert!(
+        accent_pixels(&image, graph) > 400,
+        "кривая и ручки полос на графике"
+    );
+
+    harness.state_mut().editor.choose_effect(denoise);
+    harness.event(egui::Event::PointerMoved(Pos2::new(5.0, 700.0)));
+    harness.run_steps(3);
+    let print = harness.get_by_label("Отпечаток шума").rect();
+    let image = shoot(&mut harness, "48-эффекты-шумоподавление.png");
+    assert!(red_pixels(&image, print) > 150, "линия отпечатка шума");
+
+    harness.state_mut().editor.choose_effect(gate);
+    harness.run_steps(3);
+    shoot(&mut harness, "49-эффекты-гейт.png");
 }
 
 /// Решение преподавателя с огибающей: «Показать решение» само открывает полосу огибающей, и на
