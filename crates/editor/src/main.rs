@@ -151,6 +151,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
         Box::new(move |cc| {
             let dialogs = Box::new(SystemDialogs::new(cc));
             let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
+            // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
+            app.editor.follow_output(Player::open_default);
             if let Some(setup) = lesson {
                 let wake = cc.egui_ctx.clone();
                 app.set_lesson(LessonRun::new(
@@ -196,11 +198,12 @@ fn run_smoke() -> Result<(), String> {
                 graphics.as_deref().unwrap_or("не названа")
             );
             // настоящих окон выбора файла в проверке нет: их некому закрыть
-            let app = EditorApp::new(
+            let mut app = EditorApp::new(
                 &cc.egui_ctx,
                 Player::open_default(),
                 Box::new(Scripted::default()),
             );
+            app.editor.follow_output(Player::open_default);
             Ok(Box::new(Smoke::new(app, dir, true, graphics, seen)))
         }),
     )

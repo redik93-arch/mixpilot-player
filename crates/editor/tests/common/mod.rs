@@ -6,10 +6,11 @@ pub mod window;
 
 use mixpilot_editor::editor::Editor;
 use mixpilot_editor_audio::playback::AudioCallback;
-use mixpilot_editor_audio::{Player, SampleFormat, WavWriter};
+use mixpilot_editor_audio::{Output, Player, SampleFormat, WavWriter};
 use mixpilot_editor_core::Time;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Частота звуковой карты в тестах.
@@ -72,6 +73,8 @@ pub fn steady_tone(path: &Path, rate: u32, seconds: f64, freq: f64, peak_db: f64
 /// место воспроизведения в тестах известно точно, до кадра.
 pub struct Card {
     callback: AudioCallback,
+    /// Самый громкий сэмпл из тех, что пришли за последний вызов `play`.
+    pub peak: f32,
 }
 
 impl Card {
@@ -95,6 +98,7 @@ impl Card {
     /// проект кончился раньше.
     pub fn play(&mut self, player: &Player, frames: usize) -> usize {
         self.settle(player);
+        self.peak = 0.0;
         let mut block = vec![0.0f32; CARD_BLOCK * 2];
         let mut got = 0;
         let mut last = Instant::now();
@@ -111,6 +115,9 @@ impl Card {
                 break;
             }
             got += self.callback.fill(&mut block[..ready * 2], 2);
+            self.peak = block[..ready * 2]
+                .iter()
+                .fold(self.peak, |peak, sample| peak.max(sample.abs()));
             last = Instant::now();
         }
         // пустой блок: карта сообщает, до какого кадра она дошла
@@ -122,7 +129,51 @@ impl Card {
 /// Редактор с пустым проектом и карта, в которую он играет.
 pub fn editor() -> (Editor, Card) {
     let (player, callback) = Player::new(RATE);
-    (Editor::new(player), Card { callback })
+    (Editor::new(player), Card { callback, peak: 0.0 })
+}
+
+/// Рубильник карты из `plugged`: записанная в него причина — поломка карты.
+pub type Fault = Arc<Mutex<Option<String>>>;
+
+/// Выход на карту, которую тест может «выдернуть».
+struct Plug {
+    name: String,
+    fault: Fault,
+}
+
+impl Output for Plug {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn rate(&self) -> u32 {
+        RATE
+    }
+
+    fn problem(&self) -> Option<String> {
+        self.fault.lock().unwrap().clone()
+    }
+}
+
+/// Плеер на звуковой карте с именем `name`. Звук у него забирает возвращённая карта теста, а
+/// рубильник эту карту ломает.
+pub fn plugged(name: &str) -> (Player, Card, Fault) {
+    let fault = Fault::default();
+    let mut taken = None;
+    let player = Player::with_output(RATE, |callback| {
+        taken = Some(callback);
+        Ok(Box::new(Plug {
+            name: name.to_string(),
+            fault: fault.clone(),
+        }))
+    });
+    let callback = taken.expect("карта теста открывается всегда");
+    (player, Card { callback, peak: 0.0 }, fault)
+}
+
+/// Плеер, у которого настоящая карта не открылась по причине `why`: работает «карта без звука».
+pub fn cardless(why: &str) -> Player {
+    Player::with_output(RATE, |_| Err(why.to_string()))
 }
 
 /// Плеер для тестов окна, где звук никто не слушает: карта просто не приходит за звуком.

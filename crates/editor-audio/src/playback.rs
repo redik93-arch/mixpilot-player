@@ -218,8 +218,18 @@ impl Player {
     pub fn open_default() -> Player {
         let config = crate::output::default_config();
         let rate = config.rate;
+        Player::with_output(rate, |callback| crate::output::start(config, callback))
+    }
+
+    /// Плеер на частоте `rate`, выход которому открывает `open`: ей отдаётся обработчик карты.
+    /// Если выход не открылся, работает «карта без звука», а причина видна в `output_problem`.
+    pub fn with_output(
+        rate: u32,
+        open: impl FnOnce(AudioCallback) -> Result<Box<dyn Output>, String>,
+    ) -> Player {
         let (mut player, callback) = Player::new(rate);
-        match crate::output::start(config, callback) {
+        let rate = player.rate;
+        match open(callback) {
             Ok(output) => {
                 player.output = Some(output);
                 player

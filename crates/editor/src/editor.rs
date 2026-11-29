@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Частота нового проекта, пока в нём нет записей. Первая запись приносит свою.
 pub const DEFAULT_RATE: u32 = 48_000;
@@ -143,6 +143,14 @@ pub struct Editor {
     missing: Vec<(SourceId, String)>,
     media: Media,
     player: Player,
+    /// Как открыть выход на звуковую карту заново, если она пропала или система выбрала другую.
+    reopen: Option<Box<dyn FnMut() -> Player>>,
+    /// Вместо настоящей карты сейчас «карта без звука»: настоящую редактор продолжает искать.
+    output_lost: bool,
+    /// Когда выход открывали заново в последний раз.
+    output_tried: Option<Instant>,
+    /// Как часто открывать выход заново, пока звуковой карты нет или она не держится.
+    pub output_retry: Duration,
     /// Состояние проекта во время незаконченного жеста (тянут ручку громкости, край элемента):
     /// его видно и слышно, но в историю оно попадёт только с концом жеста.
     preview: Option<Arc<Project>>,
@@ -211,6 +219,10 @@ impl Editor {
             missing: Vec::new(),
             media: Media::default(),
             player,
+            reopen: None,
+            output_lost: false,
+            output_tried: None,
+            output_retry: Duration::from_secs(2),
             preview: None,
             drag: None,
             cursor: Time::ZERO,
@@ -229,9 +241,18 @@ impl Editor {
             started: Instant::now(),
         };
         if let Some(problem) = editor.player.output_problem() {
+            editor.output_lost = true;
             editor.warn(format!("Звука не будет: {problem}"));
         }
         editor
+    }
+
+    /// С этого момента редактор следит за звуковой картой. Если она пропала или система выбрала
+    /// другую (воткнули наушники, отключили колонки), он открывает выход заново через `open` и
+    /// играет дальше с того же места. Пока карты нет совсем, работает «карта без звука», а
+    /// настоящую редактор ищет раз в `output_retry`.
+    pub fn follow_output(&mut self, open: impl FnMut() -> Player + 'static) {
+        self.reopen = Some(Box::new(open));
     }
 
     // ---- что показывать ----
@@ -391,6 +412,7 @@ impl Editor {
     pub fn tick(&mut self) {
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.media.poll();
+        self.watch_output();
         let state = self.player.state();
         if state.playing && state.at_end {
             self.player.stop();
@@ -398,6 +420,53 @@ impl Editor {
             self.session.note("stop-at-end");
         }
         self.poll_export();
+    }
+
+    /// Звуковая карта не работает: открыть выход заново. Сломавшуюся карту меняем сразу, а потом
+    /// пробуем не чаще, чем раз в `output_retry`: карта, которая открывается и тут же отказывает,
+    /// не должна занимать редактор каждый кадр.
+    fn watch_output(&mut self) {
+        if self.reopen.is_none() || self.player.output_problem().is_none() {
+            return;
+        }
+        if self
+            .output_tried
+            .is_some_and(|at| at.elapsed() < self.output_retry)
+        {
+            return;
+        }
+        self.output_tried = Some(Instant::now());
+        let Some(open) = &mut self.reopen else {
+            return;
+        };
+        let fresh = open();
+        match fresh.output_problem() {
+            None => {
+                let name = fresh.output_name().unwrap_or("звуковую карту").to_string();
+                self.replace_player(fresh);
+                self.output_lost = false;
+                self.info(format!("Звук теперь идёт в «{name}»"));
+            }
+            // карты как не было, так и нет: остаёмся на «карте без звука» и ищем дальше
+            Some(_) if self.output_lost => {}
+            Some(problem) => {
+                self.replace_player(fresh);
+                self.output_lost = true;
+                self.warn(format!("Звуковая карта отключилась, звука нет: {problem}"));
+            }
+        }
+    }
+
+    /// Поставить другой плеер на место прежнего: тот же проект, то же место, и если звук шёл,
+    /// он идёт дальше.
+    fn replace_player(&mut self, fresh: Player) {
+        let state = self.player.state();
+        // прежний плеер уходит целиком: его поток сведения отпускает записи
+        self.player = fresh;
+        self.player.set_project(self.shown_snapshot(), self.bank.clone());
+        if state.playing {
+            self.player.play(state.position);
+        }
     }
 
     /// Ближайшая граница сэмпла на частоте проекта: курсор и все правки стоят на этой сетке,

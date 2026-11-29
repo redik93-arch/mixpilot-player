@@ -96,12 +96,18 @@ impl NullOutput {
                     pulled += block as u64;
                     let deadline = started + Duration::from_nanos(pulled * 1_000_000_000 / rate as u64);
                     let now = Instant::now();
-                    if deadline > now {
-                        std::thread::sleep(deadline - now);
-                    } else if now - deadline > Duration::from_millis(500) {
+                    if now > deadline + Duration::from_millis(500) {
                         // компьютер спал или был занят: пропущенное пачкой не догоняем
                         started = now;
                         pulled = 0;
+                    }
+                    // ждём своего срока; когда карту закрывают, поток будят сразу
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline || stop_flag.load(Relaxed) {
+                            break;
+                        }
+                        std::thread::park_timeout(deadline - now);
                     }
                 }
             })
@@ -133,6 +139,7 @@ impl Drop for NullOutput {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
