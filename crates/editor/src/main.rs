@@ -181,9 +181,11 @@ fn run_smoke() -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("mixpilot-editor-smoke-{}", std::process::id()));
     // ход проверки идёт в стандартный вывод ошибок: если она застрянет, видно, на чём
     eprintln!("mixpilot-editor {VERSION}: проверка сборки, открываю окно");
+    // проверка проходит и пробный урок: окно того же размера, что у урока, но не во весь экран —
+    // снимок окна тогда одинаков на любой машине
     eframe::run_native(
         "mixpilot-editor",
-        options(SIZE, false),
+        options(LESSON_SIZE, false),
         Box::new(move |cc| {
             let graphics = cc.wgpu_render_state.as_ref().map(|state| {
                 let info = state.adapter.get_info();

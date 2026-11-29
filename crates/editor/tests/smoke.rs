@@ -47,7 +47,12 @@ fn the_build_check_passes_from_start_to_finish() {
         .expect("проверка пройдена");
     assert!(report.starts_with("Проверка пройдена"), "{report}");
     assert!(report.contains("\nЗвук: "), "{report}");
+    assert!(
+        report.contains("\nУрок: пробный урок пройден от первого экрана до отчёта, проверок выполнено 5 из 8, тест 1 из 1"),
+        "{report}"
+    );
     assert!(report.contains("\nКадров: "), "{report}");
     assert!(!dir.exists(), "пробные файлы убраны за собой");
     assert!(harness.state().app.editor.project().is_empty());
+    assert!(harness.state().app.lesson().is_none(), "урок убран с панели");
 }

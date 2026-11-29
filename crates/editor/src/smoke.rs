@@ -1,26 +1,31 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
 //! Настоящее окно само проходит короткий сценарий — импорт записи, пуск, разрез во время звука,
-//! маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие проекта —
-//! и закрывается. Так готовую сборку проверяют там, где за компьютером никого нет. Тот же сценарий
-//! идёт в тестах без окна.
+//! маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие проекта,
+//! пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют там,
+//! где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
 
 use crate::app::EditorApp;
 use crate::editor::{db_text, NoticeKind};
+use crate::lesson::{prepare, Clock, LessonOptions, LessonRun, Stage, MOCK_ENV};
 use crate::media::Wave;
-use crate::theme;
+use crate::pane::{counts, PaneAction};
+use crate::{probe, theme};
 use egui::{Color32, ColorImage, ViewportCommand};
-use mixpilot_editor_audio::{SampleFormat, WavFile, WavWriter};
-use mixpilot_editor_core::{file, Time};
-use std::path::{Path, PathBuf};
+use mixpilot_editor_audio::WavFile;
+use mixpilot_editor_core::{file, Action, Time};
+use mixpilot_editor_lesson::report::completed;
+use mixpilot_editor_lesson::session::{Regime, Status};
+use mixpilot_editor_lesson::Severity;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Сколько ждать любого шага, прежде чем считать, что программа застряла.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
-const RATE: u32 = 44_100;
+const RATE: u32 = probe::RATE;
 const SECONDS: u32 = 2;
-/// Имя, которое проверка даёт своему маркеру.
+/// Имя, которое проверка даёт своему маркеру. Такого же маркера ждёт первый шаг пробного урока.
 const MARKER_NAME: &str = "начало";
 
 /// Чем кончилась проверка: отчёт или причина неудачи.
@@ -32,6 +37,8 @@ enum Step {
     Wave,
     Play,
     Export,
+    Lesson,
+    LessonFile,
     Shot,
     Close,
     Finished,
@@ -44,6 +51,8 @@ impl Step {
             Step::Wave => "чтение волны",
             Step::Play => "воспроизведение",
             Step::Export => "экспорт и сохранение",
+            Step::Lesson => "урок: первый экран и шаги",
+            Step::LessonFile => "урок: готовый файл и отчёт",
             Step::Shot => "снимок окна",
             Step::Close | Step::Finished => "закрытие",
         }
@@ -160,7 +169,7 @@ impl Smoke {
                     .map_err(|e| format!("папка {}: {e}", self.dir.display()))?;
                 // имя с русскими буквами и пробелом: такие пути в Windows встречаются на каждом шагу
                 let wav = self.dir.join("проба записи.wav");
-                write_tone(&wav).map_err(|e| format!("запись пробного файла: {e}"))?;
+                probe::write_tone(&wav, SECONDS).map_err(|e| format!("запись пробного файла: {e}"))?;
                 if self.app.editor.import_files(&[wav]) != 1 {
                     return Err(self.said());
                 }
@@ -281,6 +290,16 @@ impl Smoke {
                 if opened.item_count() != 2 || !named || editor.session().is_dirty() {
                     return Err("проект открылся не таким, каким был сохранён".into());
                 }
+                Ok(Some(Step::Lesson))
+            }
+            Step::Lesson => {
+                self.start_lesson(ctx)?;
+                Ok(Some(Step::LessonFile))
+            }
+            Step::LessonFile => {
+                if !self.end_lesson(ctx)? {
+                    return Ok(None);
+                }
                 Ok(Some(if self.want_shot { Step::Shot } else { Step::Close }))
             }
             Step::Shot => {
@@ -310,9 +329,156 @@ impl Smoke {
         }
     }
 
+    /// Что урок сказал ученику последним: этим объясняется, почему он не пошёл дальше.
+    fn lesson_said(&self) -> String {
+        let Some(lesson) = self.app.lesson() else {
+            return "урока в окне нет".into();
+        };
+        let last = lesson
+            .session()
+            .map(|session| session.last_message().to_string())
+            .filter(|message| !message.is_empty());
+        lesson
+            .flash()
+            .map(str::to_string)
+            .or(last)
+            .unwrap_or_else(|| self.said())
+    }
+
+    /// Номер шага урока, с нуля.
+    fn lesson_step(&self) -> Option<usize> {
+        Some(self.app.lesson()?.session()?.active())
+    }
+
+    /// Пробный урок: первый экран, два шага руками и «Проверить» на третьем. Урок идёт в пробном
+    /// режиме: вход через MChat ему не нужен, итог никуда не уходит, настройки MixPilot не читаются.
+    fn start_lesson(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        let lesson =
+            probe::write(&self.dir.join("уроки")).map_err(|e| format!("запись пробного урока: {e}"))?;
+        let options = LessonOptions {
+            lesson,
+            students: Some(self.dir.join("ученики")),
+            regime: Some(Regime::Learn),
+            student: Some("Проверка сборки".into()),
+            data: None,
+        };
+        let mock = |name: &str| (name == MOCK_ENV).then(|| "1".to_string());
+        let setup = prepare(&options, &mock, None, env!("CARGO_PKG_VERSION"))?;
+        let wake = ctx.clone();
+        self.app.set_lesson(LessonRun::new(
+            setup,
+            Clock::system(),
+            Arc::new(move || wake.request_repaint()),
+        ));
+        self.app.act(PaneAction::Start, ctx);
+        if self.app.lesson().map(LessonRun::stage) != Some(Stage::Running) {
+            return Err(format!("урок не начался: {}", self.said()));
+        }
+
+        // шаг 1: маркер с именем, потом мини-тест
+        let editor = &mut self.app.editor;
+        editor.set_cursor(Time::from_millis(1000));
+        let marker = editor.add_marker().ok_or("маркер урока не встал")?;
+        editor.rename_marker(marker, MARKER_NAME);
+        self.app.act(PaneAction::AnswerStepQuiz(vec![Some(0)]), ctx);
+        self.app.act(PaneAction::Next, ctx);
+        if self.lesson_step() != Some(1) {
+            return Err(format!("первый шаг не пройден: {}", self.lesson_said()));
+        }
+
+        // шаг 2: начало подрезано, элемент подвинут к началу проекта
+        let editor = &mut self.app.editor;
+        let item = editor
+            .project()
+            .tracks
+            .first()
+            .and_then(|track| track.items.first())
+            .map(|item| item.id)
+            .ok_or("в проекте урока нет записи")?;
+        let cut = Time::from_millis(700);
+        editor.apply(Action::TrimStart { item, to: cut });
+        editor.apply(Action::Move {
+            items: vec![item],
+            delta: Time::ZERO - cut,
+            track_delta: 0,
+        });
+        self.app.act(PaneAction::Next, ctx);
+        if self.lesson_step() != Some(2) {
+            return Err(format!("второй шаг не пройден: {}", self.lesson_said()));
+        }
+
+        // шаг 3: «Проверить» собирает готовый файл; он будет готов через несколько кадров
+        self.app.act(PaneAction::Check, ctx);
+        if self.app.lesson().and_then(LessonRun::awaiting).is_none() {
+            return Err(format!(
+                "готовый файл урока не начал собираться: {}",
+                self.lesson_said()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Дождаться готового файла урока, закончить урок и убедиться, что отчёт записан. Возвращает
+    /// `false`, пока ждать ещё нужно.
+    fn end_lesson(&mut self, ctx: &egui::Context) -> Result<bool, String> {
+        let Some(lesson) = self.app.lesson() else {
+            return Err("урок пропал из окна".into());
+        };
+        if lesson.awaiting().is_some() {
+            return Ok(false);
+        }
+        let session = lesson.session().ok_or("урок не начат")?;
+        if lesson.stage() == Stage::Running {
+            let failed: Vec<String> = session
+                .checks_of(&session.step().id)
+                .filter(|check| check.severity == Severity::Hard && check.status != Status::Ok)
+                .map(|check| format!("{}: {} {}", check.message, check.value, check.detail))
+                .collect();
+            if !failed.is_empty() {
+                return Err(format!(
+                    "проверки готового файла не выполнены: {}",
+                    failed.join("; ")
+                ));
+            }
+            self.app.act(PaneAction::Next, ctx);
+            self.app.act(PaneAction::AnswerQuiz(vec![Some(0)]), ctx);
+            return Ok(false);
+        }
+        // урок кончился; волна его записи дочитывается, чтобы попасть на снимок окна
+        if self.app.editor.busy() || lesson.busy() {
+            return Ok(false);
+        }
+        if !completed(session) {
+            return Err(format!("урок пройден не до конца: {}", self.lesson_said()));
+        }
+        let written = lesson
+            .report()
+            .and_then(|report| std::fs::metadata(report).ok())
+            .is_some_and(|meta| meta.len() > 0);
+        if !written {
+            return Err(format!(
+                "отчёт урока не записан: {}",
+                lesson.problems().join("; ")
+            ));
+        }
+        if self.app.editor.session().is_dirty() {
+            return Err("работа ученика не сохранена в его проект".into());
+        }
+        let counts = counts(session);
+        let quiz = session.quiz().map_or(String::new(), |quiz| {
+            format!(", тест {} из {}", quiz.correct, quiz.total())
+        });
+        self.notes.push(format!(
+            "Урок: пробный урок пройден от первого экрана до отчёта, проверок выполнено {} из {}{quiz}",
+            counts.ok, counts.total
+        ));
+        Ok(true)
+    }
+
     fn finish(&mut self, ctx: &egui::Context, result: Result<(), String>) {
         self.step = Step::Finished;
-        // пробные файлы больше не нужны; открытые записи сначала отпускаем
+        // урок убирается с панели; пробные файлы больше не нужны, открытые записи сначала отпускаем
+        self.app.act(PaneAction::Close, ctx);
         self.app.editor.new_project();
         // плеер закрывает прежние записи в своём потоке, чуть позже, а Windows не убирает папку,
         // пока в ней открыт файл: пробуем, пока не получится (обычно с первого раза)
@@ -325,7 +491,7 @@ impl Smoke {
         let report = result.map(|()| {
             let mut lines = vec![
                 "Проверка пройдена: запись импортирована, звук шёл, разрез, маркер с именем, экспорт, \
-                 сохранение и открытие проекта сработали."
+                 сохранение и открытие проекта сработали, пробный урок пройден до отчёта."
                     .to_string(),
             ];
             lines.append(&mut self.notes);
@@ -352,26 +518,6 @@ impl eframe::App for Smoke {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }
-}
-
-/// Пробная запись: две секунды тона, стерео, 16 бит. Частота 44,1 кГц нарочно не та, что у
-/// большинства звуковых карт: тогда проверяется и пересчёт частоты при воспроизведении.
-fn write_tone(path: &Path) -> std::io::Result<()> {
-    let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Pcm16)?;
-    let mut block = Vec::with_capacity(2 * 4096);
-    for frame in 0..RATE * SECONDS {
-        let t = frame as f32 / RATE as f32;
-        // громкость плавно ходит, чтобы волну было видно на снимке как волну, а не как брусок
-        let sample = 0.6 * (t * 330.0 * std::f32::consts::TAU).sin() * (0.35 + 0.65 * (t * 2.0).sin().abs());
-        block.extend_from_slice(&[sample, sample * 0.8]);
-        if block.len() >= 2 * 4096 {
-            writer.write(&block)?;
-            block.clear();
-        }
-    }
-    writer.write(&block)?;
-    writer.finish()?;
-    Ok(())
 }
 
 /// Похож ли снимок окна на редактор с записью на ленте: есть панели, элементы и волна. Так
