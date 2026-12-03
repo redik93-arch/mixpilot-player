@@ -1,0 +1,19 @@
+[package]
+name = "mixpilot-editor-lesson"
+description = "Уроки редактора MixPilot: формат урока, проверки по проекту и по готовому файлу, ход занятия, отчёт. Без окна"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mixpilot-editor-core = { path = "../editor-core" }
+mixpilot-editor-audio = { path = "../editor-audio" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Урок пишется в YAML. Кодировки, кроме UTF-8, не нужны.
+yaml-rust2 = { version = "0.13", default-features = false }
+# Условие «matches» в проверках: образец имени файла или элемента.
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+# Случайные байты для номеров итога урока и элемента очереди. Уже есть в сборке: его берёт egui.
+getrandom = "0.4"

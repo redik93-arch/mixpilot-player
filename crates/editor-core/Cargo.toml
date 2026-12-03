@@ -1,0 +1,12 @@
+[package]
+name = "mixpilot-editor-core"
+description = "Ядро редактора MixPilot: проект, правки с отменой, журнал действий, файл проекта. Без окна и без звука"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# rc: дорожки проекта лежат за Arc (дешёвая история отмены)
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true }
