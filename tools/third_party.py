@@ -5,6 +5,7 @@
 # Запуск из корня репозитория:
 #   python tools/third_party.py dist/THIRD-PARTY.txt                    программы плеера
 #   python tools/third_party.py --editor dist-editor/THIRD-PARTY.txt    редактор
+#   python tools/third_party.py --student dist-student/THIRD-PARTY.txt  окно ученика
 # Берёт у cargo те библиотеки, которые попадают в программы при сборке для Windows (инструменты
 # сборки и тестов в программы не входят и в список не идут), и складывает их файлы лицензий.
 # Одинаковые тексты печатаются один раз.
@@ -48,6 +49,20 @@ SETS = {
             ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
         ],
     },
+    "student": {
+        "programs": {"mixpilot-student"},
+        "features": "",
+        "title": "Чужие библиотеки и шрифты в программе mixpilot-student",
+        "own": "Сама программа",
+        "listed": "шрифты и библиотеки, которые вошли в программу",
+        "notes": [
+            "В программу вшиты шрифты: Inter (надписи окна) и шрифты библиотеки egui (Ubuntu Light,",
+            "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+        ],
+        "extra": [
+            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+        ],
+    },
 }
 
 
@@ -67,11 +82,11 @@ def main() -> int:
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
     kind = "player"
-    if args and args[0] == "--editor":
-        kind = "editor"
+    if args and args[0] in ("--editor", "--student"):
+        kind = args[0][2:]
         args = args[1:]
     if len(args) != 1 or args[0].startswith("--"):
-        print("запуск: third_party.py [--editor] <куда записать файл>", file=sys.stderr)
+        print("запуск: third_party.py [--editor | --student] <куда записать файл>", file=sys.stderr)
         return 2
     out = Path(args[0])
     what = SETS[kind]
