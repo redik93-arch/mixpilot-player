@@ -250,6 +250,52 @@ fn effect_swaps_wait_while_old_effects_are_not_collected() {
 }
 
 #[test]
+fn rebuilt_console_keeps_the_state_and_the_old_one_gets_nothing() {
+    let (mut console, mut control) = new_console(SR);
+    mute_fx_returns(&mut control);
+    open(&mut control, 0);
+    let preamp = StripUpdate {
+        preamp_db: Some(-6.0),
+        ..Default::default()
+    };
+    control
+        .apply(&Change {
+            strip: Some(preamp),
+            ..ch(0)
+        })
+        .unwrap();
+    control
+        .apply(&Change {
+            rta: Some("i.0".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    run(&mut console, 40, &[0], |_, _| 0.5);
+    // карту закрыли: прежнего пульта нет, изменения запоминаются, но в очередь не копятся
+    drop(console);
+    control
+        .apply(&Change {
+            pan: Some(1.0),
+            ..ch(0)
+        })
+        .unwrap();
+    assert_eq!(control.flush(), 0);
+    // открыли заново, частота другая: всё на своих местах, ручки доходят обычным ходом
+    let mut console = control.rebuild(44_100);
+    let (l, r) = run(&mut console, 80, &[0], |_, _| 0.5);
+    let want = (0.5 * 10f64.powf(-6.0 / 20.0)) as f32;
+    let last = 79 * QUANTUM;
+    assert!(
+        l[last..].iter().all(|v| v.abs() < 1e-6),
+        "панорама вправо сохранилась"
+    );
+    assert!((r[last] - want).abs() < 1e-6, "{} против {want}", r[last]);
+    assert!(control.rta_frame().is_some(), "точка RTA сохранилась");
+    assert!(control.fresh_meters().is_some());
+    assert!(control.fresh_meters().is_none(), "новых метров ещё не было");
+}
+
+#[test]
 fn meters_in_engine_format() {
     let (mut console, mut control) = new_console(SR);
     mute_fx_returns(&mut control);

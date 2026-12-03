@@ -402,10 +402,11 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mixpilot-audio"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cpal",
  "hound",
+ "mixpilot-console",
  "mixpilot-engine",
  "serde",
  "serde_json",
@@ -414,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "mixpilot-console"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "hound",
  "realfft",
@@ -425,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "mixpilot-engine"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "hound",
  "rtrb",
@@ -433,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "mixpilot-probe"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.3"
 dependencies = [
  "cpal",
  "windows-sys",

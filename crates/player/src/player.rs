@@ -4,9 +4,10 @@
 //! Всё здесь живёт в одном обычном потоке. Со звуковым потоком он общается только через очередь
 //! команд и снимок состояния ядра, файлы читают отдельные потоки-загрузчики.
 
-use crate::device::{self, Clock, DeviceLost, Opened};
+use crate::device::{self, Clock, DeviceLost, Opened, ThreadPriority};
 use crate::protocol::{LoadRequest, OpenRequest, Request, ToneRequest, TrackRequest, PROTOCOL};
 use crate::{Msg, Out};
+use mixpilot_console::{new_console, Change, Console, ConsoleControl};
 use mixpilot_engine::song::MAX_TRACKS;
 use mixpilot_engine::{db_to_gain, Command, ItemSpec, LoadError, Snapshot, Song, SongSpec, TrackSpec};
 use serde_json::{json, Map, Value};
@@ -24,6 +25,10 @@ const XRUN_REPORT_EVERY: Duration = Duration::from_secs(1);
 const MAX_GAIN_DB: f32 = 60.0;
 /// Песня длиннее суток — это ошибка в описании, а не песня.
 const MAX_SONG_SECONDS: f64 = 86_400.0;
+/// Как часто отдавать кадр спектра (как страница ученика в браузере).
+const RTA_EVERY: Duration = Duration::from_millis(100);
+/// Такими кусками команда `render` считает звук пульта: между ними забирается звук для спектра.
+const CONSOLE_RENDER_STEP: u64 = 4096;
 
 pub struct Config {
     /// Сколько памяти можно занять песнями, байты.
@@ -145,8 +150,15 @@ pub struct Player {
     floor: Option<f64>,
     watch_callbacks: u64,
     watch_changed: Instant,
-    xruns_seen: (u64, u64),
+    /// Провалы драйвера, запросы с опозданием и блоки, которые считались слишком долго.
+    xruns_seen: (u64, u64, u64),
     xruns_reported: Instant,
+    /// Приоритет звукового потока, о котором уже рассказали (`ThreadPriority`).
+    thread_seen: u8,
+    /// Пульт домашнего режима: живёт дольше звуковой карты, при открытии новой отдаёт ей своё
+    /// состояние.
+    console: Option<ConsoleControl>,
+    rta_sent: Instant,
     quit: bool,
 }
 
@@ -181,8 +193,11 @@ impl Player {
             floor: None,
             watch_callbacks: 0,
             watch_changed: now,
-            xruns_seen: (0, 0),
+            xruns_seen: (0, 0, 0),
             xruns_reported: now,
+            thread_seen: 0,
+            console: None,
+            rta_sent: now,
             quit: false,
         }
     }
@@ -308,6 +323,7 @@ impl Player {
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL,
                 "hosts": device::hosts(),
+                "features": ["console"],
             })),
             Request::Devices => self.devices(),
             Request::Open(request) => self.open_device(request),
@@ -333,6 +349,8 @@ impl Player {
             Request::Gain { track, db } => self.set_track(track, Some(db), None),
             Request::Mute { track, on } => self.set_track(track, None, Some(on)),
             Request::Tone(tone) => self.set_tone(tone),
+            Request::Console { set } => self.console_set(set),
+            Request::Meters => self.meters(),
             Request::Status => Ok(self.status()),
             Request::Render { frames } => self.render(frames),
             Request::Quit => {
@@ -404,14 +422,16 @@ impl Player {
     fn open_device(&mut self, request: OpenRequest) -> Reply {
         self.close_now();
         self.open_serial += 1;
-        let opened = device::open(&request, self.clock, &self.tx, self.open_serial).map_err(|e| {
-            let fail = Fail::new(e.code, e.message);
-            if e.devices.is_empty() {
-                fail
-            } else {
-                fail.with("devices", json!(e.devices))
-            }
-        })?;
+        let console = request.console.then(|| self.console_for(request.rate));
+        let opened =
+            device::open(&request, self.clock, &self.tx, self.open_serial, console).map_err(|e| {
+                let fail = Fail::new(e.code, e.message);
+                if e.devices.is_empty() {
+                    fail
+                } else {
+                    fail.with("devices", json!(e.devices))
+                }
+            })?;
 
         // песни, прочитанные под другую частоту, этой карте не годятся
         let rate = opened.info.rate;
@@ -435,12 +455,60 @@ impl Player {
         self.gate = 0;
         self.watch_callbacks = 0;
         self.watch_changed = Instant::now();
-        self.xruns_seen = (0, 0);
+        self.xruns_seen = (0, 0, 0);
+        self.thread_seen = 0;
         self.restore()?;
         if !dropped.is_empty() {
             reply["dropped"] = json!(dropped);
         }
         Ok(reply)
+    }
+
+    /// Звуковой пульт для новой карты: с состоянием прежнего, если он уже был.
+    fn console_for(&mut self, rate: u32) -> Console {
+        match self.console.as_mut() {
+            Some(control) => control.rebuild(rate),
+            None => {
+                let (console, control) = new_console(rate);
+                self.console = Some(control);
+                console
+            }
+        }
+    }
+
+    /// Применить изменения на пульте по порядку. Без открытой карты они запоминаются, и пульт
+    /// новой карты начнёт с них. На первом негодном изменении остановиться: оно и следующие
+    /// не применены.
+    fn console_set(&mut self, set: Vec<Value>) -> Reply {
+        let control = self.console.get_or_insert_with(|| new_console(48_000).1);
+        let count = set.len();
+        for (index, value) in set.into_iter().enumerate() {
+            let bad = |text: String| {
+                Fail::new("bad-request", format!("изменение {}: {text}", index + 1))
+                    .with("index", json!(index))
+            };
+            let change: Change = serde_json::from_value(value).map_err(|e| bad(e.to_string()))?;
+            control.apply(&change).map_err(|e| bad(e.to_string()))?;
+        }
+        Ok(json!({ "applied": count }))
+    }
+
+    /// Метры пульта в формате страницы ученика и кадр спектра (`null`, если спектр выключен).
+    fn meters(&mut self) -> Reply {
+        if !self.open.as_ref().is_some_and(|o| o.info.console) {
+            return Err(Fail::new(
+                "no-console",
+                "метры есть только у пульта: открой карту с console: true",
+            ));
+        }
+        let control = self
+            .console
+            .as_mut()
+            .expect("карта с пультом открыта, значит пульт есть");
+        control.poll();
+        let meters = control.meters();
+        let rta = control.rta_frame().map(|frame| frame.to_vec());
+        Ok(json!({ "inputs": meters.inputs, "fx": meters.fx, "master": meters.master, "rta": rta }))
     }
 
     /// Передать только что открытой карте то, что было до неё: песню, позицию, гейны, петлю.
@@ -930,11 +998,51 @@ impl Player {
         let Some(open) = self.open.as_mut() else {
             return Err(Fail::new("no-device", "звуковая карта не открыта"));
         };
-        let report = open
-            .device
-            .render(frames)
-            .map_err(|message| Fail::new("bad-request", message))?;
-        Ok(json!({ "frames": report.frames, "peak": report.peak, "rms": report.rms }))
+        // У пульта звук для спектра копит управляющий поток, а очередь к нему — на треть
+        // секунды: длинный кусок считаем частями и забираем звук между ними.
+        let step = if open.info.console {
+            CONSOLE_RENDER_STEP
+        } else {
+            frames.max(1)
+        };
+        let mut left = frames;
+        let mut peak: Vec<f32> = Vec::new();
+        let mut squares: Vec<f64> = Vec::new();
+        loop {
+            let n = left.min(step);
+            let report = open
+                .device
+                .render(n)
+                .map_err(|message| Fail::new("bad-request", message))?;
+            peak.resize(report.peak.len(), 0.0);
+            squares.resize(report.rms.len(), 0.0);
+            for (p, &v) in peak.iter_mut().zip(&report.peak) {
+                *p = p.max(v);
+            }
+            for (s, &v) in squares.iter_mut().zip(&report.rms) {
+                *s += v * v * report.frames as f64;
+            }
+            if open.info.console {
+                if let Some(control) = self.console.as_mut() {
+                    control.poll();
+                }
+            }
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
+        let rms: Vec<f64> = squares
+            .iter()
+            .map(|s| {
+                if frames > 0 {
+                    (s / frames as f64).sqrt()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Ok(json!({ "frames": frames, "peak": peak, "rms": rms }))
     }
 
     /// Снимок ядра, если он уже учитывает все команды транспорта.
@@ -970,6 +1078,7 @@ impl Player {
 
     /// Раз в тик: освободить заменённые песни, присмотреть за драйвером, рассказать позицию.
     fn tick(&mut self) {
+        self.tick_console();
         let Some(open) = self.open.as_mut() else { return };
         open.controller.collect_garbage();
         if !open.info.manual {
@@ -986,12 +1095,24 @@ impl Player {
                 });
                 return;
             }
-            let xruns = (open.stats.xruns.load(Relaxed), open.stats.late.load(Relaxed));
+            let stats = &open.stats;
+            let xruns = (
+                stats.xruns.load(Relaxed),
+                stats.late.load(Relaxed),
+                stats.slow.load(Relaxed),
+            );
             if xruns != self.xruns_seen && self.xruns_reported.elapsed() >= XRUN_REPORT_EVERY {
                 self.xruns_seen = xruns;
                 self.xruns_reported = Instant::now();
                 self.out
-                    .send(&json!({ "event": "xrun", "xruns": xruns.0, "late": xruns.1 }));
+                    .send(&json!({ "event": "xrun", "xruns": xruns.0, "late": xruns.1, "slow": xruns.2 }));
+            }
+            let thread = stats.thread.load(Relaxed);
+            if thread != self.thread_seen {
+                self.thread_seen = thread;
+                if let Some(priority) = ThreadPriority::from_u8(thread).name() {
+                    self.out.send(&json!({ "event": "thread", "priority": priority }));
+                }
             }
         }
 
@@ -1009,6 +1130,38 @@ impl Player {
             self.out.send(&json!({ "event": "pos", "pos": now.pos }));
         }
         self.last = now;
+    }
+
+    /// Пульт: дослать команды, освободить старые эффекты, забрать звук для спектра; с часами —
+    /// рассказать метры (по каждому новому кадру, около 20 раз в секунду) и спектр.
+    fn tick_console(&mut self) {
+        let Some(open) = self.open.as_ref().filter(|o| o.info.console) else {
+            return;
+        };
+        let manual = open.info.manual;
+        let Some(control) = self.console.as_mut() else {
+            return;
+        };
+        control.poll();
+        control.flush();
+        control.collect_garbage();
+        if manual {
+            return;
+        }
+        if let Some(meters) = control.fresh_meters() {
+            self.out.send(&json!({
+                "event": "meters",
+                "inputs": meters.inputs,
+                "fx": meters.fx,
+                "master": meters.master,
+            }));
+        }
+        if self.rta_sent.elapsed() >= RTA_EVERY {
+            if let Some(frame) = control.rta_frame() {
+                self.rta_sent = Instant::now();
+                self.out.send(&json!({ "event": "rta", "bands": frame.to_vec() }));
+            }
+        }
     }
 
     fn status(&self) -> Value {
@@ -1029,6 +1182,9 @@ impl Player {
                 "maxGapMs": round2(stats.max_gap_us.swap(0, Relaxed) as f64 / 1000.0),
                 "late": stats.late.load(Relaxed),
                 "xruns": stats.xruns.load(Relaxed),
+                "renderMaxMs": round2(stats.render_max_us.swap(0, Relaxed) as f64 / 1000.0),
+                "slow": stats.slow.load(Relaxed),
+                "thread": ThreadPriority::from_u8(stats.thread.load(Relaxed)).name(),
             });
             device
         });
@@ -1090,6 +1246,7 @@ fn info_json(open: &Opened) -> Value {
         "buffer": info.buffer,
         "format": info.format,
         "manual": info.manual,
+        "console": info.console,
     })
 }
 

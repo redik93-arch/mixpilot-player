@@ -5,11 +5,13 @@
 //!   приложения без пульта), а в ручном режиме считает звук только по команде `render` и
 //!   сообщает уровни по выходам: так тесты проверяют плеер целиком, до сэмпла.
 
+use crate::mixdown::{Mixdown, Source};
 use crate::protocol::OpenRequest;
 use crate::Msg;
+use mixpilot_console::{Console, CHANNELS};
 use mixpilot_engine::wav::WavWriter;
-use mixpilot_engine::{new_engine, Controller, Engine};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use mixpilot_engine::{new_engine, Controller};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,6 +49,51 @@ pub struct AudioStats {
     pub block: AtomicU32,
     /// Задержка от запроса до выхода звуковой карты, микросекунды.
     pub latency_us: AtomicU64,
+    /// Самый долгий расчёт одного блока с прошлого чтения, микросекунды.
+    pub render_max_us: AtomicU64,
+    /// Сколько блоков считалось дольше трёх четвертей своей длины: процессор не успевает,
+    /// и при малейшей помехе драйвер останется без звука.
+    pub slow: AtomicU64,
+    /// Какой приоритет звуковой поток получил у Windows (`ThreadPriority`).
+    pub thread: AtomicU8,
+}
+
+/// Приоритет звукового потока. Поток WASAPI создаёт библиотека cpal с обычным приоритетом, и
+/// тогда браузер с видео, сервер и любая фоновая работа отнимают у него время: блок не готов к
+/// сроку — в колонках щелчок. Поэтому поток просит у Windows приоритет звука, как браузер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ThreadPriority {
+    /// Поток не наш (драйвер ASIO, карта без звука) или звук ещё ни разу не просили.
+    Unknown = 0,
+    /// Планировщик мультимедиа Windows (MMCSS), задача «Pro Audio» — как у звукового потока
+    /// браузера.
+    ProAudio = 1,
+    /// MMCSS отказал: самый высокий обычный приоритет потока (TIME_CRITICAL).
+    TimeCritical = 2,
+    /// Windows не дала ни того ни другого: поток с обычным приоритетом.
+    Normal = 3,
+}
+
+impl ThreadPriority {
+    pub fn from_u8(v: u8) -> ThreadPriority {
+        match v {
+            1 => ThreadPriority::ProAudio,
+            2 => ThreadPriority::TimeCritical,
+            3 => ThreadPriority::Normal,
+            _ => ThreadPriority::Unknown,
+        }
+    }
+
+    /// Имя в протоколе; `None` — сообщать нечего.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            ThreadPriority::Unknown => None,
+            ThreadPriority::ProAudio => Some("pro-audio"),
+            ThreadPriority::TimeCritical => Some("time-critical"),
+            ThreadPriority::Normal => Some("normal"),
+        }
+    }
 }
 
 impl AudioStats {
@@ -64,6 +111,45 @@ impl AudioStats {
         }
         *last_ns = Some(now_ns);
     }
+
+    /// Отметить, сколько считался блок длиной `block_ns`.
+    pub fn rendered(&self, spent_ns: u64, block_ns: u64) {
+        self.render_max_us.fetch_max(spent_ns / 1000, Relaxed);
+        if spent_ns.saturating_mul(4) > block_ns.saturating_mul(3) {
+            self.slow.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn long_render_counts_as_slow() {
+        let stats = AudioStats::default();
+        // блок 10 мс: 7 мс — в срок, 8 мс — дольше трёх четвертей
+        stats.rendered(7_000_000, 10_000_000);
+        assert_eq!(stats.slow.load(Relaxed), 0);
+        stats.rendered(8_000_000, 10_000_000);
+        stats.rendered(2_000_000, 10_000_000);
+        assert_eq!(stats.slow.load(Relaxed), 1);
+        assert_eq!(stats.render_max_us.load(Relaxed), 8_000);
+    }
+
+    #[test]
+    fn priority_names() {
+        for p in [
+            ThreadPriority::Unknown,
+            ThreadPriority::ProAudio,
+            ThreadPriority::TimeCritical,
+            ThreadPriority::Normal,
+        ] {
+            assert_eq!(ThreadPriority::from_u8(p as u8), p);
+        }
+        assert_eq!(ThreadPriority::ProAudio.name(), Some("pro-audio"));
+        assert_eq!(ThreadPriority::Unknown.name(), None);
+    }
 }
 
 /// С чем в итоге открылась звуковая карта.
@@ -71,7 +157,7 @@ impl AudioStats {
 pub struct OpenInfo {
     pub host: String,
     pub device: String,
-    /// Выходов, в которые играет плеер.
+    /// Выходов, в которые играет плеер; с пультом — каналов пульта.
     pub outs: usize,
     /// Выходов у самой карты.
     pub device_outs: usize,
@@ -79,6 +165,8 @@ pub struct OpenInfo {
     pub buffer: Option<u32>,
     pub format: String,
     pub manual: bool,
+    /// Дорожки идут на каналы пульта, в карту — его стерео-мастер (домашний режим).
+    pub console: bool,
 }
 
 /// Звуковая карта перестала работать: её нужно открывать заново.
@@ -174,8 +262,35 @@ pub fn list() -> (Vec<DeviceEntry>, Vec<String>) {
     (devices, problems)
 }
 
-pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) -> Result<Opened, OpenError> {
-    if req.outs == 0 || req.outs > 64 {
+/// Звуковое ядро для карты: дорожки прямо в выходы или, если дан пульт, через него в стерео.
+/// Второе число — сколько выходов у ядра (с пультом — каналов пульта).
+pub fn source(rate: u32, outs: usize, console: Option<Console>) -> (Source, Controller, usize) {
+    match console {
+        Some(console) => {
+            let (engine, controller) = new_engine(rate, CHANNELS);
+            (
+                Source::Console(Box::new(Mixdown::new(engine, console))),
+                controller,
+                CHANNELS,
+            )
+        }
+        None => {
+            let (engine, controller) = new_engine(rate, outs);
+            (Source::Direct(Box::new(engine)), controller, outs)
+        }
+    }
+}
+
+/// Открыть карту. `console` — пульт домашнего режима (тогда `req.outs` не важен: дорожки идут
+/// на его 24 канала, а в карту уходит стерео).
+pub fn open(
+    req: &OpenRequest,
+    clock: Clock,
+    events: &Sender<Msg>,
+    serial: u64,
+    console: Option<Console>,
+) -> Result<Opened, OpenError> {
+    if console.is_none() && (req.outs == 0 || req.outs > 64) {
         return Err(OpenError::new(
             "bad-request",
             format!("выходов должно быть от 1 до 64, а не {}", req.outs),
@@ -188,11 +303,11 @@ pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) 
         ));
     }
     match req.host.as_str() {
-        "null" => open_null(req, clock),
+        "null" => open_null(req, clock, console),
         #[cfg(windows)]
-        "asio" | "wasapi" => crate::cpal_backend::open(req, clock, events, serial),
+        "asio" | "wasapi" => crate::cpal_backend::open(req, clock, events, serial, console),
         other => {
-            let _ = (events, serial);
+            let _ = (events, serial, console);
             Err(OpenError::new(
                 "no-host",
                 format!(
@@ -206,8 +321,10 @@ pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) 
 
 const NULL_NAME: &str = "Без звука";
 
-fn open_null(req: &OpenRequest, clock: Clock) -> Result<Opened, OpenError> {
-    let (engine, controller) = new_engine(req.rate, req.outs);
+fn open_null(req: &OpenRequest, clock: Clock, console: Option<Console>) -> Result<Opened, OpenError> {
+    let with_console = console.is_some();
+    let (source, controller, outs) = source(req.rate, req.outs, console);
+    let device_outs = source.outs();
     let stats = Arc::new(AudioStats::default());
     let block = req
         .buffer
@@ -216,26 +333,29 @@ fn open_null(req: &OpenRequest, clock: Clock) -> Result<Opened, OpenError> {
     let info = OpenInfo {
         host: "null".into(),
         device: NULL_NAME.into(),
-        outs: req.outs,
-        device_outs: req.outs,
+        outs,
+        device_outs,
         rate: req.rate,
         buffer: Some(block as u32),
         format: "f32".into(),
         manual: req.manual,
+        console: with_console,
     };
     let device: Box<dyn Device> = if req.manual {
         let record = match &req.record {
-            Some(path) => Some(WavWriter::create(path, req.rate, req.outs as u16).map_err(|e| {
-                OpenError::new(
-                    "record",
-                    format!("не удалось создать файл записи {}: {e}", path.display()),
-                )
-            })?),
+            Some(path) => Some(
+                WavWriter::create(path, req.rate, device_outs as u16).map_err(|e| {
+                    OpenError::new(
+                        "record",
+                        format!("не удалось создать файл записи {}: {e}", path.display()),
+                    )
+                })?,
+            ),
             None => None,
         };
         Box::new(ManualDevice {
-            engine,
-            buf: vec![0.0; block * req.outs],
+            source,
+            buf: vec![0.0; block * device_outs],
             block,
             rate: req.rate,
             rendered: 0,
@@ -250,7 +370,7 @@ fn open_null(req: &OpenRequest, clock: Clock) -> Result<Opened, OpenError> {
                 "запись (record) работает только в ручном режиме (manual)",
             ));
         }
-        Box::new(TimerDevice::start(engine, block, req.rate, clock, stats.clone())?)
+        Box::new(TimerDevice::start(source, block, req.rate, clock, stats.clone())?)
     };
     Ok(Opened {
         device,
@@ -262,7 +382,7 @@ fn open_null(req: &OpenRequest, clock: Clock) -> Result<Opened, OpenError> {
 
 /// Карта без звука и без часов: звук считается, когда попросят.
 struct ManualDevice {
-    engine: Engine,
+    source: Source,
     buf: Vec<f32>,
     block: usize,
     rate: u32,
@@ -279,7 +399,7 @@ impl Device for ManualDevice {
                 "за один раз считается не больше {MAX_RENDER_FRAMES} кадров"
             ));
         }
-        let outs = self.engine.outs();
+        let outs = self.source.outs();
         let mut peak = vec![0.0f32; outs];
         let mut squares = vec![0.0f64; outs];
         let mut left = frames;
@@ -288,7 +408,7 @@ impl Device for ManualDevice {
             let n = left.min(self.block as u64) as usize;
             let virtual_ns = (self.rendered as u128 * 1_000_000_000 / self.rate as u128) as u64;
             let buf = &mut self.buf[..n * outs];
-            self.engine.render(buf, virtual_ns);
+            self.source.render(buf, virtual_ns);
             for frame in buf.chunks_exact(outs) {
                 for (out, &sample) in frame.iter().enumerate() {
                     peak[out] = peak[out].max(sample.abs());
@@ -347,7 +467,7 @@ struct TimerDevice {
 
 impl TimerDevice {
     fn start(
-        mut engine: Engine,
+        mut source: Source,
         block: usize,
         rate: u32,
         clock: Clock,
@@ -359,7 +479,7 @@ impl TimerDevice {
         let thread = std::thread::Builder::new()
             .name("mixpilot-null-audio".into())
             .spawn(move || {
-                let mut buf = vec![0.0f32; block * engine.outs()];
+                let mut buf = vec![0.0f32; block * source.outs()];
                 let mut started = Instant::now();
                 let mut rendered = 0u64;
                 let mut last_ns = None;
@@ -367,7 +487,8 @@ impl TimerDevice {
                     let now_ns = clock.now_ns();
                     stats.mark(&mut last_ns, now_ns, block, block_ns * 3 + 20_000_000);
                     // задержки нет: блок «звучит» сразу
-                    engine.render(&mut buf, now_ns);
+                    source.render(&mut buf, now_ns);
+                    stats.rendered(clock.now_ns().saturating_sub(now_ns), block_ns);
                     rendered += block as u64;
                     let deadline = started + Duration::from_nanos(rendered * 1_000_000_000 / rate as u64);
                     let now = Instant::now();
