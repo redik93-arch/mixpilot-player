@@ -137,6 +137,58 @@ impl Test {
         self.window.run_steps(3);
     }
 
+    /// Двойной щелчок. Кадр теста — четверть секунды, а egui ждёт второй щелчок 0,3 с, поэтому на
+    /// время щелчка ожидание длиннее. Перед ним — пауза: щелчок, бывший незадолго до этого, egui
+    /// посчитал бы третьим, и вышел бы тройной.
+    pub fn double_click(&mut self, pos: Pos2) {
+        self.window.run_steps(10);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let usual = self
+            .window
+            .ctx
+            .options(|o| o.input_options.max_double_click_delay);
+        self.window
+            .ctx
+            .options_mut(|o| o.input_options.max_double_click_delay = 2.0);
+        self.window.event(egui::Event::PointerMoved(pos));
+        self.window.step();
+        for pressed in [true, false, true, false] {
+            self.window.event(button(pressed));
+            self.window.step();
+        }
+        self.window.run_steps(3);
+        self.window
+            .ctx
+            .options_mut(|o| o.input_options.max_double_click_delay = usual);
+    }
+
+    /// Потянуть мышью с нажатой левой кнопкой из `from` в `to` (по кадру на каждый шаг пути).
+    pub fn drag(&mut self, from: Pos2, to: Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.window.event(egui::Event::PointerMoved(from));
+        self.window.step();
+        self.window.event(button(from, true));
+        self.window.step();
+        for k in 1..=4 {
+            let t = k as f32 / 4.0;
+            self.window
+                .event(egui::Event::PointerMoved(from + (to - from) * t));
+            self.window.step();
+        }
+        self.window.event(button(to, false));
+        self.window.run_steps(3);
+    }
+
     /// Набрать текст в поле ввода (на экране оно одно): щелчок по полю, потом текст.
     pub fn type_in(&mut self, text: &str) {
         self.window.get_by_role(egui::accesskit::Role::TextInput).focus();
@@ -230,6 +282,24 @@ pub fn lesson() -> Value {
         "markers": [
             { "name": "Куплет", "pos": 12, "isRegion": false },
             { "name": "Припев", "pos": 60, "end": 84, "isRegion": true },
+        ],
+    })
+}
+
+/// Пульт пробного урока, как его шлёт программа: голос (гейн дорожки), музыка (закрыта, фейдер
+/// внизу), бас (перегруз на входе), реверберация и мастер.
+pub fn mixer() -> Value {
+    json!({
+        "master": { "fader": -3.5, "mute": false, "meter": -12, "peak": -6.5, "clip": false },
+        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -200, "mute": true, "meter": -200 }],
+        "channels": [
+            { "index": 1, "name": "Голос", "mixerName": "Vox", "fader": -6, "mute": false, "solo": false,
+              "hpf": 80, "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": "usb.1", "meter": -20,
+              "post": -18, "pre": -14, "peak": -9, "clip": false, "quiet": false, "gr": 0 },
+            { "index": 2, "name": "Музыка", "mixerName": "Mus", "fader": -200, "mute": true, "gain": 0,
+              "gainKind": "reaper", "source": "usb.2", "meter": -200, "pre": -30, "peak": -24, "clip": false },
+            { "index": 3, "name": "Бас", "mixerName": "Bass", "fader": 0, "mute": false, "gain": null,
+              "gainKind": null, "source": "usb.3", "meter": -8, "pre": -2, "peak": -0.5, "clip": true },
         ],
     })
 }

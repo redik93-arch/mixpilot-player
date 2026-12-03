@@ -2,17 +2,22 @@
 //! программе в ответ на щелчки и клавиши.
 
 use crate::link::{Event, Request, Server};
-use crate::model::{Lesson, LessonListItem, ServerMessage, Session, Status};
+use crate::mirror::{self, Knob};
+use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status};
 use crate::prefs::{Prefs, StartState};
 use crate::{screens, steps, timeline};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Как часто перерисовывать окно, пока играет запись: бегунок и часы идут плавно.
 const PLAYING_FRAME: Duration = Duration::from_millis(33);
+/// Ручку пульта, которую тянут, окно шлёт программе не чаще раза в 40 мс, как страница;
+/// последнее значение доходит обязательно.
+const KNOB_EVERY: Duration = Duration::from_millis(40);
 
 /// Часы плеера: последняя позиция от программы и когда она пришла. Между сообщениями позиция
 /// досчитывается сама, пока запись играет.
@@ -87,6 +92,7 @@ pub(crate) enum Action {
     Theory(String),
     Open(String),
     DismissError,
+    Knob(Knob),
 }
 
 pub struct StudentApp {
@@ -95,6 +101,8 @@ pub struct StudentApp {
     pub(crate) status: Option<Status>,
     pub(crate) lesson: Option<Lesson>,
     pub(crate) session: Option<Session>,
+    /// Пульт урока, как его прислала программа.
+    pub(crate) mirror: Option<Mirror>,
     pub(crate) clock: Clock,
     /// Список уроков: `None` — ещё не спрашивали.
     pub(crate) lessons: Option<Result<Vec<LessonListItem>, String>>,
@@ -109,6 +117,10 @@ pub struct StudentApp {
     /// Что не получилось: от программы или у самого окна. Щелчок по сообщению закрывает его.
     pub(crate) error: Option<String>,
     pub(crate) theory: Option<Theory>,
+    /// Когда какая ручка пульта ушла программе в последний раз.
+    knob_sent: HashMap<String, Instant>,
+    /// Значения ручек, которые ждут своей очереди: прошлое ушло меньше 40 мс назад.
+    knob_waiting: HashMap<String, Value>,
     opener: Box<dyn FnMut(&str)>,
 }
 
@@ -135,6 +147,7 @@ impl StudentApp {
             status: None,
             lesson: None,
             session: None,
+            mirror: None,
             clock: Clock::default(),
             lessons: None,
             form: StartForm {
@@ -148,6 +161,8 @@ impl StudentApp {
             wanted_sound: None,
             error: None,
             theory: None,
+            knob_sent: HashMap::new(),
+            knob_waiting: HashMap::new(),
             opener: Box::new(open_in_browser),
         }
     }
@@ -201,6 +216,9 @@ impl StudentApp {
                 if !up {
                     self.busy = false;
                     self.saving = false;
+                    // замершие метры врут: пульт вернётся с первым сообщением программы
+                    self.mirror = None;
+                    self.knob_waiting.clear();
                 }
             }
             Event::Message(message) => self.message(message),
@@ -240,19 +258,26 @@ impl StudentApp {
                 status,
                 lesson,
                 session,
+                mirror,
                 pos,
                 play,
             } => {
                 self.status = Some(*status);
                 self.lesson = lesson.map(|l| *l);
                 self.set_session(session.map(|s| *s));
+                self.mirror = mirror.map(|m| *m);
                 if let Some(pos) = pos {
                     self.clock.set(pos, play);
                 }
             }
-            ServerMessage::State { status, session } => {
+            ServerMessage::State {
+                status,
+                session,
+                mirror,
+            } => {
                 self.status = Some(*status);
                 self.set_session(session.map(|s| *s));
+                self.mirror = mirror.map(|m| *m);
             }
             ServerMessage::Lesson(lesson) => self.lesson = lesson.map(|l| *l),
             ServerMessage::Pos { pos, play } => self.clock.set(pos, play),
@@ -327,6 +352,69 @@ impl StudentApp {
                 (self.opener)(&url);
             }
             Action::DismissError => self.error = None,
+            Action::Knob(knob) => self.knob(knob),
+        }
+    }
+
+    /// Ручка пульта: фейдер в дБ (шкала фейдера пульта остаётся в программе), MUTE, гейн
+    /// дорожки. Пока ручку тянут, значения уходят не чаще раза в 40 мс.
+    fn knob(&mut self, knob: Knob) {
+        let (key, command, last) = match knob {
+            Knob::Fader { key, db, last } => {
+                let command = json!({ "type": "mixer-set-db", "key": key, "db": db });
+                (key, command, last)
+            }
+            Knob::Mute { key, on } => {
+                let command = json!({ "type": "mixer-set", "key": key, "value": u8::from(on) });
+                (key, command, true)
+            }
+            Knob::Gain { channel, db, last } => {
+                let command = json!({ "type": "gain", "channel": channel, "db": db });
+                (format!("gain.{channel}"), command, last)
+            }
+        };
+        let recent = self
+            .knob_sent
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < KNOB_EVERY);
+        if last || !recent {
+            self.knob_waiting.remove(&key);
+            self.knob_sent.insert(key, Instant::now());
+            self.server.send(command);
+        } else {
+            self.knob_waiting.insert(key, command);
+        }
+    }
+
+    /// Отправить ручки, чья очередь подошла.
+    fn send_waiting_knobs(&mut self, ctx: &egui::Context) {
+        let due: Vec<String> = self
+            .knob_waiting
+            .keys()
+            .filter(|key| {
+                self.knob_sent
+                    .get(*key)
+                    .is_none_or(|at| at.elapsed() >= KNOB_EVERY)
+            })
+            .cloned()
+            .collect();
+        for key in due {
+            if let Some(command) = self.knob_waiting.remove(&key) {
+                self.knob_sent.insert(key, Instant::now());
+                self.server.send(command);
+            }
+        }
+        if !self.knob_waiting.is_empty() {
+            ctx.request_repaint_after(KNOB_EVERY);
+        }
+    }
+
+    /// Как показывать пульт урока: можно ли тянуть фейдеры и как подписан гейн.
+    pub(crate) fn mixer_setup(&self) -> mirror::Setup {
+        let status = self.status.as_ref();
+        mirror::Setup {
+            faders: status.is_some_and(|s| s.mixer_set_db),
+            gain_offset: if self.home() { 24.0 } else { 0.0 },
         }
     }
 
@@ -419,6 +507,7 @@ impl StudentApp {
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.take_events();
+        self.send_waiting_knobs(&ctx);
         let mut actions = self.keys(&ctx);
 
         egui::Panel::top("status")
@@ -508,9 +597,16 @@ impl StudentApp {
                 }
                 ui.add_space(10.0);
                 screens::transport(self, ui, session, actions);
+                let started = session.ever_played || self.playing();
+                if let Some(mirror) = &self.mirror {
+                    ui.add_space(12.0);
+                    let room = ui.available_height() - if started { 34.0 } else { 0.0 };
+                    let knobs = mirror::show(ui, mirror, self.mixer_setup(), room);
+                    actions.extend(knobs.into_iter().map(Action::Knob));
+                }
                 // до первого старта путь к пульту — в подсказке над полосой
-                if session.ever_played || self.playing() {
-                    screens::mixer_hint(ui, actions);
+                if started {
+                    screens::mixer_hint(ui, self.mirror.is_some(), actions);
                 }
             });
     }

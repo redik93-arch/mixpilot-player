@@ -13,7 +13,8 @@
 mod common;
 
 use common::{
-    at_start, home_status, in_lesson, lesson, lessons_event, session, status_with, window, window_sized, Test,
+    at_start, home_status, in_lesson, lesson, lessons_event, mixer, session, status_with, window,
+    window_sized, Test,
 };
 use egui::{Color32, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -94,6 +95,12 @@ fn the_way_to_a_lesson() {
     shoot(&mut test, "05-стенд-пока-в-браузере.png");
 }
 
+/// Программа прислала пульт урока и принимает фейдеры в дБ.
+fn with_mixer(test: &mut Test, session: Value) {
+    let status = status_with(json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true }));
+    test.message(json!({ "type": "state", "status": status, "session": session, "mirror": mixer() }));
+}
+
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn a_lesson_from_start_to_end() {
@@ -107,11 +114,13 @@ fn a_lesson_from_start_to_end() {
     test.hello(
         status_with(json!({ "lesson": "probe-1", "session": "running" })),
         lesson(),
-        fresh,
+        fresh.clone(),
     );
+    with_mixer(&mut test, fresh);
     shoot(&mut test, "06-урок-перед-стартом.png");
 
     let mut test = in_lesson(1, 52.0);
+    with_mixer(&mut test, session("running", 1, 52.0));
     // мышь над полосой урока: видно, куда попадёт щелчок
     let bar = test.window.get_by_label("Полоса урока").rect();
     test.window.event(egui::Event::PointerMoved(Pos2::new(
@@ -147,6 +156,7 @@ fn a_laptop_with_large_text() {
     let mut test = window_sized(None, Vec2::new(853.0, 533.0), 1.5);
     let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
     test.hello(status, lesson(), session("running", 1, 52.0));
+    with_mixer(&mut test, session("running", 1, 52.0));
     test.message(json!({ "type": "pos", "pos": 52.0, "play": true }));
     shoot(&mut test, "11-ноутбук-150-процентов.png");
 
