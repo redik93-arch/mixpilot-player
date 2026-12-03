@@ -560,10 +560,16 @@ pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, act
             } else {
                 ""
             };
+            let how = if app.mirror.is_some() && app.mixer_setup().faders {
+                "Открывай каналы прямо здесь внизу (сними MUTE, подними фейдер) или на планшете (страница \
+                 /mixer, там же EQ и компрессор)"
+            } else {
+                "Открывай каналы на пульте — страница /mixer на планшете или во втором окне (там же EQ и \
+                 компрессор)"
+            };
             ui.add(
                 Label::new(format!(
-                    "{closed}Открывай каналы на пульте — страница /mixer на планшете или во втором окне (там же \
-                     EQ и компрессор), потом нажми «Старт» или пробел. Проверки считаются только пока играет \
+                    "{closed}{how}, потом нажми «Старт» или пробел. Проверки считаются только пока играет \
                      музыка."
                 ))
                 .wrap(),
@@ -622,16 +628,18 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
     response.on_hover_text(hint).clicked()
 }
 
-/// Транспорт под полосой урока: соседние шаги, старт и стоп, часы, конец урока.
-/// Под транспортом, когда урок уже пошёл: где пульт урока. Пока пульт — страница в браузере.
-pub(crate) fn mixer_hint(ui: &mut Ui, actions: &mut Vec<Action>) {
-    ui.add_space(18.0);
+/// Под транспортом и пультом урока, когда урок уже пошёл: где остальной пульт. EQ, компрессор
+/// и эффекты — на странице пульта в браузере.
+pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, actions: &mut Vec<Action>) {
+    ui.add_space(if mirror { 10.0 } else { 18.0 });
+    let text = if mirror {
+        "EQ, компрессор и эффекты — на странице /mixer · "
+    } else {
+        "Пульт — страница /mixer на планшете или во втором окне · "
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(
-            RichText::new("Пульт — страница /mixer на планшете или во втором окне · ")
-                .color(theme::TEXT_FAINT),
-        );
+        ui.label(RichText::new(text).color(theme::TEXT_FAINT));
         if ui
             .link(RichText::new("открыть пульт в браузере").color(theme::ACCENT))
             .clicked()
@@ -641,6 +649,7 @@ pub(crate) fn mixer_hint(ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
+/// Транспорт под полосой урока: соседние шаги, старт и стоп, часы, конец урока.
 pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;

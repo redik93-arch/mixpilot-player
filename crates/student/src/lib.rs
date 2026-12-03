@@ -9,6 +9,7 @@
 pub mod app;
 pub mod http;
 pub mod link;
+pub mod mirror;
 pub mod model;
 pub mod prefs;
 mod screens;

@@ -58,6 +58,10 @@ pub struct Status {
     pub version: Option<String>,
     /// Порт, на котором программа ждёт браузер и окно.
     pub port: Option<u16>,
+    /// Программа принимает фейдер в децибелах (`mixer-set-db`): окно может двигать фейдеры. У
+    /// программы старше этого поля нет, и фейдеры в окне только показывают.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_set_db: bool,
 }
 
 impl Status {
@@ -315,6 +319,158 @@ impl Check {
     }
 }
 
+/// −∞ дБ в сообщениях программы: в JSON нет бесконечности, программа пишет −200.
+pub const SILENCE_DB: f64 = -200.0;
+
+/// Уровень в дБ; `null` — тишина.
+fn level<'de, D: Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(from)?.unwrap_or(SILENCE_DB))
+}
+
+/// Пульт урока, как его видит страница ученика: каналы урока, возвраты эффектов, мастер. Дома
+/// это виртуальный пульт программы.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Mirror {
+    #[serde(deserialize_with = "or_default")]
+    pub master: MasterStrip,
+    #[serde(deserialize_with = "or_default")]
+    pub fx: Vec<FxStrip>,
+    #[serde(deserialize_with = "or_default")]
+    pub channels: Vec<ChannelStrip>,
+}
+
+/// Мастер: фейдер и метр после него, дБ (метр — дБFS).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MasterStrip {
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub mute: bool,
+    #[serde(deserialize_with = "level")]
+    pub meter: f64,
+    /// Пик за последние 3 с.
+    #[serde(deserialize_with = "level")]
+    pub peak: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub clip: bool,
+}
+
+impl Default for MasterStrip {
+    fn default() -> MasterStrip {
+        MasterStrip {
+            fader: SILENCE_DB,
+            mute: false,
+            meter: SILENCE_DB,
+            peak: SILENCE_DB,
+            clip: false,
+        }
+    }
+}
+
+/// Возврат эффекта: FX 1–4 пульта.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct FxStrip {
+    /// Номер эффекта на пульте, с единицы.
+    #[serde(deserialize_with = "or_default")]
+    pub index: u32,
+    /// Пресет эффекта, как он назван на пульте.
+    #[serde(deserialize_with = "or_default")]
+    pub preset: String,
+    /// Вид эффекта словами: «реверб», «дилей»…
+    #[serde(rename = "type", deserialize_with = "or_default")]
+    pub kind: String,
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub mute: bool,
+    #[serde(deserialize_with = "level")]
+    pub meter: f64,
+}
+
+impl Default for FxStrip {
+    fn default() -> FxStrip {
+        FxStrip {
+            index: 0,
+            preset: String::new(),
+            kind: String::new(),
+            fader: SILENCE_DB,
+            mute: false,
+            meter: SILENCE_DB,
+        }
+    }
+}
+
+/// Канал урока на пульте.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ChannelStrip {
+    /// Номер канала на пульте, с единицы.
+    #[serde(deserialize_with = "or_default")]
+    pub index: u32,
+    /// Имя канала в уроке.
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    /// Имя канала на самом пульте.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_name: String,
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub mute: bool,
+    /// Гейн, дБ; `None` — гейна у канала нет.
+    pub gain: Option<f64>,
+    /// `reaper` — громкость дорожки записи в плеере (её крутят здесь), `preamp` — преамп
+    /// пульта (только показываем).
+    pub gain_kind: Option<String>,
+    /// Откуда в канал идёт звук.
+    #[serde(deserialize_with = "or_default")]
+    pub source: String,
+    /// Метр после фейдера, дБFS.
+    #[serde(deserialize_with = "level")]
+    pub meter: f64,
+    /// Метр на входе канала, дБFS.
+    #[serde(deserialize_with = "level")]
+    pub pre: f64,
+    /// Пик на входе за последние 3 с.
+    #[serde(deserialize_with = "level")]
+    pub peak: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub clip: bool,
+}
+
+impl Default for ChannelStrip {
+    fn default() -> ChannelStrip {
+        ChannelStrip {
+            index: 0,
+            name: String::new(),
+            mixer_name: String::new(),
+            fader: SILENCE_DB,
+            mute: false,
+            gain: None,
+            gain_kind: None,
+            source: String::new(),
+            meter: SILENCE_DB,
+            pre: SILENCE_DB,
+            peak: SILENCE_DB,
+            clip: false,
+        }
+    }
+}
+
+impl ChannelStrip {
+    /// Как подписать канал: имя в уроке, имя на пульте или номер.
+    pub fn label(&self) -> String {
+        [&self.name, &self.mixer_name]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("CH {}", self.index))
+    }
+}
+
 /// Сообщение программы по WebSocket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
@@ -323,13 +479,16 @@ pub enum ServerMessage {
         status: Box<Status>,
         lesson: Option<Box<Lesson>>,
         session: Option<Box<Session>>,
+        mirror: Option<Box<Mirror>>,
         pos: Option<f64>,
         play: bool,
     },
-    /// Что-то поменялось: состояние программы и ход занятия.
+    /// Что-то поменялось: состояние программы, ход занятия и пульт. Приходит и само, пять раз в
+    /// секунду: так двигаются метры.
     State {
         status: Box<Status>,
         session: Option<Box<Session>>,
+        mirror: Option<Box<Mirror>>,
     },
     /// Открыт другой урок (или никакой).
     Lesson(Option<Box<Lesson>>),
@@ -354,12 +513,14 @@ impl ServerMessage {
                 status: typed(field("status"), "состояние программы")?,
                 lesson: lesson(field("lesson"))?,
                 session: typed(field("session"), "состояние урока")?,
+                mirror: typed(field("mirror"), "состояние пульта")?,
                 pos: field("pos").as_f64(),
                 play,
             },
             Some("state") => ServerMessage::State {
                 status: typed(field("status"), "состояние программы")?,
                 session: typed(field("session"), "состояние урока")?,
+                mirror: typed(field("mirror"), "состояние пульта")?,
             },
             Some("lesson") => ServerMessage::Lesson(lesson(field("lesson"))?),
             Some("pos") => ServerMessage::Pos {
@@ -415,6 +576,7 @@ mod tests {
             status,
             lesson,
             session,
+            mirror,
             pos,
             play,
         } = ServerMessage::parse(text).unwrap()
@@ -435,19 +597,62 @@ mod tests {
         assert_eq!(session.checks[0].status, CheckStatus::Watching);
         assert!(session.checks[0].soft());
         assert_eq!(session.checks[0].theory.as_deref(), Some("fader.md"));
+        let mirror = mirror.unwrap();
+        assert_eq!(mirror.master.fader, 0.0);
+        assert_eq!(mirror.master.meter, SILENCE_DB, "чего нет — тишина");
+        assert!(!status.mixer_set_db, "старая программа фейдеры в дБ не принимает");
+    }
+
+    #[test]
+    fn the_mixer_as_the_page_sees_it() {
+        let text = r#"{"type":"state","status":{"mode":"home","home":true,"mixerSetDb":true},"session":null,
+            "mirror":{"master":{"fader":-3.5,"mute":false,"meter":-12,"peak":-6.5,"clip":false},
+                "fx":[{"index":1,"preset":"Plate","type":"реверб","fader":-200,"mute":true,"meter":-200}],
+                "channels":[
+                    {"index":1,"name":"Голос","mixerName":"Vox","fader":-6,"mute":false,"solo":false,"hpf":80,
+                     "pan":0.5,"gain":3,"gainKind":"reaper","source":"usb.1","meter":-20,"post":-18,"pre":-14,
+                     "peak":-9,"clip":false,"quiet":false,"gr":0},
+                    {"index":2,"name":"","mixerName":"","fader":null,"mute":true,"gain":null,"gainKind":null,
+                     "meter":-200,"pre":-200,"peak":-200,"clip":true}]}}"#;
+        let ServerMessage::State { status, mirror, .. } = ServerMessage::parse(text).unwrap() else {
+            panic!("не state");
+        };
+        assert!(status.mixer_set_db);
+        let mirror = mirror.unwrap();
+        assert_eq!(mirror.master.fader, -3.5);
+        assert_eq!(mirror.fx[0].kind, "реверб");
+        assert!(mirror.fx[0].mute);
+        let voice = &mirror.channels[0];
+        assert_eq!(
+            (voice.label(), voice.fader, voice.gain),
+            ("Голос".to_string(), -6.0, Some(3.0))
+        );
+        assert_eq!(voice.gain_kind.as_deref(), Some("reaper"));
+        assert_eq!((voice.pre, voice.peak, voice.meter), (-14.0, -9.0, -20.0));
+        let second = &mirror.channels[1];
+        assert_eq!(second.label(), "CH 2");
+        assert_eq!(second.fader, SILENCE_DB, "null — фейдер внизу");
+        assert!(second.mute && second.clip);
+        assert_eq!(second.gain, None);
     }
 
     #[test]
     fn a_mode_not_chosen_yet_and_no_lesson() {
         let text = r#"{"type":"state","status":{"mode":null,"modes":["stand","home","editor"],
             "home":false,"mixer":false,"lesson":null,"session":null,"audio":null},"session":null}"#;
-        let ServerMessage::State { status, session } = ServerMessage::parse(text).unwrap() else {
+        let ServerMessage::State {
+            status,
+            session,
+            mirror,
+        } = ServerMessage::parse(text).unwrap()
+        else {
             panic!("не state");
         };
         assert_eq!(status.mode, None);
         assert_eq!(status.modes.len(), 3);
         assert!(!status.native_sound());
         assert!(session.is_none());
+        assert!(mirror.is_none());
     }
 
     #[test]
