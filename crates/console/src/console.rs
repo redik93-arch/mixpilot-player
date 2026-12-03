@@ -1,0 +1,971 @@
+//! Пульт целиком, как граф узлов в `audio.ts`:
+//!
+//! ```text
+//! вход → канал (преамп…компрессор) ─┬→ фейдер × мьют ─┬→ соло → панорама ─────────→ мастер
+//!                                   │                 └→ посыл после фейдера ─┐
+//!                                   └→ посыл до фейдера ──────────────────────┴→ шина FX
+//! шина FX → эффект → возврат × мьют → соло → панорама → мастер
+//! мастер → фейдер × мьют × dim → выход
+//! ```
+//!
+//! [`Console`] живёт в звуковом потоке и считает такты по 128 кадров; [`ConsoleControl`] — в
+//! обычном: принимает изменения ([`Change`]), строит эффекты, отдаёт метры и спектр.
+
+use crate::fx::{EffectSpec, FxProcessor};
+use crate::glide::Glide;
+use crate::pan;
+use crate::rta::{Analyser, BANDS};
+use crate::strip::{lin_to_db, Strip, StripMeter, StripParams, StripSettings, StripUpdate};
+use crate::QUANTUM;
+use rtrb::{Consumer, Producer, RingBuffer};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+
+/// Входных каналов у пульта.
+pub const CHANNELS: usize = 24;
+/// Шин эффектов.
+pub const FX_BUSES: usize = 4;
+/// Наибольшее линейное усиление фейдера, посыла и мастера (+24 дБ): с запасом над +10 дБ Ui24R.
+const MAX_GAIN: f64 = 16.0;
+
+/// Одно изменение на пульте. Цель одна: канал `ch` (с `send` — его посыл на шину), шина эффекта
+/// `fx`, мастер или точка RTA. Чего нет — не меняется.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    /// Канал, с нуля.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ch: Option<usize>,
+    /// Шина эффекта, с нуля; вместе с `ch` пишется как `send`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fx: Option<usize>,
+    /// Посыл канала `ch` на шину с этим номером.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send: Option<usize>,
+    /// Фейдер канала или возврата шины, линейный множитель.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fader: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mute: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solo: Option<bool>,
+    /// Панорама, −1 (лево) … 1 (право).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pan: Option<f64>,
+    /// Уровень посыла, линейный множитель (0 — посыл закрыт или заглушен).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<f64>,
+    /// Посыл после фейдера (иначе до).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post: Option<bool>,
+    /// Обработка канала.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strip: Option<StripUpdate>,
+    /// Эффект на шине.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<EffectSpec>,
+    /// Мастер: итоговый линейный множитель (фейдер × мьют × dim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master: Option<f64>,
+    /// Точка RTA: `"i.7"` — канал 8 после обработки, `"f.0"` — выход эффекта шины 1, `"m"` —
+    /// мастер до фейдера, `""` — выключить.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rta: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeError(pub String);
+
+impl fmt::Display for ChangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangeError {}
+
+fn err<T>(text: impl Into<String>) -> Result<T, ChangeError> {
+    Err(ChangeError(text.into()))
+}
+
+fn gain(name: &str, v: f64) -> Result<f32, ChangeError> {
+    if !v.is_finite() || v < 0.0 {
+        return err(format!("{name}: нужен множитель от 0, пришло {v}"));
+    }
+    Ok(v.min(MAX_GAIN) as f32)
+}
+
+fn pan_value(v: f64) -> Result<f32, ChangeError> {
+    if !v.is_finite() {
+        return err(format!("pan: нужно число от −1 до 1, пришло {v}"));
+    }
+    Ok(v.clamp(-1.0, 1.0) as f32)
+}
+
+/// Параметр с плавным ходом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Param {
+    Fader(usize),
+    Solo(usize),
+    Pan(usize),
+    /// Посыл канала на шину: до фейдера.
+    SendPre(usize, usize),
+    /// Посыл канала на шину: после фейдера.
+    SendPost(usize, usize),
+    Return(usize),
+    BusSolo(usize),
+    BusPan(usize),
+    Master,
+}
+
+/// Откуда RTA берёт звук.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tap {
+    Channel(usize),
+    Bus(usize),
+    Master,
+}
+
+// Настройки канала идут по значению, без Box: иначе звуковой поток освобождал бы память на каждом
+// движении ручки EQ. Очередь от этого крупнее (около 2 МБ на 4096 команд), зато без аллокатора.
+#[allow(clippy::large_enum_variant)]
+enum Command {
+    Strip(usize, StripSettings),
+    Param(Param, f32),
+    Effect(usize, FxProcessor),
+    Rta(Option<Tap>),
+}
+
+/// Метры всего пульта за последнее окно (около 50 мс).
+#[derive(Debug, Clone, Copy)]
+pub struct MeterFrame {
+    pub inputs: [StripMeter; CHANNELS],
+    /// Шины эффектов: выход эффекта L, R и после возврата L, R, дБFS.
+    pub fx: [[f64; 4]; FX_BUSES],
+    /// Мастер: до фейдера L, R и после L, R, дБFS.
+    pub master: [f64; 4],
+}
+
+impl Default for MeterFrame {
+    fn default() -> Self {
+        MeterFrame {
+            inputs: [StripMeter::default(); CHANNELS],
+            fx: [[-200.0; 4]; FX_BUSES],
+            master: [-200.0; 4],
+        }
+    }
+}
+
+/// Пиковый метр стерео-шины, как `MeterProcessor`: пик L/R раз в окно.
+#[derive(Debug, Clone)]
+struct PeakMeter {
+    every: i64,
+    left: i64,
+    pl: f64,
+    pr: f64,
+    last: [f64; 2],
+}
+
+impl PeakMeter {
+    fn new(every: i64) -> PeakMeter {
+        PeakMeter {
+            every,
+            left: every,
+            pl: 0.0,
+            pr: 0.0,
+            last: [-200.0; 2],
+        }
+    }
+
+    fn feed(&mut self, l: &[f32], r: &[f32]) {
+        for (&a, &b) in l.iter().zip(r) {
+            let a = a.abs() as f64;
+            if a > self.pl {
+                self.pl = a;
+            }
+            let b = b.abs() as f64;
+            if b > self.pr {
+                self.pr = b;
+            }
+        }
+        self.tick(l.len());
+    }
+
+    /// Такт тишины.
+    fn tick(&mut self, n: usize) {
+        self.left -= n as i64;
+        if self.left <= 0 {
+            self.left = self.every;
+            self.last = [lin_to_db(self.pl), lin_to_db(self.pr)];
+            self.pl = 0.0;
+            self.pr = 0.0;
+        }
+    }
+}
+
+struct ChannelMix {
+    fader: Glide,
+    solo: Glide,
+    pan: Glide,
+    /// На каждую шину: до фейдера и после (один из двух — ноль).
+    sends: [[Glide; 2]; FX_BUSES],
+}
+
+struct FxBus {
+    fx: FxProcessor,
+    ret: Glide,
+    solo: Glide,
+    pan: Glide,
+    meter_pre: PeakMeter,
+    meter_post: PeakMeter,
+}
+
+type Buf = [f32; QUANTUM];
+
+/// Пульт в звуковом потоке.
+pub struct Console {
+    strips: Vec<Strip>,
+    chans: Vec<ChannelMix>,
+    buses: Vec<FxBus>,
+    master: Glide,
+    master_pre: PeakMeter,
+    master_post: PeakMeter,
+    tap: Option<Tap>,
+    commands: Consumer<Command>,
+    trash: Producer<FxProcessor>,
+    /// Эффект, который ещё не удалось вернуть управляющему потоку (очередь была полна).
+    retired: Vec<FxProcessor>,
+    meters: Producer<MeterFrame>,
+    rta: Producer<f32>,
+    dsp: Buf,
+    fader_out: Buf,
+    solo_out: Buf,
+    gains: Buf,
+    bus_in: [Buf; FX_BUSES],
+    wet_l: Buf,
+    wet_r: Buf,
+    ret_l: Buf,
+    ret_r: Buf,
+    mix_l: Buf,
+    mix_r: Buf,
+}
+
+/// Управление пультом из обычного потока.
+pub struct ConsoleControl {
+    rate: f64,
+    chans: Vec<ChannelState>,
+    buses: Vec<BusState>,
+    master: f64,
+    tap: Option<Tap>,
+    /// Последняя отправленная цель каждого параметра.
+    sent: std::collections::HashMap<Param, f32>,
+    commands: Producer<Command>,
+    pending: VecDeque<Command>,
+    trash: Consumer<FxProcessor>,
+    meters_rx: Consumer<MeterFrame>,
+    last: MeterFrame,
+    rta_rx: Consumer<f32>,
+    analyser: Analyser,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SendState {
+    level: f64,
+    post: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ChannelState {
+    fader: f64,
+    mute: bool,
+    solo: bool,
+    pan: f64,
+    sends: [SendState; FX_BUSES],
+    strip: StripParams,
+}
+
+#[derive(Debug, Clone)]
+struct BusState {
+    fader: f64,
+    mute: bool,
+    solo: bool,
+    pan: f64,
+    effect: EffectSpec,
+}
+
+/// Создать пульт для частоты `sample_rate`. Эффекты на шинах — большой зал, как у браузера, пока
+/// приложение не пришлёт свои; фейдеры каналов внизу, возвраты и мастер на 0 дБ (как у только что
+/// созданных узлов Web Audio).
+pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
+    let rate = sample_rate as f64;
+    let (command_tx, command_rx) = RingBuffer::new(4096);
+    let (trash_tx, trash_rx) = RingBuffer::new(16);
+    let (meter_tx, meter_rx) = RingBuffer::new(8);
+    let (rta_tx, rta_rx) = RingBuffer::new(16384);
+    let every = ((rate / 20.0).round() as i64).max(QUANTUM as i64);
+    let glide = |v: f32| Glide::new(v, rate);
+    let console = Console {
+        strips: (0..CHANNELS).map(|_| Strip::new(rate)).collect(),
+        chans: (0..CHANNELS)
+            .map(|_| ChannelMix {
+                fader: glide(0.0),
+                solo: glide(1.0),
+                pan: glide(0.0),
+                sends: std::array::from_fn(|_| [glide(0.0), glide(0.0)]),
+            })
+            .collect(),
+        buses: (0..FX_BUSES)
+            .map(|_| FxBus {
+                fx: FxProcessor::new(EffectSpec::DEFAULT, rate),
+                ret: glide(1.0),
+                solo: glide(1.0),
+                pan: glide(0.0),
+                meter_pre: PeakMeter::new(every),
+                meter_post: PeakMeter::new(every),
+            })
+            .collect(),
+        master: glide(1.0),
+        master_pre: PeakMeter::new(every),
+        master_post: PeakMeter::new(every),
+        tap: None,
+        commands: command_rx,
+        trash: trash_tx,
+        retired: Vec::with_capacity(FX_BUSES * 4),
+        meters: meter_tx,
+        rta: rta_tx,
+        dsp: [0.0; QUANTUM],
+        fader_out: [0.0; QUANTUM],
+        solo_out: [0.0; QUANTUM],
+        gains: [0.0; QUANTUM],
+        bus_in: [[0.0; QUANTUM]; FX_BUSES],
+        wet_l: [0.0; QUANTUM],
+        wet_r: [0.0; QUANTUM],
+        ret_l: [0.0; QUANTUM],
+        ret_r: [0.0; QUANTUM],
+        mix_l: [0.0; QUANTUM],
+        mix_r: [0.0; QUANTUM],
+    };
+    let control = ConsoleControl {
+        rate,
+        chans: (0..CHANNELS)
+            .map(|_| ChannelState {
+                fader: 0.0,
+                mute: true,
+                solo: false,
+                pan: 0.0,
+                sends: [SendState {
+                    level: 0.0,
+                    post: true,
+                }; FX_BUSES],
+                strip: StripParams::default(),
+            })
+            .collect(),
+        buses: (0..FX_BUSES)
+            .map(|_| BusState {
+                fader: 1.0,
+                mute: false,
+                solo: false,
+                pan: 0.0,
+                effect: EffectSpec::DEFAULT,
+            })
+            .collect(),
+        master: 1.0,
+        tap: None,
+        sent: Default::default(),
+        commands: command_tx,
+        pending: VecDeque::new(),
+        trash: trash_rx,
+        meters_rx: meter_rx,
+        last: MeterFrame::default(),
+        rta_rx,
+        analyser: Analyser::new(rate),
+    };
+    (console, control)
+}
+
+/// `out = input × усиление`, как `GainNode`. `true` — усиление стоит на нуле, выход — нули.
+#[inline]
+fn gain_into(g: &mut Glide, input: &[f32], out: &mut [f32], scratch: &mut [f32]) -> bool {
+    if g.steady() {
+        let v = g.value();
+        if v == 0.0 {
+            return true;
+        }
+        for (o, &x) in out.iter_mut().zip(input) {
+            *o = x * v;
+        }
+    } else {
+        g.fill(scratch);
+        for ((o, &x), &v) in out.iter_mut().zip(input).zip(scratch.iter()) {
+            *o = x * v;
+        }
+    }
+    false
+}
+
+/// `acc += input × усиление`.
+#[inline]
+fn gain_add(g: &mut Glide, input: &[f32], acc: &mut [f32], scratch: &mut [f32]) {
+    if g.steady() {
+        let v = g.value();
+        if v == 0.0 {
+            return;
+        }
+        for (a, &x) in acc.iter_mut().zip(input) {
+            *a += x * v;
+        }
+    } else {
+        g.fill(scratch);
+        for ((a, &x), &v) in acc.iter_mut().zip(input).zip(scratch.iter()) {
+            *a += x * v;
+        }
+    }
+}
+
+/// Стерео-вариант `gain_into`: оба канала одним и тем же множителем.
+#[inline]
+fn gain_stereo(g: &mut Glide, input: [&[f32]; 2], out: [&mut [f32]; 2], scratch: &mut [f32]) -> bool {
+    let [il, ir] = input;
+    let [ol, or] = out;
+    if g.steady() {
+        let v = g.value();
+        if v == 0.0 {
+            return true;
+        }
+        for (o, &x) in ol.iter_mut().zip(il) {
+            *o = x * v;
+        }
+        for (o, &x) in or.iter_mut().zip(ir) {
+            *o = x * v;
+        }
+    } else {
+        g.fill(scratch);
+        for ((o, &x), &v) in ol.iter_mut().zip(il).zip(scratch.iter()) {
+            *o = x * v;
+        }
+        for ((o, &x), &v) in or.iter_mut().zip(ir).zip(scratch.iter()) {
+            *o = x * v;
+        }
+    }
+    false
+}
+
+impl Console {
+    fn glide(&mut self, p: Param) -> &mut Glide {
+        match p {
+            Param::Fader(n) => &mut self.chans[n].fader,
+            Param::Solo(n) => &mut self.chans[n].solo,
+            Param::Pan(n) => &mut self.chans[n].pan,
+            Param::SendPre(n, k) => &mut self.chans[n].sends[k][0],
+            Param::SendPost(n, k) => &mut self.chans[n].sends[k][1],
+            Param::Return(k) => &mut self.buses[k].ret,
+            Param::BusSolo(k) => &mut self.buses[k].solo,
+            Param::BusPan(k) => &mut self.buses[k].pan,
+            Param::Master => &mut self.master,
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        self.return_garbage();
+        while let Ok(command) = self.commands.peek() {
+            // старый эффект некуда деть, пока управляющий поток не заберёт прежние: смена
+            // подождёт следующего такта (расти `retired` здесь не может, это аллокация)
+            if matches!(command, Command::Effect(..)) && self.retired.len() == self.retired.capacity() {
+                break;
+            }
+            let Ok(command) = self.commands.pop() else { break };
+            match command {
+                Command::Strip(n, s) => self.strips[n].configure(&s),
+                Command::Param(p, v) => self.glide(p).set(v),
+                Command::Effect(k, fx) => {
+                    let old = std::mem::replace(&mut self.buses[k].fx, fx);
+                    self.retired.push(old);
+                    self.return_garbage();
+                }
+                Command::Rta(tap) => self.tap = tap,
+            }
+        }
+    }
+
+    /// Старые эффекты освобождает управляющий поток: память здесь не отдаём.
+    fn return_garbage(&mut self) {
+        while let Some(old) = self.retired.pop() {
+            if let Err(rtrb::PushError::Full(old)) = self.trash.push(old) {
+                self.retired.push(old);
+                break;
+            }
+        }
+    }
+
+    fn tap_push(&mut self, l: &[f32], r: Option<&[f32]>) {
+        if let Ok(chunk) = self.rta.write_chunk_uninit(QUANTUM) {
+            match r {
+                // сведение стерео в моно, как у AnalyserNode
+                Some(r) => chunk.fill_from_iter(l.iter().zip(r).map(|(&a, &b)| 0.5 * (a + b))),
+                None => chunk.fill_from_iter(l.iter().copied()),
+            };
+        }
+    }
+
+    /// Один такт обработки: по `QUANTUM` кадров на каждый вход и на выход.
+    ///
+    /// `inputs[n]` — сэмплы канала `n` или `None`, если к каналу ничего не подключено: у канала
+    /// нет стема или транспорт стоит. Тогда, как в браузере, обработка канала замирает (выход —
+    /// тишина), а эффекты и мастер продолжают звучать хвостами.
+    pub fn process(&mut self, inputs: &[Option<&[f32]>], out_l: &mut [f32], out_r: &mut [f32]) {
+        debug_assert!(out_l.len() == QUANTUM && out_r.len() == QUANTUM);
+        self.drain_commands();
+        self.mix_l = [0.0; QUANTUM];
+        self.mix_r = [0.0; QUANTUM];
+        for b in &mut self.bus_in {
+            *b = [0.0; QUANTUM];
+        }
+
+        for n in 0..CHANNELS {
+            let input = inputs.get(n).copied().flatten();
+            let any = self.strips[n].process(input, &mut self.dsp);
+            if self.tap == Some(Tap::Channel(n)) {
+                let dsp = self.dsp;
+                self.tap_push(&dsp, None);
+            }
+            let ch = &mut self.chans[n];
+            if !any {
+                // на выходе канала нули: всё, что за ним, тоже нули; время параметров идёт
+                ch.fader.skip(QUANTUM);
+                ch.solo.skip(QUANTUM);
+                ch.pan.skip(QUANTUM);
+                for s in ch.sends.iter_mut().flatten() {
+                    s.skip(QUANTUM);
+                }
+                continue;
+            }
+            let fader_zero = gain_into(&mut ch.fader, &self.dsp, &mut self.fader_out, &mut self.gains);
+            for (k, [pre, post]) in ch.sends.iter_mut().enumerate() {
+                gain_add(pre, &self.dsp, &mut self.bus_in[k], &mut self.gains);
+                if fader_zero {
+                    post.skip(QUANTUM);
+                } else {
+                    gain_add(post, &self.fader_out, &mut self.bus_in[k], &mut self.gains);
+                }
+            }
+            if fader_zero || gain_into(&mut ch.solo, &self.fader_out, &mut self.solo_out, &mut self.gains) {
+                if fader_zero {
+                    ch.solo.skip(QUANTUM);
+                }
+                ch.pan.skip(QUANTUM);
+                continue;
+            }
+            if ch.pan.steady() {
+                pan::add_mono(&self.solo_out, ch.pan.value(), &mut self.mix_l, &mut self.mix_r);
+            } else {
+                ch.pan.fill(&mut self.gains);
+                pan::add_mono_varying(&self.solo_out, &self.gains, &mut self.mix_l, &mut self.mix_r);
+            }
+        }
+
+        for k in 0..FX_BUSES {
+            let bus = &mut self.buses[k];
+            bus.fx.process(&self.bus_in[k], &mut self.wet_l, &mut self.wet_r);
+            let stereo = bus.fx.stereo();
+            if !stereo {
+                self.wet_r = self.wet_l;
+            }
+            bus.meter_pre.feed(&self.wet_l, &self.wet_r);
+            if self.tap == Some(Tap::Bus(k)) {
+                let (l, r) = (self.wet_l, self.wet_r);
+                self.tap_push(&l, stereo.then_some(&r[..]));
+            }
+            let bus = &mut self.buses[k];
+            let silent = self.wet_l.iter().chain(&self.wet_r).all(|&v| v == 0.0);
+            if silent {
+                bus.ret.skip(QUANTUM);
+            }
+            if silent
+                || gain_stereo(
+                    &mut bus.ret,
+                    [&self.wet_l, &self.wet_r],
+                    [&mut self.ret_l, &mut self.ret_r],
+                    &mut self.gains,
+                )
+            {
+                bus.solo.skip(QUANTUM);
+                bus.pan.skip(QUANTUM);
+                bus.meter_post.tick(QUANTUM);
+                continue;
+            }
+            let (mut solo_l, mut solo_r) = ([0.0f32; QUANTUM], [0.0f32; QUANTUM]);
+            if gain_stereo(
+                &mut bus.solo,
+                [&self.ret_l, &self.ret_r],
+                [&mut solo_l, &mut solo_r],
+                &mut self.gains,
+            ) {
+                bus.pan.skip(QUANTUM);
+                bus.meter_post.tick(QUANTUM);
+                continue;
+            }
+            bus.meter_post.feed(&solo_l, &solo_r);
+            let (l, r) = (&mut self.mix_l, &mut self.mix_r);
+            if bus.pan.steady() {
+                let p = bus.pan.value();
+                if stereo {
+                    pan::add_stereo(&solo_l, &solo_r, p, l, r);
+                } else {
+                    pan::add_mono(&solo_l, p, l, r);
+                }
+            } else {
+                bus.pan.fill(&mut self.gains);
+                if stereo {
+                    pan::add_stereo_varying(&solo_l, &solo_r, &self.gains, l, r);
+                } else {
+                    pan::add_mono_varying(&solo_l, &self.gains, l, r);
+                }
+            }
+        }
+
+        self.master_pre.feed(&self.mix_l, &self.mix_r);
+        if self.tap == Some(Tap::Master) {
+            let (l, r) = (self.mix_l, self.mix_r);
+            self.tap_push(&l, Some(&r));
+        }
+        if gain_stereo(
+            &mut self.master,
+            [&self.mix_l, &self.mix_r],
+            [out_l, out_r],
+            &mut self.gains,
+        ) {
+            out_l.fill(0.0);
+            out_r.fill(0.0);
+        }
+        let before = self.master_post.left;
+        self.master_post.feed(out_l, out_r);
+        if self.master_post.left > before {
+            // окно метров кончилось (у всех метров оно одно и то же): отдать кадр метров
+            let mut frame = MeterFrame::default();
+            for (m, s) in frame.inputs.iter_mut().zip(&self.strips) {
+                *m = s.meter();
+            }
+            for (m, b) in frame.fx.iter_mut().zip(&self.buses) {
+                *m = [
+                    b.meter_pre.last[0],
+                    b.meter_pre.last[1],
+                    b.meter_post.last[0],
+                    b.meter_post.last[1],
+                ];
+            }
+            frame.master = [
+                self.master_pre.last[0],
+                self.master_pre.last[1],
+                self.master_post.last[0],
+                self.master_post.last[1],
+            ];
+            let _ = self.meters.push(frame);
+        }
+    }
+}
+
+/// Метры в формате сообщения `engine-meters` страницы ученика.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EngineMeters {
+    /// На канал: пик до обработки, после, после фейдера (дБFS), сжатие 0…1 (1 = 20 дБ), гейт
+    /// закрывался (0/1), вход и выход динамики (дБFS).
+    pub inputs: Vec<[f64; 7]>,
+    /// На шину эффекта: выход эффекта L, R и после возврата L, R.
+    pub fx: Vec<[f64; 4]>,
+    /// Мастер: до фейдера L, R и после L, R.
+    pub master: [f64; 4],
+}
+
+/// Округление как `Math.round` в JavaScript (половина — вверх).
+fn js_round(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
+
+/// Как `r1` в `audio.ts`: до десятой, −200 — тишина.
+fn r1(v: f64) -> f64 {
+    if v <= -199.0 {
+        -200.0
+    } else {
+        js_round(v * 10.0) / 10.0
+    }
+}
+
+impl ConsoleControl {
+    pub fn sample_rate(&self) -> f64 {
+        self.rate
+    }
+
+    fn send(&mut self, command: Command) {
+        let command = if self.pending.is_empty() {
+            match self.commands.push(command) {
+                Ok(()) => None,
+                Err(rtrb::PushError::Full(c)) => Some(c),
+            }
+        } else {
+            Some(command)
+        };
+        self.pending.extend(command);
+    }
+
+    /// Дослать команды, которые не влезли в очередь (звуковой поток не забирал их).
+    /// Возвращает, сколько ещё ждёт.
+    pub fn flush(&mut self) -> usize {
+        while let Some(c) = self.pending.pop_front() {
+            if let Err(rtrb::PushError::Full(c)) = self.commands.push(c) {
+                self.pending.push_front(c);
+                break;
+            }
+        }
+        self.pending.len()
+    }
+
+    fn param(&mut self, p: Param, v: f32) {
+        if self.sent.get(&p) == Some(&v) {
+            return;
+        }
+        self.sent.insert(p, v);
+        self.send(Command::Param(p, v));
+    }
+
+    fn update_solo(&mut self) {
+        let any = self.chans.iter().any(|c| c.solo) || self.buses.iter().any(|b| b.solo);
+        for n in 0..CHANNELS {
+            let v = if any && !self.chans[n].solo { 0.0 } else { 1.0 };
+            self.param(Param::Solo(n), v);
+        }
+        for k in 0..FX_BUSES {
+            let v = if any && !self.buses[k].solo { 0.0 } else { 1.0 };
+            self.param(Param::BusSolo(k), v);
+        }
+    }
+
+    /// Применить изменение. Ошибка — изменение не применено ни в какой части.
+    pub fn apply(&mut self, c: &Change) -> Result<(), ChangeError> {
+        let targets = [
+            c.ch.is_some(),
+            c.fx.is_some() && c.ch.is_none(),
+            c.master.is_some(),
+            c.rta.is_some(),
+        ];
+        if targets.iter().filter(|&&t| t).count() != 1 {
+            return err("в изменении должно быть что-то одно: ch, fx, master или rta");
+        }
+        if let Some(n) = c.ch {
+            if n >= CHANNELS {
+                return err(format!("канала {n} нет: каналы 0…{}", CHANNELS - 1));
+            }
+            if c.fx.is_some() || c.effect.is_some() || c.master.is_some() {
+                return err("у канала нет fx, effect и master");
+            }
+            if let Some(k) = c.send {
+                if k >= FX_BUSES {
+                    return err(format!("шины {k} нет: шины 0…{}", FX_BUSES - 1));
+                }
+                if c.fader.is_some()
+                    || c.mute.is_some()
+                    || c.solo.is_some()
+                    || c.pan.is_some()
+                    || c.strip.is_some()
+                {
+                    return err("у посыла есть только level и post");
+                }
+                let level = c.level.map(|v| gain("level", v)).transpose()?;
+                let s = &mut self.chans[n].sends[k];
+                if let Some(level) = c.level.filter(|_| level.is_some()) {
+                    s.level = level.min(MAX_GAIN);
+                }
+                if let Some(post) = c.post {
+                    s.post = post;
+                }
+                let (lin, post) = (s.level as f32, s.post);
+                self.param(Param::SendPre(n, k), if post { 0.0 } else { lin });
+                self.param(Param::SendPost(n, k), if post { lin } else { 0.0 });
+                return Ok(());
+            }
+            if c.level.is_some() || c.post.is_some() {
+                return err("level и post — у посыла: укажи send");
+            }
+            let fader = c.fader.map(|v| gain("fader", v)).transpose()?;
+            let pan = c.pan.map(pan_value).transpose()?;
+            let ch = &mut self.chans[n];
+            if fader.is_some() || c.mute.is_some() {
+                if let Some(v) = c.fader {
+                    ch.fader = v.min(MAX_GAIN);
+                }
+                if let Some(m) = c.mute {
+                    ch.mute = m;
+                }
+                let v = if ch.mute { 0.0 } else { ch.fader as f32 };
+                self.param(Param::Fader(n), v);
+            }
+            if let (Some(p), Some(v)) = (pan, c.pan) {
+                self.chans[n].pan = v;
+                self.param(Param::Pan(n), p);
+            }
+            if let Some(u) = &c.strip {
+                let ch = &mut self.chans[n];
+                if ch.strip.update(u) {
+                    let s = ch.strip.settings(self.rate);
+                    self.send(Command::Strip(n, s));
+                }
+            }
+            if let Some(solo) = c.solo {
+                self.chans[n].solo = solo;
+                self.update_solo();
+            }
+            return Ok(());
+        }
+        if let Some(k) = c.fx {
+            if k >= FX_BUSES {
+                return err(format!("шины {k} нет: шины 0…{}", FX_BUSES - 1));
+            }
+            if c.send.is_some() || c.level.is_some() || c.post.is_some() || c.strip.is_some() {
+                return err("у шины нет send, level, post и strip");
+            }
+            let fader = c.fader.map(|v| gain("fader", v)).transpose()?;
+            let pan = c.pan.map(pan_value).transpose()?;
+            if let Some(EffectSpec::Reverb {
+                seconds,
+                damp,
+                predelay,
+                ..
+            }) = c.effect
+            {
+                let ok = |v: f64, hi: f64| v.is_finite() && (0.0..=hi).contains(&v);
+                if !ok(seconds, 10.0) || !ok(damp, 1.0) || !ok(predelay, 1.0) {
+                    return err("реверб: seconds 0…10, damp 0…1, predelay 0…1");
+                }
+            }
+            let bus = &mut self.buses[k];
+            if fader.is_some() || c.mute.is_some() {
+                if let Some(v) = c.fader {
+                    bus.fader = v.min(MAX_GAIN);
+                }
+                if let Some(m) = c.mute {
+                    bus.mute = m;
+                }
+                let v = if bus.mute { 0.0 } else { bus.fader as f32 };
+                self.param(Param::Return(k), v);
+            }
+            if let (Some(p), Some(v)) = (pan, c.pan) {
+                self.buses[k].pan = v;
+                self.param(Param::BusPan(k), p);
+            }
+            if let Some(spec) = c.effect {
+                if spec != self.buses[k].effect {
+                    self.buses[k].effect = spec;
+                    let fx = FxProcessor::new(spec, self.rate);
+                    self.send(Command::Effect(k, fx));
+                }
+            }
+            if let Some(solo) = c.solo {
+                self.buses[k].solo = solo;
+                self.update_solo();
+            }
+            return Ok(());
+        }
+        if let Some(v) = c.master {
+            let g = gain("master", v)?;
+            self.master = v.min(MAX_GAIN);
+            self.param(Param::Master, g);
+            return Ok(());
+        }
+        if let Some(target) = &c.rta {
+            let tap = parse_tap(target)?;
+            if tap != self.tap {
+                self.tap = tap;
+                self.send(Command::Rta(tap));
+                // сэмплы прежней точки в очереди больше не нужны
+                self.poll();
+                self.analyser.reset();
+            }
+        }
+        Ok(())
+    }
+
+    /// Забрать у звукового потока сэмплы для RTA. Звать регулярно, хотя бы раз в 100 мс: очередь
+    /// рассчитана на треть секунды, а что в неё не влезло, пропадает (тогда кадр RTA один раз
+    /// покажет старое).
+    pub fn poll(&mut self) {
+        let n = self.rta_rx.slots();
+        if let Ok(chunk) = self.rta_rx.read_chunk(n) {
+            let (a, b) = chunk.as_slices();
+            if self.tap.is_some() {
+                self.analyser.push(a);
+                self.analyser.push(b);
+            }
+            chunk.commit_all();
+        }
+    }
+
+    /// Освободить эффекты, которые звуковой поток заменил.
+    pub fn collect_garbage(&mut self) -> usize {
+        let mut n = 0;
+        while self.trash.pop().is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// Последний кадр метров, как его считает звуковой поток.
+    pub fn meter_frame(&mut self) -> MeterFrame {
+        while let Ok(frame) = self.meters_rx.pop() {
+            self.last = frame;
+        }
+        self.last
+    }
+
+    /// Метры в формате `engine-meters`.
+    pub fn meters(&mut self) -> EngineMeters {
+        let f = self.meter_frame();
+        let inputs = f
+            .inputs
+            .iter()
+            .zip(&self.chans)
+            .map(|(m, c)| {
+                let fader_db = lin_to_db(c.fader);
+                let post_fader = if c.mute { -200.0 } else { m.post + fader_db };
+                [
+                    r1(m.pre),
+                    r1(m.post),
+                    r1(post_fader),
+                    (js_round(m.gr / 20.0 * 100.0) / 100.0).min(1.0),
+                    m.gate,
+                    r1(m.din),
+                    r1(m.dout),
+                ]
+            })
+            .collect();
+        let fx = f.fx.iter().map(|b| b.map(r1)).collect();
+        EngineMeters {
+            inputs,
+            fx,
+            master: f.master.map(r1),
+        }
+    }
+
+    /// Кадр RTA: 122 байта, или `None`, если RTA выключен.
+    pub fn rta_frame(&mut self) -> Option<[u8; BANDS]> {
+        self.tap?;
+        self.poll();
+        Some(self.analyser.frame())
+    }
+}
+
+fn parse_tap(s: &str) -> Result<Option<Tap>, ChangeError> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s == "m" {
+        return Ok(Some(Tap::Master));
+    }
+    let bad = || ChangeError(format!("rta: нужно «i.N», «f.N», «m» или пусто, пришло «{s}»"));
+    let (kind, n) = s.split_once('.').ok_or_else(bad)?;
+    let n: usize = n.parse().map_err(|_| bad())?;
+    match kind {
+        "i" if n < CHANNELS => Ok(Some(Tap::Channel(n))),
+        "f" if n < FX_BUSES => Ok(Some(Tap::Bus(n))),
+        _ => Err(bad()),
+    }
+}
