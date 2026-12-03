@@ -137,25 +137,27 @@ pub fn job(text: &str, size: f32, color: Color32) -> LayoutJob {
     job
 }
 
-/// Показать текст урока во всю ширину места.
+/// Показать текст урока во всю ширину места. Кегль — кегль обычного текста этого места: на
+/// крупной панели урока и текст крупный.
 pub fn show(ui: &mut Ui, text: &str) {
-    const SIZE: f32 = 13.5;
+    let size = theme::body_size(ui.style());
     for block in blocks(text) {
         match block {
             Block::Heading(text) => {
-                ui.add_space(2.0);
-                ui.label(strong(job(&text, 15.5, theme::TEXT)));
+                ui.add_space((size * 0.15).round());
+                ui.label(strong(job(&text, size * 1.15, theme::TEXT)));
             }
             Block::Paragraph(text) => {
-                ui.label(job(&text, SIZE, theme::TEXT));
+                ui.label(job(&text, size, theme::TEXT));
             }
             Block::Item(marker, text) => {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.allocate_ui_with_layout(vec2(18.0, 18.0), Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = (size * 0.45).round();
+                    let mark = vec2(size * 1.35, size * 1.35).round();
+                    ui.allocate_ui_with_layout(mark, Layout::right_to_left(Align::Min), |ui| {
                         ui.label(egui::RichText::new(marker).color(theme::TEXT_DIM));
                     });
-                    ui.vertical(|ui| ui.label(job(&text, SIZE, theme::TEXT)));
+                    ui.vertical(|ui| ui.label(job(&text, size, theme::TEXT)));
                 });
             }
         }

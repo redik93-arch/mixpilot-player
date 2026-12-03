@@ -182,7 +182,11 @@ pub fn settle(harness: &mut Window) {
     harness.run_steps(2);
 }
 
+/// Щёлкнуть по кнопке с надписью `label`. Кнопку, которую панель урока прокрутила из виду,
+/// сначала прокручивают к себе, как сделал бы человек: прокрутка доходит до места на третьем кадре.
 pub fn click(harness: &mut Window, label: &str) {
+    harness.get_by_label(label).scroll_to_me();
+    harness.run_steps(3);
     harness.get_by_label(label).click();
     harness.run_steps(3);
 }

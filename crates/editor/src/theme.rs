@@ -74,6 +74,28 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
+/// Кегль обычного текста при этом стиле.
+pub fn body_size(style: &egui::Style) -> f32 {
+    TextStyle::Body.resolve(style).size
+}
+
+/// Сделать всё, что рисуется с этим стилем, в `k` раз крупнее: текст, отступы, кнопки, кружки
+/// выбора. Так панель урока бывает крупнее остального окна. Отступы и размеры остаются целыми:
+/// иначе края виджетов легли бы между точками экрана и расплылись.
+pub fn enlarge(style: &mut egui::Style, k: f32) {
+    for font in style.text_styles.values_mut() {
+        font.size *= k;
+    }
+    let spacing = &mut style.spacing;
+    spacing.item_spacing = (spacing.item_spacing * k).round();
+    spacing.button_padding = (spacing.button_padding * k).round();
+    spacing.interact_size = (spacing.interact_size * k).round();
+    spacing.indent = (spacing.indent * k).round();
+    spacing.icon_width = (spacing.icon_width * k).round();
+    spacing.icon_width_inner = (spacing.icon_width_inner * k).round();
+    spacing.icon_spacing = (spacing.icon_spacing * k).round();
+}
+
 /// Настроить вид окна. Вызывается один раз при запуске.
 pub fn apply(ctx: &egui::Context) {
     ctx.set_fonts(fonts());

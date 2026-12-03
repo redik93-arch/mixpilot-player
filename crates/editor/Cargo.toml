@@ -32,6 +32,8 @@ eframe = { version = "0.37", default-features = false, features = [
 
 # Картинки к шагам урока (PNG). Библиотека уже есть в сборке: её берёт eframe.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Вид окна, который редактор помнит между запусками (`view.json`).
+serde_json = { workspace = true }
 
 # Окна выбора файла. Только Windows: на других системах редактор открывает файлы из командной строки.
 [target.'cfg(windows)'.dependencies]
@@ -39,4 +41,3 @@ rfd = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }
-serde_json = { workspace = true }

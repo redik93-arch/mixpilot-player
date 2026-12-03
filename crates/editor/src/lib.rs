@@ -22,6 +22,7 @@ pub mod media;
 pub mod meters;
 pub mod mixer;
 pub mod pane;
+pub mod prefs;
 pub mod probe;
 pub mod smoke;
 pub mod theme;

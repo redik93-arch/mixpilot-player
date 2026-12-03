@@ -5,6 +5,7 @@
 
 use crate::editor::{db_text, Editor};
 use crate::lesson::{Awaiting, LessonRun, Queued, Stage, REFERENCE_BUSY};
+use crate::prefs::{self, LESSON_TEXT};
 use crate::{markdown, theme};
 use egui::{
     vec2, Align, Button, Color32, ColorImage, Layout, Response, RichText, Role, Sense, Stroke, TextureHandle,
@@ -51,6 +52,16 @@ struct Picture {
     full: TextureHandle,
 }
 
+/// Размер текста урока: во сколько раз он крупнее текста остального окна.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextScale(f32);
+
+impl Default for TextScale {
+    fn default() -> TextScale {
+        TextScale(prefs::LESSON_TEXT_DEFAULT)
+    }
+}
+
 #[derive(Default)]
 pub struct Pane {
     /// Шаг, к которому относится то, что выбрано ниже.
@@ -72,6 +83,8 @@ pub struct Pane {
     /// Схема, открытая в полный размер.
     zoomed: Option<PathBuf>,
     pictures: HashMap<PathBuf, Option<Picture>>,
+    /// Размер текста урока: кнопки «A−» и «A+» вверху панели.
+    text: TextScale,
 }
 
 fn dim(text: impl Into<String>) -> RichText {
@@ -82,11 +95,21 @@ fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).small().color(theme::TEXT_DIM)
 }
 
+/// Кегль обычного текста панели: от него считаются заголовки, значки и тексты урока.
+fn body(ui: &Ui) -> f32 {
+    theme::body_size(ui.style())
+}
+
+/// Во сколько раз панель крупнее окна: значки и картинки растут вместе с текстом.
+fn scale(ui: &Ui) -> f32 {
+    body(ui) / theme::body_size(&ui.ctx().global_style())
+}
+
 fn caption(ui: &mut Ui, text: &str) {
-    ui.add_space(6.0);
+    ui.add_space((body(ui) * 0.6).round());
     ui.label(
         RichText::new(text)
-            .font(theme::strong(13.5))
+            .font(theme::strong(body(ui) * 1.05))
             .color(theme::TEXT_DIM),
     );
 }
@@ -119,10 +142,12 @@ fn status_text(status: Status) -> &'static str {
 
 /// Значок состояния проверки, нарисованный линиями.
 fn status_icon(ui: &mut Ui, status: Status) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+    let k = scale(ui);
+    let (rect, response) = ui.allocate_exact_size((vec2(16.0, 18.0) * k).round(), Sense::hover());
     let painter = ui.painter();
-    let (center, radius) = (rect.center(), 6.5);
-    let ink = Stroke::new(1.6, theme::WINDOW);
+    let (center, radius) = (rect.center(), 6.5 * k);
+    let ink = Stroke::new(1.6 * k, theme::WINDOW);
+    let vec2 = |x: f32, y: f32| vec2(x, y) * k;
     match status {
         Status::Ok => {
             painter.circle_filled(center, radius, theme::OK);
@@ -143,16 +168,16 @@ fn status_icon(ui: &mut Ui, status: Status) -> Response {
         Status::Warn => {
             painter.circle_filled(center, radius, theme::WARNING);
             painter.line_segment([center + vec2(0.0, -3.4), center + vec2(0.0, 0.8)], ink);
-            painter.circle_filled(center + vec2(0.0, 3.0), 0.9, theme::WINDOW);
+            painter.circle_filled(center + vec2(0.0, 3.0), 0.9 * k, theme::WINDOW);
         }
         Status::Pending | Status::Watching => {
-            painter.circle_stroke(center, radius - 0.75, Stroke::new(1.5, theme::TEXT_FAINT));
+            painter.circle_stroke(center, radius - 0.75 * k, Stroke::new(1.5 * k, theme::TEXT_FAINT));
         }
         Status::Skipped => {
-            painter.circle_stroke(center, radius - 0.75, Stroke::new(1.5, theme::TEXT_FAINT));
+            painter.circle_stroke(center, radius - 0.75 * k, Stroke::new(1.5 * k, theme::TEXT_FAINT));
             painter.line_segment(
                 [center + vec2(-2.6, 0.0), center + vec2(2.6, 0.0)],
-                Stroke::new(1.5, theme::TEXT_FAINT),
+                Stroke::new(1.5 * k, theme::TEXT_FAINT),
             );
         }
     }
@@ -250,8 +275,22 @@ impl Pane {
     pub fn reset(&mut self) {
         *self = Pane {
             pictures: std::mem::take(&mut self.pictures),
+            text: self.text,
             ..Pane::default()
         };
+    }
+
+    /// Размер текста урока: во сколько раз он крупнее текста окна.
+    pub fn text_scale(&self) -> f32 {
+        self.text.0
+    }
+
+    /// Поставить размер текста урока. Он остаётся в пределах [`LESSON_TEXT`].
+    pub fn set_text_scale(&mut self, scale: f32) {
+        let (low, high) = (LESSON_TEXT[0], LESSON_TEXT[LESSON_TEXT.len() - 1]);
+        if scale.is_finite() {
+            self.text = TextScale(scale.clamp(low, high));
+        }
     }
 
     /// Открыть файл теории в отдельном окне.
@@ -280,6 +319,8 @@ impl Pane {
     /// Нарисовать панель. Возвращает, что нажали.
     pub fn show(&mut self, ui: &mut Ui, run: &LessonRun, editor: &Editor) -> Vec<PaneAction> {
         let mut actions = Vec::new();
+        theme::enlarge(ui.style_mut(), self.text.0);
+        egui::Panel::top("lesson-head").show(ui, |ui| self.head(ui, run));
         match run.stage() {
             Stage::Ready => {
                 egui::ScrollArea::vertical()
@@ -313,6 +354,7 @@ impl Pane {
                 if self.quiz_answers.len() != total {
                     self.quiz_answers = vec![None; total];
                 }
+                egui::Panel::bottom("lesson-finish").show(ui, |ui| finish_footer(ui, run, &mut actions));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.finished(ui, run, session, &mut actions));
@@ -325,13 +367,23 @@ impl Pane {
     pub fn windows(&mut self, ctx: &egui::Context) {
         if let Some((file, text)) = &self.theory {
             let mut open = true;
+            let k = self.text.0;
+            // теория — тот же текст урока: она крупная, как панель
+            let room = ctx.content_rect().size() - vec2(80.0, 120.0);
+            let size = vec2(520.0 * k, 480.0 * k)
+                .min(room)
+                .max(vec2(320.0, 240.0))
+                .round();
             egui::Window::new(format!("Теория · {file}"))
                 .id(egui::Id::unique("lesson-theory"))
                 .open(&mut open)
                 .collapsible(false)
-                .default_size([520.0, 480.0])
+                .default_size(size)
                 .vscroll(true)
-                .show(ctx, |ui| markdown::show(ui, text));
+                .show(ctx, |ui| {
+                    theme::enlarge(ui.style_mut(), k);
+                    markdown::show(ui, text);
+                });
             if !open {
                 self.theory = None;
             }
@@ -359,6 +411,46 @@ impl Pane {
                 self.zoomed = None;
             }
         }
+    }
+
+    // ---- верх панели ----
+
+    /// Верх панели, который не прокручивается: название урока и размер его текста.
+    fn head(&mut self, ui: &mut Ui, run: &LessonRun) {
+        // на первом экране урок назван крупно ниже, а дальше его название стоит здесь
+        let title = match run.stage() {
+            Stage::Ready => String::new(),
+            Stage::Running | Stage::Finished => run.lesson().full_title(),
+        };
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let at = prefs::nearest_lesson_text(self.text.0);
+                let bigger = ui
+                    .add_enabled(
+                        at + 1 < LESSON_TEXT.len(),
+                        Button::new(RichText::new("A+").strong()),
+                    )
+                    .on_hover_text("Текст урока крупнее");
+                bigger.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока крупнее"));
+                if bigger.clicked() {
+                    self.text = TextScale(LESSON_TEXT[at + 1]);
+                }
+                let smaller = ui
+                    .add_enabled(at > 0, Button::new(RichText::new("A−").strong()))
+                    .on_hover_text("Текст урока мельче");
+                smaller.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока мельче"));
+                if smaller.clicked() {
+                    self.text = TextScale(LESSON_TEXT[at - 1]);
+                }
+                if !title.is_empty() {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(dim(title)).truncate());
+                    });
+                }
+            });
+        });
+        ui.add_space(2.0);
     }
 
     // ---- первый экран ----
@@ -447,7 +539,7 @@ impl Pane {
         }
         ui.add_space(10.0);
         if ui
-            .add(primary("Начать урок").min_size(vec2(140.0, 30.0)))
+            .add(primary("Начать урок").min_size((vec2(140.0, 30.0) * scale(ui)).round()))
             .clicked()
         {
             actions.push(PaneAction::Start);
@@ -473,18 +565,14 @@ impl Pane {
         let exam = session.regime() == Regime::Exam;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(dim(lesson.full_title()));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(small(session.regime().title()))
-                    .on_hover_text(session.regime().about());
-            });
-        });
-        ui.horizontal(|ui| {
             ui.label(dim(format!(
                 "Шаг {} из {}",
                 session.active() + 1,
                 session.steps().len()
             )));
+            ui.label(dim("·"));
+            ui.label(dim(session.regime().title()))
+                .on_hover_text(session.regime().about());
             if let (Some(file), false) = (&step.theory, exam) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.link("Теория шага").clicked() {
@@ -516,7 +604,11 @@ impl Pane {
                 match self.picture(ui.ctx(), &path).map(|picture| picture.small.clone()) {
                     Some(texture) => {
                         let size = texture.size_vec2();
-                        let shown = size * (width / size.x).min(1.0);
+                        // схема во всю ширину, но не выше двух пятых панели: под ней должно быть
+                        // видно и объяснение, и задание; крупно она открывается щелчком
+                        let tallest = ui.clip_rect().height() * 0.4;
+                        let fit = (width / size.x).min(tallest / size.y).min(1.0);
+                        let shown = (size * fit).round();
                         let response = ui
                             .add(egui::Image::new((texture.id(), shown)).sense(Sense::click()))
                             .on_hover_text("Открыть схему крупно");
@@ -563,7 +655,7 @@ impl Pane {
                         Status::Pending | Status::Watching | Status::Skipped => theme::TEXT_DIM,
                         _ => theme::TEXT,
                     };
-                    ui.label(markdown::job(&check.message, 13.5, color));
+                    ui.label(markdown::job(&check.message, body(ui), color));
                     let mut note = check_note(check);
                     if check.severity == Severity::Soft && check.status != Status::Ok {
                         note = if note.is_empty() {
@@ -601,7 +693,7 @@ impl Pane {
             for (number, hint) in step.hints_shown.iter().enumerate() {
                 ui.horizontal_top(|ui| {
                     ui.label(dim(format!("{}.", number + 1)));
-                    ui.vertical(|ui| ui.label(markdown::job(hint, 13.5, theme::TEXT)));
+                    ui.vertical(|ui| ui.label(markdown::job(hint, body(ui), theme::TEXT)));
                 });
             }
         }
@@ -753,9 +845,7 @@ impl Pane {
         session: &LessonSession,
         actions: &mut Vec<PaneAction>,
     ) {
-        let lesson = run.lesson();
         ui.add_space(4.0);
-        ui.label(dim(lesson.full_title()));
         ui.heading("Урок закончен");
         let counts = counts(session);
         let whole = mixpilot_editor_lesson::report::completed(session);
@@ -828,30 +918,34 @@ impl Pane {
             Queued::Failed(why) => format!("Итог урока не встал в очередь MChat. {why}"),
         }));
         problems(ui, run);
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            // пока записывается решение преподавателя, занятие остаётся на месте
-            let free = !run.recording_reference();
-            if ui
-                .add_enabled(free, Button::new("Пройти ещё раз"))
-                .on_disabled_hover_text(REFERENCE_BUSY)
-                .clicked()
-            {
-                actions.push(PaneAction::Again);
-            }
-            if ui
-                .add_enabled(free, Button::new("Закрыть урок"))
-                .on_hover_text("Убрать панель урока. Проект останется открытым.")
-                .on_disabled_hover_text(REFERENCE_BUSY)
-                .clicked()
-            {
-                actions.push(PaneAction::Close);
-            }
-        });
         ui.add_space(8.0);
     }
+}
+
+/// Низ панели после урока: пройти его ещё раз или закрыть. Он не прокручивается: длинный итог не
+/// прячет эти кнопки.
+fn finish_footer(ui: &mut Ui, run: &LessonRun, actions: &mut Vec<PaneAction>) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        // пока записывается решение преподавателя, занятие остаётся на месте
+        let free = !run.recording_reference();
+        if ui
+            .add_enabled(free, Button::new("Пройти ещё раз"))
+            .on_disabled_hover_text(REFERENCE_BUSY)
+            .clicked()
+        {
+            actions.push(PaneAction::Again);
+        }
+        if ui
+            .add_enabled(free, Button::new("Закрыть урок"))
+            .on_hover_text("Убрать панель урока. Проект останется открытым.")
+            .on_disabled_hover_text(REFERENCE_BUSY)
+            .clicked()
+        {
+            actions.push(PaneAction::Close);
+        }
+    });
+    ui.add_space(6.0);
 }
 
 /// Решение преподавателя словами и числами: то же, что на ленте нарисовано пунктиром.
@@ -863,7 +957,7 @@ fn solution_block(ui: &mut Ui, session: &LessonSession) {
     for line in session.reference().map(ghost::describe).unwrap_or_default() {
         ui.horizontal_top(|ui| {
             ui.label(dim("•"));
-            ui.vertical(|ui| ui.label(RichText::new(line).size(13.5)));
+            ui.vertical(|ui| ui.label(line));
         });
     }
 }
@@ -948,7 +1042,7 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
         ui.add_space(2.0);
         ui.label(markdown::job(
             &format!("**{}. {}**", number + 1, item.q),
-            13.5,
+            body(ui),
             theme::TEXT,
         ));
         for (option, text) in item.options.iter().enumerate() {
@@ -971,7 +1065,7 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
                     } else {
                         theme::TEXT_DIM
                     };
-                    ui.vertical(|ui| ui.label(markdown::job(text, 13.5, color)));
+                    ui.vertical(|ui| ui.label(markdown::job(text, body(ui), color)));
                 });
             } else {
                 ui.push_id((salt, number, option), |ui| {

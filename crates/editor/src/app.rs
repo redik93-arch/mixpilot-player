@@ -8,6 +8,7 @@ use crate::effects::EffectsWindow;
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::mixer::{Mixer, MIXER_HEIGHT};
 use crate::pane::{Pane, PaneAction};
+use crate::prefs::{self, Prefs};
 use crate::theme;
 use crate::timeline::Timeline;
 use egui::{
@@ -130,6 +131,10 @@ pub struct EditorApp {
     mixer: Mixer,
     /// Окно «Параметры проекта», пока оно открыто.
     settings: Option<ProjectSettings>,
+    /// Вид окна, который запомнен: масштаб окна и размер текста урока.
+    prefs: Prefs,
+    /// Куда он записывается. `None` — никуда: так в тестах.
+    prefs_file: Option<PathBuf>,
 }
 
 /// Окно «Параметры проекта» (Alt+Enter).
@@ -184,6 +189,42 @@ impl EditorApp {
             mixer: Mixer::default(),
             settings: None,
             opener: Box::new(open_in_system),
+            prefs: Prefs::default(),
+            prefs_file: None,
+        }
+    }
+
+    /// Помнить вид окна в файле `file`: прочитать его оттуда сейчас и записывать туда, когда
+    /// масштаб окна или размер текста урока поменяют.
+    pub fn remember_view(&mut self, file: Option<PathBuf>, ctx: &egui::Context) {
+        if let Some(file) = &file {
+            self.prefs = Prefs::load(file);
+        }
+        self.prefs_file = file;
+        ctx.set_zoom_factor(self.prefs.zoom);
+        self.pane.set_text_scale(self.prefs.lesson_text);
+    }
+
+    /// Вид окна сейчас: масштаб и размер текста урока.
+    pub fn view_prefs(&self, ctx: &egui::Context) -> Prefs {
+        Prefs {
+            zoom: ctx.zoom_factor(),
+            lesson_text: self.pane.text_scale(),
+        }
+    }
+
+    /// Масштаб окна или размер текста урока поменяли: запомнить. Файл пишется только при перемене.
+    fn keep_view(&mut self, ctx: &egui::Context) {
+        let now = self.view_prefs(ctx);
+        if now == self.prefs {
+            return;
+        }
+        self.prefs = now;
+        if let Some(file) = &self.prefs_file {
+            if let Err(why) = now.save(file) {
+                self.editor
+                    .notify(NoticeKind::Warning, format!("Вид окна не запомнился: {why}"));
+            }
         }
     }
 
@@ -326,10 +367,13 @@ impl EditorApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         if self.lesson.is_some() {
+            // урок читают, а не пробегают глазами: панель занимает больше трети окна, и её край
+            // можно двигать
+            let width = ctx.content_rect().width();
             egui::Panel::right("lesson")
                 .resizable(true)
-                .default_size(400.0)
-                .size_range(330.0..=640.0)
+                .default_size((width * LESSON_SHARE).clamp(LESSON_MIN_WIDTH, LESSON_MAX_WIDTH))
+                .size_range(LESSON_MIN_WIDTH.min(width * 0.5)..=(width * 0.7).max(LESSON_MIN_WIDTH))
                 .show(ui, |ui| self.lesson_pane(ui));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -358,6 +402,7 @@ impl EditorApp {
         self.ask_recovery(&ctx);
         self.ask_lesson(&ctx);
         self.project_settings(&ctx);
+        self.keep_view(&ctx);
 
         let title = self.editor.title();
         if title != self.title {
@@ -1165,6 +1210,7 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
+                ui.menu_button("Масштаб окна", zoom_menu);
                 self.spectrogram_switch(ui);
                 ui.separator();
                 self.menu_item(ui, Command::Mixer);
@@ -1590,6 +1636,28 @@ impl EditorApp {
         });
         ui.add_space(5.0);
     }
+}
+
+/// Какую долю окна по ширине занимает панель урока, когда её открывают, и её пределы.
+const LESSON_SHARE: f32 = 0.36;
+const LESSON_MIN_WIDTH: f32 = 380.0;
+const LESSON_MAX_WIDTH: f32 = 760.0;
+
+/// Масштаб всего окна: как Ctrl+плюс в браузере.
+fn zoom_menu(ui: &mut Ui) {
+    let now = ui.ctx().zoom_factor();
+    for zoom in prefs::ZOOMS {
+        let text = format!("{:.0} %", zoom * 100.0);
+        if ui.radio((now - zoom).abs() < 0.01, text).clicked() {
+            ui.ctx().set_zoom_factor(zoom);
+        }
+    }
+    ui.separator();
+    ui.label(
+        RichText::new("Ctrl+плюс — крупнее, Ctrl+минус — мельче")
+            .small()
+            .color(theme::TEXT_DIM),
+    );
 }
 
 /// Сколько мест щелчков показывает окно измерений.

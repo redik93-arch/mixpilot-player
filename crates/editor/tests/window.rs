@@ -15,6 +15,7 @@ use egui::{accesskit::Role, Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::commands::Command;
 use mixpilot_editor::editor::NoticeKind;
+use mixpilot_editor::prefs::Prefs;
 use mixpilot_editor_core::{file, Time};
 
 #[test]
@@ -589,4 +590,35 @@ fn export_shows_what_is_in_the_file() {
     key(&mut harness, CTRL, Key::N);
     click(&mut harness, "Не сохранять");
     assert!(!results(&harness) && !harness.state().enabled(Command::Results));
+}
+
+/// Масштаб всего окна: в меню «Вид» и клавишами Ctrl+плюс и Ctrl+минус, как в браузере. Окно
+/// помнит его в файле вида.
+#[test]
+fn the_window_zoom_is_chosen_and_remembered() {
+    let (mut harness, _) = window(vec![]);
+    let file = scratch("window-zoom").join("editor").join("view.json");
+    let ctx = harness.ctx.clone();
+    harness.state_mut().remember_view(Some(file.clone()), &ctx);
+    harness.run_steps(2);
+    assert_eq!(harness.ctx.zoom_factor(), 1.0);
+
+    click(&mut harness, "Вид");
+    click(&mut harness, "Масштаб окна");
+    click(&mut harness, "150 %");
+    harness.run_steps(2);
+    assert_eq!(harness.ctx.zoom_factor(), 1.5);
+    assert_eq!(Prefs::load(&file).zoom, 1.5);
+
+    key(&mut harness, CTRL, Key::Minus);
+    harness.run_steps(2);
+    assert_eq!(harness.ctx.zoom_factor(), 1.4);
+    assert_eq!(Prefs::load(&file).zoom, 1.4);
+
+    // окно, открытое заново, берёт масштаб из файла
+    let (mut again, _) = window(vec![]);
+    let ctx = again.ctx.clone();
+    again.state_mut().remember_view(Some(file.clone()), &ctx);
+    again.run_steps(2);
+    assert_eq!(again.ctx.zoom_factor(), 1.4);
 }

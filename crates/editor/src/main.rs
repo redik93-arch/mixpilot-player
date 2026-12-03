@@ -13,6 +13,7 @@ use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::{self, Autosave};
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
+use mixpilot_editor::prefs;
 use mixpilot_editor::smoke::{Outcome, Smoke};
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_lesson::session::Regime;
@@ -154,8 +155,11 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
             let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
             // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
             app.editor.follow_output(Player::open_default);
-            let dir = autosave::default_dir(&|name| std::env::var(name).ok());
-            app.editor.set_autosave(Autosave::new(dir, autosave::EVERY));
+            let env = |name: &str| std::env::var(name).ok();
+            app.editor
+                .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
+            // масштаб окна и размер текста урока — как в прошлый раз
+            app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
             if let Some(setup) = lesson {
                 let wake = cc.egui_ctx.clone();
                 app.set_lesson(LessonRun::new(

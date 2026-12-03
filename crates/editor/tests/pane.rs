@@ -17,6 +17,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::editor::{NoticeKind, Saved};
 use mixpilot_editor::lesson::{Stage, REFERENCE_BUSY};
 use mixpilot_editor::pane::PaneAction;
+use mixpilot_editor::prefs::{self, Prefs};
 use mixpilot_editor::probe;
 use mixpilot_editor_core::{file, Action, FadeShape, Time};
 use mixpilot_editor_lesson::session::{Regime, Status};
@@ -952,9 +953,12 @@ fn the_toolbar_keeps_every_button_beside_the_lesson_pane() {
         "Крупнее",
         "Весь проект",
     ];
+    // панель урока занимает больше трети окна: кнопкам команд хватает одной строки от ширины
+    // 1920 и шире
     for (width, one_row) in [
+        (2560.0, true),
         (1920.0, true),
-        (1600.0, true),
+        (1600.0, false),
         (1500.0, false),
         (1024.0, false),
         (820.0, false),
@@ -990,4 +994,67 @@ fn the_toolbar_keeps_every_button_beside_the_lesson_pane() {
             assert_eq!(rect("Мельче").top(), rect("Весь проект").top());
         }
     }
+}
+
+/// Кнопки «A−» и «A+» вверху панели меняют размер текста урока, а окно его помнит: в файле вида и
+/// после «Пройти ещё раз».
+#[test]
+fn the_lesson_text_grows_and_shrinks_and_is_remembered() {
+    let mut window = open("pane-text-size", Some(Regime::Learn));
+    let file = window.dir.join("editor").join("view.json");
+    let harness = &mut window.harness;
+    let ctx = harness.ctx.clone();
+    harness.state_mut().remember_view(Some(file.clone()), &ctx);
+    harness.run_steps(2);
+    let text = |harness: &Window| harness.state().view_prefs(&harness.ctx).lesson_text;
+    // по умолчанию текст урока крупнее текста окна
+    assert_eq!(text(harness), prefs::LESSON_TEXT_DEFAULT);
+    assert_eq!(text(harness), 1.3);
+    // файла ещё нет: вид окна не менялся, писать нечего
+    assert!(!file.exists());
+
+    start(harness);
+    let heading = |harness: &Window| harness.get_by_label("Поставь маркер").rect().height();
+    let normal = heading(harness);
+    // название урока стоит вверху панели, рядом с кнопками размера
+    harness.get_by_label("Проба · Пробная обрезка");
+    click(harness, "Текст урока крупнее");
+    assert_eq!(text(harness), 1.5);
+    assert!(
+        heading(harness) > normal * 1.1,
+        "{} после {normal}",
+        heading(harness)
+    );
+    assert_eq!(Prefs::load(&file).lesson_text, 1.5);
+
+    for _ in 0..3 {
+        click(harness, "Текст урока мельче");
+    }
+    assert_eq!(text(harness), 1.0);
+    assert!(heading(harness) < normal);
+    // мельче текста окна не бывает: кнопка гаснет
+    assert!(!enabled(harness, "Текст урока мельче"));
+    assert_eq!(Prefs::load(&file).lesson_text, 1.0);
+
+    // на самом крупном гаснет «A+»
+    for _ in 1..prefs::LESSON_TEXT.len() {
+        click(harness, "Текст урока крупнее");
+    }
+    assert!(!enabled(harness, "Текст урока крупнее"));
+    assert_eq!(text(harness), *prefs::LESSON_TEXT.last().unwrap());
+
+    // новое занятие того же урока — тот же размер
+    click(harness, "Текст урока мельче");
+    let chosen = text(harness);
+    click(harness, "Закончить раньше…");
+    click(harness, "Закончить урок");
+    click(harness, "Пройти ещё раз");
+    assert_eq!(stage(harness), Stage::Ready);
+    assert_eq!(text(harness), chosen);
+
+    // окно, открытое заново, берёт размер из файла
+    let mut again = open("pane-text-size-again", Some(Regime::Learn));
+    let ctx = again.harness.ctx.clone();
+    again.harness.state_mut().remember_view(Some(file.clone()), &ctx);
+    assert_eq!(text(&again.harness), chosen);
 }
