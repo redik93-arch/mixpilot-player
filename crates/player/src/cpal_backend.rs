@@ -2,8 +2,15 @@
 //!
 //! Звуковой обработчик только просит у ядра очередной блок и переводит его в формат драйвера.
 //! В нём нет ожиданий, выделения памяти и обращений к диску.
+//!
+//! Поток WASAPI заводит сама cpal, с обычным приоритетом. Поэтому при первом запросе звука
+//! обработчик просит для своего потока приоритет звука у планировщика мультимедиа Windows
+//! (MMCSS, задача «Pro Audio»), как звуковой поток браузера. Поток ASIO принадлежит драйверу,
+//! его не трогаем.
 
-use crate::device::{AudioStats, Clock, Device, DeviceEntry, DeviceLost, OpenError, OpenInfo, Opened};
+use crate::device::{
+    AudioStats, Clock, Device, DeviceEntry, DeviceLost, OpenError, OpenInfo, Opened, ThreadPriority,
+};
 use crate::mixdown::Source;
 use crate::protocol::OpenRequest;
 use crate::Msg;
@@ -152,14 +159,15 @@ pub fn open(
     let (source, controller, outs) = crate::device::source(req.rate, channels, console);
     let stats = Arc::new(AudioStats::default());
     let (s, e) = (stats.clone(), (events.clone(), serial));
+    let b = Boost::new(req.host == "wasapi");
     let built = match format {
-        SampleFormat::I16 => build::<i16>(&device, config, source, clock, s, e),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, source, clock, s, e),
-        SampleFormat::I32 => build::<i32>(&device, config, source, clock, s, e),
-        SampleFormat::F32 => build::<f32>(&device, config, source, clock, s, e),
-        SampleFormat::F64 => build::<f64>(&device, config, source, clock, s, e),
-        SampleFormat::U8 => build::<u8>(&device, config, source, clock, s, e),
-        SampleFormat::U16 => build::<u16>(&device, config, source, clock, s, e),
+        SampleFormat::I16 => build::<i16>(&device, config, source, clock, s, e, b),
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, source, clock, s, e, b),
+        SampleFormat::I32 => build::<i32>(&device, config, source, clock, s, e, b),
+        SampleFormat::F32 => build::<f32>(&device, config, source, clock, s, e, b),
+        SampleFormat::F64 => build::<f64>(&device, config, source, clock, s, e, b),
+        SampleFormat::U8 => build::<u8>(&device, config, source, clock, s, e, b),
+        SampleFormat::U16 => build::<u16>(&device, config, source, clock, s, e, b),
         other => {
             return Err(OpenError::new(
                 "config",
@@ -216,6 +224,7 @@ fn build<T>(
     clock: Clock,
     stats: Arc<AudioStats>,
     (events, serial): (Sender<Msg>, u64),
+    mut boost: Boost,
 ) -> Result<cpal::Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
@@ -228,6 +237,7 @@ where
     let data_stats = stats.clone();
 
     let data = move |data: &mut [T], info: &OutputCallbackInfo| {
+        boost.ensure(&data_stats);
         let now_ns = clock.now_ns();
         let timestamp = info.timestamp();
         let delay_ns = timestamp
@@ -258,6 +268,7 @@ where
             }
             playback_ns += part_frames as u64 * 1_000_000_000 / rate;
         }
+        data_stats.rendered(clock.now_ns().saturating_sub(now_ns), block_ns);
     };
 
     let error = move |error: cpal::Error| match error.kind() {
@@ -283,4 +294,97 @@ where
     };
 
     device.build_output_stream(config, data, error, None)
+}
+
+/// Приоритет звука для потока, в котором зовут обработчик: просим один раз, при первом запросе
+/// звука. Регистрацию в MMCSS Windows снимает, когда поток кончается: cpal уничтожает обработчик
+/// (а с ним и `Boost`) в том же потоке.
+struct Boost {
+    wanted: bool,
+    _mmcss: Option<Mmcss>,
+}
+
+impl Boost {
+    fn new(wanted: bool) -> Boost {
+        Boost { wanted, _mmcss: None }
+    }
+
+    fn ensure(&mut self, stats: &AudioStats) {
+        if !self.wanted {
+            return;
+        }
+        self.wanted = false;
+        let (mmcss, priority) = boost_current_thread();
+        self._mmcss = mmcss;
+        stats.thread.store(priority as u8, Relaxed);
+    }
+}
+
+/// Поток зарегистрирован в MMCSS; при уничтожении регистрация снимается.
+struct Mmcss(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: ручка MMCSS — просто номер регистрации. Её получают и отдают обратно в звуковом потоке
+// (см. `Boost`), а `Send` нужен только потому, что cpal переносит обработчик в этот поток.
+unsafe impl Send for Mmcss {}
+
+impl Drop for Mmcss {
+    fn drop(&mut self) {
+        // SAFETY: ручку вернул AvSetMmThreadCharacteristicsW, и отдаём её ровно один раз.
+        unsafe {
+            windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.0);
+        }
+    }
+}
+
+/// Попросить приоритет звука для текущего потока: задача MMCSS «Pro Audio» (её же берёт
+/// звуковой поток браузера), а если MMCSS откажет — TIME_CRITICAL.
+fn boost_current_thread() -> (Option<Mmcss>, ThreadPriority) {
+    use windows_sys::Win32::System::Threading::{
+        AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, GetCurrentThread, SetThreadPriority,
+        AVRT_PRIORITY_HIGH, THREAD_PRIORITY_TIME_CRITICAL,
+    };
+    let mut task_index = 0u32;
+    // SAFETY: имя задачи — строка с нулём в конце, task_index — локальная переменная.
+    let handle = unsafe { AvSetMmThreadCharacteristicsW(windows_sys::w!("Pro Audio"), &mut task_index) };
+    if !handle.is_null() {
+        // SAFETY: ручка только что получена и ещё не отдана.
+        unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) };
+        return (Some(Mmcss(handle)), ThreadPriority::ProAudio);
+    }
+    // SAFETY: GetCurrentThread — псевдоручка текущего потока, закрывать её не нужно.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) } != 0 {
+        return (None, ThreadPriority::TimeCritical);
+    }
+    (None, ThreadPriority::Normal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_thread_gets_a_priority() {
+        let got = std::thread::spawn(|| {
+            let stats = AudioStats::default();
+            let mut boost = Boost::new(true);
+            boost.ensure(&stats);
+            let first = stats.thread.load(Relaxed);
+            // второй запрос звука ничего не меняет
+            stats.thread.store(0, Relaxed);
+            boost.ensure(&stats);
+            (first, stats.thread.load(Relaxed))
+        })
+        .join()
+        .unwrap();
+        let first = ThreadPriority::from_u8(got.0);
+        assert!(
+            matches!(first, ThreadPriority::ProAudio | ThreadPriority::TimeCritical),
+            "{first:?}"
+        );
+        assert_eq!(got.1, 0);
+
+        let stats = AudioStats::default();
+        Boost::new(false).ensure(&stats);
+        assert_eq!(stats.thread.load(Relaxed), 0, "поток ASIO не трогаем");
+    }
 }

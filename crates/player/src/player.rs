@@ -4,7 +4,7 @@
 //! Всё здесь живёт в одном обычном потоке. Со звуковым потоком он общается только через очередь
 //! команд и снимок состояния ядра, файлы читают отдельные потоки-загрузчики.
 
-use crate::device::{self, Clock, DeviceLost, Opened};
+use crate::device::{self, Clock, DeviceLost, Opened, ThreadPriority};
 use crate::protocol::{LoadRequest, OpenRequest, Request, ToneRequest, TrackRequest, PROTOCOL};
 use crate::{Msg, Out};
 use mixpilot_console::{new_console, Change, Console, ConsoleControl};
@@ -150,8 +150,11 @@ pub struct Player {
     floor: Option<f64>,
     watch_callbacks: u64,
     watch_changed: Instant,
-    xruns_seen: (u64, u64),
+    /// Провалы драйвера, запросы с опозданием и блоки, которые считались слишком долго.
+    xruns_seen: (u64, u64, u64),
     xruns_reported: Instant,
+    /// Приоритет звукового потока, о котором уже рассказали (`ThreadPriority`).
+    thread_seen: u8,
     /// Пульт домашнего режима: живёт дольше звуковой карты, при открытии новой отдаёт ей своё
     /// состояние.
     console: Option<ConsoleControl>,
@@ -190,8 +193,9 @@ impl Player {
             floor: None,
             watch_callbacks: 0,
             watch_changed: now,
-            xruns_seen: (0, 0),
+            xruns_seen: (0, 0, 0),
             xruns_reported: now,
+            thread_seen: 0,
             console: None,
             rta_sent: now,
             quit: false,
@@ -451,7 +455,8 @@ impl Player {
         self.gate = 0;
         self.watch_callbacks = 0;
         self.watch_changed = Instant::now();
-        self.xruns_seen = (0, 0);
+        self.xruns_seen = (0, 0, 0);
+        self.thread_seen = 0;
         self.restore()?;
         if !dropped.is_empty() {
             reply["dropped"] = json!(dropped);
@@ -1090,12 +1095,24 @@ impl Player {
                 });
                 return;
             }
-            let xruns = (open.stats.xruns.load(Relaxed), open.stats.late.load(Relaxed));
+            let stats = &open.stats;
+            let xruns = (
+                stats.xruns.load(Relaxed),
+                stats.late.load(Relaxed),
+                stats.slow.load(Relaxed),
+            );
             if xruns != self.xruns_seen && self.xruns_reported.elapsed() >= XRUN_REPORT_EVERY {
                 self.xruns_seen = xruns;
                 self.xruns_reported = Instant::now();
                 self.out
-                    .send(&json!({ "event": "xrun", "xruns": xruns.0, "late": xruns.1 }));
+                    .send(&json!({ "event": "xrun", "xruns": xruns.0, "late": xruns.1, "slow": xruns.2 }));
+            }
+            let thread = stats.thread.load(Relaxed);
+            if thread != self.thread_seen {
+                self.thread_seen = thread;
+                if let Some(priority) = ThreadPriority::from_u8(thread).name() {
+                    self.out.send(&json!({ "event": "thread", "priority": priority }));
+                }
             }
         }
 
@@ -1165,6 +1182,9 @@ impl Player {
                 "maxGapMs": round2(stats.max_gap_us.swap(0, Relaxed) as f64 / 1000.0),
                 "late": stats.late.load(Relaxed),
                 "xruns": stats.xruns.load(Relaxed),
+                "renderMaxMs": round2(stats.render_max_us.swap(0, Relaxed) as f64 / 1000.0),
+                "slow": stats.slow.load(Relaxed),
+                "thread": ThreadPriority::from_u8(stats.thread.load(Relaxed)).name(),
             });
             device
         });

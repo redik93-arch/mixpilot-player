@@ -11,7 +11,7 @@ use crate::Msg;
 use mixpilot_console::{Console, CHANNELS};
 use mixpilot_engine::wav::WavWriter;
 use mixpilot_engine::{new_engine, Controller};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,6 +49,51 @@ pub struct AudioStats {
     pub block: AtomicU32,
     /// Задержка от запроса до выхода звуковой карты, микросекунды.
     pub latency_us: AtomicU64,
+    /// Самый долгий расчёт одного блока с прошлого чтения, микросекунды.
+    pub render_max_us: AtomicU64,
+    /// Сколько блоков считалось дольше трёх четвертей своей длины: процессор не успевает,
+    /// и при малейшей помехе драйвер останется без звука.
+    pub slow: AtomicU64,
+    /// Какой приоритет звуковой поток получил у Windows (`ThreadPriority`).
+    pub thread: AtomicU8,
+}
+
+/// Приоритет звукового потока. Поток WASAPI создаёт библиотека cpal с обычным приоритетом, и
+/// тогда браузер с видео, сервер и любая фоновая работа отнимают у него время: блок не готов к
+/// сроку — в колонках щелчок. Поэтому поток просит у Windows приоритет звука, как браузер.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ThreadPriority {
+    /// Поток не наш (драйвер ASIO, карта без звука) или звук ещё ни разу не просили.
+    Unknown = 0,
+    /// Планировщик мультимедиа Windows (MMCSS), задача «Pro Audio» — как у звукового потока
+    /// браузера.
+    ProAudio = 1,
+    /// MMCSS отказал: самый высокий обычный приоритет потока (TIME_CRITICAL).
+    TimeCritical = 2,
+    /// Windows не дала ни того ни другого: поток с обычным приоритетом.
+    Normal = 3,
+}
+
+impl ThreadPriority {
+    pub fn from_u8(v: u8) -> ThreadPriority {
+        match v {
+            1 => ThreadPriority::ProAudio,
+            2 => ThreadPriority::TimeCritical,
+            3 => ThreadPriority::Normal,
+            _ => ThreadPriority::Unknown,
+        }
+    }
+
+    /// Имя в протоколе; `None` — сообщать нечего.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            ThreadPriority::Unknown => None,
+            ThreadPriority::ProAudio => Some("pro-audio"),
+            ThreadPriority::TimeCritical => Some("time-critical"),
+            ThreadPriority::Normal => Some("normal"),
+        }
+    }
 }
 
 impl AudioStats {
@@ -65,6 +110,45 @@ impl AudioStats {
             }
         }
         *last_ns = Some(now_ns);
+    }
+
+    /// Отметить, сколько считался блок длиной `block_ns`.
+    pub fn rendered(&self, spent_ns: u64, block_ns: u64) {
+        self.render_max_us.fetch_max(spent_ns / 1000, Relaxed);
+        if spent_ns.saturating_mul(4) > block_ns.saturating_mul(3) {
+            self.slow.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn long_render_counts_as_slow() {
+        let stats = AudioStats::default();
+        // блок 10 мс: 7 мс — в срок, 8 мс — дольше трёх четвертей
+        stats.rendered(7_000_000, 10_000_000);
+        assert_eq!(stats.slow.load(Relaxed), 0);
+        stats.rendered(8_000_000, 10_000_000);
+        stats.rendered(2_000_000, 10_000_000);
+        assert_eq!(stats.slow.load(Relaxed), 1);
+        assert_eq!(stats.render_max_us.load(Relaxed), 8_000);
+    }
+
+    #[test]
+    fn priority_names() {
+        for p in [
+            ThreadPriority::Unknown,
+            ThreadPriority::ProAudio,
+            ThreadPriority::TimeCritical,
+            ThreadPriority::Normal,
+        ] {
+            assert_eq!(ThreadPriority::from_u8(p as u8), p);
+        }
+        assert_eq!(ThreadPriority::ProAudio.name(), Some("pro-audio"));
+        assert_eq!(ThreadPriority::Unknown.name(), None);
     }
 }
 
@@ -404,6 +488,7 @@ impl TimerDevice {
                     stats.mark(&mut last_ns, now_ns, block, block_ns * 3 + 20_000_000);
                     // задержки нет: блок «звучит» сразу
                     source.render(&mut buf, now_ns);
+                    stats.rendered(clock.now_ns().saturating_sub(now_ns), block_ns);
                     rendered += block as u64;
                     let deadline = started + Duration::from_nanos(rendered * 1_000_000_000 / rate as u64);
                     let now = Instant::now();

@@ -721,6 +721,11 @@ fn device_with_a_clock_reports_position_as_it_plays() {
     let audio = p.status()["device"]["audio"].clone();
     assert!(audio["callbacks"].as_u64().unwrap() > 20, "{audio}");
     assert_eq!(audio["block"], json!(480));
+    // расчёт блока на карте без звука укладывается в срок с запасом
+    assert!(audio["renderMaxMs"].as_f64().unwrap() < 10.0, "{audio}");
+    assert_eq!(audio["slow"], json!(0), "{audio}");
+    // поток карты без звука свой, приоритет у Windows не просит
+    assert_eq!(audio["thread"], Value::Null, "{audio}");
 }
 
 #[test]
