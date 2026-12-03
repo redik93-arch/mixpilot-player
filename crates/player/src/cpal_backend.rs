@@ -4,11 +4,12 @@
 //! В нём нет ожиданий, выделения памяти и обращений к диску.
 
 use crate::device::{AudioStats, Clock, Device, DeviceEntry, DeviceLost, OpenError, OpenInfo, Opened};
+use crate::mixdown::Source;
 use crate::protocol::OpenRequest;
 use crate::Msg;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, StreamConfig};
-use mixpilot_engine::{new_engine, Engine};
+use mixpilot_console::Console;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -88,7 +89,13 @@ pub fn list(devices: &mut Vec<DeviceEntry>, problems: &mut Vec<String>) {
     }
 }
 
-pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) -> Result<Opened, OpenError> {
+pub fn open(
+    req: &OpenRequest,
+    clock: Clock,
+    events: &Sender<Msg>,
+    serial: u64,
+    console: Option<Console>,
+) -> Result<Opened, OpenError> {
     let host = host(&req.host)?;
     let wanted = req.device.as_deref().unwrap_or("").trim().to_lowercase();
 
@@ -128,24 +135,31 @@ pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) 
         .map_err(|e| open_error(&name, "настройки выхода не получены", &e))?;
     let format = default.sample_format();
     let device_outs = default.channels() as usize;
-    let channels = device_outs.min(req.outs);
+    let with_console = console.is_some();
+    // Пульт отдаёт стерео. WASAPI в общем режиме сам сводит его в формат системы (каналы и
+    // частоту: cpal открывает поток с AUTOCONVERTPCM), ASIO — только в свои выходы.
+    let channels = match (with_console, req.host.as_str()) {
+        (true, "wasapi") => 2,
+        (true, _) => device_outs.min(2),
+        (false, _) => device_outs.min(req.outs),
+    };
     let config = StreamConfig {
         channels: channels as u16,
         sample_rate: req.rate,
         buffer_size: req.buffer.map(BufferSize::Fixed).unwrap_or(BufferSize::Default),
     };
 
-    let (engine, controller) = new_engine(req.rate, channels);
+    let (source, controller, outs) = crate::device::source(req.rate, channels, console);
     let stats = Arc::new(AudioStats::default());
     let (s, e) = (stats.clone(), (events.clone(), serial));
     let built = match format {
-        SampleFormat::I16 => build::<i16>(&device, config, engine, clock, s, e),
-        SampleFormat::I24 => build::<cpal::I24>(&device, config, engine, clock, s, e),
-        SampleFormat::I32 => build::<i32>(&device, config, engine, clock, s, e),
-        SampleFormat::F32 => build::<f32>(&device, config, engine, clock, s, e),
-        SampleFormat::F64 => build::<f64>(&device, config, engine, clock, s, e),
-        SampleFormat::U8 => build::<u8>(&device, config, engine, clock, s, e),
-        SampleFormat::U16 => build::<u16>(&device, config, engine, clock, s, e),
+        SampleFormat::I16 => build::<i16>(&device, config, source, clock, s, e),
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, source, clock, s, e),
+        SampleFormat::I32 => build::<i32>(&device, config, source, clock, s, e),
+        SampleFormat::F32 => build::<f32>(&device, config, source, clock, s, e),
+        SampleFormat::F64 => build::<f64>(&device, config, source, clock, s, e),
+        SampleFormat::U8 => build::<u8>(&device, config, source, clock, s, e),
+        SampleFormat::U16 => build::<u16>(&device, config, source, clock, s, e),
         other => {
             return Err(OpenError::new(
                 "config",
@@ -162,12 +176,13 @@ pub fn open(req: &OpenRequest, clock: Clock, events: &Sender<Msg>, serial: u64) 
     let info = OpenInfo {
         host: req.host.clone(),
         device: name,
-        outs: channels,
+        outs,
         device_outs,
         rate: req.rate,
         buffer,
         format: format.to_string(),
         manual: false,
+        console: with_console,
     };
     Ok(Opened {
         device: Box::new(CpalDevice { _stream: stream }),
@@ -197,7 +212,7 @@ fn open_error(name: &str, what: &str, error: &cpal::Error) -> OpenError {
 fn build<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut engine: Engine,
+    mut source: Source,
     clock: Clock,
     stats: Arc<AudioStats>,
     (events, serial): (Sender<Msg>, u64),
@@ -206,9 +221,9 @@ where
     T: SizedSample + FromSample<f32> + Send + 'static,
 {
     let channels = (config.channels as usize).max(1);
-    let outs = engine.outs().min(channels);
+    let outs = source.outs().min(channels);
     let rate = config.sample_rate.max(1) as u64;
-    let mut scratch = vec![0.0f32; CHUNK * engine.outs()];
+    let mut scratch = vec![0.0f32; CHUNK * source.outs()];
     let mut last_ns = None;
     let data_stats = stats.clone();
 
@@ -225,16 +240,16 @@ where
         data_stats.latency_us.store(delay_ns / 1000, Relaxed);
 
         let mut playback_ns = now_ns + delay_ns;
-        let engine_outs = engine.outs();
+        let source_outs = source.outs();
         for part in data.chunks_mut(CHUNK * channels) {
             let part_frames = part.len() / channels;
-            let mixed = &mut scratch[..part_frames * engine_outs];
-            engine.render(mixed, playback_ns);
-            for (frame, source) in part
+            let mixed = &mut scratch[..part_frames * source_outs];
+            source.render(mixed, playback_ns);
+            for (frame, from) in part
                 .chunks_exact_mut(channels)
-                .zip(mixed.chunks_exact(engine_outs))
+                .zip(mixed.chunks_exact(source_outs))
             {
-                for (sample, &value) in frame.iter_mut().zip(&source[..outs]) {
+                for (sample, &value) in frame.iter_mut().zip(&from[..outs]) {
                     *sample = T::from_sample(value);
                 }
                 for sample in &mut frame[outs..] {

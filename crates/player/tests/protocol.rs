@@ -836,3 +836,143 @@ fn item_gain_and_stereo_file_summed_to_mono() {
     assert_eq!(p.ok(load(json!(-3)))["cached"], json!(false));
     assert_eq!(p.finish(), 0);
 }
+
+/// Синус 1 кГц с амплитудой `level`, 24 бита.
+fn write_sine(path: &Path, frames: usize, level: f64) {
+    write_wav(path, RATE, frames, |i| {
+        (level * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin() * 8_388_608.0) as i32
+    });
+}
+
+fn open_console(p: &mut Proc) -> Value {
+    p.ok(json!({ "cmd": "open", "host": "null", "manual": true, "console": true, "buffer": 256 }))
+}
+
+/// Канал 1 открыт на 0 дБ и уведён влево, возвраты эффектов заглушены.
+fn console_left(p: &mut Proc) {
+    let mut set = vec![json!({ "ch": 0, "fader": 1, "mute": false, "pan": -1 })];
+    set.extend((0..4).map(|k| json!({ "fx": k, "mute": true })));
+    p.ok(json!({ "cmd": "console", "set": set }));
+}
+
+#[test]
+fn home_console_mixes_stems_to_stereo_with_meters_and_spectrum() {
+    let dir = TempDir::new("console");
+    let file = dir.path("keys.wav");
+    write_sine(&file, 3 * RATE as usize, 0.5);
+
+    let mut p = Proc::start(&[]);
+    let hello = p.ok(json!({ "cmd": "hello" }));
+    assert!(hello["features"].as_array().unwrap().contains(&json!("console")));
+    p.fail(json!({ "cmd": "meters" }), "no-console");
+    let opened = open_console(&mut p);
+    assert_eq!(
+        (
+            opened["outs"].clone(),
+            opened["deviceOuts"].clone(),
+            opened["console"].clone()
+        ),
+        (json!(24), json!(2), json!(true)),
+        "дорожки идут на 24 канала пульта, в карту — стерео"
+    );
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 1, &file)] }));
+    console_left(&mut p);
+    p.ok(json!({ "cmd": "console", "set": [{ "rta": "i.0" }] }));
+    p.ok(json!({ "cmd": "play" }));
+    p.render(9_600); // фейдер доходит за 100 мс
+    let peak = p.render(9_600);
+    assert!(close_to(peak[0], 0.5) && peak[1] < 1e-6, "{peak:?}");
+
+    // спектр сглаживается от кадра к кадру, как у AnalyserNode: несколько кадров до установки
+    let mut meters = Value::Null;
+    for _ in 0..12 {
+        meters = p.ok(json!({ "cmd": "meters" }));
+    }
+    let ch1 = &meters["inputs"][0];
+    assert_eq!(ch1[0], json!(-6.0), "пик канала до обработки: {meters}");
+    assert_eq!(ch1[2], json!(-6.0), "после фейдера 0 дБ");
+    assert_eq!(meters["inputs"][1][0], json!(-200.0), "канал без дорожки молчит");
+    assert_eq!(meters["master"][0], json!(-6.0));
+    let bands: Vec<u64> = meters["rta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    let top = (0..bands.len()).max_by_key(|&k| bands[k]).unwrap();
+    let hz = 20.0 * 1102.5f64.powf((top as f64 + 0.5) / bands.len() as f64);
+    assert!(
+        (hz / 1000.0).log2().abs() < 0.1,
+        "пик спектра на {hz} Гц: {bands:?}"
+    );
+    assert!((175..=190).contains(&bands[top]), "{}", bands[top]);
+
+    // на стопе канал отключается от песни, как в браузере: метр падает в тишину
+    p.ok(json!({ "cmd": "stop" }));
+    p.render(9_600);
+    let meters = p.ok(json!({ "cmd": "meters" }));
+    assert_eq!(meters["inputs"][0][0], json!(-200.0), "{meters}");
+}
+
+#[test]
+fn home_console_keeps_its_knobs_when_the_device_is_reopened() {
+    let dir = TempDir::new("console-reopen");
+    let file = dir.path("bass.wav");
+    write_level(&file, 3 * RATE as usize, 0.5);
+
+    let mut p = Proc::start(&[]);
+    // изменения до первого открытия карты тоже запоминаются
+    console_left(&mut p);
+    open_console(&mut p);
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 3, &file)] }));
+    p.ok(json!({ "cmd": "console", "set": [{ "ch": 2, "fader": 0.5, "mute": false, "pan": 1 }] }));
+    p.ok(json!({ "cmd": "play" }));
+    p.render(9_600);
+    let peak = p.render(4_800);
+    assert!(peak[0] < 1e-6 && close_to(peak[1], 0.25), "{peak:?}");
+
+    // карта отвалилась; пока её нет, ученик увёл канал влево
+    p.ok(json!({ "cmd": "close" }));
+    p.ok(json!({ "cmd": "console", "set": [{ "ch": 2, "pan": -1 }] }));
+    open_console(&mut p);
+    p.ok(json!({ "cmd": "play" }));
+    p.render(9_600);
+    let peak = p.render(4_800);
+    assert!(close_to(peak[0], 0.25) && peak[1] < 1e-6, "{peak:?}");
+
+    // негодное изменение: что было до него, применено, номер — в ответе
+    let reply = p.fail(
+        json!({ "cmd": "console", "set": [{ "ch": 2, "pan": 1 }, { "ch": 99, "fader": 1 }, { "ch": 2, "pan": -1 }] }),
+        "bad-request",
+    );
+    assert_eq!(reply["index"], json!(1));
+    p.render(9_600);
+    let peak = p.render(4_800);
+    assert!(peak[0] < 1e-6 && close_to(peak[1], 0.25), "{peak:?}");
+}
+
+#[test]
+fn home_console_with_a_clock_sends_meters_and_spectrum_events() {
+    let dir = TempDir::new("console-clock");
+    let file = dir.path("keys.wav");
+    write_sine(&file, 3 * RATE as usize, 0.5);
+    let mut p = Proc::start(&["--pos-hz", "50"]);
+    p.ok(json!({ "cmd": "open", "host": "null", "console": true }));
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 1, &file)] }));
+    console_left(&mut p);
+    p.ok(json!({ "cmd": "console", "set": [{ "rta": "m" }] }));
+    p.ok(json!({ "cmd": "play" }));
+    let meters = p.wait_event("метры канала со звуком", |e| {
+        e["event"] == json!("meters") && e["inputs"][0][0] == json!(-6.0)
+    });
+    assert_eq!(meters["inputs"].as_array().unwrap().len(), 24);
+    assert_eq!(meters["fx"].as_array().unwrap().len(), 4);
+    let rta = p.wait_event("кадр спектра", |e| e["event"] == json!("rta"));
+    assert_eq!(rta["bands"].as_array().unwrap().len(), 122);
+    // метры идут около 20 раз в секунду
+    p.take("meters");
+    std::thread::sleep(Duration::from_millis(500));
+    p.ok(json!({ "cmd": "status" }));
+    let n = p.take("meters").len();
+    assert!((5..=15).contains(&n), "за полсекунды {n} кадров метров");
+}

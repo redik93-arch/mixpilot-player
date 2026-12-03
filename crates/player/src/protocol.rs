@@ -5,6 +5,7 @@
 //! как их видит человек на пульте.
 
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// Версия протокола: растёт, когда старый клиент перестаёт понимать ответы.
@@ -49,6 +50,12 @@ pub enum Request {
         on: bool,
     },
     Tone(ToneRequest),
+    /// Изменения на пульте домашнего режима, по порядку.
+    Console {
+        set: Vec<Value>,
+    },
+    /// Метры пульта и кадр спектра.
+    Meters,
     Status,
     Render {
         frames: u64,
@@ -79,6 +86,9 @@ pub struct OpenRequest {
     /// Только `null` с `manual`: записать посчитанный звук в WAV.
     #[serde(default)]
     pub record: Option<PathBuf>,
+    /// Домашний режим: дорожки идут на 24 канала пульта, в карту — его стерео-мастер.
+    #[serde(default)]
+    pub console: bool,
 }
 
 fn default_host() -> String {
@@ -211,7 +221,22 @@ mod tests {
             panic!()
         };
         assert_eq!((open.host.as_str(), open.outs, open.rate), ("asio", 14, 48_000));
-        assert!(open.device.is_none() && open.buffer.is_none() && !open.manual);
+        assert!(open.device.is_none() && open.buffer.is_none() && !open.manual && !open.console);
+    }
+
+    #[test]
+    fn console_changes_come_as_a_list() {
+        let Request::Console { set } =
+            parse(r#"{"cmd":"console","set":[{"ch":0,"fader":1},{"master":0.5}]}"#)
+        else {
+            panic!()
+        };
+        assert_eq!(set.len(), 2);
+        assert!(matches!(parse(r#"{"cmd":"meters"}"#), Request::Meters));
+        let Request::Open(open) = parse(r#"{"cmd":"open","host":"wasapi","console":true}"#) else {
+            panic!()
+        };
+        assert!(open.console);
     }
 
     #[test]

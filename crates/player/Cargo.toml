@@ -11,6 +11,7 @@ repository.workspace = true
 asio = ["cpal/asio"]
 
 [dependencies]
+mixpilot-console = { path = "../console" }
 mixpilot-engine = { path = "../engine" }
 serde = { workspace = true }
 serde_json = { workspace = true }
