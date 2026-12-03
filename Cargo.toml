@@ -9,6 +9,7 @@ members = [
     "crates/editor-lesson",
     "crates/ui",
     "crates/editor",
+    "crates/student",
 ]
 
 [workspace.package]

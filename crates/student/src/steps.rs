@@ -1,0 +1,218 @@
+//! Шаг урока, который идёт сейчас, и его проверки: что нужно, что есть сейчас, что уже решено.
+
+use crate::model::{Check, CheckStatus, Session};
+use crate::timeline::mmss;
+use egui::{pos2, vec2, Color32, Painter, Rect, RichText, Sense, Shape, Stroke, Ui};
+use mixpilot_ui::{markdown, theme};
+
+/// Значок итога проверки: рисуется линиями, чтобы не зависеть от шрифта.
+pub fn check_mark(painter: &Painter, rect: Rect, status: CheckStatus) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) / 2.0;
+    match status {
+        CheckStatus::Ok => {
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - r * 0.7, c.y),
+                    pos2(c.x - r * 0.2, c.y + r * 0.55),
+                    pos2(c.x + r * 0.75, c.y - r * 0.6),
+                ],
+                Stroke::new(2.0, theme::OK),
+            ));
+        }
+        CheckStatus::Fail => {
+            let s = Stroke::new(2.0, theme::ERROR);
+            let d = r * 0.6;
+            painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], s);
+            painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], s);
+        }
+        CheckStatus::Warn => {
+            let points = vec![
+                pos2(c.x, c.y - r * 0.85),
+                pos2(c.x + r * 0.85, c.y + r * 0.7),
+                pos2(c.x - r * 0.85, c.y + r * 0.7),
+            ];
+            painter.add(Shape::convex_polygon(points, theme::WARNING, Stroke::NONE));
+            painter.line_segment(
+                [pos2(c.x, c.y - r * 0.3), pos2(c.x, c.y + r * 0.2)],
+                Stroke::new(1.5, theme::INK),
+            );
+            painter.circle_filled(pos2(c.x, c.y + r * 0.45), 0.9, theme::INK);
+        }
+        CheckStatus::Watching => {
+            painter.circle_stroke(c, r * 0.55, Stroke::new(1.5, theme::ACCENT));
+        }
+        CheckStatus::Skipped => {
+            painter.line_segment(
+                [pos2(c.x - r * 0.5, c.y), pos2(c.x + r * 0.5, c.y)],
+                Stroke::new(1.5, theme::TEXT_FAINT),
+            );
+        }
+        CheckStatus::Pending | CheckStatus::Unknown => {
+            painter.circle_filled(c, 2.0, theme::TEXT_FAINT);
+        }
+    }
+}
+
+/// Значок итога в строке текста.
+pub fn mark(ui: &mut Ui, status: CheckStatus) {
+    let side = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    check_mark(ui.painter(), rect, status);
+}
+
+/// Как сказать итог словами: для экранного диктора и тестов.
+pub fn status_word(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Ok => "выполнено",
+        CheckStatus::Fail => "не выполнено",
+        CheckStatus::Warn => "с замечанием",
+        CheckStatus::Watching => "проверяется",
+        CheckStatus::Skipped => "пропущено",
+        CheckStatus::Pending | CheckStatus::Unknown => "ещё не началось",
+    }
+}
+
+/// Нарисовать панель шага. Возвращает файл теории, который попросили открыть.
+pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
+    let active = usize::try_from(session.active_step).ok();
+    let step = active.and_then(|i| session.steps.get(i));
+    let previous = match active {
+        Some(i) if i > 0 => session.steps.get(i - 1),
+        None if session.finished() => session.steps.last(),
+        _ => None,
+    };
+    let Some(shown) = step.or(previous) else {
+        // вне шагов: до первого, между шагами или после последнего
+        let next = session.steps.iter().find(|s| s.from > session.pos);
+        let head = if !session.steps.iter().any(|s| s.to <= session.pos) {
+            "Ждём начала"
+        } else if next.is_some() {
+            "Между шагами"
+        } else {
+            "Все шаги позади"
+        };
+        ui.label(RichText::new(head).font(theme::strong(18.0)));
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Позиция {} — вне шагов урока.", mmss(session.pos))).color(theme::TEXT_DIM),
+        );
+        if let Some(next) = next {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
+                    .color(theme::TEXT_FAINT),
+            );
+        }
+        return None;
+    };
+    let number = session
+        .steps
+        .iter()
+        .position(|s| s.id == shown.id)
+        .map_or(0, |i| i + 1);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(
+            RichText::new(format!(
+                "Шаг {number} из {} · {}–{}",
+                session.steps.len(),
+                mmss(shown.from),
+                mmss(shown.to)
+            ))
+            .color(theme::TEXT_DIM),
+        );
+        if shown.attempt > 1 {
+            ui.label(RichText::new(format!(" · попытка {}", shown.attempt)).color(theme::WARNING));
+        }
+    });
+    ui.add_space(2.0);
+    ui.label(RichText::new(&shown.title).font(theme::strong(19.0)));
+    ui.add_space(6.0);
+    if !shown.text.trim().is_empty() {
+        markdown::show(ui, &shown.text);
+        ui.add_space(10.0);
+    }
+    let mut theory = None;
+    for check in session.checks_of(&shown.id) {
+        if let Some(file) = check_row(ui, check) {
+            theory = Some(file);
+        }
+        ui.add_space(4.0);
+    }
+    if let (Some(i), Some(_)) = (active, step) {
+        if let Some(next) = session.steps.get(i + 1) {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
+                    .color(theme::TEXT_FAINT),
+            );
+        }
+    }
+    theory
+}
+
+/// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
+fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    egui::Frame::NONE
+        .fill(theme::TRACK_PANEL)
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                mark(ui, check.status);
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let message = ui.label(&check.message);
+                        // для экранного диктора и тестов итог проверки — словами
+                        message.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Label,
+                                true,
+                                format!("{}: {}", check.message, status_word(check.status)),
+                            )
+                        });
+                        if check.soft() {
+                            ui.label(RichText::new(" · мягкая").color(theme::TEXT_FAINT));
+                        }
+                    });
+                    let detail: Vec<&str> = [&check.target, &check.value, &check.detail]
+                        .into_iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !detail.is_empty() {
+                        ui.label(
+                            RichText::new(detail.join(" · "))
+                                .color(theme::TEXT_DIM)
+                                .size(theme::body_size(ui.style()) - 1.0),
+                        );
+                    }
+                    let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
+                    if let (Some(file), true) = (&check.theory, failed) {
+                        if ui
+                            .link(RichText::new("Теория").color(theme::ACCENT))
+                            .on_hover_text("Что это и как сделать — откроется здесь же")
+                            .clicked()
+                        {
+                            theory = Some(file.clone());
+                        }
+                    }
+                });
+            });
+        });
+    theory
+}
+
+/// Цвет числа итогов на экране конца урока.
+pub fn tally_color(status: CheckStatus) -> Color32 {
+    match status {
+        CheckStatus::Ok => theme::OK,
+        CheckStatus::Fail => theme::ERROR,
+        CheckStatus::Warn => theme::WARNING,
+        _ => theme::TEXT_DIM,
+    }
+}
