@@ -15,3 +15,4 @@ pub mod prefs;
 mod screens;
 mod steps;
 pub mod timeline;
+pub mod video;

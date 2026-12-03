@@ -8,6 +8,7 @@ members = [
     "crates/editor-audio",
     "crates/editor-lesson",
     "crates/ui",
+    "crates/video",
     "crates/editor",
     "crates/student",
 ]

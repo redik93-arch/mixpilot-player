@@ -1,6 +1,6 @@
-//! Что окно помнит между запусками: имя ученика и с чего начинать урок. Страница в браузере
-//! помнит то же самое в своём хранилище; у окна для этого маленький файл в папке программ
-//! пользователя.
+//! Что окно помнит между запусками: имя ученика, с чего начинать урок и калибровку видео.
+//! Страница в браузере помнит то же самое в своём хранилище; у окна для этого маленький файл в
+//! папке программ пользователя.
 
 use serde_json::{json, Value};
 use std::fs;
@@ -33,6 +33,8 @@ impl StartState {
 pub struct Prefs {
     pub student: String,
     pub start_state: StartState,
+    /// Калибровка видео, мс: на столько видео идёт позже звука (клавиши `[` и `]`).
+    pub calib_ms: i32,
 }
 
 impl Prefs {
@@ -55,6 +57,11 @@ impl Prefs {
                 Some("keep") => StartState::Keep,
                 _ => StartState::Preset,
             },
+            calib_ms: value
+                .get("calibMs")
+                .and_then(Value::as_i64)
+                .map(|ms| ms.clamp(-5000, 5000) as i32)
+                .unwrap_or(0),
         }
     }
 
@@ -62,7 +69,11 @@ impl Prefs {
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir)?;
         }
-        let text = json!({ "student": self.student, "startState": self.start_state.word() });
+        let text = json!({
+            "student": self.student,
+            "startState": self.start_state.word(),
+            "calibMs": self.calib_ms,
+        });
         fs::write(file, format!("{text:#}\n"))
     }
 }
@@ -99,9 +110,13 @@ mod tests {
         let prefs = Prefs {
             student: "Аня Смирнова".into(),
             start_state: StartState::Keep,
+            calib_ms: -40,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);
+        // файл прежней версии окна: калибровки в нём нет
+        fs::write(&file, r#"{"student": "Аня", "startState": "keep"}"#).unwrap();
+        assert_eq!(Prefs::load(&file).calib_ms, 0);
         fs::write(&file, "{ испорчен").unwrap();
         assert_eq!(Prefs::load(&file), Prefs::default());
         fs::write(&file, r#"{"student": 5, "startState": "что-то"}"#).unwrap();

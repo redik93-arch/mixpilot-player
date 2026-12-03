@@ -17,11 +17,12 @@ use common::{
     window_sized, Test,
 };
 use egui::{Color32, Pos2, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_student::link::Event;
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Куда ложатся снимки.
 fn shots() -> PathBuf {
@@ -32,8 +33,26 @@ fn shots() -> PathBuf {
     dir
 }
 
+/// Видео урока расшифровывается в своём потоке: рисовать дальше, пока на нём не будет кадра
+/// (или объяснения, почему его нет).
+fn video_settles(test: &mut Test) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while let Some(node) = test.window.query_by_label("Видео урока") {
+        let value = node.accesskit_node().value().unwrap_or_default();
+        if !value.starts_with("Видео открывается") && !value.starts_with("кадра ещё нет")
+        {
+            break;
+        }
+        assert!(Instant::now() < until, "видео так и не показало кадр: «{value}»");
+        test.window.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    test.window.run_steps(2);
+}
+
 /// Снять окно в файл и проверить, что на снимке что-то нарисовано.
 fn shoot(test: &mut Test, name: &str) {
+    video_settles(test);
     let image = test.window.render().expect("окно нарисовалось");
     image.save(shots().join(name)).unwrap();
     let pixels: Vec<Color32> = image
@@ -164,4 +183,16 @@ fn a_laptop_with_large_text() {
     test.hello(home_status(), Value::Null, Value::Null);
     test.arrive(vec![lessons_event()]);
     shoot(&mut test, "12-ноутбук-старт.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_video_that_does_not_open() {
+    let mut test = window(None);
+    test.wire.borrow().videos.lock().unwrap().broken =
+        Some("нет декодера для этого видео (нужен H.264)".into());
+    let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
+    test.hello(status, lesson(), session("running", 1, 52.0));
+    with_mixer(&mut test, session("running", 1, 52.0));
+    shoot(&mut test, "13-видео-не-открылось.png");
 }

@@ -34,10 +34,20 @@ impl Address {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
+    /// Заголовки: имя и значение.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
 impl Response {
+    /// Значение заголовка `name` (без учёта регистра букв в имени).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
@@ -64,6 +74,33 @@ pub fn get(address: &Address, path: &str) -> io::Result<Response> {
         ),
         &[],
     )
+}
+
+/// Кусок файла: `len` байт с `offset`. Возвращает байты и длину всего файла.
+pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Result<(Vec<u8>, u64)> {
+    let last = offset + len.max(1) - 1;
+    let response = exchange(
+        address,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: */*\r\nRange: bytes={offset}-{last}\r\n\
+             Connection: close\r\n\r\n",
+            address.host, address.port
+        ),
+        &[],
+    )?;
+    // 416 — кусок за концом файла: байт нет, длина в Content-Range
+    let total = response
+        .header("content-range")
+        .and_then(|range| range.rsplit('/').next())
+        .and_then(|total| total.trim().parse::<u64>().ok());
+    match (response.status, total) {
+        (206, Some(total)) => Ok((response.body, total)),
+        (416, Some(total)) => Ok((Vec::new(), total)),
+        _ => Err(bad(&format!(
+            "программа не отдаёт видео кусками (ответ {})",
+            response.status
+        ))),
+    }
 }
 
 pub fn post_json(address: &Address, path: &str, body: &str) -> io::Result<Response> {
@@ -109,15 +146,20 @@ pub fn parse(raw: &[u8]) -> io::Result<Response> {
         .and_then(|line| line.split(' ').nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| bad("непонятный ответ программы"))?;
-    let chunked = lines.any(|line| {
-        let mut parts = line.splitn(2, ':');
-        let name = parts.next().unwrap_or("").trim();
-        let value = parts.next().unwrap_or("").trim();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect();
+    let chunked = headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("transfer-encoding") && value.eq_ignore_ascii_case("chunked")
     });
     let rest = &raw[end + 4..];
     let body = if chunked { dechunk(rest)? } else { rest.to_vec() };
-    Ok(Response { status, body })
+    Ok(Response {
+        status,
+        headers,
+        body,
+    })
 }
 
 fn dechunk(mut rest: &[u8]) -> io::Result<Vec<u8>> {
@@ -164,13 +206,10 @@ mod tests {
     #[test]
     fn reads_a_plain_and_a_chunked_answer() {
         let plain = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]";
-        assert_eq!(
-            parse(plain).unwrap(),
-            Response {
-                status: 200,
-                body: b"[]".to_vec()
-            }
-        );
+        let response = parse(plain).unwrap();
+        assert_eq!((response.status, response.body.as_slice()), (200, &b"[]"[..]));
+        assert_eq!(response.header("content-length"), Some("2"));
+        assert_eq!(response.header("CONTENT-TYPE"), Some("application/json"));
         let chunked = b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: Chunked\r\n\r\n\
                         4\r\n{\"er\r\nE;x=1\r\nror\":\"\xd0\xbd\xd0\xb5\xd1\x82\"}\r\n0\r\n\r\n";
         let response = parse(chunked).unwrap();
@@ -182,6 +221,7 @@ mod tests {
         assert_eq!(
             Response {
                 status: 502,
+                headers: Vec::new(),
                 body: b"<html>".to_vec()
             }
             .error(),

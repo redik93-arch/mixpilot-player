@@ -51,6 +51,12 @@ const HOLD_SECONDS: f64 = 0.6;
 
 /// Высота полосы вместе с подписями, кроме самих столбиков.
 const ROWS: f32 = 142.0;
+/// Поля рамки пульта сверху и снизу вместе.
+const MARGINS: f32 = 16.0;
+/// Самые короткие столбики пульта; короче уровни не разглядеть.
+pub const BARS_LEAST: f32 = 80.0;
+/// Самые длинные столбики пульта.
+const BARS_MOST: f32 = 220.0;
 
 /// Доля высоты фейдера: −60…+10 дБ, ниже −60 — самый низ.
 pub fn fader_share(db: f64) -> f64 {
@@ -109,14 +115,20 @@ fn minus(text: String) -> String {
     }
 }
 
-/// Высота пульта, если столбикам дать `bars` точек.
-pub fn height(bars: f32) -> f32 {
+/// Высота полосы пульта без рамки, если столбикам дать `bars` точек.
+fn height(bars: f32) -> f32 {
     ROWS + bars
 }
 
-/// Нарисовать пульт во всю ширину, высотой не больше `room`. Возвращает, что сделали с ручками.
+/// Столбики пульта, которому дали `room` точек в высоту вместе с рамкой.
+pub fn bars(room: f32) -> f32 {
+    (room - ROWS - MARGINS).clamp(BARS_LEAST, BARS_MOST)
+}
+
+/// Нарисовать пульт во всю ширину, высотой не больше `room` вместе с рамкой (но не ниже, чем
+/// нужно самым коротким столбикам). Возвращает, что сделали с ручками.
 pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, room: f32) -> Vec<Knob> {
-    let bars = (room - ROWS).clamp(80.0, 220.0);
+    let bars = bars(room);
     let mut knobs = Vec::new();
     egui::Frame::NONE
         .fill(theme::PANEL)

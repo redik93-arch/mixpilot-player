@@ -3,8 +3,9 @@
 
 use crate::link::{Event, Request, Server};
 use crate::mirror::{self, Knob};
-use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status};
+use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
 use crate::prefs::{Prefs, StartState};
+use crate::video::{self, LessonVideo};
 use crate::{screens, steps, timeline};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -18,6 +19,10 @@ const PLAYING_FRAME: Duration = Duration::from_millis(33);
 /// Ручку пульта, которую тянут, окно шлёт программе не чаще раза в 40 мс, как страница;
 /// последнее значение доходит обязательно.
 const KNOB_EVERY: Duration = Duration::from_millis(40);
+/// Видео урока под полосой урока не ниже этого, точек; меньше места — видео встаёт над шагом.
+const VIDEO_LEAST: f32 = 140.0;
+/// Столбики пульта, которые видео оставляет, пока ему самому хватает места, точек.
+const BARS_COMFORT: f32 = 110.0;
 
 /// Часы плеера: последняя позиция от программы и когда она пришла. Между сообщениями позиция
 /// досчитывается сама, пока запись играет.
@@ -93,6 +98,8 @@ pub(crate) enum Action {
     Open(String),
     DismissError,
     Knob(Knob),
+    /// Сдвинуть видео относительно звука, мс.
+    Calibrate(i32),
 }
 
 pub struct StudentApp {
@@ -103,6 +110,17 @@ pub struct StudentApp {
     pub(crate) session: Option<Session>,
     /// Пульт урока, как его прислала программа.
     pub(crate) mirror: Option<Mirror>,
+    /// Видео урока, пока урок на экране.
+    video: Option<LessonVideo>,
+    /// Видео было на экране в этом кадре: нет — видео закрывается.
+    video_shown: bool,
+    /// Высота левой колонки урока без видео и без столбиков пульта, как её намерили в прошлом
+    /// кадре: по ней видно, сколько места остаётся видео.
+    lesson_rest: Option<f32>,
+    /// Высота подсказки под пультом в прошлом кадре: в узком окне она в две строки.
+    hint_height: f32,
+    /// Калибровка видео, мс: на столько видео сдвинуто относительно звука.
+    pub(crate) calib_ms: i32,
     pub(crate) clock: Clock,
     /// Список уроков: `None` — ещё не спрашивали.
     pub(crate) lessons: Option<Result<Vec<LessonListItem>, String>>,
@@ -148,6 +166,11 @@ impl StudentApp {
             lesson: None,
             session: None,
             mirror: None,
+            video: None,
+            video_shown: false,
+            lesson_rest: None,
+            hint_height: 34.0,
+            calib_ms: prefs.calib_ms,
             clock: Clock::default(),
             lessons: None,
             form: StartForm {
@@ -353,6 +376,15 @@ impl StudentApp {
             }
             Action::DismissError => self.error = None,
             Action::Knob(knob) => self.knob(knob),
+            Action::Calibrate(by) => {
+                self.calib_ms = (self.calib_ms + by).clamp(-2000, 2000);
+                if let Some(file) = &self.prefs_file {
+                    let mut prefs = Prefs::load(file);
+                    prefs.calib_ms = self.calib_ms;
+                    // не запомнилось — до следующего запуска калибровка всё равно действует
+                    let _ = prefs.save(file);
+                }
+            }
         }
     }
 
@@ -424,6 +456,7 @@ impl StudentApp {
             let prefs = Prefs {
                 student: student.clone(),
                 start_state: self.form.start_state,
+                calib_ms: self.calib_ms,
             };
             // не запомнилось — не беда: в следующий раз имя наберут ещё раз
             let _ = prefs.save(file);
@@ -499,6 +532,33 @@ impl StudentApp {
             if i.consume_key(Modifiers::NONE, Key::PageDown) {
                 actions.push(Action::Step(1));
             }
+            // [ и ] — калибровка видео, как на странице; в русской раскладке это «х» и «ъ», поэтому
+            // смотрим и на саму клавишу
+            let mut nudge = 0;
+            i.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    let is = |wanted: Key| *key == wanted || *physical_key == Some(wanted);
+                    if is(Key::OpenBracket) {
+                        nudge -= 10;
+                        false
+                    } else if is(Key::CloseBracket) {
+                        nudge += 10;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            });
+            if nudge != 0 {
+                actions.push(Action::Calibrate(nudge));
+            }
         });
         actions
     }
@@ -523,7 +583,14 @@ impl StudentApp {
                     .fill(theme::WINDOW)
                     .inner_margin(egui::Margin::same(0)),
             )
-            .show(ui, |ui| self.screen(ui, &mut actions));
+            .show(ui, |ui| {
+                self.video_shown = false;
+                self.screen(ui, &mut actions);
+                // урока на экране нет: видео больше не нужно, поток видео закрывается
+                if !self.video_shown {
+                    self.video = None;
+                }
+            });
         self.theory_window(&ctx, &mut actions);
 
         for action in actions {
@@ -562,9 +629,15 @@ impl StudentApp {
         }
     }
 
-    /// Урок идёт: слева подсказки, полоса урока и транспорт, справа шаг и его проверки.
+    /// Урок идёт: слева видео, подсказки, полоса урока, транспорт и пульт, справа шаг и его
+    /// проверки. Если окно невысокое и видео под полосой не помещается, оно встаёт над шагом.
     fn lesson_screen(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         let width = ui.available_width();
+        self.open_video(ui.ctx());
+        // у левой колонки поля по 14 точек сверху и снизу
+        let column = ui.available_height() - 28.0;
+        let below = self.video_below_strip(column);
+        let beside = self.video.is_some() && below.is_none();
         egui::Panel::right("step")
             .resizable(true)
             .default_size((width * 0.36).clamp(320.0, 520.0))
@@ -578,6 +651,11 @@ impl StudentApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if beside {
+                            let height = (ui.available_width() / self.video_aspect()).min(column * 0.5);
+                            self.draw_video(ui, height, actions);
+                            ui.add_space(12.0);
+                        }
                         if let Some(file) = steps::show(ui, session) {
                             actions.push(Action::Theory(file));
                         }
@@ -590,6 +668,14 @@ impl StudentApp {
                     .inner_margin(egui::Margin::symmetric(16, 14)),
             )
             .show(ui, |ui| {
+                let top = ui.cursor().top();
+                let mut video = 0.0;
+                if let Some(height) = below {
+                    let height = height.min(ui.available_width() / self.video_aspect());
+                    self.draw_video(ui, height, actions);
+                    ui.add_space(10.0);
+                    video = ui.cursor().top() - top;
+                }
                 screens::lesson_hints(self, ui, session, actions);
                 let now = self.clock.now();
                 if let Some(pos) = timeline::show(ui, self.lesson.as_ref(), session, now) {
@@ -598,17 +684,77 @@ impl StudentApp {
                 ui.add_space(10.0);
                 screens::transport(self, ui, session, actions);
                 let started = session.ever_played || self.playing();
+                let mut bars = 0.0;
                 if let Some(mirror) = &self.mirror {
                     ui.add_space(12.0);
-                    let room = ui.available_height() - if started { 34.0 } else { 0.0 };
+                    let room = ui.available_height() - if started { self.hint_height } else { 0.0 };
+                    bars = mirror::bars(room);
                     let knobs = mirror::show(ui, mirror, self.mixer_setup(), room);
                     actions.extend(knobs.into_iter().map(Action::Knob));
                 }
                 // до первого старта путь к пульту — в подсказке над полосой
                 if started {
+                    let above = ui.cursor().top();
                     screens::mixer_hint(ui, self.mirror.is_some(), actions);
+                    self.hint_height = ui.cursor().top() - above;
                 }
+                self.lesson_rest = Some(ui.cursor().top() - top - video - bars);
             });
+    }
+
+    /// Видео урока, если оно у урока есть.
+    fn video_spec(&self) -> Option<Video> {
+        self.lesson
+            .as_ref()
+            .and_then(|lesson| lesson.video.clone())
+            .filter(|video| !video.url.is_empty())
+    }
+
+    /// Открыть видео урока, если оно ещё не открыто; у урока другое видео — другой плеер.
+    fn open_video(&mut self, ctx: &egui::Context) {
+        let Some(spec) = self.video_spec() else {
+            self.video = None;
+            return;
+        };
+        if self.video.as_ref().is_none_or(|video| video.path != spec.url) {
+            self.video = Some(LessonVideo::open(&spec.url, self.server.video(), ctx));
+        }
+    }
+
+    fn video_aspect(&self) -> f32 {
+        self.video.as_ref().map_or(16.0 / 9.0, LessonVideo::aspect)
+    }
+
+    /// Высота видео над подсказками и полосой урока, как на странице, если в левой колонке
+    /// высотой `column` ему хватит места: не меньше 140 точек, а пульту — самые короткие
+    /// столбики. Пока места много, видео растёт, а пульту остаются удобные столбики.
+    fn video_below_strip(&self, column: f32) -> Option<f32> {
+        self.video.as_ref()?;
+        let (comfort, least) = if self.mirror.is_some() {
+            (BARS_COMFORT, mirror::BARS_LEAST)
+        } else {
+            (0.0, 0.0)
+        };
+        // первый кадр урока: колонку ещё не мерили
+        let rest = self
+            .lesson_rest
+            .unwrap_or(if self.mirror.is_some() { 330.0 } else { 140.0 });
+        let free = column - rest - 10.0;
+        (free - least >= VIDEO_LEAST).then(|| (free - comfort).max(VIDEO_LEAST))
+    }
+
+    /// Нарисовать видео урока высотой `height` во всю ширину: кадр по часам плеера.
+    fn draw_video(&mut self, ui: &mut Ui, height: f32, actions: &mut Vec<Action>) {
+        let Some(spec) = self.video_spec() else {
+            return;
+        };
+        let (pos, playing, calib_ms) = (self.clock.now(), self.clock.playing(), self.calib_ms);
+        let Some(lesson_video) = self.video.as_mut() else {
+            return;
+        };
+        let t = video::video_time(&spec, pos, calib_ms);
+        video::show(ui, lesson_video, t, playing, height, calib_ms, actions);
+        self.video_shown = true;
     }
 
     /// Окно с теорией поверх урока.
