@@ -386,17 +386,17 @@ fn shift_s_and_the_menus_split_at_both_edges_of_the_selection() {
     key(&mut harness, CTRL, Key::Z);
     assert_eq!(starts(&harness), vec![Time::ZERO]);
 
-    // в меню «Правка» команда стоит с клавишами и без выделения серая
+    // в меню «Элемент» команда стоит с клавишами и без выделения серая
     harness.state_mut().editor.clear_time_selection();
     harness.run_steps(2);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     assert!(harness
         .get_by_label("Разрезать по выделению Shift+S")
         .accesskit_node()
         .is_disabled());
     key(&mut harness, Modifiers::NONE, Key::Escape);
     harness.state_mut().editor.select_time(secs(1.0), secs(2.0));
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     click(&mut harness, "Разрезать по выделению Shift+S");
     assert_eq!(starts(&harness), cut);
     key(&mut harness, CTRL, Key::Z);

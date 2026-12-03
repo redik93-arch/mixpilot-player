@@ -21,18 +21,35 @@ use mixpilot_editor_core::{file, Time};
 #[test]
 fn every_control_is_in_place_and_has_a_name() {
     let (harness, _) = window(vec![]);
-    for label in ["Файл", "Правка", "Вид", "Транспорт"] {
+    for label in [
+        "Файл",
+        "Правка",
+        "Вид",
+        "Вставка",
+        "Элемент",
+        "Дорожка",
+        "Транспорт",
+    ] {
         harness.get_by_label(label);
     }
     for label in [
+        "Новый проект",
+        "Открыть проект",
+        "Сохранить проект",
+        "Параметры проекта",
         "Импорт",
+        "Привязка",
+        "Кроссфейд",
         "Маркер",
         "Мельче",
         "Крупнее",
         "В начало",
+        "Стоп",
         "Пуск",
-        "В конец",
+        "Пауза",
         "Повтор",
+        "В конец",
+        "Микшер",
     ] {
         assert!(
             !harness
@@ -42,13 +59,17 @@ fn every_control_is_in_place_and_has_a_name() {
             "{label}"
         );
     }
-    // в пустом проекте нечего резать, удалять, отменять и экспортировать
+    // в пустом проекте нечего резать, удалять, отменять и экспортировать, нет выделения времени
+    // для региона и дорожки для огибающей
     for label in [
         "Экспорт",
         "Отменить",
         "Вернуть",
         "Разрезать",
         "Удалить",
+        "Удалить область",
+        "Регион",
+        "Огибающая",
         "Весь проект",
     ] {
         assert!(
@@ -359,11 +380,12 @@ fn the_edit_menu_says_what_will_be_undone() {
     click(&mut harness, "Вернуть: Разрезать Ctrl+Shift+Z");
     assert_eq!(items(&harness), 2);
 
-    // «Переместить элементы к курсору» ждёт выделения, а с ним ставит элемент к курсору
+    // «Переместить элементы к курсору» в меню «Элемент» ждёт выделения, а с ним ставит элемент
+    // к курсору
     let editor = &mut harness.state_mut().editor;
     editor.clear_selection();
     editor.go_start();
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     assert!(harness
         .get_by_label("Переместить элементы к курсору")
         .accesskit_node()
@@ -372,7 +394,7 @@ fn the_edit_menu_says_what_will_be_undone() {
     harness.run_steps(2);
     let right = harness.state().editor.project().tracks[0].items[1].id;
     harness.state_mut().editor.click_item(right, false);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     click(&mut harness, "Переместить элементы к курсору");
     let project = harness.state().editor.project();
     assert_eq!(project.item(right).map(|item| item.pos), Some(Time::ZERO));

@@ -1,4 +1,4 @@
-//! Мастер: полоса под дорожками с кнопкой M и громкостью всего звука проекта.
+//! Мастер: первая строка над дорожками с кнопкой M, ползунком и громкостью всего звука проекта.
 
 mod common;
 
@@ -63,18 +63,18 @@ fn the_master_mutes_and_turns_down_the_whole_project() {
 }
 
 #[test]
-fn the_master_stays_in_place_under_any_number_of_tracks() {
+fn the_master_stays_in_place_over_any_number_of_tracks() {
     let (mut harness, _) = window_with_recording("master-place-1", 2.0, vec![]);
     let place = harness.get_by_label("M мастера").rect();
-    let track = harness.get_by_label("Громкость дорожки 1").rect();
-    assert!(place.top() > track.bottom(), "мастер под дорожкой");
+    let track = harness.get_by_label("Панель дорожки 1").rect();
+    assert!(place.bottom() < track.top(), "мастер над дорожкой");
 
-    // полоса мастера — не лента: щелчок по ней курсор не двигает, а по пустому месту ленты над
-    // ней двигает
+    // строка мастера — не лента: щелчок по ней курсор не двигает, а по пустому месту ленты под
+    // дорожкой двигает
     let cursor = harness.state().editor.cursor();
     press(&mut harness, pos2(700.0, place.center().y), Modifiers::NONE);
     assert_eq!(harness.state().editor.cursor(), cursor, "щелчок по мастеру");
-    press(&mut harness, pos2(700.0, place.top() - 30.0), Modifiers::NONE);
+    press(&mut harness, pos2(700.0, track.bottom() + 30.0), Modifiers::NONE);
     assert_ne!(harness.state().editor.cursor(), cursor, "щелчок по ленте");
 
     // дорожек больше, чем помещается: они листаются, а мастер стоит на месте

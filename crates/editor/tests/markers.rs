@@ -454,7 +454,7 @@ fn shift_m_places_a_marker_and_asks_its_name() {
     // та же команда из меню: поле открывается и сразу принимает клавиши
     harness.state_mut().editor.set_cursor(secs(1.8));
     harness.run_steps(2);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Вставка");
     click(&mut harness, "Маркер с именем… Shift+M");
     let fourth = newest(&harness);
     assert_eq!(harness.state().naming_marker(), Some(fourth));

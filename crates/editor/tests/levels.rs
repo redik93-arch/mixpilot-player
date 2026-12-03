@@ -1,5 +1,5 @@
 //! Громкость элементов: «Нормализовать» (пик каждого элемента на −1 дБFS) из меню элемента и из
-//! меню «Правка», и колесо мыши с Alt над элементом.
+//! меню «Элемент», и колесо мыши с Alt над элементом.
 
 mod common;
 
@@ -415,7 +415,7 @@ fn alt_and_the_wheel_over_overlapping_items_turn_the_one_on_top() {
 }
 
 #[test]
-fn the_item_menu_and_the_edit_menu_normalize() {
+fn the_item_menu_and_the_main_menu_normalize() {
     let (mut harness, _) = window_with_recording("levels-menu", 2.0, vec![]);
     let item = items(&harness.state().editor)[0];
     let lane = harness.get_by_label("Лента дорожки 1").rect();
@@ -430,11 +430,11 @@ fn the_item_menu_and_the_edit_menu_normalize() {
         "меню закрылось"
     );
 
-    // в меню «Правка» команда для выделенных; без выделения она погашена
+    // в меню «Элемент» команда для выделенных; без выделения она погашена
     harness.state_mut().editor.clear_selection();
     harness.run_steps(2);
     assert!(!harness.state().enabled(Command::Normalize));
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     assert!(harness
         .get_by_label("Нормализовать")
         .accesskit_node()
@@ -442,7 +442,7 @@ fn the_item_menu_and_the_edit_menu_normalize() {
     key(&mut harness, Modifiers::NONE, Key::Escape);
     harness.state_mut().editor.select_all();
     harness.run_steps(2);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     click(&mut harness, "Нормализовать");
     assert_eq!(
         notice(&harness.state().editor),

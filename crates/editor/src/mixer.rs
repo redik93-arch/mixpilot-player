@@ -1,12 +1,16 @@
 //! Микшер (Ctrl+M): полоса внизу окна, в которой у каждой дорожки свой столбик, как на пульте.
-//! В столбике то же, что в панели дорожки на ленте: панорама, кнопки M, S и FX, громкость. Здесь
-//! громкость ещё и фейдером, а рядом с ним индикатор уровня крупнее, с цифрой пика над ним. Справа
-//! стоит столбик мастера: его кнопка M, фейдер и индикатор всего звука проекта.
+//! В столбике то же, что в панели дорожки на ленте: ручка панорамы, кнопки M, S и FX, громкость.
+//! Здесь громкость ещё и фейдером, а рядом с ним индикатор уровня крупнее, с цифрой пика над ним.
+//! Слева, как в привычных звуковых редакторах, стоит столбик мастера: его кнопка M, фейдер и
+//! индикатор всего звука проекта.
 
 use crate::editor::{db_text, Editor};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
-use crate::timeline::{effects_button, mute_button, pan_text, parse_db, parse_pan, solo_button, GAIN_RANGE};
+use crate::timeline::{
+    effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan, solo_button, toggle_text, KnobDrag,
+    GAIN_RANGE,
+};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CursorIcon, DragValue, FontId, Key, Layout, Modifiers,
@@ -159,6 +163,7 @@ impl Parts {
 pub struct Mixer {
     fader: Option<FaderDrag>,
     field: Option<(Field, f32)>,
+    knob: Option<KnobDrag>,
 }
 
 impl Mixer {
@@ -166,27 +171,28 @@ impl Mixer {
     pub fn close(&mut self, editor: &mut Editor) {
         let held = self.fader.take().is_some();
         let typed = self.field.take().is_some();
-        if held || typed {
+        let turned = self.knob.take().is_some();
+        if held || typed || turned {
             editor.end_preview();
         }
     }
 
-    /// Нарисовать микшер на всём месте `ui`: столбики дорожек листаются вбок, мастер стоит справа.
+    /// Нарисовать микшер на всём месте `ui`: мастер стоит слева, столбики дорожек листаются вбок.
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor) {
         let project = editor.shown_snapshot();
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let painter = ui.painter_at(full);
-        painter.rect_filled(full, 0.0, theme::WINDOW);
+        painter.rect_filled(full, 0.0, theme::PANEL);
         painter.hline(
             full.x_range(),
             full.top() + 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
-        // столбики начинаются под чертой, отделяющей микшер от ленты
+        // столбики начинаются под чертой, отделяющей микшер от транспорта
         let full = Rect::from_min_max(pos2(full.left(), full.top() + 1.0), full.max);
-        let master = Rect::from_min_max(pos2(full.right() - MASTER_STRIP_WIDTH, full.top()), full.max);
-        let lanes = Rect::from_min_max(full.min, pos2(master.left() - 1.0, full.bottom()));
+        let master = Rect::from_min_max(full.min, pos2(full.left() + MASTER_STRIP_WIDTH, full.bottom()));
+        let lanes = Rect::from_min_max(pos2(master.right() + 2.0, full.top()), full.max);
         let mut strips = ui.new_child(
             UiBuilder::new()
                 .id_salt("mixer-tracks")
@@ -225,13 +231,19 @@ impl Mixer {
         let field_gone = self
             .field
             .is_some_and(|(field, _)| field.recorded(project).is_none());
+        let knob_gone = self
+            .knob
+            .is_some_and(|drag| Field::Pan(drag.track).recorded(project).is_none());
         if fader_gone {
             self.fader = None;
         }
         if field_gone {
             self.field = None;
         }
-        if fader_gone || field_gone {
+        if knob_gone {
+            self.knob = None;
+        }
+        if fader_gone || field_gone || knob_gone {
             editor.end_preview();
         }
     }
@@ -264,25 +276,44 @@ impl Mixer {
             if selected {
                 theme::PANEL_SELECTED
             } else {
-                theme::PANEL
+                theme::TRACK_PANEL
             },
         );
-        if selected {
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(rect.width(), 3.0)),
-                0.0,
-                theme::ACCENT,
-            );
-        }
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
 
-        let pan = Rect::from_min_size(pos2(left, rect.top() + 8.0), vec2(right - left, 22.0));
+        // ручка панорамы и панорама числом
+        let typed = match self.field {
+            Some((Field::Pan(id), value)) if id == track.id => value,
+            _ => track.pan * 100.0,
+        };
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("mixer-pan", track.id.0))
+                .max_rect(Rect::from_min_size(
+                    pos2(left, rect.top() + 8.0),
+                    vec2(right - left, 22.0),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 4.0;
+        let pan = pan_knob(
+            &mut row,
+            editor,
+            &mut self.knob,
+            track,
+            typed,
+            format!("Ручка панорамы дорожки {number} в микшере"),
+        );
+        let field = Rect::from_min_max(
+            pos2(left + 26.0, rect.top() + 8.0),
+            pos2(right, rect.top() + 30.0),
+        );
         self.field(
             ui,
             editor,
             Field::Pan(track.id),
-            track.pan * 100.0,
             pan,
+            field,
             format!("Панорама дорожки {number} в микшере"),
         );
 
@@ -346,18 +377,30 @@ impl Mixer {
             parts.gain,
             format!("Громкость дорожки {number} в микшере"),
         );
-        let mut job = LayoutJob::default();
-        let font = |size| TextFormat::simple(FontId::proportional(size), theme::TEXT_FAINT);
-        job.append(&format!("{number} "), 0.0, font(11.5));
-        job.append(
-            &track.name,
-            0.0,
-            TextFormat::simple(theme::strong(12.0), theme::TEXT),
+        // номер и имя внизу столбика на плашке; у выбранной дорожки она цвета выбора, как полоска
+        // с номером в панели дорожки
+        painter.rect_filled(
+            parts.name.expand2(vec2(2.0, 2.0)),
+            3.0,
+            if selected { theme::ACCENT } else { theme::STRIP },
         );
-        job.wrap = TextWrapping::truncate_at_width(parts.name.width());
+        let ink = if selected { theme::INK } else { theme::TEXT };
+        let mut job = LayoutJob::default();
+        let font = |size| {
+            TextFormat::simple(
+                FontId::proportional(size),
+                if selected { theme::INK } else { theme::TEXT_DIM },
+            )
+        };
+        job.append(&format!("{number} "), 0.0, font(11.5));
+        job.append(&track.name, 0.0, TextFormat::simple(theme::strong(12.0), ink));
+        job.wrap = TextWrapping::truncate_at_width(parts.name.width() - 6.0);
         let galley = painter.layout_job(job);
-        let at = pos2(parts.name.left(), parts.name.center().y - galley.size().y / 2.0);
-        painter.galley(at, galley, theme::TEXT);
+        let at = pos2(
+            parts.name.center().x - galley.size().x / 2.0,
+            parts.name.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(at, galley, ink);
         ui.interact(
             parts.name,
             ui.scope_id().with(("mixer-name", track.id.0)),
@@ -370,12 +413,16 @@ impl Mixer {
     /// громкость числом.
     fn master_strip(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let master = &project.master;
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::PANEL);
-        painter.vline(
-            rect.left() + 0.5,
-            rect.y_range(),
-            Stroke::new(1.0, theme::PANEL_EDGE),
+        let painter = ui.painter_at(rect.expand2(vec2(2.0, 0.0)));
+        painter.rect_filled(rect, 0.0, theme::MASTER_PANEL);
+        // от дорожек мастер отделён двойным швом, как и на ленте
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.right(), rect.top()),
+                pos2(rect.right() + 2.0, rect.bottom()),
+            ),
+            0.0,
+            theme::PANEL_EDGE,
         );
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
 
@@ -386,9 +433,9 @@ impl Mixer {
                 .max_rect(buttons)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let mut mute = Button::new("M").min_size(vec2(28.0, 22.0));
+        let mut mute = Button::new(toggle_text("M", master.mute, theme::TEXT)).min_size(vec2(28.0, 22.0));
         if master.mute {
-            mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
+            mute = mute.fill(theme::MUTE_ON);
         }
         let hint = if master.mute {
             "Мастер заглушён. Нажмите, чтобы включить"
@@ -441,9 +488,9 @@ impl Mixer {
             "Громкость мастера в микшере".into(),
         );
         painter.text(
-            parts.name.left_center(),
-            Align2::LEFT_CENTER,
-            "Мастер",
+            parts.name.center(),
+            Align2::CENTER_CENTER,
+            "МАСТЕР",
             theme::strong(12.0),
             if master.mute { theme::ERROR } else { theme::TEXT },
         );
@@ -515,9 +562,9 @@ impl Mixer {
         let painter = ui.painter_at(parts.fader.expand2(vec2(30.0, 8.0)));
         let x = parts.fader.center().x;
         painter.rect_filled(
-            Rect::from_x_y_ranges(x - 2.0..=x + 2.0, parts.travel),
-            2.0,
-            theme::WINDOW,
+            Rect::from_x_y_ranges(x - 3.0..=x + 3.0, parts.travel),
+            3.0,
+            theme::WELL,
         );
         let marks: &[f32] = if parts.travel.span() >= 170.0 {
             &FADER_MARKS
@@ -545,15 +592,15 @@ impl Mixer {
         let share = held.map_or(fader_share(shown), |drag| drag.share);
         let knob = Rect::from_center_size(pos2(x, parts.fader_y(share)), vec2(22.0, 12.0));
         let fill = if held.is_some() || response.hovered() {
-            Color32::from_rgb(222, 228, 235)
+            Color32::WHITE
         } else {
-            Color32::from_rgb(176, 185, 196)
+            theme::THUMB
         };
         painter.rect_filled(knob, 3.0, fill);
         painter.hline(
             knob.x_range().shrink(4.0),
             knob.center().y,
-            Stroke::new(1.0, theme::WINDOW),
+            Stroke::new(1.0, theme::INK),
         );
         value
     }

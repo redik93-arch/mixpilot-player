@@ -223,7 +223,7 @@ pub fn share(db: f32) -> f32 {
 /// Столбик одного канала: снизу вверх (`vertical`) или слева направо. Цвет меняется по высоте:
 /// так видно, в какой зоне уровень, даже не глядя на шкалу.
 fn bar(painter: &Painter, rect: Rect, level_db: f32, vertical: bool) {
-    painter.rect_filled(rect, 0.0, theme::WINDOW);
+    painter.rect_filled(rect, 0.0, theme::WELL);
     let top = share(level_db);
     if top <= 0.0 {
         return;

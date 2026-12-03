@@ -4,16 +4,18 @@ use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::{Spectrum, Wave};
 use crate::meters::{self, peak_number, PeakOf};
+use crate::mixer;
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::containers::menu::SubMenuButton;
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, Label,
-    LayerId, Layout, Mesh, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, LayerId,
+    Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
     Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
     WidgetInfo,
 };
-use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
+use egui::{ColorImage, Galley, TextureHandle, TextureId, TextureOptions};
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::spectrogram::{byte_db, ROWS};
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, Spectrogram, WavFile};
@@ -26,16 +28,21 @@ use mixpilot_editor_lesson::ghost::{self, Ghost};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Ширина заголовков дорожек.
-pub const HEADER_WIDTH: f32 = 228.0;
+/// Ширина панелей дорожек слева от ленты.
+pub const HEADER_WIDTH: f32 = 260.0;
+/// Полоска с номером дорожки у левого края её панели.
+const NUMBER_STRIP: f32 = 22.0;
 /// Полоса у правого края панели дорожки под её индикатор уровня.
-const METER_STRIP: f32 = 40.0;
-/// Высота линейки: сверху полоса маркеров, под ней время.
-pub const RULER_HEIGHT: f32 = 44.0;
+const METER_STRIP: f32 = 16.0;
+/// Строка кнопок в панели дорожки: имя и M, S, FX; громкость и панорама; огибающая.
+const ROW: f32 = 22.0;
+/// Высота линейки: сверху полоса маркеров, под ней время. Слева от линейки, над панелями
+/// дорожек, на той же высоте стоит панель инструментов в две строки значков.
+pub const RULER_HEIGHT: f32 = 62.0;
 /// Высота полосы маркеров в линейке. У маркеров своя полоса, чтобы их флажки не закрывали
 /// подписи времени.
-const MARKER_BAND: f32 = 17.0;
-pub const LANE_HEIGHT: f32 = 132.0;
+const MARKER_BAND: f32 = 20.0;
+pub const LANE_HEIGHT: f32 = 104.0;
 /// Высота полосы огибающей громкости под дорожкой.
 pub const ENVELOPE_HEIGHT: f32 = 84.0;
 /// Отступ шкалы огибающей от краёв её полосы: крайние точки видны целиком.
@@ -43,9 +50,16 @@ const ENVELOPE_PAD: f32 = 8.0;
 /// Точку огибающей берёт указатель, который ближе стольких точек экрана; так же близко к линии
 /// новая точка встаёт прямо на линию.
 const POINT_PX: f32 = 6.0;
-const SCROLLBAR_HEIGHT: f32 = 14.0;
-/// Полоса мастера внизу ленты.
-pub const MASTER_HEIGHT: f32 = 40.0;
+/// Строка под дорожками: полоса прокрутки и справа от неё кнопки масштаба.
+const SCROLLBAR_HEIGHT: f32 = 20.0;
+/// Место под кнопки масштаба справа от полосы прокрутки.
+const ZOOM_WIDTH: f32 = 76.0;
+/// Строка мастера над дорожками.
+pub const MASTER_HEIGHT: f32 = 46.0;
+/// Поле громкости числом в панели дорожки и в строке мастера.
+const GAIN_FIELD: f32 = 62.0;
+/// Ручка панорамы.
+const KNOB: f32 = 22.0;
 const TITLE_HEIGHT: f32 = 17.0;
 /// Мельче этого числа кадров на столбец экрана волна рисуется по самим сэмплам записи, а не
 /// по заранее посчитанным ячейкам: иначе были бы видны ступеньки.
@@ -119,6 +133,10 @@ pub struct Timeline {
     master_drag: Option<f32>,
     /// Тянут панораму дорожки: значение в процентах, которое запишется с концом жеста.
     pan_drag: Option<(TrackId, f32)>,
+    /// Тянут ползунок громкости дорожки или мастера.
+    slider: Option<SliderDrag>,
+    /// Крутят ручку панорамы дорожки.
+    knob: Option<KnobDrag>,
     /// Меню, открытое правой кнопкой на ленте дорожки: над чем оно открыто.
     menu: Option<(TrackId, MenuOn)>,
     /// В меню элемента меняют его громкость: значение, которое запишется, когда число отпустят.
@@ -590,9 +608,115 @@ const SPECTRUM_HIGH_DB: f32 = -20.0;
 struct SpectrumTiles {
     /// Спектрограмма, с которой картинки сняты.
     of: Arc<Spectrogram>,
-    /// Картинки слоя: с какого его столбца, сколько столбцов, картинка. `None` — слой ещё не
-    /// понадобился.
-    levels: Vec<Option<Vec<(usize, usize, TextureHandle)>>>,
+    /// Картинки слоя. `None` — слой ещё не понадобился.
+    levels: Vec<Option<LevelTiles>>,
+}
+
+/// Картинки одного слоя спектрограммы: сколько в них строк, и у каждой — с какого столбца
+/// слоя, сколько столбцов, картинка.
+type LevelTiles = (usize, Vec<(usize, usize, TextureHandle)>);
+
+/// Ручка панорамы: её крутят, ведя указатель вверх или вправо (звук уходит вправо) и вниз или
+/// влево (влево), с Shift — медленнее. Пока крутят, панораму уже слышно, а в проект она
+/// записывается, когда ручку отпустили; Escape во время протяжки возвращает прежнюю, двойной
+/// щелчок ставит центр. `held` — ручка, которую сейчас крутят (своя у ленты и у микшера),
+/// `shown` — панорама в процентах, которую показать, `name` — имя для экранного диктора и тестов.
+/// Возвращает панораму, которую ручка даёт сейчас.
+pub(crate) fn pan_knob(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    held: &mut Option<KnobDrag>,
+    track: &Track,
+    shown: f32,
+    name: String,
+) -> f32 {
+    let (rect, response) = ui.allocate_exact_size(vec2(KNOB, KNOB), Sense::click_and_drag());
+    let response = response.on_hover_text(
+        "Ручка панорамы: ведите указатель вверх или вправо — звук уходит вправо, вниз или влево — \
+         влево; с Shift — точнее. Двойной щелчок — центр",
+    );
+    let finish = |editor: &mut Editor, value: f32| {
+        let recorded = editor.project().track(track.id).map(|t| t.pan * 100.0);
+        if recorded.is_some_and(|pan| pan != value) {
+            editor.apply(Action::SetTrackPan {
+                track: track.id,
+                pan: value / 100.0,
+            });
+        } else {
+            editor.end_preview();
+        }
+    };
+    if response.double_clicked() {
+        *held = None;
+        finish(editor, 0.0);
+    } else if response.drag_started() {
+        *held = Some(KnobDrag {
+            track: track.id,
+            pan: shown,
+        });
+    }
+    if let Some(mut drag) = held.filter(|drag| drag.track == track.id) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            *held = None;
+            editor.end_preview();
+        } else if !response.dragged() {
+            *held = None;
+            finish(editor, drag.pan);
+        } else {
+            let fine = if ui.input(|i| i.modifiers.shift) {
+                FINE
+            } else {
+                1.0
+            };
+            let delta = response.drag_delta();
+            let pan = (drag.pan + (delta.x - delta.y) * fine)
+                .clamp(-100.0, 100.0)
+                .round();
+            if pan != drag.pan {
+                drag.pan = pan;
+                editor.preview(&Action::SetTrackPan {
+                    track: track.id,
+                    pan: pan / 100.0,
+                });
+            }
+            *held = Some(drag);
+        }
+    }
+    let turning = held.filter(|drag| drag.track == track.id);
+    let value = turning.map_or(shown, |drag| drag.pan);
+    response.widget_info(|| WidgetInfo::slider(true, f64::from(value), name.clone()));
+    let painter = ui.painter_at(rect.expand(1.0));
+    let center = rect.center();
+    let radius = KNOB / 2.0 - 1.5;
+    painter.circle(
+        center,
+        radius,
+        theme::KNOB,
+        Stroke::new(
+            1.5,
+            if turning.is_some() || response.hovered() {
+                theme::TEXT_DIM
+            } else {
+                theme::KNOB_EDGE
+            },
+        ),
+    );
+    // указатель ручки: вверх — центр, до упора — на 135° в сторону
+    let angle = (value / 100.0 * 135.0 - 90.0).to_radians();
+    let tip = center + vec2(angle.cos(), angle.sin()) * (radius - 2.0);
+    painter.line_segment([center, tip], Stroke::new(2.0, theme::TEXT));
+    value
+}
+
+/// Надпись кнопки M, S или FX: полужирная, а на горящей кнопке цвета `lit` — белая на красной
+/// и зелёной, тёмная на жёлтой.
+pub(crate) fn toggle_text(text: &str, on: bool, lit: Color32) -> RichText {
+    let color = match (on, lit == theme::INK) {
+        (true, true) => theme::INK,
+        (true, false) => Color32::WHITE,
+        (false, _) => theme::TEXT,
+    };
+    RichText::new(text).font(theme::strong(11.5)).color(color)
 }
 
 /// Кнопка M дорожки: заглушить её или включить снова. `name` — имя кнопки для экранного диктора
@@ -604,9 +728,9 @@ pub(crate) fn mute_button(
     size: egui::Vec2,
     name: Option<String>,
 ) {
-    let mut mute = Button::new("M").min_size(size);
+    let mut mute = Button::new(toggle_text("M", track.mute, theme::TEXT)).min_size(size);
     if track.mute {
-        mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
+        mute = mute.fill(theme::MUTE_ON);
     }
     let hint = if track.mute {
         "Дорожка заглушена. Нажмите, чтобы включить"
@@ -630,9 +754,9 @@ pub(crate) fn solo_button(
     size: egui::Vec2,
     name: Option<String>,
 ) {
-    let mut solo = Button::new("S").min_size(size);
+    let mut solo = Button::new(toggle_text("S", track.solo, theme::INK)).min_size(size);
     if track.solo {
-        solo = solo.fill(theme::WARNING.gamma_multiply(0.6));
+        solo = solo.fill(theme::SOLO_ON);
     }
     let hint = if track.solo {
         "Соло включено: слышны только дорожки с соло"
@@ -658,11 +782,12 @@ pub(crate) fn effects_button(
     name: String,
 ) {
     let open = editor.effects_track() == Some(track.id);
-    let mut button = Button::new("FX").min_size(size);
+    let active = track.has_active_effects();
+    let mut button = Button::new(toggle_text("FX", active && !open, theme::TEXT)).min_size(size);
     if open {
         button = button.selected(true);
-    } else if track.has_active_effects() {
-        button = button.fill(theme::ACCENT.gamma_multiply(0.55));
+    } else if active {
+        button = button.fill(theme::FX_ON);
     }
     let chain: Vec<String> = track
         .fx
@@ -907,27 +1032,137 @@ fn edge_under(editor: &Editor, rect: Rect, x: f32) -> Option<Time> {
     }
 }
 
+/// Где что лежит на ленте.
+#[derive(Clone, Copy, Debug)]
+pub struct Places {
+    /// Угол над панелями дорожек, слева от линейки: там панель инструментов.
+    pub corner: Rect,
+    pub ruler: Rect,
+    /// Строка мастера над дорожками.
+    pub master: Rect,
+    /// Дорожки.
+    pub body: Rect,
+    /// Полоса прокрутки ленты под дорожками.
+    pub bar: Rect,
+    /// Место под панелями дорожек слева от полосы прокрутки.
+    pub bar_corner: Rect,
+    /// Кнопки масштаба справа от полосы прокрутки.
+    pub zoom: Rect,
+}
+
+/// Разложить ленту на месте `full`: сверху линейка и слева от неё угол с панелью инструментов,
+/// под ними строка мастера, потом дорожки, внизу полоса прокрутки с кнопками масштаба.
+pub fn places(full: Rect) -> Places {
+    let ruler = Rect::from_min_max(
+        pos2(full.left() + HEADER_WIDTH, full.top()),
+        pos2(full.right(), full.top() + RULER_HEIGHT),
+    );
+    let corner = Rect::from_min_max(full.min, pos2(ruler.left(), ruler.bottom()));
+    let bottom = full.bottom() - SCROLLBAR_HEIGHT;
+    let zoom = Rect::from_min_max(
+        pos2((full.right() - ZOOM_WIDTH).max(ruler.left()), bottom),
+        full.max,
+    );
+    let bar = Rect::from_min_max(pos2(ruler.left(), bottom), pos2(zoom.left(), full.bottom()));
+    let bar_corner = Rect::from_min_max(pos2(full.left(), bottom), pos2(bar.left(), full.bottom()));
+    let master = Rect::from_min_max(
+        pos2(full.left(), ruler.bottom()),
+        pos2(full.right(), ruler.bottom() + MASTER_HEIGHT),
+    );
+    let body = Rect::from_min_max(pos2(full.left(), master.bottom()), pos2(full.right(), bottom));
+    Places {
+        corner,
+        ruler,
+        master,
+        body,
+        bar,
+        bar_corner,
+        zoom,
+    }
+}
+
+/// Чья громкость на ползунке: дорожки или мастера.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GainOf {
+    Track(TrackId),
+    Master,
+}
+
+impl GainOf {
+    fn action(self, gain_db: f32) -> Action {
+        match self {
+            GainOf::Track(track) => Action::SetTrackGain { track, gain_db },
+            GainOf::Master => Action::SetMasterGain { gain_db },
+        }
+    }
+
+    /// Громкость, записанная в проекте. `None` — дорожки больше нет.
+    fn recorded(self, project: &Project) -> Option<f32> {
+        match self {
+            GainOf::Track(track) => project.track(track).map(|t| t.gain_db),
+            GainOf::Master => Some(project.master.gain_db),
+        }
+    }
+
+    /// Записать громкость `value`, если она не та, что уже записана; иначе на экране и в звуке
+    /// снова записанная.
+    fn finish(self, editor: &mut Editor, value: f32) {
+        if self
+            .recorded(editor.project())
+            .is_some_and(|recorded| recorded != value)
+        {
+            // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
+            editor.apply(self.action(value));
+        } else {
+            editor.end_preview();
+        }
+    }
+}
+
+/// Ползунок громкости, который сейчас тянут.
+#[derive(Clone, Copy, Debug)]
+struct SliderDrag {
+    of: GainOf,
+    /// Где ручка на ходе ползунка: 0 — левый край, 1 — правый. Указатель сдвигает её на столько
+    /// же, на сколько сдвинулся сам: громкость не прыгает от нажатия.
+    share: f32,
+    /// Громкость, которую ползунок даёт; её уже слышно.
+    db: f32,
+}
+
+/// Ручка панорамы, которую сейчас крутят.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KnobDrag {
+    pub(crate) track: TrackId,
+    /// Панорама в процентах: −100 — влево до упора, 100 — вправо; её уже слышно.
+    pan: f32,
+}
+
+/// С Shift ползунок и ручка идут за указателем во столько раз медленнее: так ставят точнее.
+const FINE: f32 = 0.2;
+
+/// Имя, урезанное многоточием до ширины `width`.
+fn truncated(painter: &Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_string(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width);
+    painter.layout_job(job)
+}
+
 impl Timeline {
     /// Нарисовать ленту на всё свободное место. `solution` — проект с решением преподавателя,
     /// когда урок его показывает: оно рисуется пунктиром поверх ленты ученика.
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, solution: Option<&Project>) {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
-        let ruler = Rect::from_min_max(
-            pos2(full.left() + HEADER_WIDTH, full.top()),
-            pos2(full.right(), full.top() + RULER_HEIGHT),
-        );
-        let corner = Rect::from_min_max(full.min, pos2(ruler.left(), ruler.bottom()));
-        let bar = Rect::from_min_max(pos2(ruler.left(), full.bottom() - SCROLLBAR_HEIGHT), full.max);
-        let bar_corner = Rect::from_min_max(pos2(full.left(), bar.top()), pos2(bar.left(), full.bottom()));
-        let master = Rect::from_min_max(
-            pos2(full.left(), bar.top() - MASTER_HEIGHT),
-            pos2(full.right(), bar.top()),
-        );
-        let body = Rect::from_min_max(
-            pos2(full.left(), ruler.bottom()),
-            pos2(full.right(), master.top()),
-        );
+        let Places {
+            corner,
+            ruler,
+            master,
+            body,
+            bar,
+            bar_corner,
+            zoom,
+        } = places(full);
 
         editor.lane_width = ruler.width().max(1.0) as f64;
         // дорожку, громкость или панораму которой тянут или набирают, удалили посреди жеста
@@ -935,13 +1170,23 @@ impl Timeline {
         let project = editor.project();
         let gone = |held: Option<(TrackId, f32)>| held.is_some_and(|(id, _)| project.track(id).is_none());
         let (gain_gone, pan_gone) = (gone(self.gain_drag), gone(self.pan_drag));
+        let slider_gone = self
+            .slider
+            .is_some_and(|drag| drag.of.recorded(project).is_none());
+        let knob_gone = self.knob.is_some_and(|drag| project.track(drag.track).is_none());
         if gain_gone {
             self.gain_drag = None;
         }
         if pan_gone {
             self.pan_drag = None;
         }
-        if gain_gone || pan_gone {
+        if slider_gone {
+            self.slider = None;
+        }
+        if knob_gone {
+            self.knob = None;
+        }
+        if gain_gone || pan_gone || slider_gone || knob_gone {
             editor.end_preview();
         }
         if editor.spectrogram() {
@@ -974,7 +1219,7 @@ impl Timeline {
             && !ui.ctx().text_edit_focused();
         self.follow(editor);
         let lanes = Rect::from_min_max(pos2(ruler.left(), body.top()), body.max);
-        self.wheel(ui, editor, Rect::from_min_max(ruler.min, bar.max), lanes);
+        self.wheel(ui, editor, Rect::from_min_max(ruler.min, zoom.max), lanes);
         // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
         if self.grab.is_some() {
             if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -1019,20 +1264,19 @@ impl Timeline {
         }
         self.ruler(ui, editor, &project, ruler, &ruler_response);
         let painter = ui.painter_at(full);
-        painter.rect_filled(corner, 0.0, theme::PANEL);
-        painter.text(
-            corner.left_center() + vec2(12.0, 0.0),
-            Align2::LEFT_CENTER,
-            "Дорожки",
-            FontId::proportional(11.5),
-            theme::TEXT_FAINT,
-        );
+        // в углу над панелями дорожек окно ставит панель инструментов
+        painter.rect_filled(corner, 0.0, theme::BAR);
         painter.hline(
             corner.x_range(),
             corner.bottom() - 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
         painter.rect_filled(bar_corner, 0.0, theme::PANEL);
+        painter.hline(
+            bar_corner.x_range(),
+            bar_corner.top() + 0.5,
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
         self.scrollbar(ui, editor, &project, bar);
         painter.vline(
             ruler.left() - 0.5,
@@ -1360,7 +1604,12 @@ impl Timeline {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::RULER);
         let band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + MARKER_BAND));
-        painter.rect_filled(band, 0.0, theme::PANEL);
+        painter.rect_filled(band, 0.0, theme::RULER_BAND);
+        painter.hline(
+            band.x_range(),
+            band.bottom() - 0.5,
+            Stroke::new(1.0, theme::PANEL_EDGE),
+        );
 
         let step = ticks(view.px_per_sec, 84.0);
         let minor = step.major / step.parts as f64;
@@ -1375,21 +1624,21 @@ impl Timeline {
                 if k.rem_euclid(step.parts as i64) == 0 {
                     painter.vline(
                         x,
-                        (rect.bottom() - 10.0)..=rect.bottom(),
-                        Stroke::new(1.0, theme::TEXT_FAINT),
+                        (band.bottom() + 2.0)..=rect.bottom(),
+                        Stroke::new(1.0, theme::TICK),
                     );
                     painter.text(
-                        pos2(x + 4.0, band.bottom() + 3.0),
+                        pos2(x + 4.0, band.bottom() + 4.0),
                         Align2::LEFT_TOP,
                         tick_label(secs, step.decimals),
-                        FontId::proportional(11.0),
+                        FontId::proportional(11.5),
                         theme::TEXT_DIM,
                     );
                 } else {
                     painter.vline(
                         x,
-                        (rect.bottom() - 4.0)..=rect.bottom(),
-                        Stroke::new(1.0, theme::PANEL_EDGE),
+                        (rect.bottom() - 6.0)..=rect.bottom(),
+                        Stroke::new(1.0, theme::TEXT_FAINT),
                     );
                 }
             }
@@ -1987,25 +2236,56 @@ impl Timeline {
         }
     }
 
-    /// Имя дорожки в её панели. Двойной щелчок открывает на его месте поле: Enter принимает
-    /// набранное имя, Escape оставляет прежнее.
-    fn track_name(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track) {
+    /// Имя дорожки в её панели, в рамке поля. Щелчок выбирает дорожку, двойной щелчок открывает
+    /// на месте имени поле: Enter принимает набранное имя, Escape оставляет прежнее.
+    fn track_name(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, width: f32) {
+        let (field, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
         if self.naming.as_ref().map(|naming| naming.what) == Some(Named::Track(track.id)) {
-            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
             if let Some(name) = self.name_field(ui, field, "имя дорожки") {
                 editor.rename_track(track.id, &name);
             }
             return;
         }
-        let response = ui.add(
-            Label::new(RichText::new(&track.name).font(theme::strong(13.5)))
-                .truncate()
-                .sense(Sense::click()),
+        let response = ui.interact(
+            field,
+            ui.scope_id().with(("track-name", track.id.0)),
+            Sense::click(),
         );
         // экранный диктор и тесты зовут имя по номеру дорожки: имена у дорожек бывают одинаковые
-        response
-            .widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Имя дорожки {}", index + 1)));
-        let response = response.on_hover_text("Двойной щелчок — переименовать дорожку");
+        response.widget_info(|| {
+            let mut info = WidgetInfo::labeled(Role::Button, true, format!("Имя дорожки {}", index + 1));
+            info.current_text_value = Some(track.name.clone());
+            info
+        });
+        let painter = ui.painter_at(field.expand(1.0));
+        painter.rect(
+            field,
+            3.0,
+            theme::WELL,
+            Stroke::new(
+                1.0,
+                if response.hovered() {
+                    theme::TEXT_FAINT
+                } else {
+                    theme::FIELD_EDGE
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let galley = truncated(
+            &painter,
+            &track.name,
+            theme::strong(13.0),
+            theme::TEXT,
+            field.width() - 12.0,
+        );
+        painter.galley(
+            pos2(field.left() + 6.0, field.center().y - galley.size().y / 2.0),
+            galley,
+            theme::TEXT,
+        );
+        let response =
+            response.on_hover_text(format!("{}. Двойной щелчок — переименовать дорожку", track.name));
         if response.double_clicked() {
             self.name_track(editor, track.id);
         } else if response.clicked() {
@@ -2013,6 +2293,9 @@ impl Timeline {
         }
     }
 
+    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером,
+    /// имя в рамке и кнопки M, S, FX; ползунок громкости, громкость числом и ручка панорамы;
+    /// кнопка огибающей и панорама числом; справа индикатор уровня.
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let selected = editor.selected_track() == Some(track.id);
         // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
@@ -2034,150 +2317,298 @@ impl Timeline {
         }
         panel.context_menu(|ui| self.track_menu(ui, editor, track.id));
         let painter = ui.painter_at(rect);
-        if selected {
-            painter.rect_filled(rect, 0.0, theme::PANEL_SELECTED);
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-                0.0,
-                theme::ACCENT,
-            );
-        } else {
-            painter.rect_filled(rect, 0.0, theme::PANEL);
-        }
+        painter.rect_filled(
+            rect,
+            0.0,
+            if selected {
+                theme::PANEL_SELECTED
+            } else {
+                theme::TRACK_PANEL
+            },
+        );
+        let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
+        painter.rect_filled(strip, 0.0, if selected { theme::ACCENT } else { theme::STRIP });
+        painter.text(
+            strip.center_top() + vec2(0.0, 9.0),
+            Align2::CENTER_TOP,
+            format!("{}", index + 1),
+            theme::strong(12.0),
+            if selected { theme::INK } else { theme::TEXT_DIM },
+        );
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
-        self.track_meter(ui, editor, index, track, rect);
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .id_salt(("header", track.id.0))
-                .max_rect(Rect::from_min_max(
-                    rect.min + vec2(12.0, 10.0),
-                    pos2(rect.right() - METER_STRIP, rect.bottom() - 10.0),
-                ))
-                .layout(Layout::top_down(Align::Min)),
+        let inner = Rect::from_min_max(
+            pos2(strip.right() + 7.0, rect.top() + 8.0),
+            pos2(rect.right() - METER_STRIP - 4.0, rect.bottom() - 6.0),
         );
-        child.spacing_mut().item_spacing = vec2(6.0, 8.0);
-        child.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}", index + 1)).color(theme::TEXT_FAINT));
-            self.track_name(ui, editor, index, track);
-        });
-        child.horizontal(|ui| {
-            let size = vec2(28.0, 22.0);
-            mute_button(ui, editor, track, size, None);
-            solo_button(ui, editor, track, size, None);
-            effects_button(ui, editor, track, size, format!("Эффекты дорожки {}", index + 1));
+        let row = |k: f32| {
+            Rect::from_min_size(
+                pos2(inner.left(), inner.top() + k * (ROW + 8.0)),
+                vec2(inner.width(), ROW),
+            )
+        };
+        let id = track.id.0;
+        let child = |ui: &mut Ui, place: Rect, salt: &str| {
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt((salt, id))
+                    .max_rect(place)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            child.spacing_mut().item_spacing = vec2(4.0, 0.0);
+            // узкие кнопки M, S, FX: обычные поля кнопки шире самой буквы
+            child.spacing_mut().button_padding = vec2(4.0, 2.0);
+            child
+        };
 
-            let mut gain = match self.gain_drag {
-                Some((id, value)) if id == track.id => value,
-                _ => track.gain_db,
-            };
-            let response = ui
-                .add(
-                    DragValue::new(&mut gain)
-                        .range(GAIN_RANGE)
-                        .speed(0.1)
-                        .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
-                        .custom_parser(parse_db),
-                )
-                .on_hover_text(
-                    "Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число; двойной \
-                     щелчок — 0 дБ",
-                );
-            // экранный диктор и тесты отличают поле дорожки от поля мастера по имени
-            response.widget_info(|| {
-                let mut info = WidgetInfo::drag_value(true, f64::from(gain));
-                info.label = Some(format!("Громкость дорожки {}", index + 1));
-                info
-            });
-            if response.double_clicked() {
-                // двойной щелчок — ровно 0 дБ, как у ручки в любом микшере
-                self.gain_drag = None;
-                response.surrender_focus();
-                let recorded = editor.project().track(track.id).map(|t| t.gain_db);
-                if recorded.is_some_and(|gain| gain != 0.0) {
-                    editor.apply(Action::SetTrackGain {
-                        track: track.id,
-                        gain_db: 0.0,
-                    });
+        // имя и кнопки M, S, FX
+        let mut first = child(ui, row(0.0), "header-name");
+        let size = vec2(ROW, ROW);
+        let buttons = 2.0 * ROW + 26.0 + 3.0 * 4.0;
+        self.track_name(&mut first, editor, index, track, inner.width() - buttons);
+        mute_button(&mut first, editor, track, size, None);
+        solo_button(&mut first, editor, track, size, None);
+        effects_button(
+            &mut first,
+            editor,
+            track,
+            vec2(26.0, ROW),
+            format!("Эффекты дорожки {}", index + 1),
+        );
+
+        // ползунок громкости, громкость числом и ручка панорамы
+        let mut second = child(ui, row(1.0), "header-gain");
+        second.spacing_mut().item_spacing.x = 6.0;
+        let typed = match self.gain_drag {
+            Some((id, value)) if id == track.id => value,
+            _ => track.gain_db,
+        };
+        let width = inner.width() - GAIN_FIELD - KNOB - 2.0 * 6.0;
+        let gain = self.gain_slider(
+            &mut second,
+            editor,
+            GainOf::Track(track.id),
+            typed,
+            width,
+            format!("Ползунок громкости дорожки {}", index + 1),
+        );
+        self.gain_field(&mut second, editor, index, track, gain);
+        let pan = self.pan_knob(&mut second, editor, index, track);
+
+        // огибающая, панорама числом, цифра пика
+        let mut third = child(ui, row(2.0), "header-envelope");
+        third.spacing_mut().item_spacing.x = 6.0;
+        let shown = editor.envelope_shown(track.id);
+        let points = track.volume_envelope.len();
+        let text = if points == 0 {
+            "Огибающая".to_string()
+        } else {
+            format!("Огибающая · {points}")
+        };
+        let response = third
+            .add(
+                Button::new(RichText::new(text.as_str()).size(12.0).color(if shown {
+                    Color32::WHITE
                 } else {
-                    editor.end_preview();
-                }
-                return;
-            }
-            if response.changed() {
-                self.gain_drag = Some((track.id, gain));
-                editor.preview(&Action::SetTrackGain {
-                    track: track.id,
-                    gain_db: gain,
-                });
-            }
-            let finished = response.drag_stopped()
-                || response.lost_focus()
-                || !(response.dragged() || response.has_focus());
-            if finished {
-                if let Some((id, value)) = self.gain_drag.filter(|(id, _)| *id == track.id) {
-                    self.gain_drag = None;
-                    // Escape бросает набранное число, как бросает имя маркера и протяжку на ленте
-                    let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
-                    let recorded = editor.project().track(id).map(|t| t.gain_db).unwrap_or(value);
-                    if !dropped && value != recorded {
-                        // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
-                        editor.apply(Action::SetTrackGain {
-                            track: id,
-                            gain_db: value,
-                        });
-                    } else {
-                        editor.end_preview();
-                    }
-                }
-            }
-        });
-        child.horizontal(|ui| self.track_pan(ui, editor, index, track));
-        child.horizontal(|ui| {
-            let shown = editor.envelope_shown(track.id);
-            let points = track.volume_envelope.len();
-            let text = if points == 0 {
-                "Огибающая".to_string()
-            } else {
-                format!("Огибающая · {points}")
-            };
-            let response = ui.add(Button::selectable(shown, text.as_str())).on_hover_text(
+                    theme::ENVELOPE
+                }))
+                .selected(shown)
+                .min_size(vec2(0.0, ROW)),
+            )
+            .on_hover_text(
                 "Огибающая громкости (V): линия под дорожкой, по которой её громкость меняется во \
                  времени. Число — сколько на ней точек",
             );
-            response.widget_info(|| {
-                let mut info = WidgetInfo::selected(
-                    Role::Button,
-                    true,
-                    shown,
-                    format!("Огибающая дорожки {}", index + 1),
-                );
-                // надпись с числом точек: её слышно и с экранным диктором
-                info.current_text_value = Some(text.clone());
-                info
-            });
-            if response.clicked() {
-                editor.toggle_envelope(track.id);
-            }
+        response.widget_info(|| {
+            let mut info = WidgetInfo::selected(
+                Role::Button,
+                true,
+                shown,
+                format!("Огибающая дорожки {}", index + 1),
+            );
+            // надпись с числом точек: её слышно и с экранным диктором
+            info.current_text_value = Some(text.clone());
+            info
         });
+        if response.clicked() {
+            editor.toggle_envelope(track.id);
+        }
+        self.track_pan(&mut third, editor, index, track, pan);
+        self.track_meter(ui, editor, index, track, rect, row(2.0));
+    }
+
+    /// Громкость дорожки числом рядом с её ползунком. Его тянут в сторону или щёлкают и набирают
+    /// число; двойной щелчок ставит 0 дБ. `shown` — громкость, которую сейчас даёт ползунок.
+    fn gain_field(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, shown: f32) {
+        let mut gain = shown;
+        let response = ui
+            .add_sized(
+                vec2(GAIN_FIELD, ROW),
+                DragValue::new(&mut gain)
+                    .range(GAIN_RANGE)
+                    .speed(0.1)
+                    .custom_formatter(|value, _| format!("{} дБ", db_text(value as f32)))
+                    .custom_parser(parse_db),
+            )
+            .on_hover_text(
+                "Громкость дорожки. Потяните в сторону или щёлкните, чтобы ввести число; двойной \
+                 щелчок — 0 дБ",
+            );
+        // экранный диктор и тесты отличают поле дорожки от поля мастера по имени
+        response.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(true, f64::from(gain));
+            info.label = Some(format!("Громкость дорожки {}", index + 1));
+            info
+        });
+        if response.double_clicked() {
+            // двойной щелчок — ровно 0 дБ, как у ручки в любом микшере
+            self.gain_drag = None;
+            response.surrender_focus();
+            GainOf::Track(track.id).finish(editor, 0.0);
+            return;
+        }
+        if response.changed() {
+            self.gain_drag = Some((track.id, gain));
+            editor.preview(&Action::SetTrackGain {
+                track: track.id,
+                gain_db: gain,
+            });
+        }
+        let finished =
+            response.drag_stopped() || response.lost_focus() || !(response.dragged() || response.has_focus());
+        if finished {
+            if let Some((id, value)) = self.gain_drag.filter(|(id, _)| *id == track.id) {
+                self.gain_drag = None;
+                // Escape бросает набранное число, как бросает имя маркера и протяжку на ленте
+                let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+                if dropped {
+                    editor.end_preview();
+                } else {
+                    GainOf::Track(id).finish(editor, value);
+                }
+            }
+        }
+    }
+
+    /// Ползунок громкости: дорожки или мастера. Его тянут вбок, с Shift — медленнее; пока тянут,
+    /// громкость уже слышно, а в проект она записывается, когда ползунок отпустили. Escape во
+    /// время протяжки возвращает прежнюю, двойной щелчок ставит 0 дБ. Ход у него тот же, что у
+    /// фейдера в микшере: растянут около нуля. Возвращает громкость, которую он даёт сейчас.
+    fn gain_slider(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut Editor,
+        of: GainOf,
+        shown: f32,
+        width: f32,
+        name: String,
+    ) -> f32 {
+        let (rect, response) = ui.allocate_exact_size(vec2(width.max(24.0), ROW), Sense::click_and_drag());
+        let response = response
+            .on_hover_cursor(CursorIcon::ResizeHorizontal)
+            .on_hover_text(
+                "Ползунок громкости: тяните вбок, с Shift — точнее. Двойной щелчок — 0 дБ, Escape во \
+                 время протяжки — вернуть как было",
+            );
+        let travel = rect.x_range().shrink(5.0);
+        if response.double_clicked() {
+            self.slider = None;
+            of.finish(editor, 0.0);
+        } else if response.drag_started() {
+            self.slider = Some(SliderDrag {
+                of,
+                share: mixer::fader_share(shown),
+                db: shown,
+            });
+        }
+        if let Some(mut drag) = self.slider.filter(|drag| drag.of == of) {
+            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                // протяжка брошена: на экране и в звуке снова записанная громкость
+                self.slider = None;
+                editor.end_preview();
+            } else if !response.dragged() {
+                self.slider = None;
+                of.finish(editor, drag.db);
+            } else {
+                let fine = if ui.input(|i| i.modifiers.shift) {
+                    FINE
+                } else {
+                    1.0
+                };
+                let moved = response.drag_delta().x / travel.span() * fine;
+                drag.share = (drag.share + moved).clamp(0.0, 1.0);
+                let db = mixer::fader_db(drag.share);
+                if db != drag.db {
+                    drag.db = db;
+                    editor.preview(&of.action(db));
+                }
+                self.slider = Some(drag);
+            }
+        }
+        let held = self.slider.filter(|drag| drag.of == of);
+        let value = held.map_or(shown, |drag| drag.db);
+        response.widget_info(|| WidgetInfo::slider(true, f64::from(value), name.clone()));
+
+        let painter = ui.painter_at(rect.expand(1.0));
+        let y = rect.center().y;
+        painter.rect_filled(
+            Rect::from_x_y_ranges(rect.x_range(), y - 2.0..=y + 2.0),
+            2.0,
+            theme::WELL,
+        );
+        // риска нуля: до неё ползунок не меняет громкость
+        let zero = travel.min + mixer::fader_share(0.0) * travel.span();
+        painter.vline(zero, y - 6.0..=y + 6.0, Stroke::new(1.0, theme::TEXT_FAINT));
+        let share = held.map_or(mixer::fader_share(shown), |drag| drag.share);
+        let x = travel.min + share * travel.span();
+        let thumb = Rect::from_center_size(pos2(x, y), vec2(8.0, 14.0));
+        let fill = if held.is_some() || response.hovered() {
+            Color32::WHITE
+        } else {
+            theme::THUMB
+        };
+        painter.rect_filled(thumb, 2.0, fill);
+        value
+    }
+
+    /// Ручка панорамы дорожки в её панели.
+    fn pan_knob(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track) -> f32 {
+        let shown = match self.pan_drag {
+            Some((id, value)) if id == track.id => value,
+            _ => track.pan * 100.0,
+        };
+        pan_knob(
+            ui,
+            editor,
+            &mut self.knob,
+            track,
+            shown,
+            format!("Ручка панорамы дорожки {}", index + 1),
+        )
     }
 
     /// Индикатор уровня у правого края панели дорожки: два столбика, левый и правый канал, того,
-    /// что дорожка даёт после своей громкости и панорамы. Над ними цифра самого громкого пика с
-    /// момента сброса; красная — был перегруз. Щелчок по цифре её сбрасывает.
-    fn track_meter(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
+    /// что дорожка даёт после своей громкости и панорамы. Цифра самого громкого пика с момента
+    /// сброса стоит в нижней строке панели, у правого края (`row`); красная — был перегруз.
+    /// Щелчок по цифре её сбрасывает.
+    fn track_meter(
+        &mut self,
+        ui: &mut Ui,
+        editor: &mut Editor,
+        index: usize,
+        track: &Track,
+        rect: Rect,
+        row: Rect,
+    ) {
         let channels = editor.meters().track(track.id);
-        let number = Rect::from_min_max(
-            pos2(rect.right() - METER_STRIP, rect.top() + 6.0),
-            pos2(rect.right() - 5.0, rect.top() + 22.0),
-        );
         let column = Rect::from_min_max(
-            pos2(rect.right() - 17.0, number.bottom() + 4.0),
-            pos2(rect.right() - 8.0, rect.bottom() - 10.0),
+            pos2(rect.right() - METER_STRIP + 3.0, rect.top() + 8.0),
+            pos2(rect.right() - 5.0, rect.bottom() - 7.0),
         );
+        let number = Rect::from_min_max(pos2(row.right() - 40.0, row.top()), row.max);
         let painter = ui.painter_at(rect);
         meters::draw(&painter, column, channels, true);
         peak_number(
@@ -2191,16 +2622,14 @@ impl Timeline {
         );
     }
 
-    /// Панорама дорожки: куда в стерео уходит её звук. Её тянут или набирают, как громкость;
-    /// двойной щелчок ставит её в центр.
-    fn track_pan(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track) {
-        ui.label(RichText::new("Панорама").color(theme::TEXT_DIM));
-        let mut pan = match self.pan_drag {
-            Some((id, value)) if id == track.id => value,
-            _ => track.pan * 100.0,
-        };
+    /// Панорама дорожки числом рядом с кнопкой огибающей: куда в стерео уходит её звук. Её
+    /// тянут или набирают, как громкость; двойной щелчок ставит её в центр. `shown` — панорама,
+    /// которую сейчас даёт ручка.
+    fn track_pan(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, shown: f32) {
+        let mut pan = shown;
         let response = ui
-            .add(
+            .add_sized(
+                vec2(56.0, ROW),
                 DragValue::new(&mut pan)
                     .range(-100.0..=100.0)
                     .speed(0.5)
@@ -2286,16 +2715,15 @@ impl Timeline {
             if selected {
                 theme::PANEL_SELECTED
             } else {
-                theme::PANEL
+                theme::TRACK_PANEL
             },
         );
-        if selected {
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-                0.0,
-                theme::ACCENT,
-            );
-        }
+        // полоска с номером тянется и вдоль огибающей: видно, чья это полоса
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),
+            0.0,
+            if selected { theme::ACCENT } else { theme::STRIP },
+        );
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
@@ -2312,7 +2740,7 @@ impl Timeline {
             );
         }
         painter.text(
-            rect.left_top() + vec2(14.0, 10.0),
+            rect.left_top() + vec2(NUMBER_STRIP + 8.0, 10.0),
             Align2::LEFT_TOP,
             "Огибающая громкости",
             FontId::proportional(12.5),
@@ -2325,7 +2753,7 @@ impl Timeline {
             mixpilot_editor_lesson::fmt::count(points, "точка", "точки", "точек")
         };
         painter.text(
-            rect.left_top() + vec2(14.0, 30.0),
+            rect.left_top() + vec2(NUMBER_STRIP + 8.0, 30.0),
             Align2::LEFT_TOP,
             hint,
             FontId::proportional(11.0),
@@ -2637,18 +3065,20 @@ impl Timeline {
         }
     }
 
-    /// Мастер: полоса внизу ленты. Кнопка M и громкость, как у дорожки, только для всего звука
-    /// проекта сразу; с ним же собирается готовый файл.
+    /// Строка мастера над дорожками: громкость и M всего звука проекта, справа индикатор
+    /// мастера с цифрами пиков.
     fn master(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let master = &project.master;
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::PANEL);
-        painter.hline(
-            rect.x_range(),
-            rect.top() + 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
-        );
         let header = Rect::from_min_max(rect.min, pos2(rect.left() + HEADER_WIDTH, rect.bottom()));
+        painter.rect_filled(rect, 0.0, theme::LANE);
+        painter.rect_filled(header, 0.0, theme::MASTER_PANEL);
+        // от дорожек мастер отделён двойным швом, как в привычных редакторах
+        painter.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max),
+            0.0,
+            theme::PANEL_EDGE,
+        );
         painter.vline(
             header.right() - 0.5,
             rect.y_range(),
@@ -2669,12 +3099,12 @@ impl Timeline {
         let lane_width = rect.right() - header.right();
         let meter_width = (lane_width * 0.4).clamp(120.0, 320.0);
         let numbers = Rect::from_min_max(
-            pos2(rect.right() - 52.0, rect.top() + 3.0),
-            pos2(rect.right() - 10.0, rect.bottom() - 3.0),
+            pos2(rect.right() - 52.0, rect.top() + 4.0),
+            pos2(rect.right() - 10.0, rect.bottom() - 5.0),
         );
         let meter = Rect::from_min_max(
-            pos2(numbers.left() - 8.0 - meter_width, rect.top() + 17.0),
-            pos2(numbers.left() - 8.0, rect.bottom() - 5.0),
+            pos2(numbers.left() - 8.0 - meter_width, rect.top() + 18.0),
+            pos2(numbers.left() - 8.0, rect.bottom() - 8.0),
         );
         let channels = editor.meters().master();
         meters::draw(&painter, meter, channels, false);
@@ -2712,22 +3142,36 @@ impl Timeline {
             (meter.left() - 24.0 - header.right() - 12.0).max(60.0),
         );
         painter.galley(
-            pos2(header.right() + 12.0, rect.center().y - galley.size().y / 2.0),
+            pos2(
+                header.right() + 12.0,
+                rect.center().y - 1.0 - galley.size().y / 2.0,
+            ),
             galley,
             color,
         );
 
+        let row = Rect::from_center_size(
+            pos2(header.center().x, rect.center().y - 1.0),
+            vec2(header.width() - 20.0, ROW),
+        );
         let mut child = ui.new_child(
             UiBuilder::new()
                 .id_salt("master")
-                .max_rect(header.shrink2(vec2(12.0, 0.0)))
+                .max_rect(row)
                 .layout(Layout::left_to_right(Align::Center)),
         );
         child.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        child.label(RichText::new("Мастер").font(theme::strong(13.5)));
-        let mut mute = Button::new("M").min_size(vec2(28.0, 22.0));
+        let (title, _) = child.allocate_exact_size(vec2(62.0, ROW), Sense::hover());
+        painter.text(
+            title.left_center(),
+            Align2::LEFT_CENTER,
+            "МАСТЕР",
+            theme::strong(12.0),
+            if master.mute { theme::ERROR } else { theme::TEXT },
+        );
+        let mut mute = Button::new(toggle_text("M", master.mute, theme::TEXT)).min_size(vec2(ROW, ROW));
         if master.mute {
-            mute = mute.fill(theme::ERROR.gamma_multiply(0.55));
+            mute = mute.fill(theme::MUTE_ON);
         }
         let hint = if master.mute {
             "Мастер заглушён. Нажмите, чтобы включить"
@@ -2741,9 +3185,20 @@ impl Timeline {
             editor.set_master_mute(!master.mute);
         }
 
-        let mut gain = self.master_drag.unwrap_or(master.gain_db);
+        let typed = self.master_drag.unwrap_or(master.gain_db);
+        let width = child.available_width() - GAIN_FIELD - 6.0;
+        let gain = self.gain_slider(
+            &mut child,
+            editor,
+            GainOf::Master,
+            typed,
+            width,
+            "Ползунок громкости мастера".into(),
+        );
+        let mut gain = gain;
         let response = child
-            .add(
+            .add_sized(
+                vec2(GAIN_FIELD, ROW),
                 DragValue::new(&mut gain)
                     .range(GAIN_RANGE)
                     .speed(0.1)
@@ -2763,11 +3218,7 @@ impl Timeline {
             // двойной щелчок — ровно 0 дБ, как у дорожки
             self.master_drag = None;
             response.surrender_focus();
-            if editor.project().master.gain_db != 0.0 {
-                editor.apply(Action::SetMasterGain { gain_db: 0.0 });
-            } else {
-                editor.end_preview();
-            }
+            GainOf::Master.finish(editor, 0.0);
             return;
         }
         if response.changed() {
@@ -2780,11 +3231,10 @@ impl Timeline {
             if let Some(value) = self.master_drag.take() {
                 // Escape бросает набранное число, как у дорожки
                 let dropped = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
-                if !dropped && value != editor.project().master.gain_db {
-                    // звук уже идёт с новой громкостью: возвращать прежнюю перед записью незачем
-                    editor.apply(Action::SetMasterGain { gain_db: value });
-                } else {
+                if dropped {
                     editor.end_preview();
+                } else {
+                    GainOf::Master.finish(editor, value);
                 }
             }
         }
@@ -2934,7 +3384,13 @@ impl Timeline {
         });
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::LANE);
+        // полоса выбранной дорожки чуть светлее: видно, куда ляжет импорт
+        let lane = if editor.selected_track() == Some(track.id) {
+            theme::LANE_SELECTED
+        } else {
+            theme::LANE
+        };
+        painter.rect_filled(rect, 0.0, lane);
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
@@ -3338,7 +3794,7 @@ impl Timeline {
             let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));
             if x1 >= rect.left() && x0 <= rect.right() {
                 let band = Rect::from_x_y_ranges(x0.max(rect.left())..=x1.min(rect.right()), rect.y_range());
-                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.1));
+                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.16));
                 for x in [x0, x1] {
                     if visible(x) {
                         painter.vline(
@@ -3838,7 +4294,9 @@ impl Timeline {
             Color32::WHITE
         };
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        for (first, count, texture) in self.spectrum_tiles(painter.ctx(), path, &spectrum, level) {
+        // строк в картинке столько, сколько точек экрана в высоте полосы
+        let rows = (area.height() * painter.ctx().pixels_per_point()).round() as usize;
+        for (first, count, texture) in self.spectrum_tiles(painter.ctx(), path, &spectrum, level, rows) {
             let (x0, x1) = (x_of_column(first), x_of_column(first + count));
             if x1 < clip.left() || x0 > clip.right() {
                 continue;
@@ -3906,7 +4364,9 @@ impl Timeline {
         path: &str,
         spectrum: &Arc<Spectrogram>,
         level: usize,
+        rows: usize,
     ) -> Vec<(usize, usize, TextureId)> {
+        let rows = rows.clamp(1, ROWS);
         let fresh = self
             .spectra
             .get(path)
@@ -3926,29 +4386,42 @@ impl Timeline {
         if entry.levels.len() <= level {
             entry.levels.resize_with(level + 1, || None);
         }
-        let tiles = entry.levels[level].get_or_insert_with(|| {
+        // полоса стала другой высоты (масштаб окна): картинки слоя снимаются заново
+        if entry.levels[level]
+            .as_ref()
+            .is_some_and(|(made, _)| *made != rows)
+        {
+            entry.levels[level] = None;
+        }
+        let (_, tiles) = entry.levels[level].get_or_insert_with(|| {
             let data = spectrum_level(spectrum, 4usize.pow(level as u32));
             let columns = data.len() / ROWS;
             let palette = spectrum_palette();
-            (0..columns)
+            let tiles = (0..columns)
                 .step_by(SPECTRUM_TILE)
                 .map(|first| {
                     let count = SPECTRUM_TILE.min(columns - first);
-                    let mut pixels = vec![Color32::BLACK; count * ROWS];
+                    let mut pixels = vec![Color32::BLACK; count * rows];
                     for x in 0..count {
-                        for (row, value) in data[(first + x) * ROWS..][..ROWS].iter().enumerate() {
+                        let column = &data[(first + x) * ROWS..][..ROWS];
+                        for row in 0..rows {
+                            // в строке картинки самое громкое из её полос: в низкой полосе узкий
+                            // свист не тускнеет между строками
+                            let bands = row * ROWS / rows..((row + 1) * ROWS).div_ceil(rows);
+                            let value = column[bands].iter().copied().max().unwrap_or(0);
                             // верхняя строка картинки — самые высокие частоты
-                            pixels[(ROWS - 1 - row) * count + x] = palette[usize::from(*value)];
+                            pixels[(rows - 1 - row) * count + x] = palette[usize::from(value)];
                         }
                     }
                     let texture = ctx.load_texture(
-                        format!("spectrum {path} {level} {first}"),
-                        ColorImage::new([count, ROWS], pixels),
+                        format!("spectrum {path} {level} {rows} {first}"),
+                        ColorImage::new([count, rows], pixels),
                         TextureOptions::LINEAR,
                     );
                     (first, count, texture)
                 })
-                .collect()
+                .collect();
+            (rows, tiles)
         });
         tiles
             .iter()
@@ -3997,20 +4470,21 @@ impl Timeline {
             rect.top() + 0.5,
             Stroke::new(1.0, theme::PANEL_EDGE),
         );
+        painter.rect_filled(rect.shrink2(vec2(2.0, 4.0)), 5.0, theme::WELL);
         let view = editor.view;
         let thumb_left = (view.left / total * width).min(width - thumb_width);
         let thumb = Rect::from_min_size(
-            pos2(rect.left() + thumb_left as f32, rect.top() + 3.0),
-            vec2(thumb_width as f32, rect.height() - 6.0),
+            pos2(rect.left() + thumb_left as f32, rect.top() + 4.0),
+            vec2(thumb_width as f32, rect.height() - 8.0),
         );
         let color = if response.is_pointer_button_down_on() {
             theme::TEXT_DIM
         } else if response.hovered() {
             theme::TEXT_FAINT
         } else {
-            theme::PANEL_EDGE
+            theme::BUTTON
         };
-        painter.rect_filled(thumb, 4.0, color);
+        painter.rect_filled(thumb, 5.0, color);
     }
 }
 

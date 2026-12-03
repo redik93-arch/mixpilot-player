@@ -5,15 +5,16 @@ use crate::commands::Command;
 use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
 use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::effects::EffectsWindow;
+use crate::icons::{self, Icon};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::mixer::{Mixer, MIXER_HEIGHT};
 use crate::pane::{Pane, PaneAction};
 use crate::prefs::{self, Prefs};
 use crate::theme;
-use crate::timeline::Timeline;
+use crate::timeline::{self, Timeline};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, FontId, Key, Layout, Painter, Pos2, Rect, Response, RichText,
-    Role, Sense, Shape, Stroke, Ui, ViewportCommand, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, FontId, Key, Layout, Rect, Response, RichText, Role, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
@@ -131,6 +132,9 @@ pub struct EditorApp {
     mixer: Mixer,
     /// Окно «Параметры проекта», пока оно открыто.
     settings: Option<ProjectSettings>,
+    /// Где звук встал по кнопке «Пауза». Пока курсор там, кнопка горит, и второе нажатие
+    /// продолжает с этого места.
+    paused_at: Option<Time>,
     /// Вид окна, который запомнен: масштаб окна и размер текста урока.
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
@@ -188,6 +192,7 @@ impl EditorApp {
             effects: EffectsWindow::default(),
             mixer: Mixer::default(),
             settings: None,
+            paused_at: None,
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
@@ -376,8 +381,8 @@ impl EditorApp {
                 .size_range(LESSON_MIN_WIDTH.min(width * 0.5)..=(width * 0.7).max(LESSON_MIN_WIDTH))
                 .show(ui, |ui| self.lesson_pane(ui));
         }
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
+        // привычных звуковых редакторах
         if self.editor.mixer_open() {
             egui::Panel::bottom("mixer")
                 .resizable(true)
@@ -388,13 +393,41 @@ impl EditorApp {
         } else {
             self.mixer.close(&mut self.editor);
         }
+        egui::Panel::bottom("transport")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BAR)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| self.transport(ui));
         let solution = self
             .lesson
             .as_ref()
             .and_then(|lesson| lesson.solution(&self.editor));
+        let mut places = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.timeline.show(ui, &mut self.editor, solution));
+            .show(ui, |ui| {
+                places = Some(timeline::places(ui.available_rect_before_wrap()));
+                self.timeline.show(ui, &mut self.editor, solution);
+            });
+        if let Some(places) = places {
+            // панель инструментов — в углу над панелями дорожек, масштаб — у полосы прокрутки
+            let mut corner = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("toolbar")
+                    .max_rect(places.corner)
+                    .layout(Layout::left_to_right(Align::Min)),
+            );
+            self.toolbar(&mut corner);
+            let mut zoom = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("zoom")
+                    .max_rect(places.zoom)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.zoom_buttons(&mut zoom);
+        }
         self.results(&ctx);
         self.effects.show(&ctx, &mut self.editor);
         self.pane.windows(&ctx);
@@ -1151,6 +1184,9 @@ impl EditorApp {
         }
     }
 
+    /// Меню разложены так же, как в привычных звуковых редакторах: запись вставляют через
+    /// «Вставку», режут и нормализуют через «Элемент». Справа в строке меню частота и длина
+    /// проекта и выход звука.
     fn menu(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Файл", |ui| {
@@ -1166,7 +1202,6 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::ProjectSettings);
                 ui.separator();
-                self.menu_item(ui, Command::Import);
                 self.menu_item(ui, Command::Export);
                 ui.separator();
                 self.menu_item(ui, Command::Quit);
@@ -1176,34 +1211,17 @@ impl EditorApp {
                 self.menu_item(ui, Command::Redo);
                 ui.separator();
                 for command in [
-                    Command::Split,
-                    Command::SplitAtSelection,
-                    Command::MoveToCursor,
                     Command::Delete,
                     Command::RippleDelete,
-                    Command::RenameItem,
-                    Command::Normalize,
+                    Command::DeleteTimeSelection,
                 ] {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
-                self.menu_item(ui, Command::DeleteTimeSelection);
-                self.crossfade_switch(ui, true);
-                self.snap_switch(ui, true);
-                ui.separator();
                 self.menu_item(ui, Command::SelectAll);
                 ui.separator();
-                self.menu_item(ui, Command::Marker);
-                self.menu_item(ui, Command::NamedMarker);
-                self.menu_item(ui, Command::Region);
-            });
-            ui.menu_button("Дорожка", |ui| {
-                for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
-                    self.menu_item(ui, command);
-                }
-                ui.separator();
-                self.menu_item(ui, Command::VolumeEnvelope);
-                self.menu_item(ui, Command::Effects);
+                self.snap_switch(ui, None);
+                self.crossfade_switch(ui, None);
             });
             ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {
@@ -1215,6 +1233,31 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::Mixer);
                 self.menu_item(ui, Command::Results);
+            });
+            ui.menu_button("Вставка", |ui| {
+                self.menu_item(ui, Command::Import);
+                ui.separator();
+                for command in [Command::Marker, Command::NamedMarker, Command::Region] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::NewTrack);
+            });
+            ui.menu_button("Элемент", |ui| {
+                for command in [Command::Split, Command::SplitAtSelection, Command::MoveToCursor] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::RenameItem);
+                self.menu_item(ui, Command::Normalize);
+            });
+            ui.menu_button("Дорожка", |ui| {
+                for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::VolumeEnvelope);
+                self.menu_item(ui, Command::Effects);
             });
             ui.menu_button("Транспорт", |ui| {
                 for command in [
@@ -1232,40 +1275,69 @@ impl EditorApp {
             if self.lesson.is_some() {
                 ui.menu_button("Урок", |ui| self.lesson_menu(ui));
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let output = self
+                    .editor
+                    .player()
+                    .output_name()
+                    .unwrap_or("нет выхода")
+                    .to_string();
+                ui.label(RichText::new(output).color(theme::TEXT_FAINT))
+                    .on_hover_text("Куда идёт звук");
+                let summary = ui
+                    .add(
+                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
+                if summary.clicked() {
+                    self.open_project_settings();
+                }
+            });
         });
     }
 
-    /// Кнопка панели: короткое название, а в подсказке полное и клавиши.
-    fn tool(&mut self, ui: &mut Ui, command: Command, text: &str) {
+    /// Кнопка панели инструментов: значок, а в подсказке название команды и клавиши. Экранный
+    /// диктор и тесты зовут её коротким именем `name`.
+    fn tool(&mut self, ui: &mut Ui, rect: Rect, command: Command, name: &str, icon: Icon) {
         let hint = match command.shortcut_text() {
             Some(keys) => format!("{} ({keys})", self.label(command)),
             None => self.label(command),
         };
-        let response = ui
-            .add_enabled(self.enabled(command), Button::new(text))
-            .on_hover_text(hint);
-        if response.clicked() {
+        let enabled = self.enabled(command);
+        // огибающая — переключатель: кнопка горит, пока полоса огибающей выбранной дорожки открыта
+        let on = (command == Command::VolumeEnvelope).then(|| {
+            self.editor
+                .envelope_target()
+                .is_some_and(|track| self.editor.envelope_shown(track))
+        });
+        if tool_button(ui, rect, name, &hint, enabled, on, icon).clicked() {
             let ctx = ui.ctx().clone();
             self.run(command, &ctx);
         }
     }
 
-    /// Переключатель автокроссфейда: на панели кнопка, которая горит, пока он включён, в меню
-    /// галочка.
-    fn crossfade_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+    /// Переключатель автокроссфейда: на панели инструментов кнопка (`place` — её место), которая
+    /// горит, пока он включён, в меню галочка.
+    fn crossfade_switch(&mut self, ui: &mut Ui, place: Option<Rect>) {
         let on = self.editor.auto_crossfade();
         let hint = format!(
             "Автокроссфейд: стык после «Удалить выделенную область» сходится кроссфейдом {CROSSFADE_MS} мс, \
              куски заходят друг на друга, и стык не щёлкает. Сейчас {}.",
             if on { "включён" } else { "выключен" }
         );
-        let response = if in_menu {
-            let mut checked = on;
-            ui.checkbox(&mut checked, "Автокроссфейд на стыках")
-        } else {
-            ui.add(Button::selectable(on, "Кроссфейд"))
+        let clicked = match place {
+            Some(rect) => {
+                tool_button(ui, rect, "Кроссфейд", &hint, true, Some(on), Icon::Crossfade).clicked()
+            }
+            None => {
+                let mut checked = on;
+                ui.checkbox(&mut checked, "Автокроссфейд на стыках")
+                    .on_hover_text(hint)
+                    .clicked()
+            }
         };
-        if response.on_hover_text(hint).clicked() {
+        if clicked {
             self.editor.set_auto_crossfade(!on);
         }
     }
@@ -1300,7 +1372,7 @@ impl EditorApp {
                 .on_hover_text(hint)
                 .clicked()
         } else {
-            icon_button(ui, "Повтор", &hint, on, paint_repeat).clicked()
+            transport_button(ui, "Повтор", &hint, on.then_some(theme::TOGGLE_ON), Icon::Repeat).clicked()
         };
         if clicked {
             self.editor.set_repeat(!on);
@@ -1371,8 +1443,11 @@ impl EditorApp {
     /// Микшер: кнопка в строке транспорта, которая горит, пока он открыт.
     fn mixer_switch(&mut self, ui: &mut Ui) {
         let on = self.editor.mixer_open();
-        let response = ui.add(Button::selectable(on, "Микшер")).on_hover_text(
-            "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, справа мастер",
+        let button = Button::new("Микшер")
+            .selected(on)
+            .min_size(vec2(72.0, TRANSPORT_BUTTON.y));
+        let response = ui.add(button).on_hover_text(
+            "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, слева мастер",
         );
         if response.clicked() {
             self.editor.set_mixer_open(!on);
@@ -1470,8 +1545,8 @@ impl EditorApp {
         }
     }
 
-    /// Привязка: кнопка на панели или галочка в меню «Правка».
-    fn snap_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+    /// Привязка: кнопка на панели инструментов (`place` — её место) или галочка в меню «Правка».
+    fn snap_switch(&mut self, ui: &mut Ui, place: Option<Rect>) {
         let on = self.editor.snap();
         let hint = format!(
             "Привязка: края элементов, маркеры, регионы, края выделения и курсор после щелчка по \
@@ -1483,115 +1558,153 @@ impl EditorApp {
                 "выключена"
             }
         );
-        let response = if in_menu {
-            let mut checked = on;
-            ui.checkbox(&mut checked, "Привязка к маркерам и краям")
-        } else {
-            ui.add(Button::selectable(on, "Привязка"))
+        let clicked = match place {
+            Some(rect) => tool_button(ui, rect, "Привязка", &hint, true, Some(on), Icon::Snap).clicked(),
+            None => {
+                let mut checked = on;
+                ui.checkbox(&mut checked, "Привязка к маркерам и краям")
+                    .on_hover_text(hint)
+                    .clicked()
+            }
         };
-        if response.on_hover_text(hint).clicked() {
+        if clicked {
             self.editor.set_snap(!on);
         }
     }
 
+    /// Панель инструментов в углу над панелями дорожек: две строки значков, как в привычных
+    /// звуковых редакторах. Вверху проект, отмена, импорт и экспорт, внизу правка на ленте.
+    /// Название и клавиши каждой кнопки — в подсказке под указателем.
     fn toolbar(&mut self, ui: &mut Ui) {
-        /// Кнопки масштаба: они стоят у правого края панели.
-        const ZOOM: [(Command, &str); 3] = [
-            (Command::ZoomOut, "Мельче"),
-            (Command::ZoomIn, "Крупнее"),
-            (Command::ZoomFit, "Весь проект"),
+        let area = ui.max_rect();
+        ui.painter().rect_filled(area, 0.0, theme::BAR);
+        let step = TOOL_SIZE + TOOL_GAP;
+        let grid = vec2(8.0 * step - TOOL_GAP, 2.0 * step - TOOL_GAP);
+        let origin = (area.center() - grid / 2.0).round();
+        let place = |column: usize, row: usize| {
+            Rect::from_min_size(
+                origin + vec2(column as f32 * step, row as f32 * step),
+                vec2(TOOL_SIZE, TOOL_SIZE),
+            )
+        };
+        let top = [
+            (Command::New, "Новый проект", Icon::New),
+            (Command::Open, "Открыть проект", Icon::Open),
+            (Command::Save, "Сохранить проект", Icon::Save),
+            (
+                Command::ProjectSettings,
+                "Параметры проекта",
+                Icon::ProjectSettings,
+            ),
+            (Command::Undo, "Отменить", Icon::Undo),
+            (Command::Redo, "Вернуть", Icon::Redo),
+            (Command::Import, "Импорт", Icon::Import),
+            (Command::Export, "Экспорт", Icon::Export),
         ];
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            self.tool(ui, Command::Import, "Импорт");
-            self.tool(ui, Command::Export, "Экспорт");
-            ui.separator();
-            self.tool(ui, Command::Undo, "Отменить");
-            self.tool(ui, Command::Redo, "Вернуть");
-            ui.separator();
-            self.tool(ui, Command::Split, "Разрезать");
-            self.tool(ui, Command::Delete, "Удалить");
-            self.tool(ui, Command::DeleteTimeSelection, "Удалить область");
-            self.crossfade_switch(ui, false);
-            self.tool(ui, Command::Marker, "Маркер");
-            ui.separator();
-            self.snap_switch(ui, false);
-            // в узком окне (или рядом с панелью урока) кнопкам масштаба у правого края места нет:
-            // тогда они переходят на вторую строку, а не ложатся поверх соседних
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            let (gap, padding) = (ui.spacing().item_spacing.x, ui.spacing().button_padding.x);
-            let labels: f32 = ZOOM
-                .iter()
-                .map(|(_, label)| {
-                    let text = ui
-                        .painter()
-                        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-                    text.size().x + 2.0 * padding
-                })
-                .sum();
-            let group = labels + gap * (ZOOM.len() - 1) as f32;
-            if ui.available_size_before_wrap().x - group <= 1.0 {
-                // в этой строке группе масштаба места нет: она целиком переходит на следующую, а
-                // не разрывается между строками
-                ui.end_row();
-            }
-            let room = ui.available_size_before_wrap().x - group;
-            if room > 1.0 {
-                ui.add_space(room - 1.0);
-            }
-            for (command, label) in ZOOM {
-                self.tool(ui, command, label);
-            }
-        });
-        ui.add_space(3.0);
+        for (column, (command, name, icon)) in top.into_iter().enumerate() {
+            self.tool(ui, place(column, 0), command, name, icon);
+        }
+        self.snap_switch(ui, Some(place(0, 1)));
+        self.crossfade_switch(ui, Some(place(1, 1)));
+        let bottom = [
+            (Command::Split, "Разрезать", Icon::Split),
+            (Command::Delete, "Удалить", Icon::Delete),
+            (Command::DeleteTimeSelection, "Удалить область", Icon::DeleteTime),
+            (Command::Marker, "Маркер", Icon::Marker),
+            (Command::Region, "Регион", Icon::Region),
+            (Command::VolumeEnvelope, "Огибающая", Icon::Envelope),
+        ];
+        for (column, (command, name, icon)) in bottom.into_iter().enumerate() {
+            self.tool(ui, place(column + 2, 1), command, name, icon);
+        }
     }
 
+    /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
+    fn zoom_buttons(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        ui.painter().rect_filled(area, 0.0, theme::PANEL);
+        let mut left = area.left() + 3.0;
+        for (command, name, icon) in [
+            (Command::ZoomOut, "Мельче", Icon::ZoomOut),
+            (Command::ZoomIn, "Крупнее", Icon::ZoomIn),
+            (Command::ZoomFit, "Весь проект", Icon::ZoomFit),
+        ] {
+            let rect =
+                Rect::from_min_size(pos2(left, area.center().y - ZOOM_BUTTON.y / 2.0), ZOOM_BUTTON).round();
+            self.tool(ui, rect, command, name, icon);
+            left += ZOOM_BUTTON.x + 2.0;
+        }
+    }
+
+    /// Строка транспорта под дорожками: кнопки, часы, выделение времени; справа сообщение
+    /// редактора, ход экспорта и кнопка микшера.
     fn transport(&mut self, ui: &mut Ui) {
-        ui.add_space(5.0);
+        let ctx = ui.ctx().clone();
+        let playing = self.editor.playing();
         ui.horizontal(|ui| {
-            let ctx = ui.ctx().clone();
-            if icon_button(ui, "В начало", "В начало (Home)", false, paint_to_start).clicked() {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart).clicked()
+            {
                 self.run(Command::GoStart, &ctx);
             }
-            let playing = self.editor.playing();
-            let (label, hint) = if playing {
-                ("Стоп", "Стоп (Пробел)")
-            } else {
-                ("Пуск", "Пуск (Пробел)")
-            };
-            let paint = if playing { paint_stop } else { paint_play };
-            if icon_button(ui, label, hint, playing, paint).clicked() {
+            let stop = transport_button(
+                ui,
+                "Стоп",
+                "Стоп (Shift+Пробел): звук останавливается, курсор возвращается туда, откуда начали слушать",
+                None,
+                Icon::Stop,
+            );
+            if stop.clicked() && playing {
+                self.run(Command::StopReturn, &ctx);
+            }
+            let play = transport_button(
+                ui,
+                "Пуск",
+                "Пуск (Пробел)",
+                playing.then_some(theme::PLAYHEAD.gamma_multiply(0.35)),
+                Icon::Play,
+            );
+            if play.clicked() && !playing {
                 self.run(Command::PlayStop, &ctx);
             }
-            if icon_button(ui, "В конец", "В конец (End)", false, paint_to_end).clicked() {
-                self.run(Command::GoEnd, &ctx);
+            if playing {
+                // звук пошёл (кнопкой, пробелом или из меню): пауза кончилась
+                self.paused_at = None;
+            }
+            let paused = self.paused_at.is_some_and(|at| at == self.editor.cursor());
+            let pause = transport_button(
+                ui,
+                "Пауза",
+                "Пауза (Пробел): звук останавливается, курсор остаётся на месте. Второе нажатие, \
+                 как и пуск, продолжает отсюда",
+                paused.then_some(theme::TOGGLE_ON),
+                Icon::Pause,
+            );
+            if pause.clicked() {
+                if playing {
+                    self.run(Command::PlayStop, &ctx);
+                    self.paused_at = Some(self.editor.cursor());
+                } else if paused {
+                    self.paused_at = None;
+                    self.run(Command::PlayStop, &ctx);
+                }
             }
             self.repeat_switch(ui, false);
-            ui.add_space(8.0);
-            self.clock(ui, playing);
-            ui.add_space(8.0);
-            self.mixer_switch(ui);
-            ui.add_space(12.0);
-
+            if transport_button(ui, "В конец", "В конец (End)", None, Icon::ToEnd).clicked() {
+                self.run(Command::GoEnd, &ctx);
+            }
+            ui.add_space(10.0);
+            self.clock_box(ui, playing);
+            // выделение времени числами, если в строке на него хватает места: рядом с панелью
+            // урока окно бывает узким, и тогда выделение видно только на линейке
+            let room = ui.available_width();
+            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + NOTICE_ROOM {
+                ui.add_space(10.0);
+                self.selection_fields(ui);
+            }
+            ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let output = self
-                    .editor
-                    .player()
-                    .output_name()
-                    .unwrap_or("нет выхода")
-                    .to_string();
-                ui.label(RichText::new(output).color(theme::TEXT_FAINT))
-                    .on_hover_text("Куда идёт звук");
-                let summary = ui
-                    .add(
-                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
-                            .sense(Sense::click()),
-                    )
-                    .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
-                if summary.clicked() {
-                    self.open_project_settings();
-                }
-                ui.separator();
+                self.mixer_switch(ui);
                 if let Some(progress) = self.editor.export_progress() {
                     if ui.button("Отмена").clicked() {
                         self.editor.cancel_export();
@@ -1634,9 +1747,95 @@ impl EditorApp {
                 });
             });
         });
-        ui.add_space(5.0);
+    }
+
+    /// Табло часов: подпись и время курсора крупными цифрами.
+    fn clock_box(&mut self, ui: &mut Ui, playing: bool) {
+        let (rect, _) = ui.allocate_exact_size(vec2(CLOCK_WIDTH, 40.0), Sense::hover());
+        let painter = ui.painter_at(rect.expand(1.0));
+        painter.rect(
+            rect,
+            4.0,
+            theme::WELL,
+            Stroke::new(1.0, theme::FIELD_EDGE),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.left_top() + vec2(9.0, 4.0),
+            Align2::LEFT_TOP,
+            "ПОЗИЦИЯ",
+            FontId::proportional(9.0),
+            theme::TEXT_FAINT,
+        );
+        let mut inside = ui.new_child(
+            UiBuilder::new()
+                .id_salt("clock")
+                .max_rect(Rect::from_min_max(
+                    rect.min + vec2(8.0, 13.0),
+                    rect.max - vec2(6.0, 1.0),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        self.clock(&mut inside, playing);
+    }
+
+    /// Выделение времени числами: начало, конец и длина. Без выделения — прочерки.
+    fn selection_fields(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Выделение").size(11.5).color(theme::TEXT_DIM));
+        let span = self.editor.time_selection();
+        let values = [
+            ("Начало выделения", span.map(|(from, _)| from)),
+            ("Конец выделения", span.map(|(_, to)| to)),
+            ("Длина выделения", span.map(|(from, to)| to - from)),
+        ];
+        for (name, value) in values {
+            let text = value.map_or_else(|| "—".to_string(), format_clock);
+            let (rect, response) = ui.allocate_exact_size(vec2(TIME_FIELD_WIDTH, 24.0), Sense::hover());
+            response.widget_info(|| {
+                let mut info = WidgetInfo::labeled(Role::Label, true, name);
+                info.current_text_value = Some(text.clone());
+                info
+            });
+            let painter = ui.painter_at(rect.expand(1.0));
+            painter.rect(
+                rect,
+                3.0,
+                theme::WELL,
+                Stroke::new(1.0, theme::FIELD_EDGE),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &text,
+                FontId::monospace(12.0),
+                if value.is_some() {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_FAINT
+                },
+            );
+            response.on_hover_text(name);
+        }
     }
 }
+
+/// Кнопка панели инструментов и её значок.
+const TOOL_SIZE: f32 = 26.0;
+const TOOL_GAP: f32 = 4.0;
+/// Кнопка масштаба у полосы прокрутки.
+const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
+/// Кнопка транспорта.
+const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(36.0, 30.0);
+/// Ширина табло часов.
+const CLOCK_WIDTH: f32 = 150.0;
+/// Ширина поля начала, конца или длины выделения.
+const TIME_FIELD_WIDTH: f32 = 76.0;
+/// Сколько места в строке транспорта занимает выделение: подпись и три поля.
+const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
+/// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
+const MIXER_BUTTON_ROOM: f32 = 90.0;
+const NOTICE_ROOM: f32 = 160.0;
 
 /// Какую долю окна по ширине занимает панель урока, когда её открывают, и её пределы.
 const LESSON_SHARE: f32 = 0.36;
@@ -1885,96 +2084,93 @@ impl eframe::App for EditorApp {
     }
 }
 
-/// Кнопка со значком, нарисованным линиями: шрифт со значками редактору не нужен.
-fn icon_button(
+/// Цвет значка: маркеры и регионы цвета маркеров, огибающая цвета огибающей, пуск зелёный.
+fn tint(icon: Icon) -> Color32 {
+    match icon {
+        Icon::Marker | Icon::Region => theme::MARKER,
+        Icon::Envelope => theme::ENVELOPE,
+        Icon::Play => theme::PLAYHEAD,
+        _ => theme::TEXT,
+    }
+}
+
+/// Квадратная кнопка со значком на месте `rect`. `name` — имя для экранного диктора и тестов,
+/// `hint` — подсказка под указателем. `on` — у переключателя: включён ли он (тогда кнопка синяя).
+fn tool_button(
     ui: &mut Ui,
-    label: &str,
+    rect: Rect,
+    name: &str,
     hint: &str,
-    active: bool,
-    paint: fn(&Painter, Rect, Color32),
+    enabled: bool,
+    on: Option<bool>,
+    icon: Icon,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let fill = if active {
-        theme::PLAYHEAD.gamma_multiply(0.3)
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, ui.scope_id().with(("tool", name)), sense);
+    response.widget_info(|| match on {
+        Some(on) => WidgetInfo::selected(Role::Button, enabled, on, name),
+        None => WidgetInfo::labeled(Role::Button, enabled, name),
+    });
+    let lit = on == Some(true);
+    let fill = if lit {
+        theme::TOGGLE_ON
+    } else if enabled && response.is_pointer_button_down_on() {
+        theme::BUTTON_DOWN
+    } else if enabled && response.hovered() {
+        theme::BUTTON_HOVER
     } else {
-        ui.style().interact(&response).weak_bg_fill
+        theme::TOOL
     };
-    ui.painter().rect_filled(rect, 5.0, fill);
-    let side = 12.0;
-    let icon = Rect::from_center_size(rect.center(), vec2(side, side));
-    paint(
-        ui.painter(),
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, fill);
+    let side = (rect.width().min(rect.height()) - 8.0).clamp(10.0, 16.0);
+    let color = if !enabled {
+        theme::TEXT_FAINT
+    } else if lit {
+        Color32::WHITE
+    } else {
+        tint(icon)
+    };
+    icons::paint(
+        &painter,
+        Rect::from_center_size(rect.center(), vec2(side, side)),
         icon,
-        if active { theme::PLAYHEAD } else { theme::TEXT },
+        color,
     );
     response.on_hover_text(hint)
 }
 
-fn paint_play(painter: &Painter, rect: Rect, color: Color32) {
-    painter.add(Shape::convex_polygon(
-        vec![
-            rect.left_top(),
-            pos2(rect.right(), rect.center().y),
-            rect.left_bottom(),
-        ],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn paint_stop(painter: &Painter, rect: Rect, color: Color32) {
-    painter.rect_filled(rect.shrink(0.5), 1.5, color);
-}
-
-/// Стрелка по кругу: дуга почти во весь круг и наконечник по её ходу.
-fn paint_repeat(painter: &Painter, rect: Rect, color: Color32) {
-    use std::f32::consts::{FRAC_PI_2, TAU};
-    let center = rect.center();
-    let radius = rect.width() * 0.45;
-    let (from, to) = (-FRAC_PI_2 + 0.7, -FRAC_PI_2 + TAU - 0.5);
-    let at = |angle: f32| center + vec2(angle.cos(), angle.sin()) * radius;
-    let arc: Vec<Pos2> = (0..=24)
-        .map(|k| at(from + (to - from) * k as f32 / 24.0))
-        .collect();
-    painter.add(Shape::line(arc, Stroke::new(1.8, color)));
-    let end = at(to);
-    let (along, across) = (vec2(-to.sin(), to.cos()), vec2(to.cos(), to.sin()));
-    painter.add(Shape::convex_polygon(
-        vec![
-            end + along * 3.5,
-            end - along * 1.0 + across * 3.0,
-            end - along * 1.0 - across * 3.0,
-        ],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn paint_to_start(painter: &Painter, rect: Rect, color: Color32) {
-    let bar = Rect::from_min_max(rect.left_top(), pos2(rect.left() + 2.5, rect.bottom()));
-    painter.rect_filled(bar, 0.5, color);
-    painter.add(Shape::convex_polygon(
-        vec![
-            rect.right_top(),
-            pos2(rect.left() + 3.5, rect.center().y),
-            rect.right_bottom(),
-        ],
-        color,
-        Stroke::NONE,
-    ));
-}
-
-fn paint_to_end(painter: &Painter, rect: Rect, color: Color32) {
-    let bar = Rect::from_min_max(pos2(rect.right() - 2.5, rect.top()), rect.right_bottom());
-    painter.rect_filled(bar, 0.5, color);
-    painter.add(Shape::convex_polygon(
-        vec![
-            rect.left_top(),
-            pos2(rect.right() - 3.5, rect.center().y),
-            rect.left_bottom(),
-        ],
-        color,
-        Stroke::NONE,
-    ));
+/// Кнопка транспорта со значком. `fill` — цвет кнопки, пока она горит: пуск, пока звук идёт,
+/// пауза, пока звук на ней стоит, повтор, пока он включён.
+fn transport_button(ui: &mut Ui, name: &str, hint: &str, fill: Option<Color32>, icon: Icon) -> Response {
+    let (rect, response) = ui.allocate_exact_size(TRANSPORT_BUTTON, Sense::click());
+    // повтор и пауза — переключатели: горят, пока включены
+    let switch = matches!(icon, Icon::Repeat | Icon::Pause);
+    response.widget_info(|| {
+        if switch {
+            WidgetInfo::selected(Role::Button, true, fill.is_some(), name)
+        } else {
+            WidgetInfo::labeled(Role::Button, true, name)
+        }
+    });
+    let color = match fill {
+        Some(fill) => fill,
+        None if response.is_pointer_button_down_on() => theme::BUTTON_DOWN,
+        None if response.hovered() => theme::BUTTON_HOVER,
+        None => theme::BUTTON,
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, color);
+    let icon_color = if switch && fill.is_some() {
+        Color32::WHITE
+    } else {
+        tint(icon)
+    };
+    icons::paint(
+        &painter,
+        Rect::from_center_size(rect.center(), vec2(16.0, 16.0)),
+        icon,
+        icon_color,
+    );
+    response.on_hover_text(hint)
 }

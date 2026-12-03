@@ -27,6 +27,7 @@ use mixpilot_editor::editor::Editor;
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
+use mixpilot_editor::theme;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{SampleFormat, WavWriter};
 use mixpilot_editor_core::{file, Action, Band, BandKind, Channels, EffectType, FadeShape, Session, Time};
@@ -419,7 +420,8 @@ fn an_item_name_is_typed_on_the_tape() {
     );
 }
 
-/// Повтор включён (кнопка у пуска горит зелёным), а в часах набирают время курсора.
+/// Повтор включён (кнопка у паузы горит синим, как включённые привязка и кроссфейд), а в часах
+/// набирают время курсора.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn repeat_and_a_typed_time_in_the_transport() {
@@ -438,18 +440,18 @@ fn repeat_and_a_typed_time_in_the_transport() {
     let off = harness.get_by_label("В конец").rect();
     let image = shoot(&mut harness, "40-повтор-и-время-курсора.png");
     // горит только кнопка повтора
-    assert!(green_pixels(&image, on) > 200, "{}", green_pixels(&image, on));
-    assert_eq!(green_pixels(&image, off), 0);
+    assert!(bluish_pixels(&image, on) > 200, "{}", bluish_pixels(&image, on));
+    assert_eq!(bluish_pixels(&image, off), 0);
     harness.key_press(Key::Enter);
     harness.run_steps(3);
     assert_eq!(harness.state().editor.cursor(), secs(754.0));
 }
 
-/// Мастер внизу ленты: громкость −3 дБ, M горит красным, а надпись на полосе говорит, что не
-/// слышно ничего.
+/// Мастер первой строкой над дорожками: громкость −3 дБ, M горит красным, а надпись в его строке
+/// говорит, что не слышно ничего.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
-fn the_master_under_the_tracks() {
+fn the_master_over_the_tracks() {
     let mut harness = window(1.0);
     busy_project(&mut harness, "render-master");
     settle(&mut harness);
@@ -473,8 +475,8 @@ fn the_master_under_the_tracks() {
     );
 }
 
-/// Панели дорожек: выбранная подсвечена полосой слева, у каждой дорожки панорама, под дорожками
-/// кнопка новой дорожки.
+/// Панели дорожек: у выбранной номер на синей полосе слева, у каждой ползунок громкости и ручка
+/// панорамы, под дорожками кнопка новой дорожки.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_track_panels() {
@@ -699,12 +701,12 @@ fn the_effects_window_of_a_track() {
     harness.run_steps(3);
     shoot(&mut harness, "49-эффекты-гейт.png");
 
-    // закрытая кнопка FX подсвечена, пока на дорожке есть включённые эффекты, а эффекты в обходе
-    // её не зажигают
+    // закрытая кнопка FX горит зелёным, пока на дорожке есть включённые эффекты, а эффекты в
+    // обходе её не зажигают
     harness.state_mut().editor.close_effects();
     harness.run_steps(3);
     let button = harness.get_by_label("Эффекты дорожки 1").rect();
-    let lit = bluish_pixels(&picture(&mut harness), button);
+    let lit = green_pixels(&picture(&mut harness), button);
     for effect in [eq, denoise, gate] {
         harness
             .state_mut()
@@ -712,7 +714,7 @@ fn the_effects_window_of_a_track() {
             .set_effect_enabled(track, effect, false);
     }
     harness.run_steps(3);
-    let bypassed = bluish_pixels(&picture(&mut harness), button);
+    let bypassed = green_pixels(&picture(&mut harness), button);
     assert!(
         lit * 2 > (button.width() * button.height()) as usize && bypassed == 0,
         "подсвечено {lit} точек из {}, в обходе {bypassed}",
@@ -729,7 +731,7 @@ fn picture(harness: &mut Window) -> egui::ColorImage {
     )
 }
 
-/// Точки с заметной синевой: подсветка кнопки FX цветом выделения.
+/// Точки с заметной синевой: горящие переключатели (открытое окно FX, повтор) цвета выделения.
 fn bluish_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
     let (xs, ys) = (
         area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
@@ -840,7 +842,8 @@ fn violet_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
 fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
     let wave = |pixel: egui::Color32| {
         let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
-        (r - 169).abs() <= 14 && (g - 208).abs() <= 14 && b >= 235
+        let near = |value: i32, of: u8| (value - i32::from(of)).abs() <= 14;
+        near(r, theme::WAVE.r()) && near(g, theme::WAVE.g()) && b >= 235
     };
     let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
     (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
@@ -1581,24 +1584,25 @@ fn loud_and_quiet(harness: &mut Window, card: &mut common::Card, name: &str) {
     harness.run_steps(1);
 }
 
-/// Индикаторы уровня во время звука: у дорожек справа на их панелях, у мастера на его полосе.
-/// Тихая дорожка зелёная, громкая дошла до красного, и её цифра пика красная. Потом то же в
-/// микшере (Ctrl+M) и окно «Параметры проекта» (Alt+Enter).
+/// Индикаторы уровня во время звука: у дорожек столбиком по правому краю их панелей, у мастера
+/// полосой в его строке над дорожками. Тихая дорожка зелёная, громкая дошла до красного, и её
+/// цифра пика красная. Потом то же в микшере (Ctrl+M) и окно «Параметры проекта» (Alt+Enter).
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_meters_the_mixer_and_the_project_settings() {
     let (mut harness, mut card) = window_with_card(1.0);
     loud_and_quiet(&mut harness, &mut card, "render-meters");
+    // столбик индикатора — у правого края панели дорожки, во всю её высоту
     let column = |harness: &Window, label: &str| {
-        let number = harness.get_by_label(label).rect();
+        let panel = harness.get_by_label(label).rect();
         egui::Rect::from_min_max(
-            Pos2::new(number.right() - 12.0, number.bottom() + 4.0),
-            Pos2::new(number.right() - 3.0, number.bottom() + 90.0),
+            Pos2::new(panel.right() - 14.0, panel.top() + 8.0),
+            Pos2::new(panel.right() - 4.0, panel.bottom() - 7.0),
         )
     };
     let (quiet, loud) = (
-        column(&harness, "Пик дорожки 1"),
-        column(&harness, "Пик дорожки 2"),
+        column(&harness, "Панель дорожки 1"),
+        column(&harness, "Панель дорожки 2"),
     );
     let loud_number = harness.get_by_label("Пик дорожки 2").rect();
     let master_number = harness.get_by_label("Пик левого канала мастера").rect();
@@ -1647,7 +1651,7 @@ fn the_meters_the_mixer_and_the_project_settings() {
     );
     assert_eq!(alarm_pixels(&image, master), 0, "мастер не перегружен");
 
-    // микшер: у каждой дорожки фейдер и индикатор, справа мастер
+    // микшер: у каждой дорожки фейдер и индикатор, слева мастер
     harness.key_press_modifiers(Modifiers::COMMAND, Key::M);
     harness.run_steps(2);
     let played = card.play(harness.state().editor.player(), RATE as usize / 4);

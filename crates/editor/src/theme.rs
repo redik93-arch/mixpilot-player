@@ -3,34 +3,82 @@
 use egui::{Color32, FontData, FontDefinitions, FontFamily, FontId, TextStyle};
 use std::sync::Arc;
 
-pub const WINDOW: Color32 = Color32::from_rgb(15, 17, 21);
-pub const PANEL: Color32 = Color32::from_rgb(23, 26, 31);
-pub const PANEL_EDGE: Color32 = Color32::from_rgb(38, 43, 51);
+// Окно графитовое, без синевы, как у привычных звуковых редакторов: на сером глазу легче
+// различать панели, кнопки и записи. Цвета свои: чужих тем и картинок здесь нет.
+
+/// Лента под дорожками и всё самое тёмное в окне.
+pub const WINDOW: Color32 = Color32::from_rgb(35, 37, 41);
+/// Меню, линейка, микшер, панель урока.
+pub const PANEL: Color32 = Color32::from_rgb(44, 47, 52);
+/// Шов между панелями.
+pub const PANEL_EDGE: Color32 = Color32::from_rgb(23, 24, 27);
+/// Панель инструментов в углу над дорожками и строка транспорта.
+pub const BAR: Color32 = Color32::from_rgb(56, 59, 65);
+/// Место под панелями дорожек.
+pub const TRACKS: Color32 = Color32::from_rgb(47, 50, 55);
+/// Панель дорожки.
+pub const TRACK_PANEL: Color32 = Color32::from_rgb(51, 54, 60);
 /// Панель выбранной дорожки.
-pub const PANEL_SELECTED: Color32 = Color32::from_rgb(30, 41, 56);
-pub const RULER: Color32 = Color32::from_rgb(27, 31, 36);
-pub const LANE: Color32 = Color32::from_rgb(19, 22, 27);
-pub const LANE_LINE: Color32 = Color32::from_rgb(30, 34, 41);
+pub const PANEL_SELECTED: Color32 = Color32::from_rgb(58, 68, 82);
+/// Строка мастера над дорожками и его столбик в микшере.
+pub const MASTER_PANEL: Color32 = Color32::from_rgb(58, 61, 67);
+/// Полоска с номером дорожки у левого края её панели. У выбранной дорожки она цвета `ACCENT`.
+pub const STRIP: Color32 = Color32::from_rgb(42, 44, 48);
+pub const RULER: Color32 = Color32::from_rgb(44, 47, 52);
+/// Полоса маркеров и регионов в верхней части линейки.
+pub const RULER_BAND: Color32 = Color32::from_rgb(50, 53, 58);
+/// Риски и цифры линейки.
+pub const TICK: Color32 = Color32::from_rgb(138, 145, 154);
+pub const LANE: Color32 = Color32::from_rgb(39, 41, 46);
+/// Полоса выбранной дорожки.
+pub const LANE_SELECTED: Color32 = Color32::from_rgb(43, 47, 54);
+pub const LANE_LINE: Color32 = Color32::from_rgb(27, 29, 32);
 
-pub const TEXT: Color32 = Color32::from_rgb(230, 237, 243);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(139, 148, 158);
-pub const TEXT_FAINT: Color32 = Color32::from_rgb(89, 98, 111);
+pub const TEXT: Color32 = Color32::from_rgb(233, 235, 238);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(167, 173, 182);
+pub const TEXT_FAINT: Color32 = Color32::from_rgb(124, 131, 141);
+/// Тёмный текст на светлом: на включённом соло, на флажках маркеров, на номере выбранной дорожки.
+pub const INK: Color32 = Color32::from_rgb(23, 24, 27);
 
-pub const ITEM: Color32 = Color32::from_rgb(30, 58, 92);
-pub const ITEM_SELECTED: Color32 = Color32::from_rgb(39, 80, 127);
-pub const ITEM_TITLE: Color32 = Color32::from_rgb(23, 46, 74);
-pub const ITEM_TITLE_SELECTED: Color32 = Color32::from_rgb(33, 68, 110);
-pub const ITEM_EDGE: Color32 = Color32::from_rgb(63, 106, 160);
-pub const ITEM_EDGE_SELECTED: Color32 = Color32::from_rgb(140, 190, 255);
-pub const WAVE: Color32 = Color32::from_rgb(169, 208, 255);
-pub const WAVE_MUTED: Color32 = Color32::from_rgb(110, 122, 138);
-pub const ITEM_MUTED: Color32 = Color32::from_rgb(38, 43, 51);
+/// Кнопка в покое: M, S, FX, кнопки транспорта.
+pub const BUTTON: Color32 = Color32::from_rgb(74, 78, 86);
+/// Кнопка панели инструментов в покое.
+pub const TOOL: Color32 = Color32::from_rgb(68, 72, 79);
+/// Под указателем и нажатая.
+pub const BUTTON_HOVER: Color32 = Color32::from_rgb(88, 93, 102);
+pub const BUTTON_DOWN: Color32 = Color32::from_rgb(102, 108, 118);
+/// Включённый переключатель: привязка, автокроссфейд, микшер.
+pub const TOGGLE_ON: Color32 = Color32::from_rgb(47, 93, 143);
+/// Включённые M (заглушить), S (соло) и FX (на дорожке есть эффекты).
+pub const MUTE_ON: Color32 = Color32::from_rgb(224, 83, 61);
+pub const SOLO_ON: Color32 = Color32::from_rgb(240, 196, 25);
+pub const FX_ON: Color32 = Color32::from_rgb(47, 143, 67);
+
+/// Жёлоб ползунка, фон индикатора уровня, табло часов, поля ввода.
+pub const WELL: Color32 = Color32::from_rgb(29, 31, 34);
+/// Ручка ползунка и фейдера.
+pub const THUMB: Color32 = Color32::from_rgb(217, 221, 227);
+/// Ручка панорамы: круг и его край.
+pub const KNOB: Color32 = Color32::from_rgb(37, 40, 44);
+pub const KNOB_EDGE: Color32 = Color32::from_rgb(90, 95, 104);
+/// Рамка поля: имя дорожки, табло часов.
+pub const FIELD_EDGE: Color32 = Color32::from_rgb(74, 78, 86);
+
+pub const ITEM: Color32 = Color32::from_rgb(51, 90, 128);
+pub const ITEM_SELECTED: Color32 = Color32::from_rgb(63, 109, 152);
+pub const ITEM_TITLE: Color32 = Color32::from_rgb(42, 75, 107);
+pub const ITEM_TITLE_SELECTED: Color32 = Color32::from_rgb(75, 127, 176);
+pub const ITEM_EDGE: Color32 = Color32::from_rgb(79, 126, 170);
+pub const ITEM_EDGE_SELECTED: Color32 = Color32::from_rgb(169, 208, 255);
+pub const WAVE: Color32 = Color32::from_rgb(185, 220, 255);
+pub const WAVE_MUTED: Color32 = Color32::from_rgb(118, 125, 135);
+pub const ITEM_MUTED: Color32 = Color32::from_rgb(58, 61, 66);
 /// Огибающая громкости: её линия и точки.
 pub const ENVELOPE: Color32 = Color32::from_rgb(178, 150, 255);
 /// Полоса огибающей под дорожкой.
-pub const ENVELOPE_LANE: Color32 = Color32::from_rgb(21, 22, 31);
+pub const ENVELOPE_LANE: Color32 = Color32::from_rgb(36, 35, 45);
 
-pub const CURSOR: Color32 = Color32::from_rgb(240, 243, 246);
+pub const CURSOR: Color32 = Color32::from_rgb(242, 244, 246);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(63, 185, 80);
 pub const MARKER: Color32 = Color32::from_rgb(227, 179, 65);
 pub const ACCENT: Color32 = Color32::from_rgb(76, 154, 255);
@@ -114,17 +162,19 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.interact_size.y = 24.0;
         let visuals = &mut style.visuals;
         visuals.panel_fill = PANEL;
-        visuals.window_fill = PANEL;
-        visuals.extreme_bg_color = WINDOW;
+        visuals.window_fill = Color32::from_rgb(50, 53, 58);
+        visuals.window_stroke.color = PANEL_EDGE;
+        visuals.extreme_bg_color = WELL;
+        visuals.faint_bg_color = Color32::from_rgb(48, 51, 56);
         visuals.override_text_color = Some(TEXT);
-        visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
+        visuals.selection.bg_fill = TOGGLE_ON;
         visuals.selection.stroke.color = TEXT;
         visuals.widgets.noninteractive.bg_stroke.color = PANEL_EDGE;
-        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(36, 41, 49);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 41, 49);
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 55, 66);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 55, 66);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(58, 67, 80);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(58, 67, 80);
+        visuals.widgets.inactive.weak_bg_fill = TOOL;
+        visuals.widgets.inactive.bg_fill = TOOL;
+        visuals.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
+        visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
+        visuals.widgets.active.weak_bg_fill = BUTTON_DOWN;
+        visuals.widgets.active.bg_fill = BUTTON_DOWN;
     });
 }

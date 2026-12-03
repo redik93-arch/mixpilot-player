@@ -1,4 +1,4 @@
-//! Регионы на линейке: регион из выделения времени (Shift+R, меню линейки, меню «Правка»),
+//! Регионы на линейке: регион из выделения времени (Shift+R, меню линейки, меню «Вставка»),
 //! щелчок и двойной щелчок по региону, его меню, перенос мышью, выделение от курсора с Shift.
 //!
 //! Окно здесь с настоящим временем между кадрами: иначе два щелчка подряд не стали бы двойным.
@@ -165,13 +165,13 @@ fn shift_r_makes_a_region_from_the_selected_time() {
     assert!(harness.query_by_label("Регион 1").is_none());
     assert_eq!(selection(&harness), Some((start, end)));
 
-    // та же команда в меню «Правка»: без выделения пункт серый
-    click(&mut harness, "Правка");
+    // та же команда в меню «Вставка»: без выделения пункт серый
+    click(&mut harness, "Вставка");
     click(&mut harness, "Создать регион из выделения Shift+R");
     assert_eq!(markers(&harness).len(), 1);
     key(&mut harness, Modifiers::NONE, Key::Escape);
     assert_eq!(selection(&harness), None);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Вставка");
     assert!(is_disabled(&harness, "Создать регион из выделения Shift+R"));
     key(&mut harness, Modifiers::NONE, Key::Escape);
     assert_eq!(markers(&harness).len(), 1);

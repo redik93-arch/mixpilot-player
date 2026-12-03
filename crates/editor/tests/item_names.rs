@@ -1,4 +1,4 @@
-//! Имена элементов: F2, двойной щелчок по элементу, пункт меню элемента и меню «Правка».
+//! Имена элементов: F2, двойной щелчок по элементу, пункт меню элемента и меню «Элемент».
 //!
 //! Окно здесь с настоящим временем между кадрами: иначе два щелчка подряд не стали бы двойным.
 
@@ -137,17 +137,17 @@ fn f2_names_the_selected_item() {
     key(&mut harness, Modifiers::NONE, Key::F2);
     assert!(!field_is_open(&harness));
     assert_eq!(notice(&harness).1, ONE_ITEM);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     assert!(harness
         .get_by_label("Переименовать элемент… F2")
         .accesskit_node()
         .is_disabled());
     key(&mut harness, Modifiers::NONE, Key::Escape);
 
-    // та же команда из меню «Правка», когда выделен один
+    // та же команда из меню «Элемент», когда выделен один
     harness.state_mut().editor.click_item(first, false);
     harness.run_steps(2);
-    click(&mut harness, "Правка");
+    click(&mut harness, "Элемент");
     click(&mut harness, "Переименовать элемент… F2");
     assert_eq!(harness.state().naming_item(), Some(first));
     assert!(harness.get_by_role(Role::TextInput).is_focused());

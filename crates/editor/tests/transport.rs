@@ -1,16 +1,19 @@
-//! Транспорт: повтор (R, кнопка у пуска, галочка в меню «Транспорт») и время курсора, которое
-//! набирают в часах (двойной щелчок по ним, Ctrl+J или «Перейти ко времени…»).
+//! Транспорт: кнопки пуска, паузы и стопа, повтор (R, кнопка у паузы, галочка в меню
+//! «Транспорт») и время курсора, которое набирают в часах (двойной щелчок по ним, Ctrl+J или
+//! «Перейти ко времени…»).
 //!
 //! Окно здесь с настоящим временем между кадрами: иначе два щелчка подряд не стали бы двойным.
 
 mod common;
 
-use common::secs;
 use common::window::{
-    add_recording, click, double_click, key, live_window, press, stroke, type_text, Window, CTRL,
+    add_recording, click, double_click, key, live_window, press, stroke, type_text, window_with_card, Window,
+    CTRL,
 };
-use egui::{accesskit::Role, Key, Modifiers};
-use egui_kittest::kittest::Queryable;
+use common::{secs, RATE};
+use egui::accesskit::{Role, Toggled};
+use egui::{Key, Modifiers};
+use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::editor::NoticeKind;
 use mixpilot_editor_core::Time;
 
@@ -42,6 +45,55 @@ fn cursor(harness: &Window) -> Time {
 
 fn field_is_open(harness: &Window) -> bool {
     harness.query_by_role(Role::TextInput).is_some()
+}
+
+/// Кнопки под дорожками: «Пуск» пускает звук с курсора, «Пауза» останавливает его там, где он
+/// идёт, и горит, а второе нажатие продолжает с того же места; «Стоп» возвращает курсор туда,
+/// откуда пускали. Пока звука нет, стоп и пауза ничего не делают.
+#[test]
+fn play_pause_and_stop_buttons() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    add_recording(&mut harness, "transport-buttons", 4.0);
+    harness.state_mut().editor.set_cursor(secs(0.5));
+    harness.run_steps(2);
+    let playing = |harness: &Window| harness.state().editor.playing();
+    let lit = |harness: &Window| {
+        harness
+            .get_by_role_and_label(Role::Button, "Пауза")
+            .accesskit_node()
+            .toggled()
+            == Some(Toggled::True)
+    };
+    click(&mut harness, "Стоп");
+    click(&mut harness, "Пауза");
+    assert!(!playing(&harness));
+    assert_eq!(cursor(&harness), secs(0.5));
+    assert!(!lit(&harness));
+
+    click(&mut harness, "Пуск");
+    assert!(playing(&harness));
+    let half = RATE as usize / 2;
+    assert_eq!(card.play(harness.state().editor.player(), half), half);
+    harness.run_steps(2);
+    click(&mut harness, "Пауза");
+    assert!(!playing(&harness));
+    assert_eq!(cursor(&harness), secs(1.0), "курсор там, где звук встал");
+    assert!(lit(&harness), "пауза горит");
+
+    click(&mut harness, "Пауза");
+    assert!(playing(&harness), "второе нажатие продолжает");
+    assert!(!lit(&harness));
+    let quarter = RATE as usize / 4;
+    assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
+    harness.run_steps(2);
+    click(&mut harness, "Стоп");
+    assert!(!playing(&harness));
+    assert_eq!(
+        cursor(&harness),
+        secs(1.0),
+        "стоп вернул курсор туда, откуда пускали"
+    );
+    assert!(!lit(&harness));
 }
 
 #[test]
