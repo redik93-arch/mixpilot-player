@@ -18,6 +18,8 @@ path = "src/main.rs"
 mixpilot-editor-core = { path = "../editor-core" }
 mixpilot-editor-audio = { path = "../editor-audio" }
 mixpilot-editor-lesson = { path = "../editor-lesson" }
+# Вид окна (цвета, шрифты, текст урока, индикаторы, значки), общий с окном ученика.
+mixpilot-ui = { path = "../ui" }
 egui = "0.37"
 # Окно и отрисовка. wgpu на Windows рисует через DirectX 12, а без видеокарты (удалённый рабочий
 # стол, виртуальная машина) — программным DirectX, который есть в каждой Windows 10 и 11.

@@ -16,9 +16,7 @@ pub mod dialogs;
 pub mod drag;
 pub mod editor;
 pub mod effects;
-pub mod icons;
 pub mod lesson;
-pub mod markdown;
 pub mod media;
 pub mod meters;
 pub mod mixer;
@@ -26,6 +24,9 @@ pub mod pane;
 pub mod prefs;
 pub mod probe;
 pub mod smoke;
-pub mod theme;
 pub mod timeline;
 pub mod view;
+
+// Вид окна, текст урока и значки общие с окном ученика: они живут в `mixpilot-ui`, а здесь
+// видны под прежними именами. Индикаторы уровня — там же, редактор добавляет к ним свои (`meters`).
+pub use mixpilot_ui::{icons, markdown, theme};

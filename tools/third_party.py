@@ -45,7 +45,7 @@ SETS = {
             "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
         ],
         "extra": [
-            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/editor/assets/fonts/OFL.txt"),
+            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
         ],
     },
 }
