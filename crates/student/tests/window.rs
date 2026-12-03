@@ -73,7 +73,8 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
         Prefs::load(&file),
         Prefs {
             student: "Аня Смирнова".into(),
-            start_state: StartState::Keep
+            start_state: StartState::Keep,
+            calib_ms: 0,
         }
     );
     // программа открыла урок: экран урока

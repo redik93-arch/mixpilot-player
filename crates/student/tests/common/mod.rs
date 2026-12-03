@@ -6,12 +6,14 @@ use egui::{Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_student::app::StudentApp;
-use mixpilot_student::link::{Event, Request, Server};
+use mixpilot_student::link::{Event, Request, Server, VideoOpener};
 use mixpilot_student::model::ServerMessage;
+use mixpilot_video::{Frame, Source};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 pub type Window = Harness<'static, StudentApp>;
 
@@ -22,6 +24,72 @@ pub struct Wire {
     pub inbox: Vec<Event>,
     pub sent: Vec<Value>,
     pub requests: Vec<Request>,
+    /// Видео урока: какие открывали и почему следующее не откроется (`None` — откроется).
+    pub videos: Arc<Mutex<Videos>>,
+}
+
+#[derive(Default)]
+pub struct Videos {
+    pub opened: Vec<String>,
+    pub broken: Option<String>,
+}
+
+/// Видео урока в тестах: три минуты, 25 кадров в секунду, 160×90, ключевой кадр раз в секунду.
+/// На кадре тёмная сцена и пятно света, которое медленно ходит из стороны в сторону.
+pub struct FakeVideo {
+    at: u32,
+}
+
+/// Кадров в выдуманном видео.
+const VIDEO_FRAMES: u32 = 180 * 25;
+const VIDEO_SIZE: (u32, u32) = (160, 90);
+
+/// Кадр номер `k` выдуманного видео.
+fn stage(k: u32) -> Vec<u8> {
+    let (w, h) = VIDEO_SIZE;
+    let phase = f64::from(k) / 25.0 * 0.3;
+    let (cx, cy) = (f64::from(w) * (0.5 + 0.25 * phase.sin()), f64::from(h) * 0.5);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = ((f64::from(x) - cx) / 34.0, (f64::from(y) - cy) / 26.0);
+            // пол сцены чуть темнее
+            let floor = if y > h * 3 / 4 { 0.55 } else { 1.0 };
+            let light = (-(dx * dx + dy * dy)).exp() * floor;
+            let mix = |dark: f64, lit: f64| (dark + (lit - dark) * light).round() as u8;
+            rgba.extend([mix(16.0, 236.0), mix(20.0, 198.0), mix(32.0, 152.0), 255]);
+        }
+    }
+    rgba
+}
+
+impl Source for FakeVideo {
+    fn size(&self) -> (u32, u32) {
+        VIDEO_SIZE
+    }
+
+    fn duration(&self) -> Option<f64> {
+        Some(f64::from(VIDEO_FRAMES) / 25.0)
+    }
+
+    fn seek(&mut self, time: f64) -> Result<(), String> {
+        self.at = ((time * 25.0 + 1e-6).floor().max(0.0) as u32) / 25 * 25;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Frame>, String> {
+        if self.at >= VIDEO_FRAMES {
+            return Ok(None);
+        }
+        let k = self.at;
+        self.at += 1;
+        Ok(Some(Frame {
+            time: f64::from(k) / 25.0,
+            width: VIDEO_SIZE.0,
+            height: VIDEO_SIZE.1,
+            rgba: stage(k),
+        }))
+    }
 }
 
 pub struct Fake(pub Rc<RefCell<Wire>>);
@@ -41,6 +109,18 @@ impl Server for Fake {
 
     fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:3000{path}")
+    }
+
+    fn video(&self) -> VideoOpener {
+        let videos = self.0.borrow().videos.clone();
+        Arc::new(move |path: &str| {
+            let mut videos = videos.lock().unwrap();
+            videos.opened.push(path.to_string());
+            match &videos.broken {
+                Some(why) => Err(why.clone()),
+                None => Ok(Box::new(FakeVideo { at: 0 }) as Box<dyn Source>),
+            }
+        })
     }
 }
 

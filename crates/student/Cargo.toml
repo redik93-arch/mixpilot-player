@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 # Вид окна общий с редактором звука: цвета, шрифт, текст урока, значки.
 mixpilot-ui = { path = "../ui" }
+# Видео урока: кадры от Media Foundation идут за часами плеера.
+mixpilot-video = { path = "../video" }
 egui = "0.37"
 # Окно и отрисовка, как у редактора: wgpu на Windows рисует через DirectX 12, а без видеокарты —
 # программным DirectX, который есть в каждой Windows 10 и 11.

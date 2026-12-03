@@ -7,6 +7,8 @@
 
 use crate::http::{self, Address};
 use crate::model::{LessonListItem, ServerMessage};
+use mixpilot_video::mp4::{self, Timeline};
+use mixpilot_video::Source;
 use serde_json::{json, Value};
 use std::io;
 use std::net::TcpStream;
@@ -46,6 +48,9 @@ pub enum Event {
     Theory(Result<String, String>),
 }
 
+/// Чем открывать видео урока: путь на сервере программы → кадры. Вызывается в потоке видео.
+pub type VideoOpener = Arc<dyn Fn(&str) -> Result<Box<dyn Source>, String> + Send + Sync>;
+
 /// Программа MixPilot, с которой говорит окно. В тестах её роль играет сам тест.
 pub trait Server {
     /// Всё, что пришло с прошлого раза.
@@ -57,6 +62,8 @@ pub trait Server {
     fn request(&mut self, request: Request);
     /// Адрес страницы программы для браузера.
     fn url(&self, path: &str) -> String;
+    /// Чем открывать видео урока.
+    fn video(&self) -> VideoOpener;
 }
 
 /// Настоящая программа MixPilot на этом компьютере.
@@ -121,6 +128,24 @@ impl Server for Remote {
     fn url(&self, path: &str) -> String {
         self.address.url(path)
     }
+
+    fn video(&self) -> VideoOpener {
+        let address = self.address.clone();
+        Arc::new(move |path: &str| {
+            // заголовок не прочитался — время кадров берём, как его даёт декодер
+            let timeline = video_timeline(&address, path).ok().flatten();
+            mixpilot_video::open(&address.url(path), timeline)
+        })
+    }
+}
+
+/// Время кадров видео по его заголовку MP4: заголовок читается кусками по HTTP.
+pub fn video_timeline(address: &Address, path: &str) -> io::Result<Option<Timeline>> {
+    let (_, size) = http::get_range(address, path, 0, 16)?;
+    mp4::timeline(
+        &mut |offset, len| http::get_range(address, path, offset, len as u64).map(|(bytes, _)| bytes),
+        size,
+    )
 }
 
 /// Слова для человека, когда программа не отвечает.
