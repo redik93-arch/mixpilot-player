@@ -697,6 +697,11 @@ impl ConsoleControl {
     }
 
     fn send(&mut self, command: Command) {
+        // звукового пульта больше нет (карта закрыта): состояние помним, команды не копим —
+        // новый пульт получит всё сразу (`rebuild`)
+        if self.commands.is_abandoned() {
+            return;
+        }
         let command = if self.pending.is_empty() {
             match self.commands.push(command) {
                 Ok(()) => None,
@@ -711,6 +716,9 @@ impl ConsoleControl {
     /// Дослать команды, которые не влезли в очередь (звуковой поток не забирал их).
     /// Возвращает, сколько ещё ждёт.
     pub fn flush(&mut self) -> usize {
+        if self.commands.is_abandoned() {
+            self.pending.clear();
+        }
         while let Some(c) = self.pending.pop_front() {
             if let Err(rtrb::PushError::Full(c)) = self.commands.push(c) {
                 self.pending.push_front(c);
@@ -950,6 +958,64 @@ impl ConsoleControl {
         self.tap?;
         self.poll();
         Some(self.analyser.frame())
+    }
+
+    /// Метры, если с прошлого вызова звуковой поток прислал новый кадр (около 20 раз в секунду).
+    pub fn fresh_meters(&mut self) -> Option<EngineMeters> {
+        let mut fresh = false;
+        while let Ok(frame) = self.meters_rx.pop() {
+            self.last = frame;
+            fresh = true;
+        }
+        fresh.then(|| self.meters())
+    }
+
+    /// Новый звуковой пульт с тем же состоянием, для заново открытой звуковой карты (частота
+    /// может быть другой). Прежний [`Console`] команд больше не получает. Ручки, которые стоят
+    /// не там, где у нового пульта, приходят к своим местам обычным плавным ходом.
+    pub fn rebuild(&mut self, sample_rate: u32) -> Console {
+        let (console, mut fresh) = new_console(sample_rate);
+        fresh.chans = std::mem::take(&mut self.chans);
+        fresh.buses = std::mem::take(&mut self.buses);
+        fresh.master = self.master;
+        let tap = self.tap;
+        *self = fresh;
+        for n in 0..CHANNELS {
+            let c = &self.chans[n];
+            let fader = if c.mute { 0.0 } else { c.fader as f32 };
+            let pan = c.pan.clamp(-1.0, 1.0) as f32;
+            let sends = c.sends;
+            let strip = c.strip;
+            self.param(Param::Fader(n), fader);
+            self.param(Param::Pan(n), pan);
+            for (k, s) in sends.iter().enumerate() {
+                let lin = s.level as f32;
+                self.param(Param::SendPre(n, k), if s.post { 0.0 } else { lin });
+                self.param(Param::SendPost(n, k), if s.post { lin } else { 0.0 });
+            }
+            if strip != StripParams::default() {
+                let settings = strip.settings(self.rate);
+                self.send(Command::Strip(n, settings));
+            }
+        }
+        for k in 0..FX_BUSES {
+            let b = &self.buses[k];
+            let ret = if b.mute { 0.0 } else { b.fader as f32 };
+            let (pan, effect) = (b.pan.clamp(-1.0, 1.0) as f32, b.effect);
+            self.param(Param::Return(k), ret);
+            self.param(Param::BusPan(k), pan);
+            if effect != EffectSpec::DEFAULT {
+                let fx = FxProcessor::new(effect, self.rate);
+                self.send(Command::Effect(k, fx));
+            }
+        }
+        self.update_solo();
+        self.param(Param::Master, self.master as f32);
+        if tap.is_some() {
+            self.tap = tap;
+            self.send(Command::Rta(tap));
+        }
+        console
     }
 }
 
