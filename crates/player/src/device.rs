@@ -196,6 +196,12 @@ pub trait Device {
     fn close(self: Box<Self>) -> Option<String> {
         None
     }
+
+    /// Зовётся на каждом тике управляющего потока: не пора ли закрыть карту и открыть другую.
+    /// `Some((код, текст))` — пора (код и текст уходят в событие `device` `lost`).
+    fn check(&mut self) -> Option<(&'static str, String)> {
+        None
+    }
 }
 
 pub struct Opened {

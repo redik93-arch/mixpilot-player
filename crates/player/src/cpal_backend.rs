@@ -7,6 +7,16 @@
 //! обработчик просит для своего потока приоритет звука у планировщика мультимедиа Windows
 //! (MMCSS, задача «Pro Audio»), как звуковой поток браузера. Поток ASIO принадлежит драйверу,
 //! его не трогаем.
+//!
+//! Карта WASAPI «по умолчанию» (имя карты не задано) — это та карта, которую Windows выбрала по
+//! умолчанию в момент открытия, конкретное устройство. Устройство cpal «по умолчанию», которое
+//! само идёт за выбором Windows, не берём: его поток подписывается на уведомления Windows о
+//! картах и открывается через ActivateAudioInterfaceAsync, и после того как карту выдернули
+//! (6.12.2026, MixPilot 0.10.1) все следующие открытия в том же процессе падали с
+//! RPC_E_CHANGED_MODE («Изменение режима для потока после его установки невозможно»), так что
+//! звук не возвращался до перезапуска. За сменой карты по умолчанию следит сам плеер: раз в
+//! секунду спрашивает Windows, какая карта сейчас по умолчанию (`CpalDevice::check`), и, если
+//! другая, сообщает о потере карты — приложение открывает её заново, уже новую.
 
 use crate::device::{
     AudioStats, Clock, Device, DeviceEntry, DeviceLost, OpenError, OpenInfo, Opened, ThreadPriority,
@@ -15,21 +25,67 @@ use crate::mixdown::Source;
 use crate::protocol::OpenRequest;
 use crate::Msg;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{BufferSize, ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, StreamConfig};
+use cpal::{
+    BufferSize, DeviceId, ErrorKind, FromSample, OutputCallbackInfo, SampleFormat, SizedSample, StreamConfig,
+};
 use mixpilot_console::Console;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Столько кадров сводится за один проход; блок драйвера длиннее делится на части.
 const CHUNK: usize = 4096;
+/// Так часто плеер спрашивает Windows, какая карта сейчас по умолчанию.
+const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(1);
 
 struct CpalDevice {
     /// Пока поток жив, драйвер открыт и просит звук.
     _stream: cpal::Stream,
+    /// Карта открыта как карта по умолчанию: за выбором Windows следим сами.
+    follow: Option<FollowDefault>,
 }
 
-impl Device for CpalDevice {}
+/// Какая карта была по умолчанию, когда её открыли, и когда об этом спрашивали в последний раз.
+struct FollowDefault {
+    id: DeviceId,
+    checked: Instant,
+}
+
+impl Device for CpalDevice {
+    fn check(&mut self) -> Option<(&'static str, String)> {
+        let follow = self.follow.as_mut()?;
+        if follow.checked.elapsed() < DEFAULT_CHECK_EVERY {
+            return None;
+        }
+        follow.checked = Instant::now();
+        let now = cpal::default_host().default_output_device();
+        match now.as_ref().map(|d| d.id()) {
+            Some(Ok(id)) if id == follow.id => None,
+            // имя не прочиталось — ещё не повод бросать карту, которая играет
+            Some(Err(_)) => None,
+            Some(Ok(_)) => {
+                let name = now.as_ref().map(device_name).unwrap_or_default();
+                Some((
+                    "default-changed",
+                    format!("Windows выбрала по умолчанию другую карту: «{name}»"),
+                ))
+            }
+            None => Some((
+                "unplugged",
+                "у Windows не осталось ни одной карты для звука: карту выдернули или выключили".into(),
+            )),
+        }
+    }
+}
+
+/// Карта, которую Windows сейчас выбрала по умолчанию, — как конкретное устройство (см. начало
+/// файла), и её номер у Windows.
+fn default_endpoint(host: &cpal::Host) -> Option<(cpal::Device, DeviceId)> {
+    let id = host.default_output_device()?.id().ok()?;
+    let device = host.device_by_id(&id)?;
+    Some((device, id))
+}
 
 fn host(name: &str) -> Result<cpal::Host, OpenError> {
     if name == "asio" {
@@ -110,8 +166,15 @@ pub fn open(
     // после неё, не загружаются.
     let mut seen = Vec::new();
     let mut chosen = None;
+    let mut follow = None;
     if wanted.is_empty() && req.host != "asio" {
-        chosen = host.default_output_device().map(|d| (device_name(&d), d));
+        if let Some((device, id)) = default_endpoint(&host) {
+            chosen = Some((device_name(&device), device));
+            follow = Some(FollowDefault {
+                id,
+                checked: Instant::now(),
+            });
+        }
     }
     if chosen.is_none() {
         let outputs = host
@@ -193,7 +256,10 @@ pub fn open(
         console: with_console,
     };
     Ok(Opened {
-        device: Box::new(CpalDevice { _stream: stream }),
+        device: Box::new(CpalDevice {
+            _stream: stream,
+            follow,
+        }),
         controller,
         info,
         stats,

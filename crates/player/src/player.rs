@@ -1095,6 +1095,16 @@ impl Player {
                 });
                 return;
             }
+            // карта по умолчанию сменилась (её выдернули или выбрали другую в Windows)
+            if let Some((code, message)) = open.device.check() {
+                let serial = self.open_serial;
+                self.device_lost(DeviceLost {
+                    serial,
+                    code,
+                    message,
+                });
+                return;
+            }
             let stats = &open.stats;
             let xruns = (
                 stats.xruns.load(Relaxed),
@@ -1259,4 +1269,55 @@ fn song_json(name: &str, cached: &Cached) -> Value {
         "tracks": song.tracks.len(),
         "bytes": cached.bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{AudioStats, Device, OpenInfo};
+
+    /// Карта, у которой Windows уже выбрала по умолчанию другую (так `CpalDevice::check` отвечает,
+    /// когда USB-карту выдернули).
+    struct Switched;
+
+    impl Device for Switched {
+        fn check(&mut self) -> Option<(&'static str, String)> {
+            Some((
+                "default-changed",
+                "Windows выбрала по умолчанию другую карту".into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn default_card_change_closes_the_card() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let config = Config {
+            cache_bytes: 1 << 20,
+            tick: Duration::from_millis(20),
+        };
+        let mut player = Player::new(config, Out::new(), tx);
+        let (_source, controller, outs) = device::source(48_000, 2, None);
+        player.open = Some(Opened {
+            device: Box::new(Switched),
+            controller,
+            info: OpenInfo {
+                host: "wasapi".into(),
+                device: "USB".into(),
+                outs,
+                device_outs: 2,
+                rate: 48_000,
+                buffer: None,
+                format: "f32".into(),
+                manual: false,
+                console: false,
+            },
+            stats: Arc::new(AudioStats::default()),
+        });
+        player.tick();
+        assert!(
+            player.open.is_none(),
+            "карта закрыта: приложение откроет ту, что теперь по умолчанию"
+        );
+    }
 }
