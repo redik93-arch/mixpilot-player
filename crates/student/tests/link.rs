@@ -93,7 +93,11 @@ fn websocket(stream: TcpStream, seen: &Mutex<Seen>, cut: &AtomicBool) {
             Ok(Message::Text(text)) => {
                 let command: Value = serde_json::from_str(text.as_str()).unwrap();
                 if command["type"] == "window" {
-                    let id = command["id"].as_str().unwrap_or("").to_string();
+                    // окно, а не страница в браузере: второй запуск MixPilot покажет его
+                    let id = match command["app"].as_str() {
+                        Some("native") => command["id"].as_str().unwrap_or("").to_string(),
+                        _ => format!("окно не сказало, что оно окно: {command}"),
+                    };
                     seen.lock().unwrap().windows.push(id);
                     continue;
                 }

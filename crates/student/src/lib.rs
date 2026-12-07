@@ -10,6 +10,7 @@ mod account;
 pub mod app;
 mod courses;
 pub mod http;
+pub mod icon;
 mod issue;
 mod journal;
 pub mod link;

@@ -14,11 +14,11 @@ mod common;
 
 use common::{
     at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
-    status_with, window, window_sized, Test,
+    status_with, window, window_sized, window_with, Test,
 };
 use egui::{Color32, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_student::link::Event;
+use mixpilot_student::link::{Call, Event, Request};
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -112,6 +112,28 @@ fn the_way_to_a_lesson() {
         Value::Null,
     );
     shoot(&mut test, "05-стенд-пока-в-браузере.png");
+}
+
+/// Стенд и «Звукоредактор» окно отдаёт странице в браузере, а окно без программы запускает её.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_window_hands_over_and_starts_mixpilot() {
+    let stand =
+        || status_with(json!({ "mode": "stand", "home": false, "homeSound": "browser", "windows": 1 }));
+    let mut test = window(None);
+    test.hello(stand(), Value::Null, Value::Null);
+    shoot(&mut test, "26-стенд-открываю-страницу.png");
+    test.arrive(vec![Event::Done(
+        Request::Call(Call::OpenPage),
+        Err("нет tools\\launch.mjs".into()),
+    )]);
+    shoot(&mut test, "27-стенд-страница-не-открылась.png");
+
+    // окно открыли само по себе, программа не ответила: окно запускает её
+    let mut test = window_with(|app| app.set_starter(Duration::ZERO, Box::new(|| true)));
+    test.window.run_steps(3);
+    assert!(test.shows("Запускаю программу MixPilot…"));
+    shoot(&mut test, "28-запускаю-mixpilot.png");
 }
 
 /// Программа прислала пульт урока и принимает фейдеры в дБ.
@@ -280,7 +302,7 @@ fn hotspot_state(phase: &str, changes: Value) -> Value {
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_tools_at_home() {
-    use mixpilot_student::link::{CheckEvent, Request};
+    use mixpilot_student::link::CheckEvent;
     use mixpilot_student::model::{CheckItem, CheckResult, IssueDraft, IssueFile};
 
     let mut test = window(None);

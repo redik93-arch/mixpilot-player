@@ -1,7 +1,7 @@
 [package]
 name = "mixpilot-student"
 description = "Окно ученика MixPilot: урок звукооператора дома — шаги и проверки, полоса урока, транспорт. Говорит с программой MixPilot, как страница ученика"
-version = "0.1.0-alpha.1"
+version = "0.1.0-beta.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -38,6 +38,11 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 qrcodegen = "1.8"
 # Время по часам компьютера: «на 14:05», «сдано 5 декабря».
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[build-dependencies]
+# Имя «MixPilot» и значок в файле программы для Windows (build.rs): ресурсы собирает rc.exe из
+# Windows SDK, а при сборке из Linux — windres из MinGW.
+winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }

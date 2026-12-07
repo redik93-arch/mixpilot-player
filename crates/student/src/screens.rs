@@ -272,7 +272,7 @@ fn sound_indicator(ui: &mut Ui, status: &Status) {
 }
 
 /// Связи с программой ещё нет или она только что появилась.
-pub(crate) fn connecting(ui: &mut Ui, connected: bool) {
+pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
     centered(ui, 520.0, |ui| {
         title(ui);
         ui.add_space(8.0);
@@ -280,12 +280,16 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool) {
             ui.spinner();
             ui.label(if connected {
                 "Получаем состояние программы…"
+            } else if starting {
+                "Запускаю программу MixPilot…"
             } else {
                 "Связываемся с программой MixPilot…"
             });
         });
         ui.add_space(6.0);
-        if !connected {
+        if starting {
+            muted(ui, "Обычно это несколько секунд: окно подключится само.");
+        } else if !connected {
             muted(
                 ui,
                 "Если MixPilot не запущен, запусти его с ярлыка на рабочем столе: окно подключится само.",
@@ -400,17 +404,34 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
         ui.add_space(10.0);
         ui.add(
             Label::new(
-                "Окно MixPilot пока ведёт уроки только дома, без пульта. Для этого режима открой страницу \
-                 ученика в браузере: там всё как раньше.",
+                "Окно MixPilot пока ведёт уроки только дома, без пульта. Этот режим — на странице ученика \
+                 в браузере: там всё как раньше.",
             )
             .wrap(),
         );
         ui.add_space(10.0);
-        if ui
-            .add_enabled(app.connected, primary("Открыть страницу в браузере"))
-            .clicked()
-        {
-            actions.push(Action::Open("/".into()));
+        let handoff = &app.handoff;
+        if handoff.waiting() {
+            // окно попросило программу открыть страницу и закроется, когда она подключится
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Открываю страницу ученика в браузере…");
+            });
+            muted(ui, "Это окно закроется само, когда страница откроется.");
+        } else {
+            if let Some(Err(why)) = &handoff.answer {
+                tinted(ui, format!("Страница сама не открылась: {why}"), theme::WARNING);
+                ui.add_space(6.0);
+            } else if handoff.asked.is_some() {
+                muted(ui, "Страница так и не открылась сама — открой её кнопкой.");
+                ui.add_space(6.0);
+            }
+            if ui
+                .add_enabled(app.connected, primary("Открыть страницу в браузере"))
+                .clicked()
+            {
+                actions.push(Action::Open("/".into()));
+            }
         }
         let lesson_on = app.session.as_ref().is_some_and(Session::running);
         if status.modes.len() > 1 && !lesson_on {

@@ -151,6 +151,20 @@ pub fn window(prefs: Option<PathBuf>) -> Test {
 }
 
 pub fn window_sized(prefs: Option<PathBuf>, size: Vec2, scale: f32) -> Test {
+    build(prefs, size, scale, |_| {})
+}
+
+/// Окно, которое тест сначала настроил: например, дал ему, чем запускать MixPilot.
+pub fn window_with(configure: impl FnOnce(&mut StudentApp) + 'static) -> Test {
+    build(None, Vec2::new(1280.0, 800.0), 1.0, configure)
+}
+
+fn build(
+    prefs: Option<PathBuf>,
+    size: Vec2,
+    scale: f32,
+    configure: impl FnOnce(&mut StudentApp) + 'static,
+) -> Test {
     let wire: Rc<RefCell<Wire>> = Rc::default();
     let opened: Rc<RefCell<Vec<String>>> = Rc::default();
     let (to_app, seen) = (wire.clone(), opened.clone());
@@ -163,6 +177,7 @@ pub fn window_sized(prefs: Option<PathBuf>, size: Vec2, scale: f32) -> Test {
             cc.egui_ctx
                 .all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             app.set_opener(Box::new(move |url| seen.borrow_mut().push(url.to_string())));
+            configure(&mut app);
             app
         });
     window.run_steps(2);

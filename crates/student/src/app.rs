@@ -24,6 +24,35 @@ const KNOB_EVERY: Duration = Duration::from_millis(40);
 const VIDEO_LEAST: f32 = 140.0;
 /// Столбики пульта, которые видео оставляет, пока ему самому хватает места, точек.
 const BARS_COMFORT: f32 = 110.0;
+/// Сколько окно ждёт, пока страница ученика, которую оно попросило открыть, подключится к
+/// программе; дольше — остаётся кнопка «Открыть страницу в браузере».
+const HANDOFF_WAIT: Duration = Duration::from_secs(25);
+
+/// Стенд и курс «Звукоредактор» пока ведёт страница ученика в браузере: окно просит программу
+/// открыть её и уступает ей место — закрывается, когда страница подключилась.
+#[derive(Debug, Default)]
+pub(crate) struct Handoff {
+    /// Для какого режима окно попросило страницу: режим сменили — просит снова.
+    pub(crate) mode: Option<String>,
+    /// Когда попросило.
+    pub(crate) asked: Option<Instant>,
+    /// Что ответила программа: страница открывается или почему нет.
+    pub(crate) answer: Option<Result<(), String>>,
+}
+
+impl Handoff {
+    /// Окно ещё ждёт страницу: просьба ушла, программа не отказала, время не вышло.
+    pub(crate) fn waiting(&self) -> bool {
+        !matches!(self.answer, Some(Err(_))) && self.asked.is_some_and(|at| at.elapsed() < HANDOFF_WAIT)
+    }
+}
+
+/// Окно запустили само по себе, без MixPilot (ярлык окна на панели задач): чем запустить
+/// программу. Пробуется один раз, если связи нет с самого открытия окна.
+struct Starter {
+    after: Duration,
+    start: Box<dyn FnOnce() -> bool>,
+}
 
 /// Часы плеера: последняя позиция от программы и когда она пришла. Между сообщениями позиция
 /// досчитывается сама, пока запись играет.
@@ -207,8 +236,19 @@ pub struct StudentApp {
     pub(crate) check: selfcheck::Board,
     /// Окно «Сообщить о проблеме», пока оно открыто.
     pub(crate) issue: Option<issue::Dialog>,
-    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию.
+    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или стенд
+    /// открылся на странице в браузере.
     quit: bool,
+    /// Окно открывает страницу ученика для стенда и «Звукоредактора».
+    pub(crate) handoff: Handoff,
+    /// Чем запустить MixPilot, если окно открыли без него.
+    starter: Option<Starter>,
+    /// Когда окно открылось.
+    opened: Instant,
+    /// Окно само запустило MixPilot и ждёт его.
+    pub(crate) starting: bool,
+    /// Окно просили показать поверх остальных: ещё раз в следующем кадре, когда оно развернулось.
+    focus_again: bool,
     ctx: egui::Context,
     prefs_file: Option<PathBuf>,
     /// Нажали «Начать урок»: программа открывает урок.
@@ -274,6 +314,11 @@ impl StudentApp {
             check: selfcheck::Board::default(),
             issue: None,
             quit: false,
+            handoff: Handoff::default(),
+            starter: None,
+            opened: Instant::now(),
+            starting: false,
+            focus_again: false,
             ctx: ctx.clone(),
             busy: false,
             saving: false,
@@ -289,6 +334,13 @@ impl StudentApp {
     /// Чем открывать отчёт и страницы в браузере. Тесты подставляют сюда своё.
     pub fn set_opener(&mut self, opener: Box<dyn FnMut(&str)>) {
         self.opener = opener;
+    }
+
+    /// Окно запустили без MixPilot: если за `after` после открытия связи так и не было, окно
+    /// запускает программу этим (`true` — запустило). Один раз: программу, которую потом
+    /// остановили, окно назад не поднимает.
+    pub fn set_starter(&mut self, after: Duration, start: Box<dyn FnOnce() -> bool>) {
+        self.starter = Some(Starter { after, start });
     }
 
     pub fn status(&self) -> Option<&Status> {
@@ -540,6 +592,7 @@ impl StudentApp {
                 self.tablet.busy = false;
                 self.tablet.error = result.err();
             }
+            Call::OpenPage => self.handoff.answer = Some(result.map(|_| ())),
             Call::SaveIssue(_) => {
                 if let Some(dialog) = &mut self.issue {
                     dialog.busy = false;
@@ -557,6 +610,50 @@ impl StudentApp {
                     }
                 }
             }
+        }
+    }
+
+    /// Стенд и «Звукоредактор» ведёт страница ученика: окно просит программу открыть её — так же,
+    /// как это делает MixPilot при запуске, окном браузера без адресной строки, — и закрывается,
+    /// когда страница подключилась: тогда окон ученика у программы два. Старая программа окон не
+    /// считает — у неё остаётся кнопка.
+    fn hand_off(&mut self, status: &Status) {
+        let Some(windows) = status.windows else {
+            return;
+        };
+        if !self.connected {
+            return;
+        }
+        if self.handoff.mode != status.mode {
+            self.handoff = Handoff {
+                mode: status.mode.clone(),
+                asked: Some(Instant::now()),
+                answer: None,
+            };
+            self.server.request(Request::Call(Call::OpenPage));
+            return;
+        }
+        if matches!(self.handoff.answer, Some(Ok(()))) && windows >= 2 {
+            self.quit = true;
+        }
+    }
+
+    /// Окно открыли без MixPilot: связи нет с самого открытия — запустить программу, один раз.
+    fn start_program_if_alone(&mut self, ctx: &egui::Context) {
+        if self.connected || self.status.is_some() {
+            self.starter = None;
+            return;
+        }
+        let Some(starter) = &self.starter else {
+            return;
+        };
+        let waited = self.opened.elapsed();
+        if waited < starter.after {
+            ctx.request_repaint_after(starter.after - waited);
+            return;
+        }
+        if let Some(starter) = self.starter.take() {
+            self.starting = (starter.start)();
         }
     }
 
@@ -608,6 +705,14 @@ impl StudentApp {
             ServerMessage::Error(text) => {
                 self.busy = false;
                 self.error = Some(text);
+            }
+            // MixPilot запустили с ярлыка, а окно уже открыто: показать его, а не открывать второе
+            ServerMessage::Front => {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.focus_again = true;
+                self.ctx.request_repaint();
             }
             ServerMessage::Other => {}
         }
@@ -713,7 +818,7 @@ impl StudentApp {
                         self.tablet.busy = true;
                         self.tablet.error = None;
                     }
-                    Call::CheckUpdate | Call::SaveIssue(_) => {}
+                    Call::CheckUpdate | Call::SaveIssue(_) | Call::OpenPage => {}
                 }
                 self.server.request(Request::Call(call));
             }
@@ -995,7 +1100,12 @@ impl StudentApp {
     /// Нарисовать окно и выполнить то, что сделал человек. Вызывается на каждый кадр.
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // просьба показать окно пришла в прошлом кадре: оно уже развернулось
+        if std::mem::take(&mut self.focus_again) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.take_events();
+        self.start_program_if_alone(&ctx);
         self.send_waiting_knobs(&ctx);
         let mut actions = self.keys(&ctx);
 
@@ -1041,7 +1151,7 @@ impl StudentApp {
     /// Какой экран сейчас: связи нет, режим не выбран, не тот режим, старт, урок, конец урока.
     fn screen(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Some(status) = self.status.clone() else {
-            screens::connecting(ui, self.connected);
+            screens::connecting(ui, self.connected, self.starting);
             return;
         };
         let session = self.session.clone();
@@ -1059,13 +1169,17 @@ impl StudentApp {
             if status.signed_in().is_some() {
                 self.want_lessons();
             }
+            // выбрали стенд снова — страница откроется снова
+            self.handoff = Handoff::default();
             screens::mode_picker(self, ui, &status, actions);
             return;
         }
         if !status.home || session.as_ref().is_some_and(Session::for_editor) {
+            self.hand_off(&status);
             screens::elsewhere(self, ui, &status, actions);
             return;
         }
+        self.handoff = Handoff::default();
         match session {
             Some(session) if session.finished() => screens::finished(self, ui, &session, actions),
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),

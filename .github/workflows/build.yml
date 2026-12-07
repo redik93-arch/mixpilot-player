@@ -7,8 +7,9 @@
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
 #   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
 #   окна) и выкладывается артефактом mixpilot-editor-windows. В выпуск плеера редактор не идёт.
-# - Окно ученика (в работе): снимки его экранов выкладываются артефактом mixpilot-student-screens,
-#   готовый exe — артефактом mixpilot-student-windows. В выпуск плеера окно тоже не идёт.
+# - Окно ученика: снимки его экранов выкладываются артефактом mixpilot-student-screens, готовый
+#   exe — с именем «MixPilot» и значком в файле — артефактом mixpilot-student-windows: его кладёт
+#   в комплект MixPilot. В выпуск плеера окно не идёт.
 # - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
 #   не лежит: сборка скачивает его с steinberg.net во временную папку и называет её библиотеке cpal
 #   переменной CPAL_ASIO_DIR.
@@ -151,11 +152,13 @@ jobs:
       - name: Сборка окна ученика
         run: cargo build --release --locked -p mixpilot-student
 
-      - name: Окно ученика запускается
+      # Имя в файле программы: по нему диспетчер задач называет окно «MixPilot» (build.rs окна).
+      - name: Окно ученика запускается и называется «MixPilot»
         shell: pwsh
         run: |
+          $exe = (Resolve-Path target\release\mixpilot-student.exe).Path
           $out = Join-Path $env:RUNNER_TEMP 'student.out.txt'
-          $p = Start-Process -FilePath (Resolve-Path target\release\mixpilot-student.exe).Path -ArgumentList '--version' -PassThru -RedirectStandardOutput $out
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -RedirectStandardOutput $out
           $null = $p.Handle  # иначе PowerShell не узнает код завершения
           if (-not $p.WaitForExit(60000)) {
             $p.Kill()
@@ -163,6 +166,11 @@ jobs:
           }
           Get-Content $out -Encoding utf8
           if ($p.ExitCode -ne 0) { throw "mixpilot-student --version, код завершения $($p.ExitCode)" }
+          $info = (Get-Item $exe).VersionInfo
+          "описание: $($info.FileDescription) · продукт: $($info.ProductName) · версия: $($info.ProductVersion) · файл: $($info.OriginalFilename)"
+          if ($info.FileDescription -ne 'MixPilot' -or $info.ProductName -ne 'MixPilot') {
+            throw "в mixpilot-student.exe нет имени «MixPilot»: диспетчер задач назовёт окно по имени файла"
+          }
 
       - name: LLVM для генерации привязок к SDK ASIO
         shell: pwsh

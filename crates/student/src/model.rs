@@ -82,6 +82,9 @@ pub struct Status {
     pub media: Option<Media>,
     /// Прямое подключение планшета: точка доступа Windows.
     pub hotspot: Option<Hotspot>,
+    /// Сколько окон ученика сейчас открыто: это окно, страницы ученика в браузере. Нет поля —
+    /// программа старая и окна не считает.
+    pub windows: Option<u32>,
 }
 
 /// Копия интерфейса Ui24R для планшета.
@@ -989,6 +992,8 @@ pub enum ServerMessage {
     Pos { pos: f64, play: bool },
     /// Команда окна не выполнилась.
     Error(String),
+    /// Показать окно поверх остальных: MixPilot запустили с ярлыка, а окно уже открыто.
+    Front,
     /// Сообщения для пульта, для страницы звука и прочее, что окну не нужно.
     Other,
 }
@@ -1020,6 +1025,7 @@ impl ServerMessage {
                 pos: field("pos").as_f64().unwrap_or(0.0),
                 play,
             },
+            Some("front") => ServerMessage::Front,
             Some("error") => ServerMessage::Error(
                 field("message")
                     .as_str()
@@ -1176,7 +1182,21 @@ mod tests {
             ServerMessage::parse(r#"{"type":"mixer-change","key":"i.0.mix","value":0.5}"#).unwrap(),
             ServerMessage::Other
         );
+        assert_eq!(
+            ServerMessage::parse(r#"{"type":"front"}"#).unwrap(),
+            ServerMessage::Front
+        );
         assert!(ServerMessage::parse("не json").is_err());
+        // сколько окон ученика открыто, говорит только новая программа
+        let count = |text: &str| match ServerMessage::parse(text).unwrap() {
+            ServerMessage::State { status, .. } => status.windows,
+            _ => panic!("не state"),
+        };
+        assert_eq!(
+            count(r#"{"type":"state","status":{"mode":"home","windows":2}}"#),
+            Some(2)
+        );
+        assert_eq!(count(r#"{"type":"state","status":{"mode":"home"}}"#), None);
         // проверка с незнакомым итогом не ломает разбор
         let text = r#"{"type":"state","status":{"mode":"home"},"session":{"status":"running",
             "checks":[{"id":"c","stepId":"a","status":"later"}]}}"#;
