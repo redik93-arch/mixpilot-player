@@ -159,6 +159,9 @@ pub fn window_sized(prefs: Option<PathBuf>, size: Vec2, scale: f32) -> Test {
         .with_pixels_per_point(scale)
         .build_eframe(move |cc| {
             let mut app = StudentApp::new(&cc.egui_ctx, Box::new(Fake(to_app)), prefs);
+            // прокрутка к кнопке сразу, без плавного хода: щелчок попадает туда, где кнопка видна
+            cc.egui_ctx
+                .all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             app.set_opener(Box::new(move |url| seen.borrow_mut().push(url.to_string())));
             app
         });
@@ -202,7 +205,13 @@ impl Test {
         std::mem::take(&mut self.wire.borrow_mut().requests)
     }
 
+    /// Щёлкнуть по тому, что так подписано; ниже края окна — сначала прокрутить к нему. После
+    /// прокрутки egui пропускает щелчок, если мышь до него не побывала над кнопкой.
     pub fn click(&mut self, label: &str) {
+        self.window.get_by_label(label).scroll_to_me();
+        self.window.run_steps(2);
+        self.window.get_by_label(label).hover();
+        self.window.run_steps(2);
         self.window.get_by_label(label).click();
         self.window.run_steps(3);
     }

@@ -6,7 +6,7 @@ use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Status};
 use crate::prefs::StartState;
 use crate::timeline::mmss;
-use crate::{account, courses, journal, steps};
+use crate::{account, courses, issue, journal, media, steps, tablet, update};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -95,9 +95,30 @@ pub(crate) fn tinted(ui: &mut Ui, text: impl Into<String>, color: Color32) -> Re
     ui.add(Label::new(RichText::new(text.into()).color(color).size(size)).wrap())
 }
 
+/// Прокрутка внутри окна поверх экрана: не выше окна программы без `margin` точек. Высоту задаём
+/// и снизу, иначе egui в первом кадре меряет её от середины экрана, и окно остаётся низким.
+pub(crate) fn dialog_scroll(ctx: &egui::Context, margin: f32) -> egui::ScrollArea {
+    let height = (ctx.content_rect().height() - margin).max(160.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(height)
+}
+
+/// Слово при числе: 1 устройство, 2 устройства, 5 устройств.
+pub(crate) fn plural<'a>(n: u32, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let (a, b) = (n % 10, n % 100);
+    if a == 1 && b != 11 {
+        one
+    } else if (2..=4).contains(&a) && !(12..=14).contains(&b) {
+        few
+    } else {
+        many
+    }
+}
+
 /// Главная кнопка экрана: синяя.
-pub(crate) fn primary(text: &str) -> Button<'_> {
-    Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
+pub(crate) fn primary(text: impl Into<String>) -> Button<'static> {
+    Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
 }
 
 /// Рамка с подсказкой или предупреждением.
@@ -142,64 +163,89 @@ fn indicator(ui: &mut Ui, light: Light, text: &str, hint: &str) {
 
 /// Строка состояния над экраном: связь, пульт, звук, кто занимается, ошибки, версия.
 pub(crate) fn status_bar(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        if app.connected {
-            indicator(ui, Light::Ok, "связь", "окно на связи с программой MixPilot");
-        } else {
-            indicator(
-                ui,
-                Light::Bad,
-                "связь",
-                "нет связи с программой MixPilot: она запускается или остановилась",
-            );
-        }
-        if let Some(status) = &app.status {
-            if status.mode.is_none() {
-                muted(ui, "режим не выбран");
-            } else {
-                if !status.editor {
-                    let text = if status.mock {
-                        "пульт (пробный)"
-                    } else if status.home {
-                        "пульт (виртуальный)"
-                    } else {
-                        "пульт"
-                    };
-                    let (light, hint) = if status.mixer {
-                        (Light::Ok, "пульт на связи")
-                    } else {
-                        (Light::Bad, "пульта нет на связи")
-                    };
-                    indicator(ui, light, text, hint);
-                }
-                if status.home {
-                    sound_indicator(ui, status);
-                }
+    // кнопки справа ставятся первыми, а огоньки слева занимают, что осталось, и переносятся на
+    // вторую строку, если места мало
+    let mut left = Vec::new();
+    egui::containers::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                lights(app, ui, &mut left);
+            });
+        },
+        // справа налево: «Сообщить о проблеме», обновление, записи уроков, точка доступа, версия
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            issue::button(ui, actions);
+            if app.status.is_some() {
+                update::badge(app, ui, actions);
+                media::badge(app, ui, actions);
+                tablet::badge(app, ui, actions);
             }
-            account::badge(ui, status, app.session.is_some());
-        }
-        if let Some(session) = app.session.as_ref().filter(|s| !s.for_editor()) {
-            ui.label(format!("{} · {}", session.student, session.lesson_title));
-        }
-        if let Some(error) = &app.error {
-            let response = ui
-                .add(
-                    Label::new(RichText::new(error).color(theme::ERROR))
-                        .sense(Sense::click())
-                        .truncate(),
-                )
-                .on_hover_text("Щёлкните, чтобы закрыть");
-            if response.clicked() {
-                actions.push(Action::DismissError);
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // версия — только если огонькам слева остаётся место
             if let Some(version) = app.status.as_ref().and_then(|s| s.version.as_deref()) {
-                ui.label(RichText::new(format!("MixPilot {version}")).color(theme::TEXT_FAINT));
+                if ui.available_width() > 560.0 {
+                    ui.label(RichText::new(format!("MixPilot {version}")).color(theme::TEXT_FAINT));
+                }
             }
-        });
-    });
+        },
+    );
+    actions.extend(left);
+}
+
+/// Левая часть строки состояния: связь, пульт, звук, кто занимается, ошибка.
+fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    if app.connected {
+        indicator(ui, Light::Ok, "связь", "окно на связи с программой MixPilot");
+    } else {
+        indicator(
+            ui,
+            Light::Bad,
+            "связь",
+            "нет связи с программой MixPilot: она запускается или остановилась",
+        );
+    }
+    if let Some(status) = &app.status {
+        if status.mode.is_none() {
+            muted(ui, "режим не выбран");
+        } else {
+            if !status.editor {
+                let text = if status.mock {
+                    "пульт (пробный)"
+                } else if status.home {
+                    "пульт (виртуальный)"
+                } else {
+                    "пульт"
+                };
+                let (light, hint) = if status.mixer {
+                    (Light::Ok, "пульт на связи")
+                } else {
+                    (Light::Bad, "пульта нет на связи")
+                };
+                indicator(ui, light, text, hint);
+            }
+            if status.home {
+                sound_indicator(ui, status);
+            }
+        }
+        account::badge(ui, status, app.session.is_some());
+    }
+    if let Some(session) = app.session.as_ref().filter(|s| !s.for_editor()) {
+        ui.label(format!("{} · {}", session.student, session.lesson_title));
+    }
+    if let Some(error) = &app.error {
+        let response = ui
+            .add(
+                Label::new(RichText::new(error).color(theme::ERROR))
+                    .sense(Sense::click())
+                    .truncate(),
+            )
+            .on_hover_text("Щёлкните, чтобы закрыть");
+        if response.clicked() {
+            actions.push(Action::DismissError);
+        }
+    }
 }
 
 fn sound_indicator(ui: &mut Ui, status: &Status) {
@@ -551,16 +597,17 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             "Музыка не пойдёт сама: подготовь пульт и нажми «Старт» (или пробел).",
         );
         ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            small(ui, "Пульт на планшете, QR-код и прямое подключение — пока на ");
-            if ui
-                .add_enabled(connected, egui::Link::new("странице в браузере"))
-                .clicked()
-            {
-                actions.push(Action::Open("/".into()));
-            }
-        });
+        // где открыть пульт на планшете, QR-код адреса и «Прямое подключение» без роутера
+        tablet::block(app, ui, status, actions);
+        ui.add_space(12.0);
+        if ui
+            .add_enabled(connected && !busy, Button::new("Проверить стенд"))
+            .on_hover_text("пульт, своя программа звука, устройство вывода, уроки, видео — до 20 секунд")
+            .clicked()
+        {
+            actions.push(Action::OpenCheck);
+        }
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             small(ui, "Ещё: ");

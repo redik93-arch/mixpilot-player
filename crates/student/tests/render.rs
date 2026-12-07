@@ -236,3 +236,188 @@ fn signing_in_through_mchat() {
     test.state(status, done);
     shoot(&mut test, "17-итог-ушёл-в-mchat.png");
 }
+
+/// Программа с обновлением, записями уроков по сети, адресами для планшета и точкой доступа.
+fn tools_status(hotspot: Value) -> Value {
+    status_with(json!({
+        "version": "0.10.2",
+        "hosts": ["192.168.1.20", "10.0.0.5"],
+        "ui24": { "port": 3001, "ready": true, "clients": 1 },
+        "update": {
+            "enabled": true, "current": "0.10.2", "latest": "0.11.0", "available": true,
+            "notes": "• Дома урок идёт в окне MixPilot, а не в браузере.\n• В диспетчере задач — «MixPilot».\n• Крестик окна закрывает программу.",
+            "page": "https://mchat-ai.com/downloads/mixpilot/", "size": 89_128_960, "phase": "idle",
+            "progress": 0, "error": null,
+        },
+        "media": {
+            "enabled": true,
+            "missing": [
+                { "group": "Песня 1/Мультитреки", "bytes": 1_073_741_824_u64 },
+                { "group": "Урок 2/Материалы", "bytes": 536_870_912_u64 },
+            ],
+            "missingFiles": 14, "missingBytes": 1_610_612_736_u64, "phase": "idle",
+            "doneBytes": 0, "needBytes": 0, "current": null, "error": null, "speed": null, "retry": null,
+        },
+        "hotspot": hotspot,
+    }))
+}
+
+fn hotspot_state(phase: &str, changes: Value) -> Value {
+    let mut hotspot = json!({
+        "supported": true, "phase": phase, "wanted": phase != "off", "owned": true,
+        "ssid": "MixPilot-7F2A", "passphrase": "mixpilot42",
+        "wifiQr": "WIFI:T:WPA;S:MixPilot-7F2A;P:mixpilot42;;", "host": "192.168.137.1",
+        "clients": 1, "internet": false, "problem": null, "error": null, "detail": null, "loopback": false,
+        "firewall": "ok", "preparing": false, "prepared": null, "dhcp": "ok", "dhcpWhy": null, "vpn": [],
+        "blockers": [], "orphan": false, "linkLocal": false,
+    });
+    for (key, value) in changes.as_object().unwrap() {
+        hotspot[key] = value.clone();
+    }
+    hotspot
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_tools_at_home() {
+    use mixpilot_student::link::{CheckEvent, Request};
+    use mixpilot_student::model::{CheckItem, CheckResult, IssueDraft, IssueFile};
+
+    let mut test = window(None);
+    test.hello(
+        tools_status(hotspot_state("off", json!({}))),
+        Value::Null,
+        Value::Null,
+    );
+    test.arrive(vec![lessons_event()]);
+    shoot(&mut test, "18-новая-версия.png");
+    test.click("Позже");
+    shoot(&mut test, "19-записи-уроков.png");
+    test.click("Позже");
+    test.state(tools_status(hotspot_state("on", json!({}))), Value::Null);
+    test.window.get_by_label("Проверить стенд").scroll_to_me();
+    test.window.run_steps(3);
+    shoot(&mut test, "20-старт-пульт-на-планшете.png");
+
+    test.click("Прямое подключение включено · 1 устройство");
+    shoot(&mut test, "21-прямое-подключение.png");
+    let broken = hotspot_state(
+        "on",
+        json!({ "clients": 0, "orphan": true, "dhcp": "broken", "vpn": ["WireGuard"],
+                "blockers": ["Kaspersky"] }),
+    );
+    test.state(tools_status(broken), Value::Null);
+    shoot(&mut test, "22-прямое-подключение-без-адресов.png");
+    test.click("Готово");
+
+    test.click("Проверить стенд");
+    let line =
+        |id: &str, group: &str, title: &str, status: &str, detail: &str, advice: Option<&str>| CheckItem {
+            id: id.into(),
+            group: group.into(),
+            title: title.into(),
+            status: status.into(),
+            detail: detail.into(),
+            advice: advice.map(str::to_string),
+        };
+    let items = vec![
+        line(
+            "mixer",
+            "Пульт",
+            "Пульт",
+            "ok",
+            "виртуальный пульт: 24 канала, эффекты на месте",
+            None,
+        ),
+        line(
+            "player",
+            "Плеер",
+            "Своя программа звука",
+            "ok",
+            "mixpilot-player 0.1.0-beta.4 · отвечает за 3 мс",
+            None,
+        ),
+        line(
+            "device",
+            "Звук",
+            "Устройство вывода",
+            "warn",
+            "Динамики (Realtek) · громкость Windows 12 %",
+            Some("Подними громкость в Windows: на 12 % записи почти не слышно"),
+        ),
+        line(
+            "lessons",
+            "Уроки",
+            "Уроки",
+            "ok",
+            "3 урока звукооператора, 1 урок с ошибкой",
+            None,
+        ),
+        line(
+            "media",
+            "Уроки",
+            "Записи уроков",
+            "fail",
+            "нет 14 файлов (1,5 ГБ)",
+            Some("Нажми «Скачать записи уроков» вверху справа"),
+        ),
+        line(
+            "ui24",
+            "Приложение",
+            "Интерфейс Ui24R для планшета",
+            "ok",
+            "порт 3001, открыт на 1 планшете",
+            None,
+        ),
+    ];
+    test.arrive(vec![Event::Check(CheckEvent::Done(CheckResult {
+        at: "2026-12-07T10:00:00Z".into(),
+        ms: 6400.0,
+        items,
+    }))]);
+    test.arrive(vec![Event::Latency(Some(3.4))]);
+    for _ in 0..200 {
+        if test.window.query_all_by_label_contains("160×90").next().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        test.window.run_steps(1);
+    }
+    shoot(&mut test, "23-проверка-стенда.png");
+
+    test.click("Сообщить о проблеме с итогом проверки");
+    let asked = test.requests();
+    assert!(
+        asked.contains(&Request::IssueDraft { selfcheck: true }),
+        "{asked:?}"
+    );
+    let file = |key: &str, name: &str, bytes: f64| IssueFile {
+        key: key.into(),
+        name: name.into(),
+        bytes,
+    };
+    test.arrive(vec![Event::IssueDraft(Ok(IssueDraft {
+        files: vec![
+            file("journal", "journal.jsonl", 23_552.0),
+            file("log", "2026-12-07.log", 1_363_149.0),
+            file("selfcheck", "selfcheck.json", 2_048.0),
+        ],
+        enabled: true,
+    }))]);
+    test.window.run_steps(2);
+    test.window
+        .get_by_label("Отправить")
+        .type_text("После обновления видео урока не показывается, звук идёт.");
+    test.window.run_steps(3);
+    shoot(&mut test, "24-сообщить-о-проблеме.png");
+    test.click("Отправить");
+    test.arrive(vec![Event::Done(
+        Request::SendIssue(Default::default()),
+        Ok(json!({
+            "id": "i-1",
+            "state": { "state": "queued", "number": null, "filesSent": 0, "filesTotal": 3, "skipped": [] },
+            "outbox": { "enabled": true, "pending": 1, "waiting": 0, "error": "нет связи с MChat" },
+        })),
+    )]);
+    shoot(&mut test, "25-обращение-в-очереди.png");
+}

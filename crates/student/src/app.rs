@@ -2,13 +2,12 @@
 //! программе в ответ на щелчки и клавиши.
 
 use crate::account::{self, Forget, SignIn};
-use crate::courses;
-use crate::link::{AccountCall, Event, JournalCall, Request, Server};
+use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server};
 use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
 use crate::prefs::{Prefs, StartState};
 use crate::video::{self, LessonVideo};
-use crate::{screens, steps, timeline};
+use crate::{courses, issue, media, screens, selfcheck, steps, tablet, timeline, update};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
@@ -142,6 +141,30 @@ pub(crate) enum Action {
     Journal(JournalCall),
     /// Открыть страницу сайта в браузере (курс, урок курса).
     OpenSite(String),
+    /// Кнопка обновления, записей уроков или точки доступа.
+    Call(Call),
+    /// Открыть или закрыть сообщение о новой версии.
+    UpdateDialog(bool),
+    /// Убрать ошибку обновления из строки состояния.
+    DismissUpdateError,
+    /// Открыть или закрыть сообщение о записях уроков.
+    MediaDialog(bool),
+    /// Открыть окно о планшете или закрыть его (`None`).
+    Tablet(Option<tablet::Dialog>),
+    /// «Прямое подключение»: окно о точке доступа, и она сразу включается.
+    DirectConnect,
+    /// «Проверить стенд»: экран проверки; проверка начинается, если она не идёт.
+    OpenCheck,
+    /// Проверить ещё раз.
+    RepeatCheck,
+    /// Закрыть экран проверки.
+    CloseCheck,
+    /// «Сообщить о проблеме»; с экрана проверки — с её итогом.
+    OpenIssue(Option<Value>),
+    CloseIssue,
+    SendIssue,
+    /// Сохранить отправленное обращение папкой на рабочий стол.
+    SaveIssue,
 }
 
 pub struct StudentApp {
@@ -174,6 +197,19 @@ pub struct StudentApp {
     /// Выключатель журнала ждёт ответа программы.
     pub(crate) journal_busy: bool,
     pub(crate) journal_error: Option<String>,
+    /// Обновление программы.
+    pub(crate) update: update::Board,
+    /// Записи уроков по сети.
+    pub(crate) media: media::Board,
+    /// Пульт на планшете и прямое подключение.
+    pub(crate) tablet: tablet::Board,
+    /// «Проверить стенд».
+    pub(crate) check: selfcheck::Board,
+    /// Окно «Сообщить о проблеме», пока оно открыто.
+    pub(crate) issue: Option<issue::Dialog>,
+    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию.
+    quit: bool,
+    ctx: egui::Context,
     prefs_file: Option<PathBuf>,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
@@ -232,6 +268,13 @@ impl StudentApp {
             courses: courses::Board::default(),
             journal_busy: false,
             journal_error: None,
+            update: update::Board::default(),
+            media: media::Board::default(),
+            tablet: tablet::Board::default(),
+            check: selfcheck::Board::default(),
+            issue: None,
+            quit: false,
+            ctx: ctx.clone(),
             busy: false,
             saving: false,
             wanted_sound: None,
@@ -265,6 +308,12 @@ impl StudentApp {
         self.server.closing();
     }
 
+    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, и установщику
+    /// нужно заменить файлы окна.
+    pub fn quitting(&self) -> bool {
+        self.quit
+    }
+
     /// Дома, без пульта: этот режим окно и ведёт.
     pub(crate) fn home(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.home)
@@ -287,6 +336,59 @@ impl StudentApp {
             self.apply(event);
         }
         self.follow_courses();
+        self.follow_status();
+    }
+
+    /// Что окно делает само по состоянию программы: раз за запуск просит проверить обновления и
+    /// записи уроков, открывает сообщение о новой версии и о недостающих записях (не посреди
+    /// урока и не поверх другого окна), спрашивает, что с отправленным обращением, забирает итог
+    /// проверки видео.
+    fn follow_status(&mut self) {
+        self.check.poll_video();
+        if let Some(id) = self.issue.as_mut().and_then(issue::Dialog::due) {
+            self.server.request(Request::IssueState(id));
+        }
+        if let Some(at) = self.issue.as_ref().and_then(|d| d.look_at) {
+            self.ctx
+                .request_repaint_after(at.saturating_duration_since(std::time::Instant::now()));
+        }
+        if !self.connected || self.status.is_none() {
+            return;
+        }
+        let (updates, records) = self.status.as_ref().map_or((false, false), |s| {
+            (
+                s.update.as_ref().is_some_and(|u| u.enabled),
+                s.media.as_ref().is_some_and(|m| m.enabled),
+            )
+        });
+        if updates && !self.update.checked {
+            self.update.checked = true;
+            self.server.request(Request::Call(Call::CheckUpdate));
+        }
+        if records && !self.media.checked {
+            self.media.checked = true;
+            self.server.request(Request::Call(Call::CheckMedia));
+        }
+        if self.running() || self.dialog_open() {
+            return;
+        }
+        let new_version = update::offered(self)
+            .and_then(|u| u.latest.clone())
+            .filter(|latest| self.update.shown_for.as_ref() != Some(latest));
+        if let Some(latest) = new_version {
+            self.update.shown_for = Some(latest);
+            self.update.dialog = true;
+            return;
+        }
+        let missing = self
+            .status
+            .as_ref()
+            .and_then(|s| s.media.as_ref())
+            .is_some_and(|m| m.enabled && m.missing_files > 0 && m.phase == "idle");
+        if missing && !self.media.shown {
+            self.media.shown = true;
+            self.media.dialog = true;
+        }
     }
 
     /// Задания из курсов перечитываются, когда вошёл другой ученик или программа говорит, что они
@@ -324,10 +426,24 @@ impl StudentApp {
                 self.lessons = LessonList::Unknown;
                 self.courses.asked = None;
                 if !up {
+                    // программа остановилась, чтобы поставить новую версию: установщику нужно
+                    // заменить и файлы окна, а новая программа откроет окно сама
+                    let installing = self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.update.as_ref())
+                        .is_some_and(|u| matches!(u.phase.as_str(), "starting" | "installing"));
+                    if installing {
+                        self.quit = true;
+                    }
                     self.busy = false;
                     self.saving = false;
                     self.sign_in.busy = None;
                     self.journal_busy = false;
+                    self.tablet.busy = false;
+                    if let Some(dialog) = &mut self.issue {
+                        dialog.busy = false;
+                    }
                     // замершие метры врут: пульт вернётся с первым сообщением программы
                     self.mirror = None;
                     self.knob_waiting.clear();
@@ -383,8 +499,81 @@ impl StudentApp {
                 self.journal_busy = false;
                 self.journal_error = result.err();
             }
+            Event::Done(Request::Call(call), result) => self.called(call, result),
+            Event::Done(Request::SendIssue(_), result) => {
+                if let Some(dialog) = &mut self.issue {
+                    dialog.busy = false;
+                    match result {
+                        Ok(answer) => dialog.sent(&answer),
+                        Err(why) => dialog.error = Some(why),
+                    }
+                }
+            }
             Event::Done(..) => {}
+            // не вышло узнать — прикладывать нечего, но написать и отправить можно
+            Event::IssueDraft(result) => {
+                if let Some(dialog) = &mut self.issue {
+                    dialog.draft = Some(result.unwrap_or(crate::model::IssueDraft {
+                        files: Vec::new(),
+                        enabled: true,
+                    }));
+                }
+            }
+            Event::IssueState(result) => {
+                if let Some(dialog) = &mut self.issue {
+                    dialog.heard(result);
+                }
+            }
+            Event::Check(event) => self.check.take(event),
+            Event::Latency(ms) => self.check.add_window(selfcheck::latency_item(ms)),
         }
+    }
+
+    /// Программа ответила на кнопку обновления, записей, точки доступа или сохранения обращения.
+    fn called(&mut self, call: Call, result: Result<Value, String>) {
+        match call {
+            // старая программа или нет сети — не страшно
+            Call::CheckUpdate => {}
+            Call::InstallUpdate => self.update.error = result.err(),
+            Call::CheckMedia | Call::DownloadMedia | Call::CancelMedia => self.media.error = result.err(),
+            Call::HotspotStart | Call::HotspotStop | Call::HotspotRepair | Call::HotspotPrepare { .. } => {
+                self.tablet.busy = false;
+                self.tablet.error = result.err();
+            }
+            Call::SaveIssue(_) => {
+                if let Some(dialog) = &mut self.issue {
+                    dialog.busy = false;
+                    match result {
+                        Ok(answer) => {
+                            dialog.saved = Some(
+                                answer
+                                    .get("folder")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("на рабочий стол")
+                                    .to_string(),
+                            );
+                        }
+                        Err(why) => dialog.error = Some(why),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Начать проверку: у программы и у окна.
+    fn start_check(&mut self) {
+        self.check.restart();
+        self.server.request(Request::SelfCheck);
+        self.server.request(Request::Latency);
+        self.check
+            .add_window(selfcheck::window_item(self.ctx.content_rect().size()));
+        let ctx = self.ctx.clone();
+        self.check.video = Some(selfcheck::check_video(
+            self.lessons.all(),
+            self.server.video(),
+            move || ctx.request_repaint(),
+        ));
+        self.check.poll_video();
     }
 
     fn message(&mut self, message: ServerMessage) {
@@ -511,6 +700,79 @@ impl StudentApp {
                 let lower = url.to_ascii_lowercase();
                 if lower.starts_with("https://") || lower.starts_with("http://") {
                     (self.opener)(&url);
+                }
+            }
+            Action::Call(call) => {
+                match &call {
+                    Call::InstallUpdate => self.update.error = None,
+                    Call::CheckMedia | Call::DownloadMedia | Call::CancelMedia => self.media.error = None,
+                    Call::HotspotStart
+                    | Call::HotspotStop
+                    | Call::HotspotRepair
+                    | Call::HotspotPrepare { .. } => {
+                        self.tablet.busy = true;
+                        self.tablet.error = None;
+                    }
+                    Call::CheckUpdate | Call::SaveIssue(_) => {}
+                }
+                self.server.request(Request::Call(call));
+            }
+            Action::UpdateDialog(open) => self.update.dialog = open,
+            Action::DismissUpdateError => self.update.error = None,
+            Action::MediaDialog(open) => self.media.dialog = open,
+            Action::Tablet(dialog) => {
+                self.tablet.dialog = dialog;
+                self.tablet.error = None;
+            }
+            Action::DirectConnect => {
+                self.tablet.dialog = Some(tablet::Dialog::Direct);
+                self.tablet.error = None;
+                // открыли кнопкой «Прямое подключение» — сразу включаем; уже включена или
+                // включается — программа просто вернёт её данные
+                let start = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.hotspot.as_ref())
+                    .is_some_and(|h| h.supported && h.phase != "on" && h.phase != "starting" && !h.preparing);
+                if start && !self.tablet.busy {
+                    self.act(Action::Call(Call::HotspotStart));
+                }
+            }
+            Action::OpenCheck => {
+                self.check.open = true;
+                if !self.check.running {
+                    self.start_check();
+                }
+            }
+            Action::RepeatCheck => {
+                if !self.check.running {
+                    self.start_check();
+                }
+            }
+            Action::CloseCheck => self.check.open = false,
+            Action::OpenIssue(selfcheck) => {
+                let with_check = selfcheck.is_some();
+                self.issue = Some(issue::Dialog::new(selfcheck));
+                self.server.request(Request::IssueDraft {
+                    selfcheck: with_check,
+                });
+            }
+            Action::CloseIssue => self.issue = None,
+            Action::SendIssue => {
+                if let Some(dialog) = &mut self.issue {
+                    dialog.busy = true;
+                    dialog.error = None;
+                    let issue = dialog.issue();
+                    self.server.request(Request::SendIssue(issue));
+                }
+            }
+            Action::SaveIssue => {
+                if let Some(dialog) = &mut self.issue {
+                    if let Some(id) = dialog.id.clone() {
+                        dialog.busy = true;
+                        dialog.error = None;
+                        self.server.request(Request::Call(Call::SaveIssue(id)));
+                    }
                 }
             }
             Action::Calibrate(by) => {
@@ -662,7 +924,12 @@ impl StudentApp {
 
     /// Открыто окно поверх экрана (теория, вопрос): клавиши урока молчат.
     pub(crate) fn dialog_open(&self) -> bool {
-        self.theory.is_some() || self.sign_in.forget.is_some()
+        self.theory.is_some()
+            || self.sign_in.forget.is_some()
+            || self.update.dialog
+            || self.media.dialog
+            || self.tablet.dialog.is_some()
+            || self.issue.is_some()
     }
 
     /// Клавиши урока: пробел — старт и стоп, стрелки — на 5 секунд (с Shift на 30), PageUp и
@@ -755,12 +1022,19 @@ impl StudentApp {
             });
         self.theory_window(&ctx, &mut actions);
         account::forget_dialog(self, &ctx, &mut actions);
+        update::dialog(self, &ctx, &mut actions);
+        media::dialog(self, &ctx, &mut actions);
+        tablet::dialog(self, &ctx, &mut actions);
+        issue::dialog(self, &ctx, &mut actions);
 
         for action in actions {
             self.act(action);
         }
         if self.clock.playing() {
             ctx.request_repaint_after(PLAYING_FRAME);
+        }
+        if self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -795,6 +1069,7 @@ impl StudentApp {
         match session {
             Some(session) if session.finished() => screens::finished(self, ui, &session, actions),
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
+            _ if self.check.open => selfcheck::screen(self, ui, actions),
             _ => {
                 self.want_lessons();
                 screens::start(self, ui, &status, actions);
@@ -940,17 +1215,15 @@ impl StudentApp {
             ui.set_width(600.0_f32.min(ctx.content_rect().width() - 80.0));
             ui.label(RichText::new("Теория").font(theme::strong(18.0)));
             ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 200.0).max(160.0))
-                .show(ui, |ui| match &theory.text {
-                    None => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Загружаю…");
-                        });
-                    }
-                    Some(text) => markdown::show(ui, text),
-                });
+            screens::dialog_scroll(ctx, 200.0).show(ui, |ui| match &theory.text {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Загружаю…");
+                    });
+                }
+                Some(text) => markdown::show(ui, text),
+            });
             ui.add_space(10.0);
             if ui.button("Закрыть").clicked() {
                 close = true;

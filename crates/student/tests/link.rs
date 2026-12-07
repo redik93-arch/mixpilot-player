@@ -3,7 +3,9 @@
 //! и отвечает на запросы.
 
 use mixpilot_student::http::Address;
-use mixpilot_student::link::{AccountCall, Event, JournalCall, Remote, Request, Server, GONE};
+use mixpilot_student::link::{
+    AccountCall, Call, CheckEvent, Event, Issue, JournalCall, Remote, Request, Server, GONE,
+};
 use mixpilot_student::model::ServerMessage;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -149,6 +151,10 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
         .unwrap()
         .requests
         .push((method.clone(), path.clone(), body));
+    if path == "/api/selfcheck/stream" {
+        self_check_stream(&mut stream);
+        return;
+    }
     let (status, kind, body, chunked) = match (method.as_str(), path.as_str()) {
         ("GET", "/api/lessons") => (
             200,
@@ -203,6 +209,42 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
             "# Гейн\n\nКак выставить гейн.".to_string(),
             true,
         ),
+        ("GET", "/api/status") => (200, "application/json", json!({ "home": true }).to_string(), false),
+        ("POST", "/api/hotspot/prepare") => (
+            409,
+            "application/json",
+            json!({ "error": "Windows не дала разрешения администратора" }).to_string(),
+            false,
+        ),
+        ("GET", "/api/issue/draft?selfcheck=1") => (
+            200,
+            "application/json",
+            json!({ "enabled": true, "files": [
+                { "key": "journal", "name": "journal.jsonl", "bytes": 2048 },
+                { "key": "selfcheck", "name": "selfcheck.json", "bytes": 900 },
+            ] })
+            .to_string(),
+            false,
+        ),
+        ("POST", "/api/issue") => (
+            200,
+            "application/json",
+            json!({ "id": "i-7", "state": { "state": "queued" }, "outbox": { "enabled": true, "pending": 1 } })
+                .to_string(),
+            false,
+        ),
+        ("GET", "/api/issue/i-7") => (
+            200,
+            "application/json",
+            json!({ "state": "sent", "number": 7, "filesSent": 2, "filesTotal": 2, "skipped": [] }).to_string(),
+            true,
+        ),
+        ("POST", "/api/issue/i-7/save") => (
+            200,
+            "application/json",
+            json!({ "folder": "C:\\Users\\Аня\\Desktop\\MixPilot — обращение 7" }).to_string(),
+            false,
+        ),
         _ => (404, "text/plain", "нет".to_string(), false),
     };
     let reply = if chunked {
@@ -227,6 +269,32 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
         .into_bytes()
     };
     let _ = stream.write_all(&reply);
+}
+
+/// Самопроверка, как её шлёт программа: события по мере проверки, по кускам, и кусок кончается
+/// где попало — посреди события и посреди русской буквы.
+fn self_check_stream(stream: &mut TcpStream) {
+    let item =
+        json!({ "id": "mixer", "group": "Пульт", "title": "Пульт", "status": "ok", "detail": "виртуальный" });
+    let events = format!(
+        "event: progress\ndata: {}\n\nevent: progress\ndata: {}\n\nevent: done\ndata: {}\n\n",
+        json!({ "total": 2, "stage": "пульт" }),
+        json!({ "item": item }),
+        json!({ "at": "2026-12-07T10:00:00Z", "ms": 1200, "items": [item],
+                "counts": { "ok": 1, "warn": 0, "fail": 0, "skip": 0 } }),
+    );
+    let bytes = events.as_bytes();
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n",
+    );
+    for part in bytes.chunks(37) {
+        let _ = stream.write_all(format!("{:x}\r\n", part.len()).as_bytes());
+        let _ = stream.write_all(part);
+        let _ = stream.write_all(b"\r\n");
+        let _ = stream.flush();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
 }
 
 /// Ждать, пока среди событий окна не появится нужное, и вернуть всё, что пришло до него.
@@ -465,4 +533,113 @@ fn without_the_program_requests_say_so() {
         [Event::Lessons(Err(GONE.into()))],
         "связи не было ни разу"
     );
+}
+
+#[test]
+fn the_self_check_and_a_problem_report_go_by_http() {
+    let program = FakeMixPilot::start();
+    let mut remote = Remote::connect(Address::local(program.port), Arc::new(|| {}));
+    wait_for(&mut remote, "связи", |e| *e == Event::Link(true));
+
+    // самопроверка идёт потоком: ход и итог приходят событиями
+    remote.request(Request::SelfCheck);
+    let events = wait_for(&mut remote, "итога проверки", |e| {
+        matches!(e, Event::Check(CheckEvent::Done(_) | CheckEvent::Failed(_)))
+    });
+    let checks: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Check(check) => Some(check),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checks[0], CheckEvent::Total(2));
+    assert_eq!(checks[1], CheckEvent::Stage("пульт".into()));
+    let CheckEvent::Item(item) = &checks[2] else {
+        panic!("{checks:?}")
+    };
+    assert_eq!((item.group.as_str(), item.status.as_str()), ("Пульт", "ok"));
+    let CheckEvent::Done(result) = &checks[3] else {
+        panic!("{checks:?}")
+    };
+    assert_eq!((result.ms, result.items.len()), (1200.0, 1));
+
+    remote.request(Request::Latency);
+    let events = wait_for(&mut remote, "задержки", |e| {
+        matches!(e, Event::Latency(_))
+    });
+    assert!(matches!(events.last(), Some(Event::Latency(Some(ms))) if *ms < 1000.0));
+
+    remote.request(Request::Call(Call::HotspotPrepare { loopback: true }));
+    let events = wait_for(&mut remote, "ответа точки доступа", |e| {
+        matches!(e, Event::Done(..))
+    });
+    assert_eq!(
+        events.last().unwrap(),
+        &Event::Done(
+            Request::Call(Call::HotspotPrepare { loopback: true }),
+            Err("Windows не дала разрешения администратора".into())
+        )
+    );
+
+    remote.request(Request::IssueDraft { selfcheck: true });
+    let events = wait_for(&mut remote, "черновика", |e| {
+        matches!(e, Event::IssueDraft(_))
+    });
+    let Some(Event::IssueDraft(Ok(draft))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(draft.files.len(), 2);
+    let issue = Issue {
+        text: "видео не показывается".into(),
+        contact: "@anya".into(),
+        journal: true,
+        log: false,
+        selfcheck: Some(json!({ "verdict": "стенд готов" })),
+    };
+    remote.request(Request::SendIssue(issue.clone()));
+    let events = wait_for(&mut remote, "обращения", |e| {
+        matches!(e, Event::Done(..))
+    });
+    let Some(Event::Done(Request::SendIssue(sent), Ok(answer))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(sent, &issue);
+    assert_eq!(answer["id"], "i-7");
+    remote.request(Request::IssueState("i-7".into()));
+    let events = wait_for(&mut remote, "что с обращением", |e| {
+        matches!(e, Event::IssueState(_))
+    });
+    let Some(Event::IssueState(Ok(state))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!((state.state.as_str(), state.number), ("sent", Some(7)));
+    remote.request(Request::Call(Call::SaveIssue("i-7".into())));
+    let events = wait_for(&mut remote, "сохранения", |e| {
+        matches!(e, Event::Done(..))
+    });
+    let Some(Event::Done(_, Ok(saved))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(saved["folder"], "C:\\Users\\Аня\\Desktop\\MixPilot — обращение 7");
+
+    let requests = program.seen.lock().unwrap().requests.clone();
+    let body = requests
+        .iter()
+        .find(|(method, path, _)| method == "POST" && path == "/api/issue")
+        .map(|(_, _, body)| serde_json::from_str::<Value>(body).unwrap())
+        .unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "text": "видео не показывается", "contact": "@anya",
+            "attach": { "journal": true, "log": false, "selfcheck": true },
+            "selfcheck": { "verdict": "стенд готов" },
+        })
+    );
+    assert!(requests.contains(&(
+        "POST".into(),
+        "/api/hotspot/prepare".into(),
+        r#"{"loopback":true}"#.into()
+    )));
 }
