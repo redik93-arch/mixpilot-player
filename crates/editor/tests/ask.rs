@@ -54,8 +54,19 @@ fn answer(text: &str) -> Reply {
     }
 }
 
+/// Запись вопроса номер `n`. Её кладёт поток вопроса, когда запустится, а окно его не ждёт: пока
+/// ИИ «думает», записи может ещё не быть (на Windows поток запускается заметно позже), поэтому
+/// ждём её. И не падаем, держа замок: иначе он отравится и упадёт ещё и поток вопроса.
 fn record(asked: &Asked, n: usize) -> Value {
-    asked.lock().unwrap()[n].clone()
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = asked.lock().unwrap().get(n).cloned();
+        if let Some(record) = got {
+            return record;
+        }
+        assert!(Instant::now() < deadline, "записи вопроса {n} нет за 20 секунд");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Окно с пробным уроком подсказками, начатым в режиме `regime`; вопросы ИИ уходят `transport`.
