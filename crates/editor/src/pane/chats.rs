@@ -77,7 +77,8 @@ impl Chats {
         }
     }
 
-    /// Окошко у подсказки `key`: разговор (не выше `talk_height`), поле вопроса и «Спросить».
+    /// Окошко у подсказки `key`: разговор, поле вопроса и «Спросить». Разговор не выше
+    /// `talk_height` и того места, что осталось в подсказке под поле и строку под ним.
     pub fn show(&mut self, ui: &mut Ui, key: HintKey, place: Place, talk_height: f32) {
         let Some(transport) = self.transport.clone() else {
             return;
@@ -85,30 +86,35 @@ impl Chats {
         let talk = self.talks.entry(key).or_default();
         ui.label(RichText::new("Задать вопрос ИИ").font(theme::strong(body(ui))));
         if !talk.turns.is_empty() {
-            talk.history(ui, key, talk_height);
+            let rows = ui.spacing().interact_size.y + body(ui) * 1.5 + 4.0 * ui.spacing().item_spacing.y;
+            let room = (ui.available_height() - rows).max(body(ui) * 5.0);
+            talk.history(ui, key, talk_height.min(room));
         }
         let waiting = talk.waiting.is_some();
         let mut asked = false;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let ready = !waiting && !talk.draft.trim().is_empty();
-            let button = ui
-                .add_enabled(ready, primary("Спросить"))
-                .on_hover_text("ИИ отвечает о звуке и об этой программе")
-                .on_disabled_hover_text(if waiting {
-                    "ИИ ещё отвечает на прошлый вопрос"
-                } else {
-                    "Сначала напишите вопрос"
-                });
-            let field = ui.add_enabled(
-                !waiting,
-                TextEdit::singleline(&mut talk.draft)
-                    .id(Id::unique(("lesson-ask-field", key)))
-                    .hint_text("Что непонятно? Спросите ИИ")
-                    .char_limit(ask::QUESTION_MAX)
-                    .desired_width(f32::INFINITY),
-            );
-            let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            asked = button.clicked() || (entered && !waiting && !talk.draft.trim().is_empty());
+        // строка высотой с поле: раскладка справа налево без неё заняла бы всю высоту подсказки
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let ready = !waiting && !talk.draft.trim().is_empty();
+                let button = ui
+                    .add_enabled(ready, primary("Спросить"))
+                    .on_hover_text("ИИ отвечает о звуке и об этой программе")
+                    .on_disabled_hover_text(if waiting {
+                        "ИИ ещё отвечает на прошлый вопрос"
+                    } else {
+                        "Сначала напишите вопрос"
+                    });
+                let field = ui.add_enabled(
+                    !waiting,
+                    TextEdit::singleline(&mut talk.draft)
+                        .id(Id::unique(("lesson-ask-field", key)))
+                        .hint_text("Что непонятно? Спросите ИИ")
+                        .char_limit(ask::QUESTION_MAX)
+                        .desired_width(f32::INFINITY),
+                );
+                let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                asked = button.clicked() || (entered && !waiting && !talk.draft.trim().is_empty());
+            });
         });
         if asked {
             talk.ask(&transport, &place, ui.ctx());
@@ -125,7 +131,9 @@ impl Chats {
 }
 
 impl Talk {
-    /// Вопросы и ответы, последние внизу.
+    /// Вопросы и ответы, последние внизу. Вопрос ученика — на цветной плашке, ответ под ним.
+    /// Пришла новая реплика — разговор прокручивается к последнему вопросу: ответ читается с
+    /// начала, а не с конца.
     fn history(&mut self, ui: &mut Ui, key: HintKey, height: f32) {
         let fresh = std::mem::take(&mut self.fresh);
         ScrollArea::vertical()
@@ -133,10 +141,11 @@ impl Talk {
             .max_height(height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                let mut last_question = None;
                 for turn in &self.turns {
                     match turn.speaker {
                         Speaker::Student => {
-                            Frame::new()
+                            let plate = Frame::new()
                                 .fill(theme::ACCENT.gamma_multiply(0.22))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(8, 4))
@@ -144,16 +153,14 @@ impl Talk {
                                     ui.set_width(ui.available_width());
                                     ui.label(&turn.text);
                                 });
+                            last_question = Some(plate.response.rect);
                         }
-                        Speaker::Ai => {
-                            ui.label(dim("ИИ:"));
-                            markdown::show(ui, &turn.text);
-                        }
+                        Speaker::Ai => markdown::show(ui, &turn.text),
                     }
                     ui.add_space(4.0);
                 }
-                if fresh {
-                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                if let (true, Some(question)) = (fresh, last_question) {
+                    ui.scroll_to_rect(question, Some(Align::TOP));
                 }
             });
     }

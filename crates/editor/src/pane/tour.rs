@@ -161,7 +161,7 @@ impl Pane {
         let asks = self.chats.on() && session.regime() != Regime::Exam;
         // окошку вопроса нужно место: текст подсказки тогда ниже
         let body_height = (screen.height() * if asks { 0.4 } else { 0.55 }).round();
-        let talk_height = (screen.height() * 0.22).round();
+        let talk_height = (screen.height() * 0.32).round();
         if let Some(target) = target {
             // рамка места — на слое подсказки, но раньше неё: над окном, а под самой подсказкой.
             // Когда рядом с местом подсказке не уместиться и она ложится на него, рамка не
