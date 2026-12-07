@@ -357,6 +357,16 @@ fn flag_text(marker: &Marker, number: usize) -> String {
     }
 }
 
+/// Флажок региона правее флажков маркеров, на которые он лёг бы: `taken` — они, слева направо.
+fn clear_of(mut flag: Rect, taken: &[Rect]) -> Rect {
+    for other in taken {
+        if other.left() < flag.right() && other.right() > flag.left() {
+            flag = flag.translate(vec2(other.right() + 1.0 - flag.left(), 0.0));
+        }
+    }
+    flag
+}
+
 /// Над чем открыто меню правой кнопки.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuOn {
@@ -1781,7 +1791,34 @@ impl Timeline {
             Held::Item(..) => None,
         });
         let mut wish = None;
-        for (number, marker) in project.markers.iter().enumerate() {
+        let flag_of = |x: f32, text: &Galley| {
+            Rect::from_min_size(
+                pos2(x, band.top() + 2.0),
+                vec2(text.size().x + 8.0, MARKER_BAND - 3.0),
+            )
+        };
+        // сначала регионы, потом маркеры: флажок маркера лежит поверх полосы региона, и щелчок
+        // по нему достаётся маркеру, даже когда регион начинается там же, где маркер
+        let (regions, plain): (Vec<_>, Vec<_>) = project
+            .markers
+            .iter()
+            .enumerate()
+            .partition(|(_, marker)| marker.is_region());
+        // флажки маркеров, слева направо. Флажок региона, который лёг бы на них, стоит правее:
+        // иначе подписи наползают друг на друга, а регион от маркера к маркеру — обычное дело
+        let mut taken: Vec<Rect> = plain
+            .iter()
+            .map(|&(number, marker)| {
+                let text = painter.layout_no_wrap(
+                    flag_text(marker, number),
+                    FontId::proportional(10.5),
+                    theme::WINDOW,
+                );
+                flag_of(screen_x(rect, &view, marker.pos), &text)
+            })
+            .collect();
+        taken.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        for (number, marker) in regions.into_iter().chain(plain) {
             let x = screen_x(rect, &view, marker.pos);
             if let Some(end) = marker.end {
                 // регион: полоса во всю свою длину
@@ -1803,12 +1840,12 @@ impl Timeline {
                 FontId::proportional(10.5),
                 theme::WINDOW,
             );
-            let flag = Rect::from_min_size(
-                pos2(x, band.top() + 2.0),
-                vec2(galley.size().x + 8.0, MARKER_BAND - 3.0),
-            );
-            // у региона ручка — вся его полоса вместе с флажком
             let region = marker.is_region();
+            let mut flag = flag_of(x, &galley);
+            if region {
+                flag = clear_of(flag, &taken);
+            }
+            // у региона ручка — вся его полоса вместе с флажком
             let grip = match marker.end {
                 Some(end) => flag.union(Rect::from_min_max(
                     pos2(x, flag.top()),
@@ -4534,6 +4571,27 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_flag_stands_after_the_marker_flags_it_would_cover() {
+        let flag = |left: f32, width: f32| Rect::from_min_size(pos2(left, 2.0), vec2(width, 17.0));
+        // регион начинается на маркере: его флажок сразу за флажком маркера
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(100.0, 90.0)]),
+            flag(191.0, 60.0)
+        );
+        // за ним вплотную другой маркер: флажок региона уходит и за него
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(100.0, 90.0), flag(200.0, 40.0)]),
+            flag(241.0, 60.0)
+        );
+        // маркеры в стороне флажок региона не двигают
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(20.0, 70.0), flag(170.0, 40.0)]),
+            flag(100.0, 60.0)
+        );
+        assert_eq!(clear_of(flag(100.0, 60.0), &[]), flag(100.0, 60.0));
+    }
 
     /// Полоса огибающей в 84 точки высотой: шкала от +12 до −24 дБ занимает 68 точек между
     /// отступами, 100 точек экрана на секунду.
