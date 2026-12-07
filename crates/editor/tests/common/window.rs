@@ -6,7 +6,7 @@ use egui::{Key, Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
-use mixpilot_editor::dialogs::Scripted;
+use mixpilot_editor::dialogs::{Folders, Scripted};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, MOCK_ENV};
 use mixpilot_editor::probe;
 use mixpilot_editor_audio::Player;
@@ -74,6 +74,8 @@ pub struct LessonWindow {
     pub now: Rc<Cell<i64>>,
     /// Что окно просило открыть в системе: отчёт, папку ученика.
     pub opened: Rc<RefCell<Vec<PathBuf>>>,
+    /// В каких папках открылись бы окна выбора файла.
+    pub folders: Rc<RefCell<Folders>>,
 }
 
 /// Окно редактора с пробным уроком в пробном режиме. `regime` — режим, названный при запуске;
@@ -109,11 +111,13 @@ pub fn lesson_window_in(
     };
     let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
     let seen = opened.clone();
+    let dialogs = Scripted::default();
+    let folders = dialogs.folders.clone();
     let mut harness = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(scale)
         .build_eframe(|cc| {
-            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default()));
+            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs));
             let wake = cc.egui_ctx.clone();
             app.set_lesson(LessonRun::new(
                 setup,
@@ -130,6 +134,7 @@ pub fn lesson_window_in(
         lesson_dir: lesson_dir.to_path_buf(),
         now,
         opened,
+        folders,
     }
 }
 

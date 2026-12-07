@@ -1,6 +1,6 @@
 [package]
 name = "mixpilot-editor"
-description = "Редактор звука MixPilot: лента с дорожками, монтаж, уроки"
+description = "MixPilot Studio — редактор звука MixPilot: лента с дорожками, монтаж, уроки"
 version = "0.1.0-alpha.1"
 edition.workspace = true
 license.workspace = true

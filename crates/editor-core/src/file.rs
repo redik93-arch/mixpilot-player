@@ -107,7 +107,7 @@ pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
     let head: Head = serde_json::from_str(text)
         .map_err(|e| FileError::Format(format!("файл не читается как проект: {e}")))?;
     if head.format.as_deref() != Some(FORMAT) {
-        return Err(FileError::Format("это не проект редактора MixPilot".into()));
+        return Err(FileError::Format("это не проект MixPilot Studio".into()));
     }
     match head.version {
         Some(VERSION) => {}

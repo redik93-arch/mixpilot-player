@@ -1,8 +1,9 @@
 //! Окно редактора: меню, панель команд, лента, строка транспорта, панель урока.
 
+use crate::anchor;
 use crate::autosave::Leftover;
 use crate::commands::Command;
-use crate::dialogs::{Dialogs, PROJECT_EXTENSION};
+use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
 use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
@@ -20,6 +21,7 @@ use mixpilot_editor_audio::Player;
 use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
 use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
+use mixpilot_editor_lesson::{Anchor, View};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -107,6 +109,8 @@ pub struct EditorApp {
     pub editor: Editor,
     timeline: Timeline,
     dialogs: Box<dyn Dialogs>,
+    /// В каких папках сейчас открываются окна выбора файла.
+    dialog_folders: Folders,
     question: Option<Pending>,
     /// Вопрос, вернуть ли автосохранение.
     recovery: Option<Recovery>,
@@ -179,6 +183,7 @@ impl EditorApp {
             editor,
             timeline: Timeline::default(),
             dialogs,
+            dialog_folders: Folders::default(),
             question: None,
             recovery: None,
             closing: false,
@@ -337,6 +342,7 @@ impl EditorApp {
     /// Нарисовать окно и обработать то, что сделал человек. Вызывается на каждый кадр.
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.keep_dialog_folders();
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -370,8 +376,9 @@ impl EditorApp {
             self.shortcuts(&ctx);
         }
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
-        if self.lesson.is_some() {
+        let menu = egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        anchor::mark(&ctx, Anchor::Menu, menu.response.rect);
+        if self.lesson_view() == Some(View::Pane) {
             // урок читают, а не пробегают глазами: панель занимает больше трети окна, и её край
             // можно двигать
             let width = ctx.content_rect().width();
@@ -384,12 +391,13 @@ impl EditorApp {
         // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
         // привычных звуковых редакторах
         if self.editor.mixer_open() {
-            egui::Panel::bottom("mixer")
+            let mixer = egui::Panel::bottom("mixer")
                 .resizable(true)
                 .default_size(MIXER_HEIGHT)
                 .size_range(220.0..=640.0)
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.mixer.show(ui, &mut self.editor));
+            anchor::mark(&ctx, Anchor::Mixer, mixer.response.rect);
         } else {
             self.mixer.close(&mut self.editor);
         }
@@ -427,6 +435,10 @@ impl EditorApp {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             self.zoom_buttons(&mut zoom);
+        }
+        // урок-знакомство с окном: подсказки у мест окна, после того как все они нарисованы
+        if self.lesson_view() == Some(View::Tour) {
+            self.lesson_tour(&ctx);
         }
         self.results(&ctx);
         self.effects.show(&ctx, &mut self.editor);
@@ -657,6 +669,50 @@ impl EditorApp {
     }
 
     // ---- урок ----
+
+    /// Пока идёт урок, окна выбора файла открываются в его папках: проект сохраняют в папку
+    /// ученика для этого урока, а записи берут там, где лежит запись урока. Без урока окна
+    /// открываются там, где решит система.
+    fn keep_dialog_folders(&mut self) {
+        let folders = match &self.lesson {
+            Some(lesson) => Folders {
+                project: lesson.places().map(|places| places.work_dir.clone()),
+                audio: lesson
+                    .lesson()
+                    .material
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+            },
+            None => Folders::default(),
+        };
+        if folders != self.dialog_folders {
+            self.dialogs.set_folders(folders.clone());
+            self.dialog_folders = folders;
+        }
+    }
+
+    /// Как идёт урок: панелью справа или подсказками у мест окна. `None` — урока нет.
+    fn lesson_view(&self) -> Option<View> {
+        self.lesson.as_ref().map(|lesson| lesson.lesson().view)
+    }
+
+    /// Урок-знакомство с окном: вместо панели справа подсказки у тех мест окна, о которых идёт
+    /// речь. Рисуется после всех частей окна: тогда их места на этом кадре уже известны.
+    fn lesson_tour(&mut self, ctx: &egui::Context) {
+        // пока окно спрашивает (сохранить ли, закончить ли урок), подсказка вопросу не мешает
+        if self.question.is_some() || self.recovery.is_some() || self.lesson_ask.is_some() {
+            self.pane.tour_skipped();
+            return;
+        }
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let actions = self.pane.tour(ctx, lesson, &self.editor);
+        for action in actions {
+            self.act(action, ctx);
+        }
+    }
 
     fn lesson_pane(&mut self, ui: &mut Ui) {
         let Some(lesson) = &self.lesson else {
@@ -1189,7 +1245,7 @@ impl EditorApp {
     /// проекта и выход звука.
     fn menu(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("Файл", |ui| {
+            let menu = ui.menu_button("Файл", |ui| {
                 for command in [
                     Command::New,
                     Command::Open,
@@ -1206,7 +1262,8 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::Quit);
             });
-            ui.menu_button("Правка", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuFile, menu.response.rect);
+            let menu = ui.menu_button("Правка", |ui| {
                 self.menu_item(ui, Command::Undo);
                 self.menu_item(ui, Command::Redo);
                 ui.separator();
@@ -1223,7 +1280,8 @@ impl EditorApp {
                 self.snap_switch(ui, None);
                 self.crossfade_switch(ui, None);
             });
-            ui.menu_button("Вид", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuEdit, menu.response.rect);
+            let menu = ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {
                     self.menu_item(ui, command);
                 }
@@ -1234,7 +1292,8 @@ impl EditorApp {
                 self.menu_item(ui, Command::Mixer);
                 self.menu_item(ui, Command::Results);
             });
-            ui.menu_button("Вставка", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuView, menu.response.rect);
+            let menu = ui.menu_button("Вставка", |ui| {
                 self.menu_item(ui, Command::Import);
                 ui.separator();
                 for command in [Command::Marker, Command::NamedMarker, Command::Region] {
@@ -1243,7 +1302,8 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::NewTrack);
             });
-            ui.menu_button("Элемент", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuInsert, menu.response.rect);
+            let menu = ui.menu_button("Элемент", |ui| {
                 for command in [Command::Split, Command::SplitAtSelection, Command::MoveToCursor] {
                     self.menu_item(ui, command);
                 }
@@ -1251,7 +1311,8 @@ impl EditorApp {
                 self.menu_item(ui, Command::RenameItem);
                 self.menu_item(ui, Command::Normalize);
             });
-            ui.menu_button("Дорожка", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuItem, menu.response.rect);
+            let menu = ui.menu_button("Дорожка", |ui| {
                 for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
                     self.menu_item(ui, command);
                 }
@@ -1259,7 +1320,8 @@ impl EditorApp {
                 self.menu_item(ui, Command::VolumeEnvelope);
                 self.menu_item(ui, Command::Effects);
             });
-            ui.menu_button("Транспорт", |ui| {
+            anchor::mark(ui.ctx(), Anchor::MenuTrack, menu.response.rect);
+            let menu = ui.menu_button("Транспорт", |ui| {
                 for command in [
                     Command::PlayStop,
                     Command::StopReturn,
@@ -1272,8 +1334,10 @@ impl EditorApp {
                 ui.separator();
                 self.repeat_switch(ui, true);
             });
+            anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
             if self.lesson.is_some() {
-                ui.menu_button("Урок", |ui| self.lesson_menu(ui));
+                let menu = ui.menu_button("Урок", |ui| self.lesson_menu(ui));
+                anchor::mark(ui.ctx(), Anchor::MenuLesson, menu.response.rect);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let output = self
@@ -1290,6 +1354,7 @@ impl EditorApp {
                             .sense(Sense::click()),
                     )
                     .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
+                anchor::mark(ui.ctx(), Anchor::ProjectInfo, summary.rect);
                 if summary.clicked() {
                     self.open_project_settings();
                 }
@@ -1300,6 +1365,9 @@ impl EditorApp {
     /// Кнопка панели инструментов: значок, а в подсказке название команды и клавиши. Экранный
     /// диктор и тесты зовут её коротким именем `name`.
     fn tool(&mut self, ui: &mut Ui, rect: Rect, command: Command, name: &str, icon: Icon) {
+        if let Some(place) = tool_anchor(command) {
+            anchor::mark(ui.ctx(), place, rect);
+        }
         let hint = match command.shortcut_text() {
             Some(keys) => format!("{} ({keys})", self.label(command)),
             None => self.label(command),
@@ -1328,6 +1396,7 @@ impl EditorApp {
         );
         let clicked = match place {
             Some(rect) => {
+                anchor::mark(ui.ctx(), Anchor::ToolCrossfade, rect);
                 tool_button(ui, rect, "Кроссфейд", &hint, true, Some(on), Icon::Crossfade).clicked()
             }
             None => {
@@ -1372,7 +1441,9 @@ impl EditorApp {
                 .on_hover_text(hint)
                 .clicked()
         } else {
-            transport_button(ui, "Повтор", &hint, on.then_some(theme::TOGGLE_ON), Icon::Repeat).clicked()
+            let button = transport_button(ui, "Повтор", &hint, on.then_some(theme::TOGGLE_ON), Icon::Repeat);
+            anchor::mark(ui.ctx(), Anchor::Repeat, button.rect);
+            button.clicked()
         };
         if clicked {
             self.editor.set_repeat(!on);
@@ -1449,6 +1520,7 @@ impl EditorApp {
         let response = ui.add(button).on_hover_text(
             "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, слева мастер",
         );
+        anchor::mark(ui.ctx(), Anchor::MixerButton, response.rect);
         if response.clicked() {
             self.editor.set_mixer_open(!on);
         }
@@ -1559,7 +1631,10 @@ impl EditorApp {
             }
         );
         let clicked = match place {
-            Some(rect) => tool_button(ui, rect, "Привязка", &hint, true, Some(on), Icon::Snap).clicked(),
+            Some(rect) => {
+                anchor::mark(ui.ctx(), Anchor::ToolSnap, rect);
+                tool_button(ui, rect, "Привязка", &hint, true, Some(on), Icon::Snap).clicked()
+            }
             None => {
                 let mut checked = on;
                 ui.checkbox(&mut checked, "Привязка к маркерам и краям")
@@ -1577,6 +1652,7 @@ impl EditorApp {
     /// Название и клавиши каждой кнопки — в подсказке под указателем.
     fn toolbar(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
+        anchor::mark(ui.ctx(), Anchor::Toolbar, area);
         ui.painter().rect_filled(area, 0.0, theme::BAR);
         let step = TOOL_SIZE + TOOL_GAP;
         let grid = vec2(8.0 * step - TOOL_GAP, 2.0 * step - TOOL_GAP);
@@ -1622,6 +1698,7 @@ impl EditorApp {
     /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
     fn zoom_buttons(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
+        anchor::mark(ui.ctx(), Anchor::Zoom, area);
         ui.painter().rect_filled(area, 0.0, theme::PANEL);
         let mut left = area.left() + 3.0;
         for (command, name, icon) in [
@@ -1643,8 +1720,9 @@ impl EditorApp {
         let playing = self.editor.playing();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart).clicked()
-            {
+            let home = transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart);
+            anchor::mark(&ctx, Anchor::Home, home.rect);
+            if home.clicked() {
                 self.run(Command::GoStart, &ctx);
             }
             let stop = transport_button(
@@ -1654,6 +1732,7 @@ impl EditorApp {
                 None,
                 Icon::Stop,
             );
+            anchor::mark(&ctx, Anchor::Stop, stop.rect);
             if stop.clicked() && playing {
                 self.run(Command::StopReturn, &ctx);
             }
@@ -1664,6 +1743,7 @@ impl EditorApp {
                 playing.then_some(theme::PLAYHEAD.gamma_multiply(0.35)),
                 Icon::Play,
             );
+            anchor::mark(&ctx, Anchor::Play, play.rect);
             if play.clicked() && !playing {
                 self.run(Command::PlayStop, &ctx);
             }
@@ -1680,6 +1760,7 @@ impl EditorApp {
                 paused.then_some(theme::TOGGLE_ON),
                 Icon::Pause,
             );
+            anchor::mark(&ctx, Anchor::Pause, pause.rect);
             if pause.clicked() {
                 if playing {
                     self.run(Command::PlayStop, &ctx);
@@ -1690,7 +1771,11 @@ impl EditorApp {
                 }
             }
             self.repeat_switch(ui, false);
-            if transport_button(ui, "В конец", "В конец (End)", None, Icon::ToEnd).clicked() {
+            let end = transport_button(ui, "В конец", "В конец (End)", None, Icon::ToEnd);
+            anchor::mark(&ctx, Anchor::End, end.rect);
+            // все кнопки транспорта вместе: от «В начало» до «В конец»
+            anchor::mark(&ctx, Anchor::Transport, home.rect.union(end.rect));
+            if end.clicked() {
                 self.run(Command::GoEnd, &ctx);
             }
             ui.add_space(10.0);
@@ -1752,6 +1837,7 @@ impl EditorApp {
     /// Табло часов: подпись и время курсора крупными цифрами.
     fn clock_box(&mut self, ui: &mut Ui, playing: bool) {
         let (rect, _) = ui.allocate_exact_size(vec2(CLOCK_WIDTH, 40.0), Sense::hover());
+        anchor::mark(ui.ctx(), Anchor::Clock, rect);
         let painter = ui.painter_at(rect.expand(1.0));
         painter.rect(
             rect,
@@ -1781,7 +1867,8 @@ impl EditorApp {
 
     /// Выделение времени числами: начало, конец и длина. Без выделения — прочерки.
     fn selection_fields(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Выделение").size(11.5).color(theme::TEXT_DIM));
+        let label = ui.label(RichText::new("Выделение").size(11.5).color(theme::TEXT_DIM));
+        let mut place = label.rect;
         let span = self.editor.time_selection();
         let values = [
             ("Начало выделения", span.map(|(from, _)| from)),
@@ -1791,6 +1878,7 @@ impl EditorApp {
         for (name, value) in values {
             let text = value.map_or_else(|| "—".to_string(), format_clock);
             let (rect, response) = ui.allocate_exact_size(vec2(TIME_FIELD_WIDTH, 24.0), Sense::hover());
+            place = place.union(rect);
             response.widget_info(|| {
                 let mut info = WidgetInfo::labeled(Role::Label, true, name);
                 info.current_text_value = Some(text.clone());
@@ -1817,7 +1905,29 @@ impl EditorApp {
             );
             response.on_hover_text(name);
         }
+        anchor::mark(ui.ctx(), Anchor::Selection, place);
     }
+}
+
+/// Место окна у кнопки панели инструментов: на него показывает подсказка урока.
+fn tool_anchor(command: Command) -> Option<Anchor> {
+    Some(match command {
+        Command::New => Anchor::ToolNew,
+        Command::Open => Anchor::ToolOpen,
+        Command::Save => Anchor::ToolSave,
+        Command::ProjectSettings => Anchor::ToolSettings,
+        Command::Undo => Anchor::ToolUndo,
+        Command::Redo => Anchor::ToolRedo,
+        Command::Import => Anchor::ToolImport,
+        Command::Export => Anchor::ToolExport,
+        Command::Split => Anchor::ToolSplit,
+        Command::Delete => Anchor::ToolDelete,
+        Command::DeleteTimeSelection => Anchor::ToolDeleteArea,
+        Command::Marker => Anchor::ToolMarker,
+        Command::Region => Anchor::ToolRegion,
+        Command::VolumeEnvelope => Anchor::ToolEnvelope,
+        _ => return None,
+    })
 }
 
 /// Кнопка панели инструментов и её значок.

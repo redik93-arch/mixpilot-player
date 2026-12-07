@@ -1,5 +1,6 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
 
+use crate::anchor;
 use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::{Spectrum, Wave};
@@ -25,6 +26,7 @@ use mixpilot_editor_core::{
     MarkerId, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
+use mixpilot_editor_lesson::Anchor;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -727,7 +729,7 @@ pub(crate) fn mute_button(
     track: &Track,
     size: egui::Vec2,
     name: Option<String>,
-) {
+) -> Response {
     let mut mute = Button::new(toggle_text("M", track.mute, theme::TEXT)).min_size(size);
     if track.mute {
         mute = mute.fill(theme::MUTE_ON);
@@ -744,6 +746,7 @@ pub(crate) fn mute_button(
     if response.clicked() {
         editor.set_track_mute(track.id, !track.mute);
     }
+    response
 }
 
 /// Кнопка S дорожки: соло. `name` — как у кнопки M.
@@ -753,7 +756,7 @@ pub(crate) fn solo_button(
     track: &Track,
     size: egui::Vec2,
     name: Option<String>,
-) {
+) -> Response {
     let mut solo = Button::new(toggle_text("S", track.solo, theme::INK)).min_size(size);
     if track.solo {
         solo = solo.fill(theme::SOLO_ON);
@@ -770,6 +773,7 @@ pub(crate) fn solo_button(
     if response.clicked() {
         editor.set_track_solo(track.id, !track.solo);
     }
+    response
 }
 
 /// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
@@ -780,7 +784,7 @@ pub(crate) fn effects_button(
     track: &Track,
     size: egui::Vec2,
     name: String,
-) {
+) -> Response {
     let open = editor.effects_track() == Some(track.id);
     let active = track.has_active_effects();
     let mut button = Button::new(toggle_text("FX", active && !open, theme::TEXT)).min_size(size);
@@ -816,6 +820,7 @@ pub(crate) fn effects_button(
     if response.clicked() {
         editor.toggle_effects(track.id);
     }
+    response
 }
 
 /// Цвет каждого уровня спектрограммы: от тёмного фона через фиолетовый и красный к светло-жёлтому.
@@ -1165,6 +1170,12 @@ impl Timeline {
         } = places(full);
 
         editor.lane_width = ruler.width().max(1.0) as f64;
+        // места ленты для подсказок урока
+        let ctx = ui.ctx().clone();
+        anchor::mark(&ctx, Anchor::Ruler, ruler);
+        anchor::mark(&ctx, Anchor::Master, master);
+        anchor::mark(&ctx, Anchor::Tracks, body);
+        anchor::mark(&ctx, Anchor::Scrollbar, bar);
         // дорожку, громкость или панораму которой тянут или набирают, удалили посреди жеста
         // (например, отменой): число бросается, иначе оно записалось бы, когда дорожка вернётся
         let project = editor.project();
@@ -2134,6 +2145,10 @@ impl Timeline {
                         ui.allocate_exact_size(vec2(ui.available_width(), LANE_HEIGHT), Sense::hover());
                     let header = Rect::from_min_max(row.min, pos2(row.left() + HEADER_WIDTH, row.bottom()));
                     let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
+                    if index == 0 {
+                        anchor::mark_in(ui, Anchor::Track, header);
+                        anchor::mark_in(ui, Anchor::Lane, lane);
+                    }
                     self.lane(ui, editor, project, index, track, lane);
                     self.header(ui, editor, index, track, header);
                     let mut bottom = row.bottom();
@@ -2205,11 +2220,9 @@ impl Timeline {
                 .layout(Layout::top_down(Align::Min)),
         );
         let hint = "Новая пустая дорожка (Ctrl+T). Двойной щелчок по пустому месту под дорожками — тоже";
-        if child
-            .add(Button::new("+ Новая дорожка"))
-            .on_hover_text(hint)
-            .clicked()
-        {
+        let button = child.add(Button::new("+ Новая дорожка")).on_hover_text(hint);
+        anchor::mark_in(&child, Anchor::NewTrack, button.rect);
+        if button.clicked() {
             editor.add_track(true);
         }
     }
@@ -2368,16 +2381,25 @@ impl Timeline {
         let mut first = child(ui, row(0.0), "header-name");
         let size = vec2(ROW, ROW);
         let buttons = 2.0 * ROW + 26.0 + 3.0 * 4.0;
+        // подсказки урока показывают на части панели первой дорожки
+        let marked = index == 0;
+        let name = Rect::from_min_size(first.cursor().min, vec2(inner.width() - buttons, ROW));
         self.track_name(&mut first, editor, index, track, inner.width() - buttons);
-        mute_button(&mut first, editor, track, size, None);
-        solo_button(&mut first, editor, track, size, None);
-        effects_button(
+        let mute = mute_button(&mut first, editor, track, size, None);
+        let solo = solo_button(&mut first, editor, track, size, None);
+        let fx = effects_button(
             &mut first,
             editor,
             track,
             vec2(26.0, ROW),
             format!("Эффекты дорожки {}", index + 1),
         );
+        if marked {
+            anchor::mark_in(&first, Anchor::TrackName, name);
+            anchor::mark_in(&first, Anchor::Mute, mute.rect);
+            anchor::mark_in(&first, Anchor::Solo, solo.rect);
+            anchor::mark_in(&first, Anchor::Fx, fx.rect);
+        }
 
         // ползунок громкости, громкость числом и ручка панорамы
         let mut second = child(ui, row(1.0), "header-gain");
@@ -2387,6 +2409,7 @@ impl Timeline {
             _ => track.gain_db,
         };
         let width = inner.width() - GAIN_FIELD - KNOB - 2.0 * 6.0;
+        let volume = Rect::from_min_size(second.cursor().min, vec2(width + 6.0 + GAIN_FIELD, ROW));
         let gain = self.gain_slider(
             &mut second,
             editor,
@@ -2396,7 +2419,12 @@ impl Timeline {
             format!("Ползунок громкости дорожки {}", index + 1),
         );
         self.gain_field(&mut second, editor, index, track, gain);
+        let knob = Rect::from_min_size(second.cursor().min, vec2(KNOB, KNOB));
         let pan = self.pan_knob(&mut second, editor, index, track);
+        if marked {
+            anchor::mark_in(&second, Anchor::Volume, volume);
+            anchor::mark_in(&second, Anchor::Pan, knob);
+        }
 
         // огибающая, панорама числом, цифра пика
         let mut third = child(ui, row(2.0), "header-envelope");
@@ -2433,11 +2461,17 @@ impl Timeline {
             info.current_text_value = Some(text.clone());
             info
         });
+        if marked {
+            anchor::mark_in(&third, Anchor::Envelope, response.rect);
+        }
         if response.clicked() {
             editor.toggle_envelope(track.id);
         }
         self.track_pan(&mut third, editor, index, track, pan);
-        self.track_meter(ui, editor, index, track, rect, row(2.0));
+        let meter = self.track_meter(ui, editor, index, track, rect, row(2.0));
+        if marked {
+            anchor::mark_in(ui, Anchor::Meter, meter);
+        }
     }
 
     /// Громкость дорожки числом рядом с её ползунком. Его тянут в сторону или щёлкают и набирают
@@ -2602,7 +2636,7 @@ impl Timeline {
         track: &Track,
         rect: Rect,
         row: Rect,
-    ) {
+    ) -> Rect {
         let channels = editor.meters().track(track.id);
         let column = Rect::from_min_max(
             pos2(rect.right() - METER_STRIP + 3.0, rect.top() + 8.0),
@@ -2620,6 +2654,8 @@ impl Timeline {
             format!("Пик дорожки {}", index + 1),
             Align2::RIGHT_CENTER,
         );
+        // столбики и цифра пика: так индикатор и показывает подсказка урока
+        column.union(number)
     }
 
     /// Панорама дорожки числом рядом с кнопкой огибающей: куда в стерео уходит её звук. Её
@@ -3179,6 +3215,8 @@ impl Timeline {
             "Заглушить мастер: весь звук проекта"
         };
         let response = child.add(mute).on_hover_text(hint);
+        anchor::mark(ui.ctx(), Anchor::MasterMute, response.rect);
+        anchor::mark(ui.ctx(), Anchor::MasterMeter, meter.union(numbers));
         // у каждой дорожки своя кнопка M: эту экранный диктор и тесты зовут по имени мастера
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, master.mute, "M мастера"));
         if response.clicked() {
@@ -3187,6 +3225,11 @@ impl Timeline {
 
         let typed = self.master_drag.unwrap_or(master.gain_db);
         let width = child.available_width() - GAIN_FIELD - 6.0;
+        anchor::mark(
+            ui.ctx(),
+            Anchor::MasterVolume,
+            Rect::from_min_size(child.cursor().min, vec2(width.max(24.0) + 6.0 + GAIN_FIELD, ROW)),
+        );
         let gain = self.gain_slider(
             &mut child,
             editor,

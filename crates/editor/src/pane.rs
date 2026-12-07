@@ -15,10 +15,12 @@ use mixpilot_editor_core::{format_clock, Time};
 use mixpilot_editor_lesson::session::{
     failed_checks, CheckState, LessonSession, QuizState, Regime, ResultState, Status, StepState,
 };
-use mixpilot_editor_lesson::Severity;
 use mixpilot_editor_lesson::{fmt, ghost};
+use mixpilot_editor_lesson::{Lesson, Severity};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+mod tour;
 
 /// Ширина, до которой уменьшается схема для панели. Экран уменьшает картинки грубо, поэтому
 /// мелкая копия готовится заранее и плавно.
@@ -85,6 +87,24 @@ pub struct Pane {
     pictures: HashMap<PathBuf, Option<Picture>>,
     /// Размер текста урока: кнопки «A−» и «A+» вверху панели.
     text: TextScale,
+    /// Урок подсказками: какая подсказка шага всплыла — объяснение с этим номером или, когда
+    /// объяснения кончились, задание.
+    tour_at: usize,
+    /// Урок подсказками: ученик убрал подсказку, чтобы она не мешала.
+    tour_hidden: bool,
+    /// Урок подсказками: где подсказка шага стояла на последнем кадре.
+    tour_shown: Option<TourShown>,
+}
+
+/// Где на кадре стояла подсказка шага в уроке подсказками.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TourShown {
+    /// Сама подсказка.
+    pub bubble: egui::Rect,
+    /// Место окна, о котором она. Нет места — подсказка посреди окна.
+    pub place: Option<egui::Rect>,
+    /// Окно вокруг места притемнено: идёт объяснение, а не задание.
+    pub dimmed: bool,
 }
 
 fn dim(text: impl Into<String>) -> RichText {
@@ -309,6 +329,12 @@ impl Pane {
         self.theory.as_ref().map(|(file, _)| file.as_str())
     }
 
+    /// Урок подсказками: где на последнем кадре стояла подсказка шага. Нет её — урок не идёт,
+    /// подсказку убрали или вместо неё карточка урока.
+    pub fn tour_shown(&self) -> Option<TourShown> {
+        self.tour_shown
+    }
+
     fn picture(&mut self, ctx: &egui::Context, path: &Path) -> Option<&Picture> {
         self.pictures
             .entry(path.to_path_buf())
@@ -425,24 +451,7 @@ impl Pane {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let at = prefs::nearest_lesson_text(self.text.0);
-                let bigger = ui
-                    .add_enabled(
-                        at + 1 < LESSON_TEXT.len(),
-                        Button::new(RichText::new("A+").strong()),
-                    )
-                    .on_hover_text("Текст урока крупнее");
-                bigger.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока крупнее"));
-                if bigger.clicked() {
-                    self.text = TextScale(LESSON_TEXT[at + 1]);
-                }
-                let smaller = ui
-                    .add_enabled(at > 0, Button::new(RichText::new("A−").strong()))
-                    .on_hover_text("Текст урока мельче");
-                smaller.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока мельче"));
-                if smaller.clicked() {
-                    self.text = TextScale(LESSON_TEXT[at - 1]);
-                }
+                self.text_buttons(ui);
                 if !title.is_empty() {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Label::new(dim(title)).truncate());
@@ -451,6 +460,28 @@ impl Pane {
             });
         });
         ui.add_space(2.0);
+    }
+
+    /// Кнопки «A+» и «A−»: размер текста урока. Ставятся в строку справа налево.
+    fn text_buttons(&mut self, ui: &mut Ui) {
+        let at = prefs::nearest_lesson_text(self.text.0);
+        let bigger = ui
+            .add_enabled(
+                at + 1 < LESSON_TEXT.len(),
+                Button::new(RichText::new("A+").strong()),
+            )
+            .on_hover_text("Текст урока крупнее");
+        bigger.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока крупнее"));
+        if bigger.clicked() {
+            self.text = TextScale(LESSON_TEXT[at + 1]);
+        }
+        let smaller = ui
+            .add_enabled(at > 0, Button::new(RichText::new("A−").strong()))
+            .on_hover_text("Текст урока мельче");
+        smaller.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Текст урока мельче"));
+        if smaller.clicked() {
+            self.text = TextScale(LESSON_TEXT[at - 1]);
+        }
     }
 
     // ---- первый экран ----
@@ -582,45 +613,17 @@ impl Pane {
             }
         });
         ui.heading(&step.title);
-
-        if !session.project_active() {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Открыт не проект урока. Пока он не открыт, проверки не считаются.")
-                    .color(theme::WARNING),
-            );
-            if ui.button("Открыть проект урока").clicked() {
-                actions.push(PaneAction::OpenProject);
-            }
-        }
+        project_note(ui, session, actions);
 
         if !step.slides.is_empty() {
             caption(ui, "Объяснение");
             self.slide = self.slide.min(step.slides.len() - 1);
             let slide = &step.slides[self.slide];
             if let Some(image) = &slide.image {
-                let path = lesson.theory_dir.join(image);
-                let width = ui.available_width();
-                match self.picture(ui.ctx(), &path).map(|picture| picture.small.clone()) {
-                    Some(texture) => {
-                        let size = texture.size_vec2();
-                        // схема во всю ширину, но не выше двух пятых панели: под ней должно быть
-                        // видно и объяснение, и задание; крупно она открывается щелчком
-                        let tallest = ui.clip_rect().height() * 0.4;
-                        let fit = (width / size.x).min(tallest / size.y).min(1.0);
-                        let shown = (size * fit).round();
-                        let response = ui
-                            .add(egui::Image::new((texture.id(), shown)).sense(Sense::click()))
-                            .on_hover_text("Открыть схему крупно");
-                        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Схема шага"));
-                        if response.clicked() {
-                            self.zoomed = Some(path);
-                        }
-                    }
-                    None => {
-                        ui.label(small(format!("Схема {image} не открылась.")));
-                    }
-                }
+                // схема во всю ширину, но не выше двух пятых панели: под ней должно быть видно и
+                // объяснение, и задание; крупно она открывается щелчком
+                let tallest = ui.clip_rect().height() * 0.4;
+                self.slide_picture(ui, lesson, image, tallest);
             }
             markdown::show(ui, &slide.text);
             if step.slides.len() > 1 {
@@ -643,8 +646,46 @@ impl Pane {
             caption(ui, "Задание");
             markdown::show(ui, &step.text);
         }
+        self.task_blocks(ui, run, session, actions);
+    }
 
-        caption(ui, "Проверки");
+    /// Схема к объяснению: во всю ширину, но не выше `tallest`. Щелчок открывает её крупно.
+    fn slide_picture(&mut self, ui: &mut Ui, lesson: &Lesson, image: &str, tallest: f32) {
+        let path = lesson.theory_dir.join(image);
+        let width = ui.available_width();
+        match self.picture(ui.ctx(), &path).map(|picture| picture.small.clone()) {
+            Some(texture) => {
+                let size = texture.size_vec2();
+                let fit = (width / size.x).min(tallest / size.y).min(1.0);
+                let shown = (size * fit).round();
+                let response = ui
+                    .add(egui::Image::new((texture.id(), shown)).sense(Sense::click()))
+                    .on_hover_text("Открыть схему крупно");
+                response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Схема шага"));
+                if response.clicked() {
+                    self.zoomed = Some(path);
+                }
+            }
+            None => {
+                ui.label(small(format!("Схема {image} не открылась.")));
+            }
+        }
+    }
+
+    /// Проверки шага, итог готового файла, подсказки, решение преподавателя и мини-тест: всё,
+    /// что под заданием, и на панели, и в подсказке урока.
+    fn task_blocks(
+        &mut self,
+        ui: &mut Ui,
+        run: &LessonRun,
+        session: &LessonSession,
+        actions: &mut Vec<PaneAction>,
+    ) {
+        let step = session.step();
+        let exam = session.regime() == Regime::Exam;
+        if session.checks_of(&step.id).next().is_some() {
+            caption(ui, "Проверки");
+        }
         let mut theory = None;
         for check in session.checks_of(&step.id) {
             ui.horizontal_top(|ui| {
@@ -738,9 +779,33 @@ impl Pane {
         editor: &Editor,
         actions: &mut Vec<PaneAction>,
     ) {
+        ui.add_space(6.0);
+        self.step_buttons(ui, run, session, editor, actions, true);
+        ui.horizontal(|ui| {
+            ui.label(small(format!("Ученик: {}", session.student())));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let last = session.active() + 1 == session.steps().len();
+                if !last && ui.link(RichText::new("Закончить раньше…").small()).clicked() {
+                    actions.push(PaneAction::Finish);
+                }
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    /// Ответ на последнее нажатие и кнопки шага: «Проверить» (если `check` — у шага есть что
+    /// проверять), «Подсказка», «Дальше» и решение преподавателя.
+    fn step_buttons(
+        &mut self,
+        ui: &mut Ui,
+        run: &LessonRun,
+        session: &LessonSession,
+        editor: &Editor,
+        actions: &mut Vec<PaneAction>,
+        check: bool,
+    ) {
         let step = session.step();
         let exam = session.regime() == Regime::Exam;
-        ui.add_space(6.0);
         if let Some(flash) = run.flash() {
             ui.label(RichText::new(flash).color(theme::WARNING));
         } else if !session.last_message().is_empty() {
@@ -769,14 +834,16 @@ impl Pane {
         }
         ui.horizontal(|ui| {
             let busy = waiting.is_some() || editor.export_progress().is_some();
-            let check = ui
-                .add_enabled(!busy, primary("Проверить"))
-                .on_hover_text(
-                    "Посчитать проверки шага. Если шагу нужен готовый файл, редактор сначала соберёт его.",
-                )
-                .on_disabled_hover_text("Идёт экспорт: дождись его конца.");
-            if check.clicked() {
-                actions.push(PaneAction::Check);
+            if check {
+                let check = ui
+                    .add_enabled(!busy, primary("Проверить"))
+                    .on_hover_text(
+                        "Посчитать проверки шага. Если шагу нужен готовый файл, редактор сначала соберёт его.",
+                    )
+                    .on_disabled_hover_text("Идёт экспорт: дождись его конца.");
+                if check.clicked() {
+                    actions.push(PaneAction::Check);
+                }
             }
             if !exam {
                 let left = step.hints_total.saturating_sub(step.hints_shown.len());
@@ -824,16 +891,6 @@ impl Pane {
             });
         });
         solution_button(ui, session, actions);
-        ui.horizontal(|ui| {
-            ui.label(small(format!("Ученик: {}", session.student())));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let last = session.active() + 1 == session.steps().len();
-                if !last && ui.link(RichText::new("Закончить раньше…").small()).clicked() {
-                    actions.push(PaneAction::Finish);
-                }
-            });
-        });
-        ui.add_space(2.0);
     }
 
     // ---- занятие кончилось ----
@@ -919,6 +976,22 @@ impl Pane {
         }));
         problems(ui, run);
         ui.add_space(8.0);
+    }
+}
+
+/// Открыт не тот проект: пока ученик в нём, проверки не считаются. Кнопка возвращает в проект
+/// урока.
+fn project_note(ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneAction>) {
+    if session.project_active() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Открыт не проект урока. Пока он не открыт, проверки не считаются.")
+            .color(theme::WARNING),
+    );
+    if ui.button("Открыть проект урока").clicked() {
+        actions.push(PaneAction::OpenProject);
     }
 }
 

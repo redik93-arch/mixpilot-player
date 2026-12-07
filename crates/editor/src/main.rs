@@ -21,12 +21,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const TITLE: &str = "Редактор MixPilot";
+const TITLE: &str = "MixPilot Studio";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Сколько может идти проверка сборки целиком. Обычно она занимает пару секунд.
 const SMOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 const HELP: &str = "\
-Редактор звука MixPilot
+MixPilot Studio — редактор звука MixPilot
 
   mixpilot-editor [файлы]     открыть проект (.mixproj) или положить записи WAV на ленту
   mixpilot-editor --version   показать версию

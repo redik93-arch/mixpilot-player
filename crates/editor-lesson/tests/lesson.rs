@@ -5,10 +5,10 @@ mod common;
 use common::{changed, lesson, lesson_dir, parse, FakeDisk, LESSON};
 use mixpilot_editor_core::{BandKind, EffectType};
 use mixpilot_editor_lesson::lesson::{
-    effect_type_of, images_in, normalized, AudioFormat, BandField, BandSel, Check, CheckKind, EnvelopeProp,
-    Equals, FxProp, ItemProp, ItemSel, Lesson, MarkerProp, Near, ParamRef, ProjectProp, RelativeProp,
-    RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp, TrackProp, TrackRef, Versus,
-    When,
+    effect_type_of, images_in, normalized, Anchor, AudioFormat, BandField, BandSel, Check, CheckKind,
+    EnvelopeProp, Equals, FxProp, ItemProp, ItemSel, Lesson, MarkerProp, Near, ParamRef, ProjectProp,
+    RelativeProp, RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp, TrackProp,
+    TrackRef, Versus, View, When, FILE, NATIVE_FILE,
 };
 use std::path::{Path, PathBuf};
 
@@ -902,6 +902,77 @@ fn broken_checks_are_refused_with_the_place() {
     );
 }
 
+/// Урок с местом окна у первого шага.
+fn with_anchor(name: &str) -> String {
+    changed(
+        "    theory: basics.md\n    screencast",
+        &format!("    theory: basics.md\n    anchor: {name}\n    screencast"),
+    )
+}
+
+#[test]
+fn a_lesson_in_hints_names_the_places_of_the_window() {
+    // обычный урок идёт панелью, и мест окна у него нет
+    let plain = lesson();
+    assert_eq!(plain.view, View::Pane);
+    assert!(plain.steps.iter().all(|step| step.anchor.is_none()));
+
+    let text = with_anchor("transport")
+        .replacen("ribbon: false", "ribbon: false\nview: tour", 1)
+        .replacen(
+            "      - text: А это подпись без картинки.",
+            "      - text: А это подпись без картинки.\n        anchor: play",
+            1,
+        );
+    let tour = parse(&text).unwrap();
+    assert_eq!(tour.view, View::Tour);
+    let step = &tour.steps[0];
+    assert_eq!(step.anchor, Some(Anchor::Transport));
+    assert_eq!(step.slides[0].anchor, None);
+    assert_eq!(step.slides[1].anchor, Some(Anchor::Play));
+    assert_eq!(tour.steps[1].anchor, None);
+    assert_eq!(
+        parse(&changed("ribbon: false", "ribbon: false\nview: pane"))
+            .unwrap()
+            .view,
+        View::Pane
+    );
+
+    // каждое место читается по своему имени, и имена не повторяются
+    let mut names: Vec<&str> = Anchor::ALL.iter().map(|anchor| anchor.name()).collect();
+    for anchor in Anchor::ALL {
+        assert_eq!(
+            parse(&with_anchor(anchor.name())).unwrap().steps[0].anchor,
+            Some(anchor)
+        );
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), Anchor::ALL.len());
+}
+
+#[test]
+fn an_unknown_view_or_place_is_refused_with_the_choices() {
+    refused(
+        &changed("ribbon: false", "ribbon: false\nview: popup"),
+        &["урок: в поле view стоит «popup», а нужно одно из: pane, tour"],
+    );
+    refused(
+        &with_anchor("nowhere"),
+        &[
+            "шаг «listen»: в поле anchor стоит «nowhere», а нужно одно из: menu, menu-file",
+            "transport",
+        ],
+    );
+    refused(
+        &changed(
+            "      - text: А это подпись без картинки.",
+            "      - text: А это подпись без картинки.\n        anchor: [play]",
+        ),
+        &["шаг «listen», картинка 2: в поле anchor"],
+    );
+}
+
 #[test]
 fn pictures_in_the_task_text_are_found() {
     assert_eq!(
@@ -952,6 +1023,57 @@ fn the_real_disk_reads_a_lesson_folder() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn the_editor_reads_its_own_text_of_a_lesson_when_there_is_one() {
+    let root = std::env::temp_dir().join(format!("mixpilot-lesson-native-{}", std::process::id()));
+    let dir = root.join("probe-cut-01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let common = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Для другой программы\nsteps:\n  - id: one\n    title: Шаг\n";
+    std::fs::write(dir.join(FILE), common).unwrap();
+    assert_eq!(Lesson::file_in(&dir), dir.join("lesson.yaml"));
+    assert_eq!(Lesson::load(&dir).unwrap().title, "Для другой программы");
+
+    // свой текст урока рядом с общим: редактор берёт его, и отпечаток считается по нему
+    let own = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Для редактора\nview: tour\nsteps:\n  - id: one\n    title: Шаг\n    anchor: play\n";
+    std::fs::write(dir.join(NATIVE_FILE), own).unwrap();
+    assert_eq!(Lesson::file_in(&dir), dir.join("lesson.native.yaml"));
+    let lesson = Lesson::load(&dir).expect("свой текст урока читается");
+    assert_eq!(
+        (lesson.title.as_str(), lesson.view),
+        ("Для редактора", View::Tour)
+    );
+    assert_eq!(lesson.steps[0].anchor, Some(Anchor::Play));
+    assert_eq!(
+        lesson.rev,
+        mixpilot_editor_lesson::stamp::revision(own.as_bytes())
+    );
+
+    // ошибка в своём тексте урока называет его файл: править надо его, а не общий
+    std::fs::write(
+        dir.join(NATIVE_FILE),
+        own.replace("anchor: play", "anchor: nowhere"),
+    )
+    .unwrap();
+    let error = Lesson::load(&dir).unwrap_err().0;
+    assert!(
+        error.starts_with("lesson.native.yaml: шаг «one»: в поле anchor стоит «nowhere»"),
+        "{error}"
+    );
+    std::fs::write(dir.join(NATIVE_FILE), "").unwrap();
+    assert_eq!(Lesson::load(&dir).unwrap_err().0, "lesson.native.yaml: пуст");
+    std::fs::write(dir.join(NATIVE_FILE), "version: 2\n  kind: [").unwrap();
+    assert!(Lesson::load(&dir)
+        .unwrap_err()
+        .0
+        .starts_with("lesson.native.yaml: не читается: строка"));
+
+    // общий текст в ошибке назван как прежде
+    std::fs::remove_file(dir.join(NATIVE_FILE)).unwrap();
+    std::fs::write(dir.join(FILE), "").unwrap();
+    assert_eq!(Lesson::load(&dir).unwrap_err().0, "lesson.yaml пуст");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Настоящие уроки курса лежат у автора. Тест читает их, если папка названа:
 /// `MIXPILOT_LESSONS=…/lessons cargo test -p mixpilot-editor-lesson --test lesson -- --ignored --nocapture`.
 #[test]
@@ -974,14 +1096,19 @@ fn the_lessons_of_the_course_are_read() {
         .map(|entry| entry.unwrap().path())
         .collect();
     folders.sort();
-    for dir in folders {
-        let Ok(text) = std::fs::read_to_string(dir.join("lesson.yaml")) else {
+    // у урока бывает и свой текст для редактора: читаются оба
+    let texts = folders
+        .iter()
+        .flat_map(|dir| [FILE, NATIVE_FILE].map(|file| (dir, file)));
+    for (dir, file) in texts {
+        let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
             continue;
         };
         if !text.lines().any(|line| line.trim() == "kind: editor") {
             continue;
         }
-        let lesson = Lesson::parse(&dir, &text, &disk).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let lesson =
+            Lesson::parse(dir, &text, &disk).unwrap_or_else(|e| panic!("{}: {file}: {e}", dir.display()));
         let checks: usize = lesson.steps.iter().map(|step| step.checks.len()).sum();
         let soft_unsupported = lesson
             .steps
@@ -990,7 +1117,7 @@ fn the_lessons_of_the_course_are_read() {
             .filter(|check| check.severity == Severity::Soft && check.unsupported().is_some())
             .count();
         println!(
-            "{}: шагов {}, проверок {checks}, не посчитать мягких {soft_unsupported}, мешает пройти {}",
+            "{} ({file}): шагов {}, проверок {checks}, не посчитать мягких {soft_unsupported}, мешает пройти {}",
             lesson.id,
             lesson.steps.len(),
             lesson.blockers().len()
