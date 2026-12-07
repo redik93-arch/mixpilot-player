@@ -49,8 +49,11 @@ pub struct Status {
     pub audio: Option<Audio>,
     /// Кто считает звук дома: `native` — своя программа MixPilot, `browser` — страница в браузере.
     pub home_sound: Option<String>,
-    /// В чём ученик работает в курсе «Звукоредактор»: `native` — свой редактор, `reaper` — REAPER.
+    /// В чём ученик работает в курсе «Звукоредактор»: `native` — MixPilot Studio, свой редактор,
+    /// `reaper` — REAPER.
     pub editor_app: Option<String>,
+    /// Чем стенд играет записи: `native` — свой плеер MixPilot, `reaper` — REAPER.
+    pub stand_player: Option<String>,
     /// Урок, открытый в программе.
     pub lesson: Option<String>,
     /// Ход занятия: `ready`, `running`, `finished`.
@@ -82,6 +85,9 @@ pub struct Status {
     pub media: Option<Media>,
     /// Прямое подключение планшета: точка доступа Windows.
     pub hotspot: Option<Hotspot>,
+    /// Сколько окон ученика сейчас открыто: это окно, страницы ученика в браузере. Нет поля —
+    /// программа старая и окна не считает.
+    pub windows: Option<u32>,
 }
 
 /// Копия интерфейса Ui24R для планшета.
@@ -319,7 +325,55 @@ pub struct Skipped {
     pub why: String,
 }
 
+/// Настройка с первого экрана, которую программа запоминает в своём config.json: на странице
+/// ученика это выборы «Дома звук считает», «На стенде записи играет» и «В курсе «Звукоредактор»
+/// работаем».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Setting {
+    /// Кто считает звук дома: `native` — своя программа MixPilot, `browser` — браузер.
+    HomeSound,
+    /// Чем стенд играет записи: `native` — свой плеер MixPilot, `reaper` — REAPER.
+    StandPlayer,
+    /// В чём работать в курсе «Звукоредактор»: `native` — MixPilot Studio, `reaper` — REAPER.
+    EditorApp,
+}
+
+impl Setting {
+    /// Куда программа принимает эту настройку.
+    pub fn path(self) -> &'static str {
+        match self {
+            Setting::HomeSound => "/api/home-settings",
+            Setting::StandPlayer => "/api/stand-settings",
+            Setting::EditorApp => "/api/editor-settings",
+        }
+    }
+
+    /// Имя настройки в запросе и в состоянии программы.
+    pub fn key(self) -> &'static str {
+        match self {
+            Setting::HomeSound => "homeSound",
+            Setting::StandPlayer => "standPlayer",
+            Setting::EditorApp => "editorApp",
+        }
+    }
+}
+
 impl Status {
+    /// Что сейчас выбрано в настройке. Без выбора программа считает так же, как её страница:
+    /// звук — браузер, плеер стенда и редактор — REAPER.
+    pub fn setting(&self, setting: Setting) -> &str {
+        let (value, native, otherwise) = match setting {
+            Setting::HomeSound => (&self.home_sound, "native", "browser"),
+            Setting::StandPlayer => (&self.stand_player, "native", "reaper"),
+            Setting::EditorApp => (&self.editor_app, "native", "reaper"),
+        };
+        if value.as_deref() == Some(native) {
+            native
+        } else {
+            otherwise
+        }
+    }
+
     /// Дома звук считает своя программа MixPilot: окну ученика больше ничего не нужно.
     pub fn native_sound(&self) -> bool {
         self.home_sound.as_deref() == Some("native")
@@ -989,6 +1043,8 @@ pub enum ServerMessage {
     Pos { pos: f64, play: bool },
     /// Команда окна не выполнилась.
     Error(String),
+    /// Показать окно поверх остальных: MixPilot запустили с ярлыка, а окно уже открыто.
+    Front,
     /// Сообщения для пульта, для страницы звука и прочее, что окну не нужно.
     Other,
 }
@@ -1020,6 +1076,7 @@ impl ServerMessage {
                 pos: field("pos").as_f64().unwrap_or(0.0),
                 play,
             },
+            Some("front") => ServerMessage::Front,
             Some("error") => ServerMessage::Error(
                 field("message")
                     .as_str()
@@ -1176,7 +1233,21 @@ mod tests {
             ServerMessage::parse(r#"{"type":"mixer-change","key":"i.0.mix","value":0.5}"#).unwrap(),
             ServerMessage::Other
         );
+        assert_eq!(
+            ServerMessage::parse(r#"{"type":"front"}"#).unwrap(),
+            ServerMessage::Front
+        );
         assert!(ServerMessage::parse("не json").is_err());
+        // сколько окон ученика открыто, говорит только новая программа
+        let count = |text: &str| match ServerMessage::parse(text).unwrap() {
+            ServerMessage::State { status, .. } => status.windows,
+            _ => panic!("не state"),
+        };
+        assert_eq!(
+            count(r#"{"type":"state","status":{"mode":"home","windows":2}}"#),
+            Some(2)
+        );
+        assert_eq!(count(r#"{"type":"state","status":{"mode":"home"}}"#), None);
         // проверка с незнакомым итогом не ломает разбор
         let text = r#"{"type":"state","status":{"mode":"home"},"session":{"status":"running",
             "checks":[{"id":"c","stepId":"a","status":"later"}]}}"#;

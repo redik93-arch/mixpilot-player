@@ -6,7 +6,7 @@ use mixpilot_student::http::Address;
 use mixpilot_student::link::{
     AccountCall, Call, CheckEvent, Event, Issue, JournalCall, Remote, Request, Server, GONE,
 };
-use mixpilot_student::model::ServerMessage;
+use mixpilot_student::model::{ServerMessage, Setting};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -93,7 +93,11 @@ fn websocket(stream: TcpStream, seen: &Mutex<Seen>, cut: &AtomicBool) {
             Ok(Message::Text(text)) => {
                 let command: Value = serde_json::from_str(text.as_str()).unwrap();
                 if command["type"] == "window" {
-                    let id = command["id"].as_str().unwrap_or("").to_string();
+                    // окно, а не страница в браузере: второй запуск MixPilot покажет его
+                    let id = match command["app"].as_str() {
+                        Some("native") => command["id"].as_str().unwrap_or("").to_string(),
+                        _ => format!("окно не сказало, что оно окно: {command}"),
+                    };
                     seen.lock().unwrap().windows.push(id);
                     continue;
                 }
@@ -173,6 +177,12 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
             400,
             "application/json",
             json!({ "error": "нельзя менять звук во время урока" }).to_string(),
+            false,
+        ),
+        ("POST", "/api/editor-settings") => (
+            200,
+            "application/json",
+            json!({ "editorApp": "native" }).to_string(),
             false,
         ),
         ("POST", "/api/window-closed") => (204, "text/plain", String::new(), false),
@@ -376,7 +386,8 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
         [json!({ "type": "transport", "action": "play" })]
     );
 
-    // запросы HTTP: уроки, режим, звук с отказом, теория с русским именем файла по кускам
+    // запросы HTTP: уроки, режим, звук с отказом, редактор курса, теория с русским именем файла
+    // по кускам
     remote.request(Request::Lessons);
     let events = wait_for(&mut remote, "уроков", |e| matches!(e, Event::Lessons(_)));
     let Event::Lessons(Ok(list)) = events.last().unwrap() else {
@@ -386,12 +397,17 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
     remote.request(Request::Mode(Some("home".into())));
     let events = wait_for(&mut remote, "режима", |e| matches!(e, Event::Saved(_)));
     assert_eq!(events.last().unwrap(), &Event::Saved(Ok(())));
-    remote.request(Request::HomeSound("browser".into()));
+    remote.request(Request::Setting(Setting::HomeSound, "browser".into()));
     let events = wait_for(&mut remote, "звука", |e| matches!(e, Event::Saved(_)));
     assert_eq!(
         events.last().unwrap(),
         &Event::Saved(Err("нельзя менять звук во время урока".into()))
     );
+    remote.request(Request::Setting(Setting::EditorApp, "native".into()));
+    let events = wait_for(&mut remote, "редактора", |e| {
+        matches!(e, Event::Saved(_))
+    });
+    assert_eq!(events.last().unwrap(), &Event::Saved(Ok(())));
     remote.request(Request::Theory {
         lesson: "probe-1".into(),
         file: "гейн.md".into(),
@@ -412,6 +428,14 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
             "POST".into(),
             "/api/home-settings".into(),
             r#"{"homeSound":"browser"}"#.into()
+        )
+    );
+    assert_eq!(
+        requests[3],
+        (
+            "POST".into(),
+            "/api/editor-settings".into(),
+            r#"{"editorApp":"native"}"#.into()
         )
     );
 

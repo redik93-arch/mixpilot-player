@@ -7,7 +7,7 @@
 
 use crate::http::{self, Address};
 use crate::model::{
-    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage,
+    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Setting,
 };
 use mixpilot_video::mp4::{self, Timeline};
 use mixpilot_video::Source;
@@ -34,8 +34,9 @@ pub enum Request {
     Lessons,
     /// Выбрать режим занятий; `None` — вернуться к выбору.
     Mode(Option<String>),
-    /// Кто считает звук дома: `native` или `browser`.
-    HomeSound(String),
+    /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
+    /// в курсе «Звукоредактор».
+    Setting(Setting, String),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
     /// Кнопка входа через MChat.
@@ -82,6 +83,9 @@ pub enum Call {
     },
     /// Сохранить обращение папкой на рабочий стол.
     SaveIssue(String),
+    /// Открыть страницу ученика в браузере так же, как это делает MixPilot при запуске: окном без
+    /// адресной строки. Стенд и курс «Звукоредактор» пока ведёт она.
+    OpenPage,
 }
 
 impl Call {
@@ -100,6 +104,7 @@ impl Call {
                 return ("/api/hotspot/prepare".into(), json!({ "loopback": loopback }));
             }
             Call::SaveIssue(id) => return (format!("/api/issue/{}/save", http::component(id)), json!({})),
+            Call::OpenPage => "/api/window/page",
         };
         (path.into(), json!({}))
     }
@@ -241,8 +246,9 @@ impl Remote {
         {
             let (address, sender, wake, stop) = (address.clone(), sender.clone(), wake.clone(), stop.clone());
             // окно называет себя программе на каждой новой связи: так программа знает, что окно
-            // ученика открыто, и после крестика не ждёт его зря
-            let hello = json!({ "type": "window", "id": window }).to_string();
+            // ученика открыто, и после крестика не ждёт его зря. `app` — это окно, а не страница
+            // в браузере: запуск MixPilot с ярлыка тогда не открывает второе, а показывает это
+            let hello = json!({ "type": "window", "id": window, "app": "native" }).to_string();
             std::thread::Builder::new()
                 .name("связь с MixPilot".into())
                 .spawn(move || keep_linked(&address, &hello, &sender, &queue, &*wake, &stop))
@@ -351,7 +357,9 @@ fn answer(address: &Address, request: Request) -> Event {
                 }),
         ),
         Request::Mode(mode) => Event::Saved(post("/api/mode", json!({ "mode": mode }))),
-        Request::HomeSound(sound) => Event::Saved(post("/api/home-settings", json!({ "homeSound": sound }))),
+        Request::Setting(setting, value) => {
+            Event::Saved(post(setting.path(), json!({ setting.key(): value })))
+        }
         Request::Theory { lesson, file } => Event::Theory(
             http::get(
                 address,
