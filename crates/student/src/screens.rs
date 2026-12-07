@@ -2,11 +2,11 @@
 //! транспорт урока, конец урока. Экраны ничего не меняют сами: что сделал человек, они
 //! складывают в список действий, а выполняет его окно.
 
-use crate::app::{Action, StudentApp};
+use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Status};
 use crate::prefs::StartState;
-use crate::steps;
 use crate::timeline::mmss;
+use crate::{account, courses, issue, journal, media, steps, tablet, update};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -56,7 +56,7 @@ fn mode_title(mode: &str) -> &str {
 }
 
 /// Колонка посередине окна, с прокруткой, если не помещается по высоте.
-fn centered(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn centered(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -75,27 +75,54 @@ fn centered(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
         });
 }
 
-fn title(ui: &mut Ui) {
+pub(crate) fn title(ui: &mut Ui) {
     ui.label(RichText::new("MixPilot").font(theme::strong(28.0)));
     ui.add_space(2.0);
 }
 
-fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
+pub(crate) fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.label(RichText::new(text.into()).color(theme::TEXT_DIM))
 }
 
-fn small(ui: &mut Ui, text: impl Into<String>) -> Response {
+pub(crate) fn small(ui: &mut Ui, text: impl Into<String>) -> Response {
     let size = theme::body_size(ui.style()) - 1.5;
     ui.add(Label::new(RichText::new(text.into()).color(theme::TEXT_FAINT).size(size)).wrap())
 }
 
+/// Мелкий текст своего цвета: предупреждение, ошибка, «сдано».
+pub(crate) fn tinted(ui: &mut Ui, text: impl Into<String>, color: Color32) -> Response {
+    let size = theme::body_size(ui.style()) - 1.5;
+    ui.add(Label::new(RichText::new(text.into()).color(color).size(size)).wrap())
+}
+
+/// Прокрутка внутри окна поверх экрана: не выше окна программы без `margin` точек. Высоту задаём
+/// и снизу, иначе egui в первом кадре меряет её от середины экрана, и окно остаётся низким.
+pub(crate) fn dialog_scroll(ctx: &egui::Context, margin: f32) -> egui::ScrollArea {
+    let height = (ctx.content_rect().height() - margin).max(160.0);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(height)
+}
+
+/// Слово при числе: 1 устройство, 2 устройства, 5 устройств.
+pub(crate) fn plural<'a>(n: u32, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let (a, b) = (n % 10, n % 100);
+    if a == 1 && b != 11 {
+        one
+    } else if (2..=4).contains(&a) && !(12..=14).contains(&b) {
+        few
+    } else {
+        many
+    }
+}
+
 /// Главная кнопка экрана: синяя.
-fn primary(text: &str) -> Button<'_> {
-    Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
+pub(crate) fn primary(text: impl Into<String>) -> Button<'static> {
+    Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
 }
 
 /// Рамка с подсказкой или предупреждением.
-fn notice(ui: &mut Ui, edge: Color32, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn notice(ui: &mut Ui, edge: Color32, add: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .fill(theme::TRACK_PANEL)
         .stroke(Stroke::new(1.0, edge))
@@ -136,63 +163,89 @@ fn indicator(ui: &mut Ui, light: Light, text: &str, hint: &str) {
 
 /// Строка состояния над экраном: связь, пульт, звук, кто занимается, ошибки, версия.
 pub(crate) fn status_bar(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        if app.connected {
-            indicator(ui, Light::Ok, "связь", "окно на связи с программой MixPilot");
-        } else {
-            indicator(
-                ui,
-                Light::Bad,
-                "связь",
-                "нет связи с программой MixPilot: она запускается или остановилась",
-            );
-        }
-        if let Some(status) = &app.status {
-            if status.mode.is_none() {
-                muted(ui, "режим не выбран");
-            } else {
-                if !status.editor {
-                    let text = if status.mock {
-                        "пульт (пробный)"
-                    } else if status.home {
-                        "пульт (виртуальный)"
-                    } else {
-                        "пульт"
-                    };
-                    let (light, hint) = if status.mixer {
-                        (Light::Ok, "пульт на связи")
-                    } else {
-                        (Light::Bad, "пульта нет на связи")
-                    };
-                    indicator(ui, light, text, hint);
-                }
-                if status.home {
-                    sound_indicator(ui, status);
-                }
+    // кнопки справа ставятся первыми, а огоньки слева занимают, что осталось, и переносятся на
+    // вторую строку, если места мало
+    let mut left = Vec::new();
+    egui::containers::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                lights(app, ui, &mut left);
+            });
+        },
+        // справа налево: «Сообщить о проблеме», обновление, записи уроков, точка доступа, версия
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            issue::button(ui, actions);
+            if app.status.is_some() {
+                update::badge(app, ui, actions);
+                media::badge(app, ui, actions);
+                tablet::badge(app, ui, actions);
             }
-        }
-        if let Some(session) = app.session.as_ref().filter(|s| !s.for_editor()) {
-            ui.label(format!("{} · {}", session.student, session.lesson_title));
-        }
-        if let Some(error) = &app.error {
-            let response = ui
-                .add(
-                    Label::new(RichText::new(error).color(theme::ERROR))
-                        .sense(Sense::click())
-                        .truncate(),
-                )
-                .on_hover_text("Щёлкните, чтобы закрыть");
-            if response.clicked() {
-                actions.push(Action::DismissError);
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // версия — только если огонькам слева остаётся место
             if let Some(version) = app.status.as_ref().and_then(|s| s.version.as_deref()) {
-                ui.label(RichText::new(format!("MixPilot {version}")).color(theme::TEXT_FAINT));
+                if ui.available_width() > 560.0 {
+                    ui.label(RichText::new(format!("MixPilot {version}")).color(theme::TEXT_FAINT));
+                }
             }
-        });
-    });
+        },
+    );
+    actions.extend(left);
+}
+
+/// Левая часть строки состояния: связь, пульт, звук, кто занимается, ошибка.
+fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    if app.connected {
+        indicator(ui, Light::Ok, "связь", "окно на связи с программой MixPilot");
+    } else {
+        indicator(
+            ui,
+            Light::Bad,
+            "связь",
+            "нет связи с программой MixPilot: она запускается или остановилась",
+        );
+    }
+    if let Some(status) = &app.status {
+        if status.mode.is_none() {
+            muted(ui, "режим не выбран");
+        } else {
+            if !status.editor {
+                let text = if status.mock {
+                    "пульт (пробный)"
+                } else if status.home {
+                    "пульт (виртуальный)"
+                } else {
+                    "пульт"
+                };
+                let (light, hint) = if status.mixer {
+                    (Light::Ok, "пульт на связи")
+                } else {
+                    (Light::Bad, "пульта нет на связи")
+                };
+                indicator(ui, light, text, hint);
+            }
+            if status.home {
+                sound_indicator(ui, status);
+            }
+        }
+        account::badge(ui, status, app.session.is_some());
+    }
+    if let Some(session) = app.session.as_ref().filter(|s| !s.for_editor()) {
+        ui.label(format!("{} · {}", session.student, session.lesson_title));
+    }
+    if let Some(error) = &app.error {
+        let response = ui
+            .add(
+                Label::new(RichText::new(error).color(theme::ERROR))
+                    .sense(Sense::click())
+                    .truncate(),
+            )
+            .on_hover_text("Щёлкните, чтобы закрыть");
+        if response.clicked() {
+            actions.push(Action::DismissError);
+        }
+    }
 }
 
 fn sound_indicator(ui: &mut Ui, status: &Status) {
@@ -272,6 +325,7 @@ fn card(ui: &mut Ui, course: &str, name: &str, text: &str, enabled: bool) -> boo
 /// Режим занятий ещё не выбран: карточки режимов.
 pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     centered(ui, 620.0, |ui| {
+        journal::notice_box(app, ui, actions);
         title(ui);
         muted(ui, "Как занимаемся сегодня?");
         ui.add_space(10.0);
@@ -297,8 +351,9 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
         ) {
             actions.push(Action::Open("/rf".into()));
         }
+        ui.add_space(10.0);
+        courses::card(app, ui, None, actions);
         if modes.iter().any(|m| m == "home") {
-            ui.add_space(10.0);
             sound_choice(app, ui, actions);
         }
         ui.add_space(10.0);
@@ -306,6 +361,8 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
             ui,
             "Режим можно сменить на стартовом экране в любой момент, кроме урока.",
         );
+        ui.add_space(6.0);
+        journal::line(app, ui, actions, false);
     });
 }
 
@@ -374,7 +431,9 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
     let saving = app.saving;
     let busy = app.busy;
     let shown_sound = app.sound_shown();
+    let gate = status.sign_in().cloned();
     centered(ui, 560.0, |ui| {
+        journal::notice_box(app, ui, actions);
         title(ui);
         muted(
             ui,
@@ -428,23 +487,36 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         }
         ui.add_space(12.0);
 
-        ui.label("Ученик");
-        ui.add(
-            egui::TextEdit::singleline(&mut app.form.student)
-                .hint_text("Имя")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(8.0);
+        // вход через MChat обязателен: ученик — тот, кто вошёл, имя с экрана не берётся (программа
+        // его и не примет). Вход не нужен только в пробном режиме без адреса MChat
+        match &gate {
+            Some(account) => {
+                account::panel(app, ui, account, actions);
+                ui.add_space(10.0);
+                courses::card(app, ui, Some("operator"), actions);
+            }
+            None => {
+                ui.label("Ученик");
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.form.student)
+                        .hint_text("Имя")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+            }
+        }
 
         ui.label("Урок");
-        let lessons = app.lessons.clone();
-        let chosen = lessons
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .and_then(|list| list.iter().find(|l| l.id == app.form.lesson))
-            .cloned();
-        match &lessons {
-            Some(Ok(list)) if !list.is_empty() => {
+        let list: Vec<_> = app
+            .lessons
+            .all()
+            .iter()
+            .filter(|l| l.for_operator())
+            .cloned()
+            .collect();
+        let chosen = list.iter().find(|l| l.id == app.form.lesson).cloned();
+        match &app.lessons {
+            LessonList::Ready(_) if !list.is_empty() => {
                 egui::ComboBox::from_id_salt("lesson")
                     .width(ui.available_width())
                     .selected_text(chosen.as_ref().map(|l| l.title.as_str()).unwrap_or("выбери урок"))
@@ -464,16 +536,19 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                         }
                     });
             }
-            Some(Ok(_)) => {
+            LessonList::Ready(_) => {
+                muted(ui, "В этой установке нет уроков звукооператора.");
+            }
+            LessonList::Loading => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     muted(ui, "Загружаю уроки…");
                 });
             }
-            Some(Err(why)) => {
+            LessonList::Failed(why) => {
                 ui.add(Label::new(RichText::new(why).color(theme::ERROR)).wrap());
             }
-            None => {
+            LessonList::Unknown => {
                 muted(ui, "Уроки появятся, когда будет связь с программой.");
             }
         }
@@ -496,14 +571,17 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         small(ui, "продолжить с тем, что сейчас на пульте");
         ui.add_space(12.0);
 
+        let name = app.student_name();
         let ready = connected
             && !busy
             && !saving
             && native
-            && !app.form.student.trim().is_empty()
+            && !name.is_empty()
             && chosen.as_ref().is_some_and(|l| l.error.is_none());
         let text = if busy {
             "Открываем проект…"
+        } else if gate.is_some() && name.is_empty() {
+            "Сначала войди через MChat"
         } else {
             "Начать урок"
         };
@@ -519,16 +597,17 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             "Музыка не пойдёт сама: подготовь пульт и нажми «Старт» (или пробел).",
         );
         ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            small(ui, "Пульт на планшете, QR-код и прямое подключение — пока на ");
-            if ui
-                .add_enabled(connected, egui::Link::new("странице в браузере"))
-                .clicked()
-            {
-                actions.push(Action::Open("/".into()));
-            }
-        });
+        // где открыть пульт на планшете, QR-код адреса и «Прямое подключение» без роутера
+        tablet::block(app, ui, status, actions);
+        ui.add_space(12.0);
+        if ui
+            .add_enabled(connected && !busy, Button::new("Проверить стенд"))
+            .on_hover_text("пульт, своя программа звука, устройство вывода, уроки, видео — до 20 секунд")
+            .clicked()
+        {
+            actions.push(Action::OpenCheck);
+        }
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             small(ui, "Ещё: ");
@@ -542,6 +621,8 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 actions.push(Action::Open("/rf".into()));
             }
         });
+        ui.add_space(6.0);
+        journal::line(app, ui, actions, false);
     });
 }
 
@@ -702,8 +783,8 @@ pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, action
     });
 }
 
-/// Урок закончен: итоги проверок, отчёт, новый урок.
-pub(crate) fn finished(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+/// Урок закончен: итоги проверок, отчёт, новый урок, что с итогом для MChat.
+pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     let count = |status: CheckStatus| session.checks.iter().filter(|c| c.status == status).count();
     centered(ui, 560.0, |ui| {
         ui.label(RichText::new("Урок закончен").font(theme::strong(26.0)));
@@ -748,6 +829,10 @@ pub(crate) fn finished(ui: &mut Ui, session: &Session, actions: &mut Vec<Action>
                 actions.push(Action::Reset);
             }
         });
+        if let Some(status) = &app.status {
+            ui.add_space(8.0);
+            account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
+        }
         if let Some(file) = &session.report_file {
             ui.add_space(8.0);
             small(ui, format!("Отчёт и лог сохранены: {file}"));

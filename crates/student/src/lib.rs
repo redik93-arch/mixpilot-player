@@ -6,13 +6,22 @@
 //! компьютере ([`link`]). Что показать, решает [`app::StudentApp`] по последнему состоянию
 //! программы; вид у окна общий с редактором звука (`mixpilot-ui`).
 
+mod account;
 pub mod app;
+mod courses;
 pub mod http;
+mod issue;
+mod journal;
 pub mod link;
+mod media;
 pub mod mirror;
 pub mod model;
 pub mod prefs;
+pub mod qr;
 mod screens;
+mod selfcheck;
 mod steps;
+mod tablet;
 pub mod timeline;
+mod update;
 pub mod video;

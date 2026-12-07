@@ -6,7 +6,9 @@
 //! он подключается снова.
 
 use crate::http::{self, Address};
-use crate::model::{LessonListItem, ServerMessage};
+use crate::model::{
+    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage,
+};
 use mixpilot_video::mp4::{self, Timeline};
 use mixpilot_video::Source;
 use serde_json::{json, Value};
@@ -22,9 +24,11 @@ use tungstenite::{Message, WebSocket};
 const RETRY: Duration = Duration::from_secs(1);
 /// Как часто поток связи проверяет, нет ли команды от окна.
 const POLL: Duration = Duration::from_millis(20);
+/// Сколько окно, которое закрывают, ждёт, пока программа примет «окно закрыто».
+const GOODBYE: Duration = Duration::from_secs(2);
 
 /// Что окно просит у программы по HTTP. Ответ приходит событием.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     /// Список уроков.
     Lessons,
@@ -34,6 +38,127 @@ pub enum Request {
     HomeSound(String),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
+    /// Кнопка входа через MChat.
+    Account(AccountCall),
+    /// Задания из курсов вошедшего ученика.
+    Courses,
+    /// Спросить сайт о заданиях из курсов заново.
+    RefreshCourses,
+    /// Журнал работы программы в MChat.
+    Journal(JournalCall),
+    /// Кнопки обновления, записей уроков, точки доступа, сохранения обращения.
+    Call(Call),
+    /// Что уйдёт вместе с обращением; `selfcheck` — обращение пишут с экрана самопроверки.
+    IssueDraft { selfcheck: bool },
+    /// Отправить обращение «Сообщить о проблеме».
+    SendIssue(Issue),
+    /// Что с отправленным обращением.
+    IssueState(String),
+    /// Самопроверка программы: ход и итог приходят событиями по мере проверки.
+    SelfCheck,
+    /// Задержка до программы: лучший из трёх запросов.
+    Latency,
+}
+
+/// Кнопки, на которые программа отвечает своим состоянием.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    /// Проверить, нет ли новой версии.
+    CheckUpdate,
+    /// Скачать и поставить новую версию.
+    InstallUpdate,
+    /// Сверить записи уроков на диске.
+    CheckMedia,
+    DownloadMedia,
+    CancelMedia,
+    /// Включить точку доступа Windows для планшета.
+    HotspotStart,
+    HotspotStop,
+    /// «Починить раздачу адресов».
+    HotspotRepair,
+    /// «Подготовить компьютер» (`loopback` — с адаптером-заглушкой) или «Разрешить» в брандмауэре.
+    HotspotPrepare {
+        loopback: bool,
+    },
+    /// Сохранить обращение папкой на рабочий стол.
+    SaveIssue(String),
+}
+
+impl Call {
+    /// Куда и что отправить.
+    fn post(&self) -> (String, Value) {
+        let path = match self {
+            Call::CheckUpdate => "/api/update/check",
+            Call::InstallUpdate => "/api/update/install",
+            Call::CheckMedia => "/api/media/check",
+            Call::DownloadMedia => "/api/media/download",
+            Call::CancelMedia => "/api/media/cancel",
+            Call::HotspotStart => "/api/hotspot/start",
+            Call::HotspotStop => "/api/hotspot/stop",
+            Call::HotspotRepair => "/api/hotspot/repair",
+            Call::HotspotPrepare { loopback } => {
+                return ("/api/hotspot/prepare".into(), json!({ "loopback": loopback }));
+            }
+            Call::SaveIssue(id) => return (format!("/api/issue/{}/save", http::component(id)), json!({})),
+        };
+        (path.into(), json!({}))
+    }
+}
+
+/// Обращение «Сообщить о проблеме».
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Issue {
+    /// Что случилось.
+    pub text: String,
+    /// Как связаться.
+    pub contact: String,
+    /// Приложить журнал работы.
+    pub journal: bool,
+    /// Приложить текстовый лог программы.
+    pub log: bool,
+    /// Итог самопроверки, если обращение пишут с её экрана.
+    pub selfcheck: Option<Value>,
+}
+
+/// Ход самопроверки.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckEvent {
+    /// Сколько всего проверок.
+    Total(u32),
+    /// Что проверяется сейчас.
+    Stage(String),
+    /// Проверка готова.
+    Item(CheckItem),
+    /// Всё проверено.
+    Done(CheckResult),
+    /// Проверка не прошла до конца: почему.
+    Failed(String),
+}
+
+/// Кнопки входа через MChat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountCall {
+    /// «Войти через MChat»: получить код и ждать подтверждения на сайте.
+    Link,
+    /// Убрать код с экрана.
+    Cancel,
+    /// Выбрать себя из списка тех, кто уже входил на этом компьютере (без интернета).
+    Select(String),
+    /// «Сменить ученика»: никто не вошёл, список остаётся.
+    SignOut,
+    /// «Выйти и забыть на этом компьютере»: отключить компьютер на сайте и убрать из списка.
+    Forget(String),
+}
+
+/// Журнал работы программы в MChat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalCall {
+    /// Предупреждение об отправке прочитано.
+    Seen,
+    /// Отправлять журнал или нет.
+    Send(bool),
+    /// «Не отправлять» в предупреждении: выключить отправку, и предупреждение прочитано.
+    Refuse,
 }
 
 /// Что пришло от программы.
@@ -46,6 +171,18 @@ pub enum Event {
     /// Режим или настройка звука сохранены (или нет, и почему).
     Saved(Result<(), String>),
     Theory(Result<String, String>),
+    /// Задания из курсов MChat.
+    Courses(Result<CoursesReply, String>),
+    /// Программа ответила на кнопку: что она ответила (или почему не вышло).
+    Done(Request, Result<Value, String>),
+    /// Что уйдёт вместе с обращением.
+    IssueDraft(Result<IssueDraft, String>),
+    /// Что с отправленным обращением.
+    IssueState(Result<IssueState, String>),
+    /// Ход самопроверки.
+    Check(CheckEvent),
+    /// Задержка до программы, мс; `None` — программа не ответила.
+    Latency(Option<f64>),
 }
 
 /// Чем открывать видео урока: путь на сервере программы → кадры. Вызывается в потоке видео.
@@ -64,11 +201,29 @@ pub trait Server {
     fn url(&self, path: &str) -> String;
     /// Чем открывать видео урока.
     fn video(&self) -> VideoOpener;
+    /// Окно закрывают крестиком: сказать программе, что ученик ушёл, — она закончит урок и
+    /// выйдет, если окно не вернётся за несколько секунд. Перезапуск окна выходом не считается:
+    /// новое окно называет себя сразу.
+    fn closing(&mut self);
+}
+
+/// Имя окна для программы, одно на запуск: «окно закрыто» программа принимает только от окна,
+/// которое назвалось ей по WebSocket, — так чужая страница не закроет MixPilot.
+pub fn window_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(now.as_nanos());
+    }
+    format!("window-{:016x}", hasher.finish())
 }
 
 /// Настоящая программа MixPilot на этом компьютере.
 pub struct Remote {
     address: Address,
+    /// Имя окна для программы.
+    window: String,
     events: Receiver<Event>,
     sender: Sender<Event>,
     commands: Sender<String>,
@@ -82,15 +237,20 @@ impl Remote {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let window = window_id();
         {
             let (address, sender, wake, stop) = (address.clone(), sender.clone(), wake.clone(), stop.clone());
+            // окно называет себя программе на каждой новой связи: так программа знает, что окно
+            // ученика открыто, и после крестика не ждёт его зря
+            let hello = json!({ "type": "window", "id": window }).to_string();
             std::thread::Builder::new()
                 .name("связь с MixPilot".into())
-                .spawn(move || keep_linked(&address, &sender, &queue, &*wake, &stop))
+                .spawn(move || keep_linked(&address, &hello, &sender, &queue, &*wake, &stop))
                 .expect("поток связи");
         }
         Remote {
             address,
+            window,
             events,
             sender,
             commands,
@@ -118,9 +278,17 @@ impl Server for Remote {
     fn request(&mut self, request: Request) {
         let (address, sender, wake) = (self.address.clone(), self.sender.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let event = answer(&address, request);
-            if sender.send(event).is_ok() {
-                wake();
+            let tell = |event: Event| {
+                let sent = sender.send(event).is_ok();
+                if sent {
+                    wake();
+                }
+                sent
+            };
+            if request == Request::SelfCheck {
+                self_check(&address, &tell);
+            } else {
+                tell(answer(&address, request));
             }
         });
     }
@@ -136,6 +304,11 @@ impl Server for Remote {
             let timeline = video_timeline(&address, path).ok().flatten();
             mixpilot_video::open(&address.url(path), timeline)
         })
+    }
+
+    fn closing(&mut self) {
+        // программы уже нет — сказать некому, окно закрывается и так
+        let _ = http::post_text(&self.address, "/api/window-closed", &self.window, GOODBYE);
     }
 }
 
@@ -154,14 +327,17 @@ pub const GONE: &str =
 
 /// Выполнить запрос и сложить ответ в событие.
 fn answer(address: &Address, request: Request) -> Event {
-    let post = |path: &str, body: Value| -> Result<(), String> {
+    // ответ программы: JSON из тела (пустое тело — `null`) или её слова, что не так
+    let call = |path: &str, body: Value| -> Result<Value, String> {
         let response = http::post_json(address, path, &body.to_string()).map_err(|_| GONE.to_string())?;
         if response.ok() {
-            Ok(())
+            Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
         } else {
             Err(response.error())
         }
     };
+    let post = |path: &str, body: Value| call(path, body).map(|_| ());
+    let done = |request: Request, result: Result<Value, String>| Event::Done(request, result);
     match request {
         Request::Lessons => Event::Lessons(
             http::get(address, "/api/lessons")
@@ -194,12 +370,154 @@ fn answer(address: &Address, request: Request) -> Event {
                 }
             }),
         ),
+        Request::Account(what) => {
+            let result = match &what {
+                AccountCall::Link => call("/api/account/link", json!({})),
+                AccountCall::Cancel => call("/api/account/link/cancel", json!({})),
+                AccountCall::Select(user) => call("/api/account/select", json!({ "userId": user })),
+                AccountCall::SignOut => call("/api/account/signout", json!({})),
+                AccountCall::Forget(user) => call("/api/account/forget", json!({ "userId": user })),
+            };
+            done(Request::Account(what), result)
+        }
+        Request::Courses => Event::Courses(
+            http::get(address, "/api/account/courses")
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if !response.ok() {
+                        return Err(response.error());
+                    }
+                    serde_json::from_slice(&response.body)
+                        .map_err(|e| format!("непонятный ответ о заданиях из курсов: {e}"))
+                }),
+        ),
+        Request::RefreshCourses => done(
+            Request::RefreshCourses,
+            call("/api/account/courses/refresh", json!({})),
+        ),
+        Request::Call(what) => {
+            let (path, body) = what.post();
+            let result = call(&path, body);
+            done(Request::Call(what), result)
+        }
+        Request::IssueDraft { selfcheck } => Event::IssueDraft(read(
+            address,
+            if selfcheck {
+                "/api/issue/draft?selfcheck=1"
+            } else {
+                "/api/issue/draft"
+            },
+            "что уйдёт с обращением",
+        )),
+        Request::SendIssue(issue) => {
+            let mut body = json!({
+                "text": issue.text,
+                "contact": issue.contact,
+                "attach": { "journal": issue.journal, "log": issue.log, "selfcheck": issue.selfcheck.is_some() },
+            });
+            if let Some(selfcheck) = &issue.selfcheck {
+                body["selfcheck"] = selfcheck.clone();
+            }
+            let result = call("/api/issue", body);
+            done(Request::SendIssue(issue), result)
+        }
+        Request::IssueState(id) => Event::IssueState(read(
+            address,
+            &format!("/api/issue/{}", http::component(&id)),
+            "что с обращением",
+        )),
+        Request::Latency => {
+            let mut best: Option<f64> = None;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                if http::get(address, "/api/status").is_ok_and(|r| r.ok()) {
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    best = Some(best.map_or(ms, |b| b.min(ms)));
+                }
+            }
+            Event::Latency(best)
+        }
+        // идёт потоком: см. self_check
+        Request::SelfCheck => Event::Check(CheckEvent::Failed("самопроверка идёт потоком".into())),
+        Request::Journal(what) => {
+            let result = match what {
+                JournalCall::Seen => call("/api/journal/notice", json!({})),
+                JournalCall::Send(on) => call("/api/journal/send", json!({ "on": on })),
+                JournalCall::Refuse => call("/api/journal/send", json!({ "on": false }))
+                    .and_then(|_| call("/api/journal/notice", json!({}))),
+            };
+            done(Request::Journal(what), result)
+        }
+    }
+}
+
+/// Ответ программы на `GET` нужного вида; не вышло — слова для человека.
+fn read<T: serde::de::DeserializeOwned>(address: &Address, path: &str, what: &str) -> Result<T, String> {
+    let response = http::get(address, path).map_err(|_| GONE.to_string())?;
+    if !response.ok() {
+        return Err(response.error());
+    }
+    serde_json::from_slice(&response.body).map_err(|e| format!("непонятный ответ программы ({what}): {e}"))
+}
+
+/// Самопроверка программы: строки приходят по мере проверки (server-sent events), итог — в конце.
+fn self_check(address: &Address, tell: &dyn Fn(Event) -> bool) {
+    let mut finished = false;
+    let mut alive = true;
+    let result = http::get_events(address, "/api/selfcheck/stream", &mut |event, data| {
+        let value: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+        let events = match event {
+            "progress" => {
+                let mut events = Vec::new();
+                if let Some(total) = value.get("total").and_then(Value::as_u64) {
+                    events.push(CheckEvent::Total(total as u32));
+                }
+                if let Some(stage) = value.get("stage").and_then(Value::as_str) {
+                    events.push(CheckEvent::Stage(stage.to_string()));
+                }
+                if let Some(item) = value
+                    .get("item")
+                    .and_then(|i| serde_json::from_value(i.clone()).ok())
+                {
+                    events.push(CheckEvent::Item(item));
+                }
+                events
+            }
+            "done" => {
+                finished = true;
+                vec![match serde_json::from_value(value) {
+                    Ok(result) => CheckEvent::Done(result),
+                    Err(e) => CheckEvent::Failed(format!("непонятный итог проверки: {e}")),
+                }]
+            }
+            "error" => {
+                finished = true;
+                let why = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("проверка не прошла до конца");
+                vec![CheckEvent::Failed(why.to_string())]
+            }
+            _ => Vec::new(),
+        };
+        for event in events {
+            alive = alive && tell(Event::Check(event));
+        }
+        alive && !finished
+    });
+    if !finished && alive {
+        let why = match result {
+            Err(_) => GONE.to_string(),
+            Ok(()) => "связь с программой прервалась".to_string(),
+        };
+        tell(Event::Check(CheckEvent::Failed(why)));
     }
 }
 
 /// Поток связи: подключиться, слушать, отдавать команды; пропала связь — подключиться снова.
 fn keep_linked(
     address: &Address,
+    hello: &str,
     events: &Sender<Event>,
     queue: &Receiver<String>,
     wake: &(dyn Fn() + Send + Sync),
@@ -216,6 +534,11 @@ fn keep_linked(
         if let Ok(mut socket) = open(address) {
             // команды, нажатые без связи, не выполняются
             while queue.try_recv().is_ok() {}
+            if socket.send(Message::text(hello)).is_err() {
+                let _ = socket.close(None);
+                std::thread::sleep(RETRY);
+                continue;
+            }
             if !tell(Event::Link(true)) {
                 return;
             }

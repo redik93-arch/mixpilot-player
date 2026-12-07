@@ -55,12 +55,14 @@ fn main() -> ExitCode {
             }
         }
     }
+    // окно сразу на весь экран, как страница ученика с 0.10.2; размер — для «Свернуть в окно»
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_app_id("mixpilot-student")
             .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_maximized(true),
         ..Default::default()
     };
     let result = eframe::run_native(

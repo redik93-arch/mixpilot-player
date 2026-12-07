@@ -104,28 +104,169 @@ pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Re
 }
 
 pub fn post_json(address: &Address, path: &str, body: &str) -> io::Result<Response> {
-    exchange(
+    post(address, path, "application/json", body, TIMEOUT)
+}
+
+/// Короткий текст, ответ ждём не дольше `timeout`: так окно, которое закрывают, прощается с
+/// программой.
+pub fn post_text(address: &Address, path: &str, body: &str, timeout: Duration) -> io::Result<Response> {
+    post(address, path, "text/plain; charset=utf-8", body, timeout)
+}
+
+fn post(address: &Address, path: &str, kind: &str, body: &str, timeout: Duration) -> io::Result<Response> {
+    exchange_within(
         address,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: {kind}\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             address.host,
             address.port,
             body.len()
         ),
         body.as_bytes(),
+        timeout,
     )
 }
 
 fn exchange(address: &Address, head: &str, body: &[u8]) -> io::Result<Response> {
+    exchange_within(address, head, body, TIMEOUT)
+}
+
+fn exchange_within(address: &Address, head: &str, body: &[u8], timeout: Duration) -> io::Result<Response> {
     let mut stream = TcpStream::connect((address.host.as_str(), address.port))?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
     parse(&raw)
+}
+
+/// Сколько ждать следующего события от программы: самопроверка с пультом и видео идёт до
+/// полуминуты, но между строками — секунды.
+const EVENTS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Поток событий (server-sent events): `on(событие, данные)` на каждое событие, пока оно
+/// возвращает `true` и программа шлёт. Тело приходит по кускам (`Transfer-Encoding: chunked`) или
+/// просто до конца соединения.
+pub fn get_events(address: &Address, path: &str, on: &mut dyn FnMut(&str, &str) -> bool) -> io::Result<()> {
+    use std::io::BufRead;
+    let mut stream = TcpStream::connect((address.host.as_str(), address.port))?;
+    stream.set_read_timeout(Some(EVENTS_TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.write_all(
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            address.host, address.port
+        )
+        .as_bytes(),
+    )?;
+    let mut reader = io::BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let status = line
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| bad("непонятный ответ программы"))?;
+    let mut chunked = false;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(bad("ответ программы оборвался"));
+        }
+        let header = line.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.trim().eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    if !(200..300).contains(&status) {
+        return Err(bad(&format!("программа ответила кодом {status}")));
+    }
+    let mut events = EventParser::default();
+    let mut feed = |bytes: &[u8]| -> bool {
+        for (event, data) in events.push(bytes) {
+            if !on(&event, &data) {
+                return false;
+            }
+        }
+        true
+    };
+    if chunked {
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| bad("непонятный размер куска"))?;
+            if size == 0 {
+                return Ok(());
+            }
+            let mut chunk = vec![0; size];
+            reader.read_exact(&mut chunk)?;
+            let mut end = [0u8; 2];
+            reader.read_exact(&mut end)?;
+            if !feed(&chunk) {
+                return Ok(());
+            }
+        }
+    } else {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 || !feed(&buf[..n]) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Разбор потока событий: строки `event:` и `data:`, событие кончается пустой строкой.
+#[derive(Debug, Default)]
+pub struct EventParser {
+    pending: Vec<u8>,
+    event: String,
+    data: Vec<String>,
+}
+
+impl EventParser {
+    /// Ещё байты потока; вернуть события, которые в них закончились.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+        self.pending.extend_from_slice(bytes);
+        let mut done = Vec::new();
+        while let Some(end) = self.pending.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    let event = if self.event.is_empty() {
+                        "message".to_string()
+                    } else {
+                        std::mem::take(&mut self.event)
+                    };
+                    done.push((event, self.data.join("\n")));
+                }
+                self.event.clear();
+                self.data.clear();
+            } else if let Some(value) = line.strip_prefix("event:") {
+                self.event = value.trim_start().to_string();
+            } else if let Some(value) = line.strip_prefix("data:") {
+                self.data
+                    .push(value.strip_prefix(' ').unwrap_or(value).to_string());
+            }
+        }
+        done
+    }
 }
 
 fn bad(what: &str) -> io::Error {
@@ -227,6 +368,26 @@ mod tests {
             .error(),
             "программа ответила кодом 502"
         );
+    }
+
+    #[test]
+    fn events_come_whole_even_when_cut_anywhere() {
+        let stream = "event: progress\ndata: {\"stage\":\"пульт\"}\n\n: комментарий\r\nevent: done\r\ndata: {\"ms\":5}\r\n\r\n";
+        let bytes = stream.as_bytes();
+        // поток режется в любом месте, даже посреди русской буквы
+        for cut in 0..bytes.len() {
+            let mut parser = EventParser::default();
+            let mut events = parser.push(&bytes[..cut]);
+            events.extend(parser.push(&bytes[cut..]));
+            assert_eq!(
+                events,
+                [
+                    ("progress".to_string(), "{\"stage\":\"пульт\"}".to_string()),
+                    ("done".to_string(), "{\"ms\":5}".to_string())
+                ],
+                "разрез на {cut}"
+            );
+        }
     }
 
     #[test]

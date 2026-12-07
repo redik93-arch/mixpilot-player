@@ -24,6 +24,8 @@ pub struct Wire {
     pub inbox: Vec<Event>,
     pub sent: Vec<Value>,
     pub requests: Vec<Request>,
+    /// Окно сказало программе, что его закрывают.
+    pub closed: bool,
     /// Видео урока: какие открывали и почему следующее не откроется (`None` — откроется).
     pub videos: Arc<Mutex<Videos>>,
 }
@@ -111,6 +113,10 @@ impl Server for Fake {
         format!("http://127.0.0.1:3000{path}")
     }
 
+    fn closing(&mut self) {
+        self.0.borrow_mut().closed = true;
+    }
+
     fn video(&self) -> VideoOpener {
         let videos = self.0.borrow().videos.clone();
         Arc::new(move |path: &str| {
@@ -153,6 +159,9 @@ pub fn window_sized(prefs: Option<PathBuf>, size: Vec2, scale: f32) -> Test {
         .with_pixels_per_point(scale)
         .build_eframe(move |cc| {
             let mut app = StudentApp::new(&cc.egui_ctx, Box::new(Fake(to_app)), prefs);
+            // прокрутка к кнопке сразу, без плавного хода: щелчок попадает туда, где кнопка видна
+            cc.egui_ctx
+                .all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             app.set_opener(Box::new(move |url| seen.borrow_mut().push(url.to_string())));
             app
         });
@@ -196,7 +205,13 @@ impl Test {
         std::mem::take(&mut self.wire.borrow_mut().requests)
     }
 
+    /// Щёлкнуть по тому, что так подписано; ниже края окна — сначала прокрутить к нему. После
+    /// прокрутки egui пропускает щелчок, если мышь до него не побывала над кнопкой.
     pub fn click(&mut self, label: &str) {
+        self.window.get_by_label(label).scroll_to_me();
+        self.window.run_steps(2);
+        self.window.get_by_label(label).hover();
+        self.window.run_steps(2);
         self.window.get_by_label(label).click();
         self.window.run_steps(3);
     }
@@ -420,4 +435,73 @@ pub fn session(status: &str, active: i64, pos: f64) -> Value {
         ],
         "reportFile": "C:\\ProgramData\\MixPilot\\students\\Аня\\2026-12-03 probe-1.html",
     })
+}
+
+/// Вход через MChat, как его шлёт программа: `active` — кто вошёл (id, имя), `profiles` — кто
+/// входил на этом компьютере, `link` — вход по коду.
+pub fn account(active: Option<(&str, &str)>, profiles: Value, link: Value) -> Value {
+    json!({
+        "required": true, "enabled": true, "site": "mchat-ai.com",
+        "active": active.map(|(id, name)| json!({
+            "userId": id, "displayName": name, "username": "anya", "identity": "remembered"
+        })),
+        "profiles": profiles,
+        "link": link,
+        "courses": active.map(|_| json!({ "rev": 1, "checking": false, "known": true })),
+    })
+}
+
+/// Вход по коду никто не просил.
+pub fn idle_link() -> Value {
+    json!({ "phase": "idle", "code": null, "url": null, "manualUrl": null, "expiresAt": null, "note": null })
+}
+
+/// Двое уже входили на этом компьютере: Аня (подключена) и Боря (компьютер от него отключили).
+pub fn two_profiles() -> Value {
+    json!([
+        { "userId": "u-1", "displayName": "Аня Смирнова", "username": "anya", "linked": true,
+          "lastUsedAt": "2026-12-05T10:00:00Z" },
+        { "userId": "u-2", "displayName": "Боря", "username": null, "linked": false,
+          "lastUsedAt": "2026-12-01T10:00:00Z" },
+    ])
+}
+
+/// Журнал работы уходит в MChat; `seen` — предупреждение уже закрыли.
+pub fn journal(on: bool, seen: bool) -> Value {
+    json!({ "enabled": true, "on": on, "source": "default", "noticeSeen": seen, "sending": false,
+            "lastSentAt": "2026-12-06T09:30:00Z", "sent": 4, "error": null })
+}
+
+/// Состояние программы дома со входом через MChat.
+pub fn signed_status(active: Option<(&str, &str)>) -> Value {
+    status_with(json!({
+        "version": "0.10.2",
+        "account": account(active, two_profiles(), idle_link()),
+        "journal": journal(true, true),
+        "outbox": { "enabled": true, "pending": 0, "waiting": 0, "failed": 0, "sending": false,
+                    "lastSentAt": null, "error": null, "retryAt": null },
+    }))
+}
+
+/// Задания из курсов, как их отдаёт программа: курс звукооператора с тремя заданиями и урок
+/// звукоредактора; одного урока в этой версии программы нет.
+pub fn courses_reply() -> Event {
+    Event::Courses(Ok(serde_json::from_value(json!({
+        "userId": "u-1", "at": 1765000000000.0_f64,
+        "list": [{
+            "id": "c1", "title": "Звукооператор с нуля", "url": "https://mchat-ai.com/courses/c1",
+            "completed": false, "progress": { "done": 3, "total": 12, "percent": 25 },
+            "practice": [
+                { "lesson": "probe-1", "title": "Громкость", "state": "passed", "passedAt": "2026-12-05T12:00:00Z",
+                  "courseLesson": { "id": "l1", "title": "Громкость и баланс", "url": "https://mchat-ai.com/l/1" } },
+                { "lesson": "probe-2", "title": null, "state": "open", "passedAt": null,
+                  "courseLesson": { "id": "l2", "title": "Реверберация", "url": null } },
+                { "lesson": "edit-1", "title": "Монтаж", "state": "locked", "passedAt": null,
+                  "courseLesson": { "id": "l3", "title": "Монтаж голоса", "url": null } },
+                { "lesson": "old-9", "title": "Старый урок", "state": "open", "passedAt": null,
+                  "courseLesson": { "id": "l9", "title": "Архив", "url": null } },
+            ],
+        }],
+    }))
+    .unwrap()))
 }
