@@ -261,7 +261,9 @@ impl Pane {
                 self.tour_at -= 1;
             }
             if total > 1 {
-                ui.label(dim(format!("{} из {}", self.tour_at + 1, total)));
+                // «Подсказка», а не просто номер: рядом с «Шаг 1 из 14» вверху голые «3 из 8» читались
+                // как второй, несогласный номер шага
+                ui.label(dim(format!("Подсказка {} из {}", self.tour_at + 1, total)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let finishes = last_slide && !task;

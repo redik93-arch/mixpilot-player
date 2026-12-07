@@ -169,7 +169,7 @@ fn explanations_show_up_one_by_one_at_their_places() {
         "Шаг 1 из 3",
         "Окно редактора",
         "Вверху — меню, в нём все команды.",
-        "1 из 3",
+        "Подсказка 1 из 3",
     ] {
         harness.get_by_label(label);
     }
@@ -187,7 +187,7 @@ fn explanations_show_up_one_by_one_at_their_places() {
     // второе объяснение — у кнопок, со схемой, которая открывается крупно
     click(harness, "Дальше");
     harness.get_by_label("Под меню — кнопки частых команд.");
-    harness.get_by_label("2 из 3");
+    harness.get_by_label("Подсказка 2 из 3");
     beside(harness, Anchor::Toolbar);
     click(harness, "Схема шага");
     assert!(harness.query_by_role_and_label(Role::Window, "Схема").is_some());
