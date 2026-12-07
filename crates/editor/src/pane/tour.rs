@@ -153,6 +153,12 @@ impl Pane {
             _ => (Align2::LEFT_TOP, rect.left_top()),
         };
         let body_height = (screen.height() * 0.55).round();
+        if let Some(target) = target {
+            // рамка места — на слое подсказки, но раньше неё: над окном, а под самой подсказкой.
+            // Когда рядом с местом подсказке не уместиться и она ложится на него, рамка не
+            // перечёркивает её текст
+            ring(&ctx.layer_painter(LayerId::new(Order::Middle, id)), target);
+        }
         let shown = Area::new(id)
             .order(Order::Middle)
             .pivot(pivot)
@@ -185,7 +191,6 @@ impl Pane {
             });
         if let Some(target) = target {
             let painter = ctx.layer_painter(shown.response.layer_id);
-            ring(&painter, target);
             arrow(&painter, shown.response.rect, target, side);
         }
         self.tour_shown = Some(TourShown {
