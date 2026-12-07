@@ -369,10 +369,19 @@ fn profile_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actio
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            // текст строки не выделяется: щелчок по имени выбирает ученика
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&name).font(theme::strong(14.0)));
+                                ui.add(
+                                    Label::new(RichText::new(&name).font(theme::strong(14.0)))
+                                        .selectable(false),
+                                );
                                 if let Some(username) = &profile.username {
-                                    muted(ui, format!("@{username}"));
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("@{username}")).color(theme::TEXT_DIM),
+                                        )
+                                        .selectable(false),
+                                    );
                                 }
                             });
                         });

@@ -4,7 +4,7 @@
 use crate::account::{self, Forget, SignIn};
 use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server};
 use crate::mirror::{self, Knob};
-use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
+use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setting, Status, Video};
 use crate::prefs::{Prefs, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{courses, issue, media, screens, selfcheck, steps, tablet, timeline, update};
@@ -141,7 +141,9 @@ pub struct Theory {
 pub(crate) enum Action {
     Start,
     PickMode(Option<String>),
-    Sound(String),
+    /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
+    /// в курсе «Звукоредактор».
+    Setting(Setting, String),
     Seek(f64),
     TogglePlay,
     Step(i32),
@@ -253,10 +255,11 @@ pub struct StudentApp {
     prefs_file: Option<PathBuf>,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
-    /// Программа сохраняет режим или настройку звука.
+    /// Программа сохраняет режим или настройку с первого экрана.
     pub(crate) saving: bool,
-    /// Какой звук выбран, пока программа его ещё не сохранила.
-    pub(crate) wanted_sound: Option<String>,
+    /// Что выбрано в настройках, пока программа это ещё не сохранила: выбор виден сразу, как на
+    /// странице ученика.
+    pub(crate) wanted: HashMap<Setting, String>,
     /// Что не получилось: от программы или у самого окна. Щелчок по сообщению закрывает его.
     pub(crate) error: Option<String>,
     pub(crate) theory: Option<Theory>,
@@ -322,7 +325,7 @@ impl StudentApp {
             ctx: ctx.clone(),
             busy: false,
             saving: false,
-            wanted_sound: None,
+            wanted: HashMap::new(),
             error: None,
             theory: None,
             knob_sent: HashMap::new(),
@@ -518,10 +521,10 @@ impl StudentApp {
             Event::Saved(result) => {
                 self.saving = false;
                 if let Err(why) = result {
-                    self.wanted_sound = None;
+                    self.wanted.clear();
                     self.error = Some(why);
                 }
-                self.settle_sound();
+                self.settle();
             }
             Event::Theory(result) => {
                 if let Some(theory) = &mut self.theory {
@@ -716,7 +719,7 @@ impl StudentApp {
             }
             ServerMessage::Other => {}
         }
-        self.settle_sound();
+        self.settle();
     }
 
     /// Урок открылся, закончился или сменился: «Открываем проект…» больше не нужно.
@@ -728,19 +731,23 @@ impl StudentApp {
         self.session = session;
     }
 
-    /// Программа сохранила выбранный звук: показываем уже её состояние.
-    fn settle_sound(&mut self) {
-        let shown = self.status.as_ref().and_then(|s| s.home_sound.clone());
-        if !self.saving && self.wanted_sound.is_some() && shown == self.wanted_sound {
-            self.wanted_sound = None;
+    /// Программа сохранила выбранное: показываем уже её состояние.
+    fn settle(&mut self) {
+        if self.saving {
+            return;
         }
+        let status = self.status.as_ref();
+        self.wanted
+            .retain(|setting, value| status.is_none_or(|s| s.setting(*setting) != value.as_str()));
     }
 
-    /// Кто считает звук: что выбрано, даже если программа ещё не сохранила.
-    pub(crate) fn sound_shown(&self) -> Option<String> {
-        self.wanted_sound
-            .clone()
-            .or_else(|| self.status.as_ref().and_then(|s| s.home_sound.clone()))
+    /// Что выбрано в настройке, даже если программа ещё не сохранила. Пока программа не прислала
+    /// состояние — `None`.
+    pub(crate) fn shown(&self, setting: Setting) -> Option<&str> {
+        match self.wanted.get(&setting) {
+            Some(value) => Some(value.as_str()),
+            None => self.status.as_ref().map(|s| s.setting(setting)),
+        }
     }
 
     fn act(&mut self, action: Action) {
@@ -750,10 +757,10 @@ impl StudentApp {
                 self.saving = true;
                 self.server.request(Request::Mode(mode));
             }
-            Action::Sound(sound) => {
+            Action::Setting(setting, value) => {
                 self.saving = true;
-                self.wanted_sound = Some(sound.clone());
-                self.server.request(Request::HomeSound(sound));
+                self.wanted.insert(setting, value.clone());
+                self.server.request(Request::Setting(setting, value));
             }
             Action::Seek(pos) => self.seek(pos),
             Action::TogglePlay => {

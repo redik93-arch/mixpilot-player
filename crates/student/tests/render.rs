@@ -86,11 +86,16 @@ fn the_way_to_a_lesson() {
     shoot(&mut test, "01-связь.png");
 
     test.arrive(vec![Event::Link(true)]);
-    test.state(
-        json!({ "mode": null, "modes": ["stand", "home", "editor"], "homeSound": "native" }),
-        Value::Null,
-    );
+    let first_screen = json!({
+        "mode": null, "modes": ["stand", "home", "editor"],
+        "homeSound": "native", "standPlayer": "reaper", "editorApp": "native"
+    });
+    test.state(first_screen.clone(), Value::Null);
     shoot(&mut test, "02-выбор-режима.png");
+    // первый экран целиком: карточки и все три выбора, как на странице ученика
+    let mut whole = window_sized(None, Vec2::new(1280.0, 1240.0), 1.0);
+    whole.hello(first_screen, Value::Null, Value::Null);
+    shoot(&mut whole, "02b-выбор-режима-целиком.png");
 
     let mut test = at_start(None);
     test.type_in("Аня");

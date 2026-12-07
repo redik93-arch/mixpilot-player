@@ -7,7 +7,7 @@
 
 use crate::http::{self, Address};
 use crate::model::{
-    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage,
+    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Setting,
 };
 use mixpilot_video::mp4::{self, Timeline};
 use mixpilot_video::Source;
@@ -34,8 +34,9 @@ pub enum Request {
     Lessons,
     /// Выбрать режим занятий; `None` — вернуться к выбору.
     Mode(Option<String>),
-    /// Кто считает звук дома: `native` или `browser`.
-    HomeSound(String),
+    /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
+    /// в курсе «Звукоредактор».
+    Setting(Setting, String),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
     /// Кнопка входа через MChat.
@@ -356,7 +357,9 @@ fn answer(address: &Address, request: Request) -> Event {
                 }),
         ),
         Request::Mode(mode) => Event::Saved(post("/api/mode", json!({ "mode": mode }))),
-        Request::HomeSound(sound) => Event::Saved(post("/api/home-settings", json!({ "homeSound": sound }))),
+        Request::Setting(setting, value) => {
+            Event::Saved(post(setting.path(), json!({ setting.key(): value })))
+        }
         Request::Theory { lesson, file } => Event::Theory(
             http::get(
                 address,

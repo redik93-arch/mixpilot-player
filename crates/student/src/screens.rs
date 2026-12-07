@@ -3,7 +3,7 @@
 //! складывают в список действий, а выполняет его окно.
 
 use crate::app::{Action, LessonList, StudentApp};
-use crate::model::{CheckStatus, Session, Status};
+use crate::model::{CheckStatus, Session, Setting, Status};
 use crate::prefs::StartState;
 use crate::timeline::mmss;
 use crate::{account, courses, issue, journal, media, steps, tablet, update};
@@ -17,7 +17,19 @@ use mixpilot_ui::theme;
 /// Кнопка транспорта.
 const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(40.0, 32.0);
 
-/// Карточки выбора режима: курс, название, что это.
+/// Ширина первого экрана: как колонка первого экрана страницы ученика.
+const MODE_PICKER_WIDTH: f32 = 460.0;
+
+/// Рамка карточек и выборов первого экрана (на странице ученика — `--line`).
+const LINE: Color32 = Color32::from_rgb(66, 71, 79);
+/// Рамка карточки курса «Звукоредактор»: зеленоватая, под мышью — зелёная.
+const EDITOR_LINE: Color32 = Color32::from_rgb(73, 92, 69);
+/// Рамка карточки радиосистем: рыжая, под мышью — ярче.
+const RF_LINE: Color32 = Color32::from_rgb(99, 85, 52);
+const RF_HOVER: Color32 = Color32::from_rgb(227, 163, 59);
+
+/// Карточки выбора режима: курс, название, что это — те же, что `MODE_CARDS` первого экрана
+/// страницы ученика (`Start.tsx` программы MixPilot).
 fn mode_card(mode: &str, editor_app: Option<&str>) -> (&'static str, &'static str, &'static str) {
     match (mode, editor_app) {
         ("stand", _) => (
@@ -33,7 +45,7 @@ fn mode_card(mode: &str, editor_app: Option<&str>) -> (&'static str, &'static st
         ("editor", Some("native")) => (
             "Звукоредактор",
             "Монтаж, запись и сведение",
-            "в своём редакторе MixPilot: задание, проверки и подсказки прямо в его окне",
+            "в MixPilot Studio, своём редакторе MixPilot: задание, проверки и подсказки прямо в его окне",
         ),
         ("editor", _) => (
             "Звукоредактор",
@@ -76,7 +88,7 @@ pub(crate) fn centered(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 }
 
 pub(crate) fn title(ui: &mut Ui) {
-    ui.label(RichText::new("MixPilot").font(theme::strong(28.0)));
+    ui.label(RichText::new("MixPilot").font(theme::strong(32.0)));
     ui.add_space(2.0);
 }
 
@@ -298,25 +310,64 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
     });
 }
 
-/// Карточка режима: щелчок выбирает его.
-fn card(ui: &mut Ui, course: &str, name: &str, text: &str, enabled: bool) -> bool {
+/// Рамка карточки на первом экране, как на странице ученика: у курса «Звукоредактор» —
+/// зеленоватая, у радиосистем — рыжая, у остальных — серая; под мышью рамка ярче.
+#[derive(Debug, Clone, Copy)]
+enum Tint {
+    Plain,
+    Editor,
+    Rf,
+}
+
+impl Tint {
+    fn of(mode: &str) -> Tint {
+        if mode == "editor" {
+            Tint::Editor
+        } else {
+            Tint::Plain
+        }
+    }
+
+    /// Рамка: обычная и под мышью.
+    fn edges(self) -> (Color32, Color32) {
+        match self {
+            Tint::Plain => (LINE, theme::ACCENT),
+            Tint::Editor => (EDITOR_LINE, theme::OK),
+            Tint::Rf => (RF_LINE, RF_HOVER),
+        }
+    }
+}
+
+/// Карточка режима: курс мелкими заглавными, название, что это. Щелчок выбирает режим.
+fn card(ui: &mut Ui, course: &str, name: &str, text: &str, tint: Tint, enabled: bool) -> bool {
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
-                let hovered = ui.response().hovered();
+                let hovered = ui.response().hovered() && enabled;
+                let (edge, hover) = tint.edges();
                 egui::Frame::NONE
-                    .fill(if hovered && enabled {
-                        theme::BUTTON_HOVER
-                    } else {
-                        theme::TRACK_PANEL
-                    })
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0, if hovered { hover } else { edge }))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(18, 16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(course).color(theme::TEXT_FAINT).size(11.5));
-                        ui.label(RichText::new(name).font(theme::strong(16.0)));
-                        ui.add(Label::new(RichText::new(text).color(theme::TEXT_DIM)).wrap());
+                        // текст карточки не выделяется: щелчок по нему выбирает карточку
+                        ui.add(
+                            Label::new(
+                                RichText::new(course.to_uppercase())
+                                    .color(theme::TEXT_FAINT)
+                                    .size(11.0)
+                                    .extra_letter_spacing(0.7),
+                            )
+                            .selectable(false),
+                        );
+                        ui.add(Label::new(RichText::new(name).font(theme::strong(17.0))).selectable(false));
+                        ui.add(
+                            Label::new(RichText::new(text).color(theme::TEXT_DIM).size(13.0))
+                                .wrap()
+                                .selectable(false),
+                        );
                     });
             })
             .response
@@ -326,68 +377,199 @@ fn card(ui: &mut Ui, course: &str, name: &str, text: &str, enabled: bool) -> boo
     enabled && response.clicked()
 }
 
-/// Режим занятий ещё не выбран: карточки режимов.
+/// Выбор на первом экране: подпись, какая это настройка программы и два варианта — значение,
+/// название, пояснение. Слова те же, что у выборов первого экрана страницы ученика
+/// (`StandPlayerChoice`, `HomeSoundChoice`, `EditorAppChoice` программы MixPilot); где страница
+/// говорит о браузере, а дело в окне, сказано про окно.
+struct Choice {
+    legend: &'static str,
+    setting: Setting,
+    options: [(&'static str, &'static str, &'static str); 2],
+}
+
+const STAND_PLAYER: Choice = Choice {
+    legend: "На стенде записи играет",
+    setting: Setting::StandPlayer,
+    options: [
+        (
+            "native",
+            "Свой плеер MixPilot, без REAPER",
+            "записи идут прямо в USB пульта, REAPER не запускается. Проверочный срок: если что-то не \
+             так, верни REAPER здесь же",
+        ),
+        ("reaper", "REAPER", "как раньше: MixPilot запускает REAPER сам"),
+    ],
+};
+
+const HOME_SOUND: Choice = Choice {
+    legend: "Дома звук считает",
+    setting: Setting::HomeSound,
+    options: [
+        (
+            "native",
+            "Своя программа MixPilot",
+            "стемы, пульт и эффекты считает та же программа, что играет записи на стенде; окно только \
+             показывает урок. Проверочный срок: если звук не тот, верни браузер здесь же",
+        ),
+        ("browser", "Браузер", "как раньше: звук считает страница ученика"),
+    ],
+};
+
+const EDITOR_APP: Choice = Choice {
+    legend: "В курсе «Звукоредактор» работаем",
+    setting: Setting::EditorApp,
+    options: [
+        (
+            "native",
+            "В MixPilot Studio",
+            "свой редактор MixPilot: задание, проверки и подсказки прямо в его окне, REAPER не нужен. \
+             Проверочный срок: если что-то не так, верни REAPER здесь же",
+        ),
+        (
+            "reaper",
+            "В REAPER",
+            "как раньше: MixPilot запускает REAPER и следит за проектом",
+        ),
+    ],
+};
+
+/// Рамка с подписью на верхней линии, как `<fieldset>` с `<legend>` на странице ученика. Рамка
+/// рисуется под подписью и содержимым, когда их размер уже известен; под подписью линия
+/// прерывается.
+fn fieldset(ui: &mut Ui, legend: &str, add: impl FnOnce(&mut Ui)) {
+    let under = ui.painter().add(egui::Shape::Noop);
+    let left = ui.cursor().left();
+    let right = left + ui.available_width();
+    let size = theme::body_size(ui.style()) - 1.0;
+    let label = ui
+        .horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new(legend).size(size).color(theme::TEXT_DIM))
+        })
+        .inner;
+    let inside = egui::Frame::NONE
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 2,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+    let top = label.rect.center().y.round();
+    let frame = Rect::from_min_max(
+        egui::pos2(left, top),
+        egui::pos2(right, inside.response.rect.bottom()),
+    );
+    ui.painter().set(
+        under,
+        egui::Shape::Vec(vec![
+            egui::Shape::rect_stroke(frame, 8.0, Stroke::new(1.0, LINE), StrokeKind::Inside),
+            egui::Shape::rect_filled(label.rect.expand2(vec2(4.0, 0.0)), 0.0, theme::WINDOW),
+        ]),
+    );
+}
+
+/// Выбор на первом экране: кружок с названием и пояснение под ним, как `<label class="radio">`
+/// страницы; щелчок по пояснению тоже выбирает. Выбранное видно сразу, пока программа его
+/// сохраняет.
+fn choice(app: &StudentApp, ui: &mut Ui, choice: &Choice, actions: &mut Vec<Action>) {
+    let shown = app.shown(choice.setting);
+    let enabled = app.connected && !app.saving;
+    fieldset(ui, choice.legend, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let indent = (ui.spacing().icon_width + ui.spacing().icon_spacing).round() as i8;
+            let size = theme::body_size(ui.style()) - 1.5;
+            for (k, (value, name, text)) in choice.options.iter().enumerate() {
+                if k > 0 {
+                    ui.add_space(4.0);
+                }
+                let checked = shown == Some(*value);
+                // пояснение — сразу под названием, как `<small>` в `<label>` страницы
+                let spacing = ui.spacing().item_spacing.y;
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let radio = ui.radio(checked, *name);
+                ui.spacing_mut().item_spacing.y = spacing;
+                let note = egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: indent,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(RichText::new(*text).color(theme::TEXT_FAINT).size(size))
+                                .wrap()
+                                .selectable(false)
+                                .sense(Sense::click()),
+                        )
+                    })
+                    .inner;
+                if (radio.clicked() || note.clicked()) && !checked {
+                    actions.push(Action::Setting(choice.setting, (*value).to_string()));
+                }
+            }
+        });
+    });
+}
+
+/// Режим занятий ещё не выбран: первый экран, как у страницы ученика — карточки режимов и
+/// радиосистем, задания из курсов, выборы для поставленных режимов.
 pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
-    centered(ui, 620.0, |ui| {
+    centered(ui, MODE_PICKER_WIDTH, |ui| {
         journal::notice_box(app, ui, actions);
         title(ui);
+        ui.add_space(6.0);
         muted(ui, "Как занимаемся сегодня?");
-        ui.add_space(10.0);
+        ui.add_space(20.0);
         let modes = if status.modes.is_empty() {
             vec!["stand".to_string(), "home".to_string()]
         } else {
             status.modes.clone()
         };
         let enabled = app.connected && !app.saving;
+        let editor_app = app.shown(Setting::EditorApp);
         for mode in &modes {
-            let (course, name, text) = mode_card(mode, status.editor_app.as_deref());
-            if card(ui, course, name, text, enabled) {
+            let (course, name, text) = mode_card(mode, editor_app);
+            if card(ui, course, name, text, Tint::of(mode), enabled) {
                 actions.push(Action::PickMode(Some(mode.clone())));
             }
-            ui.add_space(4.0);
+            ui.add_space(8.0);
         }
+        // тренажёр радиосистем — страница в браузере
         if card(
             ui,
             "Радиосистемы",
             "Настройка радиомикрофонов",
-            "Sennheiser ew 500 G3: база, передатчик, антенны в зале и звук. Откроется в браузере",
+            "Sennheiser ew 500 G3: база, передатчик, антенны в зале и звук — без пульта и REAPER. \
+             Откроется в браузере",
+            Tint::Rf,
             app.connected,
         ) {
             actions.push(Action::Open("/rf".into()));
         }
-        ui.add_space(10.0);
+        ui.add_space(14.0);
         courses::card(app, ui, None, actions);
-        if modes.iter().any(|m| m == "home") {
-            sound_choice(app, ui, actions);
+        let installed = |mode: &str| modes.iter().any(|m| m == mode);
+        for (mode, setting) in [
+            ("stand", &STAND_PLAYER),
+            ("home", &HOME_SOUND),
+            ("editor", &EDITOR_APP),
+        ] {
+            if installed(mode) {
+                choice(app, ui, setting, actions);
+                ui.add_space(10.0);
+            }
         }
-        ui.add_space(10.0);
         small(
             ui,
             "Режим можно сменить на стартовом экране в любой момент, кроме урока.",
         );
         ui.add_space(6.0);
         journal::line(app, ui, actions, false);
-    });
-}
-
-/// Кто считает звук дома: выбор на первом экране.
-fn sound_choice(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
-    ui.label(RichText::new("Дома звук считает").font(theme::strong(14.0)));
-    let shown = app.sound_shown();
-    let native = shown.as_deref() == Some("native");
-    let enabled = app.connected && !app.saving;
-    ui.add_enabled_ui(enabled, |ui| {
-        if ui.radio(native, "Своя программа MixPilot").clicked() && !native {
-            actions.push(Action::Sound("native".into()));
-        }
-        small(
-            ui,
-            "стемы, пульт и эффекты считает та же программа, что играет записи на стенде; так работает и это окно",
-        );
-        if ui.radio(!native, "Браузер").clicked() && native {
-            actions.push(Action::Sound("browser".into()));
-        }
-        small(ui, "как раньше: звук считает страница ученика в браузере, а это окно молчит");
     });
 }
 
@@ -451,7 +633,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
     let connected = app.connected;
     let saving = app.saving;
     let busy = app.busy;
-    let shown_sound = app.sound_shown();
+    let native = app.shown(Setting::HomeSound) == Some("native");
     let gate = status.sign_in().cloned();
     centered(ui, 560.0, |ui| {
         journal::notice_box(app, ui, actions);
@@ -476,7 +658,6 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             }
         });
         ui.add_space(6.0);
-        let native = shown_sound.as_deref() == Some("native");
         if native {
             let device = status
                 .audio
@@ -502,7 +683,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                     .add_enabled(connected && !saving, primary("Считать своей программой"))
                     .clicked()
                 {
-                    actions.push(Action::Sound("native".into()));
+                    actions.push(Action::Setting(Setting::HomeSound, "native".into()));
                 }
             });
         }

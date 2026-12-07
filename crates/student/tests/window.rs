@@ -10,6 +10,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, Pos2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_student::link::{Event, Request};
+use mixpilot_student::model::Setting;
 use mixpilot_student::prefs::{Prefs, StartState};
 use serde_json::{json, Value};
 
@@ -40,7 +41,86 @@ fn waits_for_the_program_then_offers_the_modes() {
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/rf"]);
     // выбор звука для дома: окну нужна своя программа
     test.click("Своя программа MixPilot");
-    assert_eq!(test.requests(), [Request::HomeSound("native".into())]);
+    assert_eq!(
+        test.requests(),
+        [Request::Setting(Setting::HomeSound, "native".into())]
+    );
+}
+
+/// Выбран ли этот кружок выбора.
+fn checked(test: &common::Test, label: &str) -> bool {
+    test.window.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+#[test]
+fn the_first_screen_has_the_choices_of_the_page() {
+    let mut test = window(None);
+    test.hello(
+        json!({
+            "mode": null, "modes": ["stand", "home", "editor"],
+            "homeSound": "native", "standPlayer": "reaper", "editorApp": "native"
+        }),
+        Value::Null,
+        Value::Null,
+    );
+    // как на первом экране страницы ученика: плеер стенда, звук дома, редактор курса
+    assert!(test.shows("На стенде записи играет"));
+    assert!(test.shows("Дома звук считает"));
+    assert!(test.shows("В курсе «Звукоредактор» работаем"));
+    assert!(checked(&test, "REAPER"));
+    assert!(checked(&test, "Своя программа MixPilot"));
+    assert!(checked(&test, "В MixPilot Studio"));
+    assert!(test.shows("Звукоредактор: Монтаж, запись и сведение"));
+    assert!(test.shows(
+        "в MixPilot Studio, своём редакторе MixPilot: задание, проверки и подсказки прямо в его окне"
+    ));
+
+    // выбор виден сразу, пока программа его сохраняет; второй выбор ждёт, пока она не ответит
+    test.click("Свой плеер MixPilot, без REAPER");
+    assert_eq!(
+        test.requests(),
+        [Request::Setting(Setting::StandPlayer, "native".into())]
+    );
+    assert!(checked(&test, "Свой плеер MixPilot, без REAPER"));
+    test.click("В REAPER");
+    assert_eq!(test.requests(), Vec::<Request>::new());
+    test.arrive(vec![Event::Saved(Ok(()))]);
+    test.state(
+        json!({
+            "mode": null, "modes": ["stand", "home", "editor"],
+            "homeSound": "native", "standPlayer": "native", "editorApp": "native"
+        }),
+        Value::Null,
+    );
+    assert!(checked(&test, "Свой плеер MixPilot, без REAPER"));
+
+    // щелчок по пояснению тоже выбирает, карточка курса сразу говорит про REAPER
+    test.click("как раньше: MixPilot запускает REAPER и следит за проектом");
+    assert_eq!(
+        test.requests(),
+        [Request::Setting(Setting::EditorApp, "reaper".into())]
+    );
+    assert!(test.shows("Звукоредактор: Монтаж, запись и сведение в REAPER"));
+    // программа не сохранила: выбор возвращается к её состоянию, причина видна
+    test.arrive(vec![Event::Saved(Err(
+        "идёт урок — закончи его, потом меняй, в чём работать".into(),
+    ))]);
+    assert!(checked(&test, "В MixPilot Studio"));
+    assert!(test.shows("Звукоредактор: Монтаж, запись и сведение"));
+    assert!(test.shows_part("идёт урок"));
+}
+
+#[test]
+fn the_first_screen_shows_choices_only_for_installed_modes() {
+    let mut test = window(None);
+    test.hello(
+        json!({ "mode": null, "modes": ["home"], "homeSound": "native" }),
+        Value::Null,
+        Value::Null,
+    );
+    assert!(test.shows("Дома звук считает"));
+    assert!(!test.shows("На стенде записи играет"));
+    assert!(!test.shows("В курсе «Звукоредактор» работаем"));
 }
 
 #[test]
@@ -129,7 +209,10 @@ fn sound_in_the_browser_must_be_switched_first() {
     );
     test.requests();
     test.click("Считать своей программой");
-    assert_eq!(test.requests(), [Request::HomeSound("native".into())]);
+    assert_eq!(
+        test.requests(),
+        [Request::Setting(Setting::HomeSound, "native".into())]
+    );
     test.arrive(vec![Event::Saved(Ok(()))]);
     test.state(home_status(), Value::Null);
     assert!(!test
