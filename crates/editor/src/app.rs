@@ -248,6 +248,11 @@ impl EditorApp {
         self.lesson.as_ref()
     }
 
+    /// Кому слать вопросы ИИ из подсказок урока («Задать вопрос ИИ»). Без него окошка нет.
+    pub fn set_ask(&mut self, transport: Option<crate::ask::Transport>) {
+        self.pane.set_ask(transport);
+    }
+
     pub fn lesson_mut(&mut self) -> Option<&mut LessonRun> {
         self.lesson.as_mut()
     }

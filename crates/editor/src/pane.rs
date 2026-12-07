@@ -20,7 +20,10 @@ use mixpilot_editor_lesson::{Lesson, Severity};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod chats;
 mod tour;
+
+pub use chats::HintKey;
 
 /// Ширина, до которой уменьшается схема для панели. Экран уменьшает картинки грубо, поэтому
 /// мелкая копия готовится заранее и плавно.
@@ -94,6 +97,8 @@ pub struct Pane {
     tour_hidden: bool,
     /// Урок подсказками: где подсказка шага стояла на последнем кадре.
     tour_shown: Option<TourShown>,
+    /// Урок подсказками: «Задать вопрос ИИ» внизу подсказок, у каждой свой разговор.
+    chats: chats::Chats,
 }
 
 /// Где на кадре стояла подсказка шага в уроке подсказками.
@@ -296,8 +301,25 @@ impl Pane {
         *self = Pane {
             pictures: std::mem::take(&mut self.pictures),
             text: self.text,
+            chats: self.chats.fresh(),
             ..Pane::default()
         };
+    }
+
+    /// Кому слать вопросы ИИ из подсказок урока: без него окошка «Задать вопрос ИИ» нет.
+    /// Прежние разговоры забываются.
+    pub fn set_ask(&mut self, transport: Option<crate::ask::Transport>) {
+        self.chats = chats::Chats::new(transport);
+    }
+
+    /// Разговор с ИИ у подсказки `key`: вопросы и ответы по порядку.
+    pub fn chat(&self, key: HintKey) -> &[crate::ask::Turn] {
+        self.chats.turns(key)
+    }
+
+    /// Ждёт ли вопрос ИИ ответа.
+    pub fn asking(&self) -> bool {
+        self.chats.waiting()
     }
 
     /// Размер текста урока: во сколько раз он крупнее текста окна.

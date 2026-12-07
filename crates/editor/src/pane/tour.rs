@@ -10,8 +10,11 @@
 //! и всё окно под ним работает. Стоит она как окно: окна, открытые после неё (теория, эффекты,
 //! параметры проекта), встают поверх, а меню и вопросы окна поверх всегда.
 
-use super::{body, dim, finish_footer, primary, project_note, small, Pane, PaneAction, TourShown};
+use super::{
+    body, dim, finish_footer, primary, project_note, small, status_text, Pane, PaneAction, TourShown,
+};
 use crate::anchor;
+use crate::ask::Place;
 use crate::editor::Editor;
 use crate::lesson::{LessonRun, Stage};
 use crate::{markdown, theme};
@@ -109,6 +112,8 @@ impl Pane {
         editor: &Editor,
         actions: &mut Vec<PaneAction>,
     ) {
+        // ответы ИИ, пришедшие с прошлого кадра, — и у подсказок, которых сейчас не видно
+        self.chats.poll();
         if self.step != Some(session.active()) {
             // новый шаг: с первого объяснения, подсказка снова на виду, мини-тест закрыт
             self.step = Some(session.active());
@@ -152,7 +157,11 @@ impl Pane {
             Side::Above => (Align2::LEFT_BOTTOM, rect.left_bottom()),
             _ => (Align2::LEFT_TOP, rect.left_top()),
         };
-        let body_height = (screen.height() * 0.55).round();
+        // «Задать вопрос ИИ» внизу подсказки: на экзамене ИИ не подсказывает
+        let asks = self.chats.on() && session.regime() != Regime::Exam;
+        // окошку вопроса нужно место: текст подсказки тогда ниже
+        let body_height = (screen.height() * if asks { 0.4 } else { 0.55 }).round();
+        let talk_height = (screen.height() * 0.22).round();
         if let Some(target) = target {
             // рамка места — на слое подсказки, но раньше неё: над окном, а под самой подсказкой.
             // Когда рядом с местом подсказке не уместиться и она ложится на него, рамка не
@@ -186,6 +195,11 @@ impl Pane {
                         self.slide_footer(ui, session, actions);
                     } else {
                         self.task_footer(ui, run, session, editor, actions);
+                    }
+                    if asks {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        self.ask_box(ui, run, session, talk_height);
                     }
                 });
             });
@@ -323,6 +337,25 @@ impl Pane {
         });
     }
 
+    /// «Задать вопрос ИИ» у подсказки, что сейчас на виду: у объяснения или у задания. Кнопки
+    /// внизу подсказки могли её только что перелистнуть: подсказка берётся заново.
+    fn ask_box(&mut self, ui: &mut Ui, run: &LessonRun, session: &LessonSession, talk_height: f32) {
+        let step = session.step();
+        let slide = (self.tour_at < step.slides.len()).then_some(self.tour_at);
+        let text = match slide {
+            Some(at) => step.slides[at].text.clone(),
+            None => task_text(session),
+        };
+        let lesson = run.lesson();
+        let place = Place {
+            lesson_id: &lesson.id,
+            lesson_title: &lesson.title,
+            hint_title: &step.title,
+            hint_text: &text,
+        };
+        self.chats.show(ui, (session.active(), slide), place, talk_height);
+    }
+
     /// Убранная подсказка: строка с номером шага и кнопкой, которая её возвращает. Стоит в
     /// правом нижнем углу ленты.
     fn tour_pill(&mut self, ctx: &Context, session: &LessonSession) {
@@ -353,6 +386,25 @@ impl Pane {
                 });
             });
     }
+}
+
+/// Задание шага словами для ИИ: его текст и проверки с тем, выполнены ли они.
+fn task_text(session: &LessonSession) -> String {
+    let step = session.step();
+    let mut text = step.text.trim().to_string();
+    let checks: Vec<String> = session
+        .checks_of(&step.id)
+        .filter(|check| !check.message.trim().is_empty())
+        .map(|check| format!("- {} ({})", check.message.trim(), status_text(check.status)))
+        .collect();
+    if !checks.is_empty() {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Проверки задания:\n");
+        text.push_str(&checks.join("\n"));
+    }
+    text
 }
 
 /// Есть ли у шага задание после объяснений: текст, проверки или мини-тест.

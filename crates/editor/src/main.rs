@@ -10,6 +10,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use mixpilot_editor::app::EditorApp;
+use mixpilot_editor::ask;
 use mixpilot_editor::autosave::{self, Autosave};
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
@@ -167,6 +168,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
                     Clock::system(),
                     Arc::new(move || wake.request_repaint()),
                 ));
+                // «Задать вопрос ИИ» в подсказках: вопросы уходят MixPilot на этом компьютере
+                app.set_ask(ask::from_env(&env));
             }
             app.open_paths(&paths, &cc.egui_ctx);
             // запустили просто так: может быть, после сбоя остался несохранённый проект

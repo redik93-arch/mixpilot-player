@@ -11,6 +11,7 @@
 
 pub mod anchor;
 pub mod app;
+pub mod ask;
 pub mod autosave;
 pub mod collect;
 pub mod commands;
