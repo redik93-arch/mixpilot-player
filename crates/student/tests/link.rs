@@ -3,7 +3,7 @@
 //! и отвечает на запросы.
 
 use mixpilot_student::http::Address;
-use mixpilot_student::link::{Event, Remote, Request, Server, GONE};
+use mixpilot_student::link::{AccountCall, Event, JournalCall, Remote, Request, Server, GONE};
 use mixpilot_student::model::ServerMessage;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -22,6 +22,8 @@ struct Seen {
     requests: Vec<(String, String, String)>,
     /// Сколько раз окно подключалось по WebSocket.
     links: usize,
+    /// Как окно называло себя на каждой связи.
+    windows: Vec<String>,
 }
 
 struct FakeMixPilot {
@@ -88,6 +90,11 @@ fn websocket(stream: TcpStream, seen: &Mutex<Seen>, cut: &AtomicBool) {
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let command: Value = serde_json::from_str(text.as_str()).unwrap();
+                if command["type"] == "window" {
+                    let id = command["id"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().windows.push(id);
+                    continue;
+                }
                 if command["type"] == "transport" {
                     let reply = json!({ "type": "pos", "pos": 10.0, "play": true });
                     let _ = socket.send(Message::text(reply.to_string()));
@@ -160,6 +167,34 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
             400,
             "application/json",
             json!({ "error": "нельзя менять звук во время урока" }).to_string(),
+            false,
+        ),
+        ("POST", "/api/window-closed") => (204, "text/plain", String::new(), false),
+        ("POST", "/api/account/link") => (
+            400,
+            "application/json",
+            json!({ "error": "идёт урок — сначала закончи его" }).to_string(),
+            false,
+        ),
+        ("POST", "/api/account/forget") => (
+            200,
+            "application/json",
+            json!({ "ok": true, "unlinked": false }).to_string(),
+            false,
+        ),
+        ("POST", "/api/account/select" | "/api/journal/send" | "/api/journal/notice") => {
+            (200, "application/json", json!({ "ok": true }).to_string(), false)
+        }
+        ("GET", "/api/account/courses") => (
+            200,
+            "application/json",
+            json!({ "userId": "u-1", "at": 1765000000000.0_f64, "list": [{
+                "id": "c1", "title": "Звукооператор с нуля", "url": "https://mchat-ai.com/courses/c1",
+                "completed": false, "progress": { "done": 3, "total": 12, "percent": 25 },
+                "practice": [{ "lesson": "probe-1", "title": "Громкость", "state": "open", "passedAt": null,
+                    "courseLesson": { "id": "l4", "title": "Баланс", "url": null } }]
+            }] })
+            .to_string(),
             false,
         ),
         ("GET", "/api/theory/probe-1/%D0%B3%D0%B5%D0%B9%D0%BD.md") => (
@@ -243,6 +278,18 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
     assert_eq!(status.mode.as_deref(), Some("home"));
     assert_eq!(*pos, Some(3.5));
     assert!(woke.load(Ordering::Relaxed) >= 2, "окно будили");
+    // окно назвалось программе: так она узнает, что окно ученика открыто
+    wait_until("имени окна", || {
+        program.seen.lock().unwrap().windows.len() == 1
+    });
+    let window = program.seen.lock().unwrap().windows[0].clone();
+    assert!(
+        window.len() >= 8
+            && window
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "имя окна, какое принимает программа: {window}"
+    );
 
     // команда доходит, ответ приходит
     remote.send(json!({ "type": "transport", "action": "play" }));
@@ -310,6 +357,14 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
     });
     assert!(events.contains(&Event::Link(true)));
     assert_eq!(program.seen.lock().unwrap().links, 2);
+    // на новой связи окно называет себя снова, тем же именем
+    wait_until("имени окна после обрыва", || {
+        program.seen.lock().unwrap().windows.len() == 2
+    });
+    assert_eq!(
+        program.seen.lock().unwrap().windows,
+        [window.clone(), window.clone()]
+    );
     remote.send(json!({ "type": "finish" }));
     wait_until("команды после обрыва", || {
         program.seen.lock().unwrap().commands.len() == 2
@@ -321,6 +376,77 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
             json!({ "type": "finish" })
         ]
     );
+
+    // крестик: окно говорит программе, что его закрывают, тем же именем
+    remote.closing();
+    let last = program.seen.lock().unwrap().requests.last().cloned().unwrap();
+    assert_eq!(last, ("POST".into(), "/api/window-closed".into(), window));
+}
+
+#[test]
+fn sign_in_courses_and_the_journal_go_by_http() {
+    let program = FakeMixPilot::start();
+    let mut remote = Remote::connect(Address::local(program.port), Arc::new(|| {}));
+    wait_for(&mut remote, "связи", |e| *e == Event::Link(true));
+
+    remote.request(Request::Account(AccountCall::Link));
+    let events = wait_for(&mut remote, "отказа во входе", |e| {
+        matches!(e, Event::Done(..))
+    });
+    assert_eq!(
+        events.last().unwrap(),
+        &Event::Done(
+            Request::Account(AccountCall::Link),
+            Err("идёт урок — сначала закончи его".into())
+        )
+    );
+    remote.request(Request::Account(AccountCall::Forget("u-2".into())));
+    let events = wait_for(&mut remote, "ответа на «забыть»", |e| {
+        matches!(e, Event::Done(..))
+    });
+    let Event::Done(_, Ok(answer)) = events.last().unwrap() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        answer["unlinked"],
+        json!(false),
+        "сайт не узнал, что компьютер отключили"
+    );
+
+    remote.request(Request::Courses);
+    let events = wait_for(&mut remote, "заданий", |e| matches!(e, Event::Courses(_)));
+    let Event::Courses(Ok(reply)) = events.last().unwrap() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(reply.user_id.as_deref(), Some("u-1"));
+    let course = &reply.list.as_ref().unwrap()[0];
+    assert_eq!((course.progress.done, course.progress.total), (3, 12));
+    assert_eq!(course.practice[0].course_lesson.title, "Баланс");
+
+    remote.request(Request::Journal(JournalCall::Refuse));
+    let events = wait_for(&mut remote, "журнала", |e| matches!(e, Event::Done(..)));
+    assert!(matches!(
+        events.last().unwrap(),
+        Event::Done(Request::Journal(JournalCall::Refuse), Ok(_))
+    ));
+    let requests = program.seen.lock().unwrap().requests.clone();
+    let tail: Vec<_> = requests[requests.len() - 2..]
+        .iter()
+        .map(|(method, path, body)| format!("{method} {path} {body}"))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "POST /api/journal/send {\"on\":false}",
+            "POST /api/journal/notice {}"
+        ],
+        "«Не отправлять»: сначала выключить, потом закрыть предупреждение"
+    );
+    assert!(requests.contains(&(
+        "POST".into(),
+        "/api/account/forget".into(),
+        r#"{"userId":"u-2"}"#.into()
+    )));
 }
 
 #[test]

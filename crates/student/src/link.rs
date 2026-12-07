@@ -6,7 +6,7 @@
 //! он подключается снова.
 
 use crate::http::{self, Address};
-use crate::model::{LessonListItem, ServerMessage};
+use crate::model::{CoursesReply, LessonListItem, ServerMessage};
 use mixpilot_video::mp4::{self, Timeline};
 use mixpilot_video::Source;
 use serde_json::{json, Value};
@@ -22,6 +22,8 @@ use tungstenite::{Message, WebSocket};
 const RETRY: Duration = Duration::from_secs(1);
 /// Как часто поток связи проверяет, нет ли команды от окна.
 const POLL: Duration = Duration::from_millis(20);
+/// Сколько окно, которое закрывают, ждёт, пока программа примет «окно закрыто».
+const GOODBYE: Duration = Duration::from_secs(2);
 
 /// Что окно просит у программы по HTTP. Ответ приходит событием.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,40 @@ pub enum Request {
     HomeSound(String),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
+    /// Кнопка входа через MChat.
+    Account(AccountCall),
+    /// Задания из курсов вошедшего ученика.
+    Courses,
+    /// Спросить сайт о заданиях из курсов заново.
+    RefreshCourses,
+    /// Журнал работы программы в MChat.
+    Journal(JournalCall),
+}
+
+/// Кнопки входа через MChat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountCall {
+    /// «Войти через MChat»: получить код и ждать подтверждения на сайте.
+    Link,
+    /// Убрать код с экрана.
+    Cancel,
+    /// Выбрать себя из списка тех, кто уже входил на этом компьютере (без интернета).
+    Select(String),
+    /// «Сменить ученика»: никто не вошёл, список остаётся.
+    SignOut,
+    /// «Выйти и забыть на этом компьютере»: отключить компьютер на сайте и убрать из списка.
+    Forget(String),
+}
+
+/// Журнал работы программы в MChat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalCall {
+    /// Предупреждение об отправке прочитано.
+    Seen,
+    /// Отправлять журнал или нет.
+    Send(bool),
+    /// «Не отправлять» в предупреждении: выключить отправку, и предупреждение прочитано.
+    Refuse,
 }
 
 /// Что пришло от программы.
@@ -46,6 +82,11 @@ pub enum Event {
     /// Режим или настройка звука сохранены (или нет, и почему).
     Saved(Result<(), String>),
     Theory(Result<String, String>),
+    /// Задания из курсов MChat.
+    Courses(Result<CoursesReply, String>),
+    /// Программа ответила на кнопку входа, журнала или заданий: что она ответила (или почему
+    /// не вышло).
+    Done(Request, Result<Value, String>),
 }
 
 /// Чем открывать видео урока: путь на сервере программы → кадры. Вызывается в потоке видео.
@@ -64,11 +105,29 @@ pub trait Server {
     fn url(&self, path: &str) -> String;
     /// Чем открывать видео урока.
     fn video(&self) -> VideoOpener;
+    /// Окно закрывают крестиком: сказать программе, что ученик ушёл, — она закончит урок и
+    /// выйдет, если окно не вернётся за несколько секунд. Перезапуск окна выходом не считается:
+    /// новое окно называет себя сразу.
+    fn closing(&mut self);
+}
+
+/// Имя окна для программы, одно на запуск: «окно закрыто» программа принимает только от окна,
+/// которое назвалось ей по WebSocket, — так чужая страница не закроет MixPilot.
+pub fn window_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(now.as_nanos());
+    }
+    format!("window-{:016x}", hasher.finish())
 }
 
 /// Настоящая программа MixPilot на этом компьютере.
 pub struct Remote {
     address: Address,
+    /// Имя окна для программы.
+    window: String,
     events: Receiver<Event>,
     sender: Sender<Event>,
     commands: Sender<String>,
@@ -82,15 +141,20 @@ impl Remote {
         let (sender, events) = mpsc::channel();
         let (commands, queue) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let window = window_id();
         {
             let (address, sender, wake, stop) = (address.clone(), sender.clone(), wake.clone(), stop.clone());
+            // окно называет себя программе на каждой новой связи: так программа знает, что окно
+            // ученика открыто, и после крестика не ждёт его зря
+            let hello = json!({ "type": "window", "id": window }).to_string();
             std::thread::Builder::new()
                 .name("связь с MixPilot".into())
-                .spawn(move || keep_linked(&address, &sender, &queue, &*wake, &stop))
+                .spawn(move || keep_linked(&address, &hello, &sender, &queue, &*wake, &stop))
                 .expect("поток связи");
         }
         Remote {
             address,
+            window,
             events,
             sender,
             commands,
@@ -137,6 +201,11 @@ impl Server for Remote {
             mixpilot_video::open(&address.url(path), timeline)
         })
     }
+
+    fn closing(&mut self) {
+        // программы уже нет — сказать некому, окно закрывается и так
+        let _ = http::post_text(&self.address, "/api/window-closed", &self.window, GOODBYE);
+    }
 }
 
 /// Время кадров видео по его заголовку MP4: заголовок читается кусками по HTTP.
@@ -154,14 +223,17 @@ pub const GONE: &str =
 
 /// Выполнить запрос и сложить ответ в событие.
 fn answer(address: &Address, request: Request) -> Event {
-    let post = |path: &str, body: Value| -> Result<(), String> {
+    // ответ программы: JSON из тела (пустое тело — `null`) или её слова, что не так
+    let call = |path: &str, body: Value| -> Result<Value, String> {
         let response = http::post_json(address, path, &body.to_string()).map_err(|_| GONE.to_string())?;
         if response.ok() {
-            Ok(())
+            Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
         } else {
             Err(response.error())
         }
     };
+    let post = |path: &str, body: Value| call(path, body).map(|_| ());
+    let done = |request: Request, result: Result<Value, String>| Event::Done(request, result);
     match request {
         Request::Lessons => Event::Lessons(
             http::get(address, "/api/lessons")
@@ -194,12 +266,47 @@ fn answer(address: &Address, request: Request) -> Event {
                 }
             }),
         ),
+        Request::Account(what) => {
+            let result = match &what {
+                AccountCall::Link => call("/api/account/link", json!({})),
+                AccountCall::Cancel => call("/api/account/link/cancel", json!({})),
+                AccountCall::Select(user) => call("/api/account/select", json!({ "userId": user })),
+                AccountCall::SignOut => call("/api/account/signout", json!({})),
+                AccountCall::Forget(user) => call("/api/account/forget", json!({ "userId": user })),
+            };
+            done(Request::Account(what), result)
+        }
+        Request::Courses => Event::Courses(
+            http::get(address, "/api/account/courses")
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if !response.ok() {
+                        return Err(response.error());
+                    }
+                    serde_json::from_slice(&response.body)
+                        .map_err(|e| format!("непонятный ответ о заданиях из курсов: {e}"))
+                }),
+        ),
+        Request::RefreshCourses => done(
+            Request::RefreshCourses,
+            call("/api/account/courses/refresh", json!({})),
+        ),
+        Request::Journal(what) => {
+            let result = match what {
+                JournalCall::Seen => call("/api/journal/notice", json!({})),
+                JournalCall::Send(on) => call("/api/journal/send", json!({ "on": on })),
+                JournalCall::Refuse => call("/api/journal/send", json!({ "on": false }))
+                    .and_then(|_| call("/api/journal/notice", json!({}))),
+            };
+            done(Request::Journal(what), result)
+        }
     }
 }
 
 /// Поток связи: подключиться, слушать, отдавать команды; пропала связь — подключиться снова.
 fn keep_linked(
     address: &Address,
+    hello: &str,
     events: &Sender<Event>,
     queue: &Receiver<String>,
     wake: &(dyn Fn() + Send + Sync),
@@ -216,6 +323,11 @@ fn keep_linked(
         if let Ok(mut socket) = open(address) {
             // команды, нажатые без связи, не выполняются
             while queue.try_recv().is_ok() {}
+            if socket.send(Message::text(hello)).is_err() {
+                let _ = socket.close(None);
+                std::thread::sleep(RETRY);
+                continue;
+            }
             if !tell(Event::Link(true)) {
                 return;
             }

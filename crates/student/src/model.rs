@@ -62,6 +62,15 @@ pub struct Status {
     /// программы старше этого поля нет, и фейдеры в окне только показывают.
     #[serde(deserialize_with = "or_default")]
     pub mixer_set_db: bool,
+    /// Вход через MChat (MixPilot 0.9.0 и новее): кто вошёл, кто входил раньше, идёт ли вход по
+    /// коду. У программы старше поля нет, и ученик называет себя сам.
+    pub account: Option<Account>,
+    /// Журнал работы программы в MChat: уходит ли, видели ли предупреждение.
+    pub journal: Option<Journal>,
+    /// Очередь отправки в MChat: итоги уроков, которые ещё не ушли.
+    pub outbox: Option<Outbox>,
+    /// Итог последнего урока для MChat; `None` — урок шёл без входа или его ещё не было.
+    pub result: Option<LessonResult>,
 }
 
 impl Status {
@@ -69,6 +78,244 @@ impl Status {
     pub fn native_sound(&self) -> bool {
         self.home_sound.as_deref() == Some("native")
     }
+
+    /// Вход через MChat обязателен, а никто не вошёл: дальше экрана входа программа не пускает.
+    pub fn needs_sign_in(&self) -> bool {
+        self.account
+            .as_ref()
+            .is_some_and(|a| a.required && a.active.is_none())
+    }
+
+    /// Вход через MChat, если он нужен в этом запуске программы (не нужен он только в пробном
+    /// режиме без адреса MChat).
+    pub fn sign_in(&self) -> Option<&Account> {
+        self.account.as_ref().filter(|a| a.required)
+    }
+
+    /// Ученик, который вошёл через MChat; `None` — никто не вошёл или вход не нужен.
+    pub fn signed_in(&self) -> Option<&Person> {
+        self.sign_in().and_then(|a| a.active.as_ref())
+    }
+}
+
+/// Вход через MChat. Токенов здесь нет: окно знает только, кто вошёл.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Account {
+    /// Без входа урок не начнётся.
+    #[serde(deserialize_with = "or_default")]
+    pub required: bool,
+    /// Адрес MChat задан: войти можно.
+    #[serde(deserialize_with = "or_default")]
+    pub enabled: bool,
+    /// Сайт для подписи: «mchat-ai.com».
+    pub site: Option<String>,
+    /// Кто вошёл.
+    pub active: Option<Person>,
+    /// Кто входил на этом компьютере, недавние первыми.
+    #[serde(deserialize_with = "or_default")]
+    pub profiles: Vec<Profile>,
+    /// Вход по коду.
+    #[serde(deserialize_with = "or_default")]
+    pub link: Link,
+    /// Задания из курсов вошедшего: номер изменения и спрашивают ли сайт сейчас. Сами задания —
+    /// отдельным запросом.
+    pub courses: Option<CoursesState>,
+}
+
+/// Ученик, который вошёл.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Person {
+    #[serde(deserialize_with = "or_default")]
+    pub user_id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub display_name: String,
+    pub username: Option<String>,
+}
+
+/// Ученик, который уже входил на этом компьютере.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Profile {
+    #[serde(deserialize_with = "or_default")]
+    pub user_id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub display_name: String,
+    pub username: Option<String>,
+    /// Компьютер подключён к ученику; `false` — его отключили на сайте, нужен вход заново.
+    #[serde(deserialize_with = "or_default")]
+    pub linked: bool,
+}
+
+/// Вход по коду: код на экране, ученик подтверждает его со своего телефона.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Link {
+    /// `idle` — входа никто не просил; `starting` — просим код у сайта; `waiting` — код на
+    /// экране; `denied` — на сайте нажали «Это не я»; `expired` — код истёк; `closed` — раздел
+    /// «Обучение» закрыт; `error` — сайт отказал.
+    #[serde(deserialize_with = "or_default")]
+    pub phase: String,
+    /// «1234-5678».
+    pub code: Option<String>,
+    /// Адрес для QR-кода.
+    pub url: Option<String>,
+    /// Где код вводят руками.
+    pub manual_url: Option<String>,
+    /// Когда код истечёт, мс с 1970 года.
+    pub expires_at: Option<f64>,
+    /// Почему не вышло или почему ждём дольше обычного.
+    pub note: Option<String>,
+}
+
+/// Задания из курсов: что о них известно.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CoursesState {
+    /// Номер изменения: сменился — задания пора перечитать.
+    #[serde(deserialize_with = "or_default")]
+    pub rev: u64,
+    /// Сайт спрашивают сейчас.
+    #[serde(deserialize_with = "or_default")]
+    pub checking: bool,
+    /// Сайт о них уже ответил в этом запуске программы.
+    #[serde(deserialize_with = "or_default")]
+    pub known: bool,
+}
+
+/// Журнал работы программы в MChat.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Journal {
+    /// Есть адрес MChat.
+    #[serde(deserialize_with = "or_default")]
+    pub enabled: bool,
+    /// Человек не против: журнал уходит.
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    /// Предупреждение об отправке уже видели.
+    #[serde(deserialize_with = "or_default")]
+    pub notice_seen: bool,
+    /// Когда журнал ушёл в последний раз (ISO).
+    pub last_sent_at: Option<String>,
+    /// Почему сейчас не уходит.
+    pub error: Option<String>,
+}
+
+/// Очередь отправки в MChat.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Outbox {
+    #[serde(deserialize_with = "or_default")]
+    pub enabled: bool,
+    /// Лежат в очереди.
+    #[serde(deserialize_with = "or_default")]
+    pub pending: u32,
+    /// Из них ждут входа ученика.
+    #[serde(deserialize_with = "or_default")]
+    pub waiting: u32,
+    /// Почему сейчас не отправляется.
+    pub error: Option<String>,
+}
+
+/// Итог урока для MChat.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LessonResult {
+    /// `queued` — в очереди, `sent` — принят сайтом, `failed` — не собран или сайт отказал.
+    #[serde(deserialize_with = "or_default")]
+    pub state: String,
+    pub error: Option<String>,
+    /// В очереди и ждёт входа: компьютер отключили от ученика на сайте.
+    #[serde(deserialize_with = "or_default")]
+    pub needs_sign_in: bool,
+    /// Сайт засчитал практику.
+    pub credited: Option<Credited>,
+}
+
+/// Что засчитал сайт: сколько уроков курсов закрылось и сколько курсов пройдено целиком.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Credited {
+    #[serde(deserialize_with = "or_default")]
+    pub lessons: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub courses: u32,
+}
+
+/// Задания из курсов MChat (`GET /api/account/courses`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CoursesReply {
+    /// Чьи это задания.
+    pub user_id: Option<String>,
+    /// `None` — сайт в этом запуске о них ещё не ответил.
+    pub list: Option<Vec<Course>>,
+    /// Когда сайт ответил, мс с 1970 года.
+    pub at: Option<f64>,
+}
+
+/// Курс с практикой в MixPilot.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Course {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub title: String,
+    /// Страница курса на сайте.
+    pub url: Option<String>,
+    /// Курс пройден целиком.
+    #[serde(deserialize_with = "or_default")]
+    pub completed: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub progress: Progress,
+    /// Задания по порядку курса.
+    #[serde(deserialize_with = "or_default")]
+    pub practice: Vec<CourseTask>,
+}
+
+/// Прогресс курса, как его считает сайт.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    #[serde(deserialize_with = "or_default")]
+    pub done: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub total: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub percent: f64,
+}
+
+/// Задание курса: пройти урок MixPilot.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CourseTask {
+    /// Урок MixPilot.
+    #[serde(deserialize_with = "or_default")]
+    pub lesson: String,
+    /// Название урока по каталогу сайта.
+    pub title: Option<String>,
+    /// Урок курса на сайте.
+    #[serde(deserialize_with = "or_default")]
+    pub course_lesson: CourseLesson,
+    /// `passed` — сдано, `open` — можно проходить, `locked` — урок курса ещё закрыт.
+    #[serde(deserialize_with = "or_default")]
+    pub state: String,
+    /// Когда сдано (ISO).
+    pub passed_at: Option<String>,
+}
+
+/// Урок курса на сайте.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct CourseLesson {
+    #[serde(deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub title: String,
+    pub url: Option<String>,
 }
 
 /// Своя программа звука MixPilot.

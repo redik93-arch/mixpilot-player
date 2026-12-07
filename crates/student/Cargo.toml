@@ -34,6 +34,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Связь с программой MixPilot по WebSocket. Программа на этом же компьютере, шифрование не нужно.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# QR-код для входа через MChat и для планшета: генератор Nayuki, как у страницы ученика.
+qrcodegen = "1.8"
+# Время по часам компьютера: «на 14:05», «сдано 5 декабря».
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }

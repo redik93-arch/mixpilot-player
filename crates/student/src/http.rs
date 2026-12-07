@@ -104,23 +104,38 @@ pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Re
 }
 
 pub fn post_json(address: &Address, path: &str, body: &str) -> io::Result<Response> {
-    exchange(
+    post(address, path, "application/json", body, TIMEOUT)
+}
+
+/// Короткий текст, ответ ждём не дольше `timeout`: так окно, которое закрывают, прощается с
+/// программой.
+pub fn post_text(address: &Address, path: &str, body: &str, timeout: Duration) -> io::Result<Response> {
+    post(address, path, "text/plain; charset=utf-8", body, timeout)
+}
+
+fn post(address: &Address, path: &str, kind: &str, body: &str, timeout: Duration) -> io::Result<Response> {
+    exchange_within(
         address,
         &format!(
-            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: {kind}\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
             address.host,
             address.port,
             body.len()
         ),
         body.as_bytes(),
+        timeout,
     )
 }
 
 fn exchange(address: &Address, head: &str, body: &[u8]) -> io::Result<Response> {
+    exchange_within(address, head, body, TIMEOUT)
+}
+
+fn exchange_within(address: &Address, head: &str, body: &[u8], timeout: Duration) -> io::Result<Response> {
     let mut stream = TcpStream::connect((address.host.as_str(), address.port))?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     let mut raw = Vec::new();

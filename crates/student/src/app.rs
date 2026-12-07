@@ -1,7 +1,9 @@
 //! Окно ученика: последнее состояние программы MixPilot, что из него показать и что отправить
 //! программе в ответ на щелчки и клавиши.
 
-use crate::link::{Event, Request, Server};
+use crate::account::{self, Forget, SignIn};
+use crate::courses;
+use crate::link::{AccountCall, Event, JournalCall, Request, Server};
 use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
 use crate::prefs::{Prefs, StartState};
@@ -75,6 +77,29 @@ pub struct StartForm {
     pub start_state: StartState,
 }
 
+/// Список уроков программы.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum LessonList {
+    /// Ещё не спрашивали — или связь пропадала, и программа могла смениться.
+    #[default]
+    Unknown,
+    /// Спросили, ждём ответа.
+    Loading,
+    /// Все уроки программы, обоих курсов.
+    Ready(Vec<LessonListItem>),
+    Failed(String),
+}
+
+impl LessonList {
+    /// Все уроки, какие уже известны.
+    pub(crate) fn all(&self) -> &[LessonListItem] {
+        match self {
+            LessonList::Ready(list) => list,
+            _ => &[],
+        }
+    }
+}
+
 /// Открытая теория: текст приходит от программы не сразу.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Theory {
@@ -100,6 +125,23 @@ pub(crate) enum Action {
     Knob(Knob),
     /// Сдвинуть видео относительно звука, мс.
     Calibrate(i32),
+    /// Кнопка входа через MChat.
+    Account(AccountCall),
+    /// Спросить, убрать ли ученика с этого компьютера.
+    AskForget {
+        user: String,
+        name: String,
+    },
+    /// Закрыть этот вопрос.
+    CloseForget,
+    /// Спросить сайт о заданиях из курсов заново.
+    RefreshCourses,
+    /// Поставить урок в список «Урок».
+    PickLesson(String),
+    /// Журнал работы программы в MChat.
+    Journal(JournalCall),
+    /// Открыть страницу сайта в браузере (курс, урок курса).
+    OpenSite(String),
 }
 
 pub struct StudentApp {
@@ -122,9 +164,16 @@ pub struct StudentApp {
     /// Калибровка видео, мс: на столько видео сдвинуто относительно звука.
     pub(crate) calib_ms: i32,
     pub(crate) clock: Clock,
-    /// Список уроков: `None` — ещё не спрашивали.
-    pub(crate) lessons: Option<Result<Vec<LessonListItem>, String>>,
+    /// Список уроков.
+    pub(crate) lessons: LessonList,
     pub(crate) form: StartForm,
+    /// Вход через MChat: какая кнопка ждёт ответа, что не вышло.
+    pub(crate) sign_in: SignIn,
+    /// Задания из курсов MChat.
+    pub(crate) courses: courses::Board,
+    /// Выключатель журнала ждёт ответа программы.
+    pub(crate) journal_busy: bool,
+    pub(crate) journal_error: Option<String>,
     prefs_file: Option<PathBuf>,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
@@ -172,13 +221,17 @@ impl StudentApp {
             hint_height: 34.0,
             calib_ms: prefs.calib_ms,
             clock: Clock::default(),
-            lessons: None,
+            lessons: LessonList::Unknown,
             form: StartForm {
                 student: prefs.student,
                 lesson: String::new(),
                 start_state: prefs.start_state,
             },
             prefs_file,
+            sign_in: SignIn::default(),
+            courses: courses::Board::default(),
+            journal_busy: false,
+            journal_error: None,
             busy: false,
             saving: false,
             wanted_sound: None,
@@ -207,6 +260,11 @@ impl StudentApp {
         &self.form
     }
 
+    /// Окно закрывают: сказать программе, что ученик ушёл. Вызывается при выходе.
+    pub fn closing(&mut self) {
+        self.server.closing();
+    }
+
     /// Дома, без пульта: этот режим окно и ведёт.
     pub(crate) fn home(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.home)
@@ -228,17 +286,48 @@ impl StudentApp {
         for event in self.server.events() {
             self.apply(event);
         }
+        self.follow_courses();
+    }
+
+    /// Задания из курсов перечитываются, когда вошёл другой ученик или программа говорит, что они
+    /// сменились: в состоянии, которое приходит пять раз в секунду, их самих нет.
+    fn follow_courses(&mut self) {
+        let wanted = self.status.as_ref().and_then(|status| {
+            let account = status.sign_in()?;
+            Some((account.active.as_ref()?.user_id.clone(), account.courses?.rev))
+        });
+        if wanted == self.courses.asked {
+            return;
+        }
+        if wanted.is_none() {
+            self.courses.reply = None;
+        }
+        if wanted.is_some() && self.connected {
+            self.server.request(Request::Courses);
+        }
+        self.courses.asked = wanted;
+    }
+
+    /// Спросить уроки, если их ещё не спрашивали.
+    fn want_lessons(&mut self) {
+        if self.lessons == LessonList::Unknown && self.connected {
+            self.lessons = LessonList::Loading;
+            self.server.request(Request::Lessons);
+        }
     }
 
     fn apply(&mut self, event: Event) {
         match event {
             Event::Link(up) => {
                 self.connected = up;
-                // программа могла перезапуститься с другими уроками
-                self.lessons = None;
+                // программа могла перезапуститься с другими уроками и заданиями
+                self.lessons = LessonList::Unknown;
+                self.courses.asked = None;
                 if !up {
                     self.busy = false;
                     self.saving = false;
+                    self.sign_in.busy = None;
+                    self.journal_busy = false;
                     // замершие метры врут: пульт вернётся с первым сообщением программы
                     self.mirror = None;
                     self.knob_waiting.clear();
@@ -247,17 +336,16 @@ impl StudentApp {
             Event::Message(message) => self.message(message),
             Event::Lessons(result) => {
                 if let Ok(list) = &result {
-                    let known = list.iter().any(|l| l.id == self.form.lesson && l.error.is_none());
+                    let usable = |l: &&LessonListItem| l.for_operator() && l.error.is_none();
+                    let known = list.iter().filter(usable).any(|l| l.id == self.form.lesson);
                     if !known {
-                        self.form.lesson = list
-                            .iter()
-                            .find(|l| l.error.is_none())
-                            .map(|l| l.id.clone())
-                            .unwrap_or_default();
+                        self.form.lesson = list.iter().find(usable).map(|l| l.id.clone()).unwrap_or_default();
                     }
                 }
-                self.lessons =
-                    Some(result.map(|list| list.into_iter().filter(LessonListItem::for_operator).collect()));
+                self.lessons = match result {
+                    Ok(list) => LessonList::Ready(list),
+                    Err(why) => LessonList::Failed(why),
+                };
             }
             Event::Saved(result) => {
                 self.saving = false;
@@ -272,6 +360,30 @@ impl StudentApp {
                     theory.text = Some(result.unwrap_or_else(|why| why));
                 }
             }
+            // не пришли — программа перезапускается: придут со следующим изменением
+            Event::Courses(result) => {
+                if let Ok(reply) = result {
+                    self.courses.reply = Some(reply);
+                }
+            }
+            Event::Done(Request::Account(call), result) => {
+                self.sign_in.busy = None;
+                match result {
+                    Ok(answer) => {
+                        let unlinked = answer.get("unlinked").and_then(Value::as_bool);
+                        if matches!(call, AccountCall::Forget(_)) && unlinked == Some(false) {
+                            self.sign_in.note = Some(account::NOT_UNLINKED.into());
+                        }
+                    }
+                    Err(why) => self.sign_in.error = Some(why),
+                }
+            }
+            Event::Done(Request::RefreshCourses, result) => self.courses.error = result.err(),
+            Event::Done(Request::Journal(_), result) => {
+                self.journal_busy = false;
+                self.journal_error = result.err();
+            }
+            Event::Done(..) => {}
         }
     }
 
@@ -376,6 +488,31 @@ impl StudentApp {
             }
             Action::DismissError => self.error = None,
             Action::Knob(knob) => self.knob(knob),
+            Action::Account(call) => {
+                self.sign_in.busy = Some(call.clone());
+                self.sign_in.error = None;
+                self.sign_in.note = None;
+                self.server.request(Request::Account(call));
+            }
+            Action::AskForget { user, name } => self.sign_in.forget = Some(Forget { user, name }),
+            Action::CloseForget => self.sign_in.forget = None,
+            Action::RefreshCourses => {
+                self.courses.error = None;
+                self.server.request(Request::RefreshCourses);
+            }
+            Action::PickLesson(id) => self.form.lesson = id,
+            Action::Journal(call) => {
+                self.journal_busy = true;
+                self.journal_error = None;
+                self.server.request(Request::Journal(call));
+            }
+            // адрес пришёл с сайта: в браузер уходят только страницы, ни файлы, ни программы
+            Action::OpenSite(url) => {
+                let lower = url.to_ascii_lowercase();
+                if lower.starts_with("https://") || lower.starts_with("http://") {
+                    (self.opener)(&url);
+                }
+            }
             Action::Calibrate(by) => {
                 self.calib_ms = (self.calib_ms + by).clamp(-2000, 2000);
                 if let Some(file) = &self.prefs_file {
@@ -450,11 +587,31 @@ impl StudentApp {
         }
     }
 
+    /// Кто садится за урок: вошедший через MChat ученик, а без входа (пробный режим без адреса
+    /// MChat, программа старше 0.9.0) — имя с экрана.
+    pub(crate) fn student_name(&self) -> String {
+        match self.status.as_ref().and_then(Status::sign_in) {
+            Some(account) => account
+                .active
+                .as_ref()
+                .map(|who| who.display_name.clone())
+                .unwrap_or_default(),
+            None => self.form.student.trim().to_string(),
+        }
+    }
+
     fn start(&mut self) {
-        let student = self.form.student.trim().to_string();
+        let student = self.student_name();
+        let typed = self.status.as_ref().and_then(Status::sign_in).is_none();
         if let Some(file) = &self.prefs_file {
+            // имя с экрана запоминается, имя из MChat — нет: оно приходит со входом
+            let remembered = if typed {
+                student.clone()
+            } else {
+                Prefs::load(file).student
+            };
             let prefs = Prefs {
-                student: student.clone(),
+                student: remembered,
                 start_state: self.form.start_state,
                 calib_ms: self.calib_ms,
             };
@@ -503,11 +660,16 @@ impl StudentApp {
         }
     }
 
+    /// Открыто окно поверх экрана (теория, вопрос): клавиши урока молчат.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.theory.is_some() || self.sign_in.forget.is_some()
+    }
+
     /// Клавиши урока: пробел — старт и стоп, стрелки — на 5 секунд (с Shift на 30), PageUp и
     /// PageDown — к соседнему шагу.
     fn keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let mut actions = Vec::new();
-        if !self.running() || !self.home() || self.theory.is_some() || ctx.egui_wants_keyboard_input() {
+        if !self.running() || !self.home() || self.dialog_open() || ctx.egui_wants_keyboard_input() {
             return actions;
         }
         let pos = self.clock.now();
@@ -592,6 +754,7 @@ impl StudentApp {
                 }
             });
         self.theory_window(&ctx, &mut actions);
+        account::forget_dialog(self, &ctx, &mut actions);
 
         for action in actions {
             self.act(action);
@@ -607,23 +770,33 @@ impl StudentApp {
             screens::connecting(ui, self.connected);
             return;
         };
+        let session = self.session.clone();
+        let lesson_on = session.as_ref().is_some_and(|s| s.running() || s.finished());
+        // MixPilot начинается со входа через MChat: пока никто не вошёл, дальше этого экрана не
+        // пускаем. Идущий и законченный урок экран входа не прячет — их ученик записан при старте
+        if status.needs_sign_in() && !lesson_on {
+            if let Some(account) = status.account.clone() {
+                account::screen(self, ui, &account, actions);
+                return;
+            }
+        }
         if status.mode.is_none() {
+            // названия уроков нужны заданиям из курсов
+            if status.signed_in().is_some() {
+                self.want_lessons();
+            }
             screens::mode_picker(self, ui, &status, actions);
             return;
         }
-        let session = self.session.clone();
         if !status.home || session.as_ref().is_some_and(Session::for_editor) {
             screens::elsewhere(self, ui, &status, actions);
             return;
         }
         match session {
-            Some(session) if session.finished() => screens::finished(ui, &session, actions),
+            Some(session) if session.finished() => screens::finished(self, ui, &session, actions),
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
             _ => {
-                if self.lessons.is_none() && self.connected {
-                    self.lessons = Some(Ok(Vec::new()));
-                    self.server.request(Request::Lessons);
-                }
+                self.want_lessons();
                 screens::start(self, ui, &status, actions);
             }
         }
@@ -793,5 +966,9 @@ impl StudentApp {
 impl eframe::App for StudentApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.closing();
     }
 }

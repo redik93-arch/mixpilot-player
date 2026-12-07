@@ -13,8 +13,8 @@
 mod common;
 
 use common::{
-    at_start, home_status, in_lesson, lesson, lessons_event, mixer, session, status_with, window,
-    window_sized, Test,
+    at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
+    status_with, window, window_sized, Test,
 };
 use egui::{Color32, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -195,4 +195,44 @@ fn a_video_that_does_not_open() {
     test.hello(status, lesson(), session("running", 1, 52.0));
     with_mixer(&mut test, session("running", 1, 52.0));
     shoot(&mut test, "13-видео-не-открылось.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn signing_in_through_mchat() {
+    let mut test = window(None);
+    test.hello(signed_status(None), Value::Null, Value::Null);
+    shoot(&mut test, "14-вход-через-mchat.png");
+
+    let mut status = signed_status(None);
+    status["account"]["profiles"] = json!([]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    status["account"]["link"] = json!({
+        "phase": "waiting", "code": "4821-0937", "url": "https://mchat-ai.com/link?c=48210937",
+        "manualUrl": "https://mchat-ai.com/link", "expiresAt": now + 540_000.0, "note": null,
+    });
+    let mut test = window(None);
+    test.hello(status, Value::Null, Value::Null);
+    shoot(&mut test, "15-код-для-телефона.png");
+
+    let mut test = window(None);
+    test.hello(
+        signed_status(Some(("u-1", "Аня Смирнова"))),
+        Value::Null,
+        Value::Null,
+    );
+    test.arrive(vec![lessons_event(), courses_reply()]);
+    shoot(&mut test, "16-старт-ученик-вошёл.png");
+
+    let mut done = session("finished", -1, 180.0);
+    done["checks"][3]["status"] = json!("warn");
+    let mut status = signed_status(Some(("u-1", "Аня Смирнова")));
+    status["session"] = json!("finished");
+    status["result"] = json!({ "state": "sent", "error": null, "needsSignIn": false,
+                               "credited": { "lessons": 1, "courses": 0 } });
+    test.state(status, done);
+    shoot(&mut test, "17-итог-ушёл-в-mchat.png");
 }
