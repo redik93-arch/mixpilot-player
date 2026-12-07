@@ -1,0 +1,555 @@
+//! Окно ученика: последнее состояние программы MixPilot, что из него показать и что отправить
+//! программе в ответ на щелчки и клавиши.
+
+use crate::link::{Event, Request, Server};
+use crate::model::{Lesson, LessonListItem, ServerMessage, Session, Status};
+use crate::prefs::{Prefs, StartState};
+use crate::{screens, steps, timeline};
+use egui::{Id, Key, Modifiers, RichText, Ui};
+use mixpilot_ui::{markdown, theme};
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+/// Как часто перерисовывать окно, пока играет запись: бегунок и часы идут плавно.
+const PLAYING_FRAME: Duration = Duration::from_millis(33);
+
+/// Часы плеера: последняя позиция от программы и когда она пришла. Между сообщениями позиция
+/// досчитывается сама, пока запись играет.
+#[derive(Debug, Clone, Copy)]
+pub struct Clock {
+    pos: f64,
+    at: Instant,
+    play: bool,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Clock {
+            pos: 0.0,
+            at: Instant::now(),
+            play: false,
+        }
+    }
+}
+
+impl Clock {
+    pub fn set(&mut self, pos: f64, play: bool) {
+        *self = Clock {
+            pos,
+            at: Instant::now(),
+            play,
+        };
+    }
+
+    /// Позиция сейчас, секунды.
+    pub fn now(&self) -> f64 {
+        self.pos
+            + if self.play {
+                self.at.elapsed().as_secs_f64()
+            } else {
+                0.0
+            }
+    }
+
+    pub fn playing(&self) -> bool {
+        self.play
+    }
+}
+
+/// Поля стартового экрана.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartForm {
+    pub student: String,
+    pub lesson: String,
+    pub start_state: StartState,
+}
+
+/// Открытая теория: текст приходит от программы не сразу.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theory {
+    pub file: String,
+    pub text: Option<String>,
+}
+
+/// Что человек сделал в этом кадре. Экраны только складывают это сюда, а выполняет окно в конце
+/// кадра.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Action {
+    Start,
+    PickMode(Option<String>),
+    Sound(String),
+    Seek(f64),
+    TogglePlay,
+    Step(i32),
+    Finish,
+    Reset,
+    Theory(String),
+    Open(String),
+    DismissError,
+}
+
+pub struct StudentApp {
+    pub(crate) server: Box<dyn Server>,
+    pub(crate) connected: bool,
+    pub(crate) status: Option<Status>,
+    pub(crate) lesson: Option<Lesson>,
+    pub(crate) session: Option<Session>,
+    pub(crate) clock: Clock,
+    /// Список уроков: `None` — ещё не спрашивали.
+    pub(crate) lessons: Option<Result<Vec<LessonListItem>, String>>,
+    pub(crate) form: StartForm,
+    prefs_file: Option<PathBuf>,
+    /// Нажали «Начать урок»: программа открывает урок.
+    pub(crate) busy: bool,
+    /// Программа сохраняет режим или настройку звука.
+    pub(crate) saving: bool,
+    /// Какой звук выбран, пока программа его ещё не сохранила.
+    pub(crate) wanted_sound: Option<String>,
+    /// Что не получилось: от программы или у самого окна. Щелчок по сообщению закрывает его.
+    pub(crate) error: Option<String>,
+    pub(crate) theory: Option<Theory>,
+    opener: Box<dyn FnMut(&str)>,
+}
+
+/// Открыть адрес в браузере, который выбран в системе.
+fn open_in_browser(url: &str) {
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(url).spawn();
+}
+
+impl StudentApp {
+    /// Окно, которое говорит с программой `server`. `prefs_file` — где окно помнит имя ученика.
+    pub fn new(ctx: &egui::Context, server: Box<dyn Server>, prefs_file: Option<PathBuf>) -> StudentApp {
+        theme::apply(ctx);
+        let prefs = prefs_file.as_deref().map(Prefs::load).unwrap_or_default();
+        StudentApp {
+            server,
+            connected: false,
+            status: None,
+            lesson: None,
+            session: None,
+            clock: Clock::default(),
+            lessons: None,
+            form: StartForm {
+                student: prefs.student,
+                lesson: String::new(),
+                start_state: prefs.start_state,
+            },
+            prefs_file,
+            busy: false,
+            saving: false,
+            wanted_sound: None,
+            error: None,
+            theory: None,
+            opener: Box::new(open_in_browser),
+        }
+    }
+
+    /// Чем открывать отчёт и страницы в браузере. Тесты подставляют сюда своё.
+    pub fn set_opener(&mut self, opener: Box<dyn FnMut(&str)>) {
+        self.opener = opener;
+    }
+
+    pub fn status(&self) -> Option<&Status> {
+        self.status.as_ref()
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+
+    pub fn form(&self) -> &StartForm {
+        &self.form
+    }
+
+    /// Дома, без пульта: этот режим окно и ведёт.
+    pub(crate) fn home(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.home)
+    }
+
+    /// Урок звукооператора идёт.
+    pub(crate) fn running(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.running() && !s.for_editor())
+    }
+
+    pub(crate) fn playing(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.playing)
+    }
+
+    /// Разобрать всё, что пришло от программы.
+    fn take_events(&mut self) {
+        for event in self.server.events() {
+            self.apply(event);
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Link(up) => {
+                self.connected = up;
+                // программа могла перезапуститься с другими уроками
+                self.lessons = None;
+                if !up {
+                    self.busy = false;
+                    self.saving = false;
+                }
+            }
+            Event::Message(message) => self.message(message),
+            Event::Lessons(result) => {
+                if let Ok(list) = &result {
+                    let known = list.iter().any(|l| l.id == self.form.lesson && l.error.is_none());
+                    if !known {
+                        self.form.lesson = list
+                            .iter()
+                            .find(|l| l.error.is_none())
+                            .map(|l| l.id.clone())
+                            .unwrap_or_default();
+                    }
+                }
+                self.lessons =
+                    Some(result.map(|list| list.into_iter().filter(LessonListItem::for_operator).collect()));
+            }
+            Event::Saved(result) => {
+                self.saving = false;
+                if let Err(why) = result {
+                    self.wanted_sound = None;
+                    self.error = Some(why);
+                }
+                self.settle_sound();
+            }
+            Event::Theory(result) => {
+                if let Some(theory) = &mut self.theory {
+                    theory.text = Some(result.unwrap_or_else(|why| why));
+                }
+            }
+        }
+    }
+
+    fn message(&mut self, message: ServerMessage) {
+        match message {
+            ServerMessage::Hello {
+                status,
+                lesson,
+                session,
+                pos,
+                play,
+            } => {
+                self.status = Some(*status);
+                self.lesson = lesson.map(|l| *l);
+                self.set_session(session.map(|s| *s));
+                if let Some(pos) = pos {
+                    self.clock.set(pos, play);
+                }
+            }
+            ServerMessage::State { status, session } => {
+                self.status = Some(*status);
+                self.set_session(session.map(|s| *s));
+            }
+            ServerMessage::Lesson(lesson) => self.lesson = lesson.map(|l| *l),
+            ServerMessage::Pos { pos, play } => self.clock.set(pos, play),
+            ServerMessage::Error(text) => {
+                self.busy = false;
+                self.error = Some(text);
+            }
+            ServerMessage::Other => {}
+        }
+        self.settle_sound();
+    }
+
+    /// Урок открылся, закончился или сменился: «Открываем проект…» больше не нужно.
+    fn set_session(&mut self, session: Option<Session>) {
+        let key = |s: &Option<Session>| s.as_ref().map(|s| (s.status.clone(), s.lesson_id.clone()));
+        if session.is_some() && key(&session) != key(&self.session) {
+            self.busy = false;
+        }
+        self.session = session;
+    }
+
+    /// Программа сохранила выбранный звук: показываем уже её состояние.
+    fn settle_sound(&mut self) {
+        let shown = self.status.as_ref().and_then(|s| s.home_sound.clone());
+        if !self.saving && self.wanted_sound.is_some() && shown == self.wanted_sound {
+            self.wanted_sound = None;
+        }
+    }
+
+    /// Кто считает звук: что выбрано, даже если программа ещё не сохранила.
+    pub(crate) fn sound_shown(&self) -> Option<String> {
+        self.wanted_sound
+            .clone()
+            .or_else(|| self.status.as_ref().and_then(|s| s.home_sound.clone()))
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Start => self.start(),
+            Action::PickMode(mode) => {
+                self.saving = true;
+                self.server.request(Request::Mode(mode));
+            }
+            Action::Sound(sound) => {
+                self.saving = true;
+                self.wanted_sound = Some(sound.clone());
+                self.server.request(Request::HomeSound(sound));
+            }
+            Action::Seek(pos) => self.seek(pos),
+            Action::TogglePlay => {
+                let action = if self.playing() { "stop" } else { "play" };
+                self.server.send(json!({ "type": "transport", "action": action }));
+            }
+            Action::Step(direction) => self.step_jump(direction),
+            Action::Finish => self.server.send(json!({ "type": "finish" })),
+            Action::Reset => self.server.send(json!({ "type": "reset" })),
+            Action::Theory(file) => {
+                let lesson = self
+                    .lesson
+                    .as_ref()
+                    .map(|l| l.id.clone())
+                    .or_else(|| self.session.as_ref().map(|s| s.lesson_id.clone()))
+                    .unwrap_or_default();
+                self.theory = Some(Theory {
+                    file: file.clone(),
+                    text: None,
+                });
+                self.server.request(Request::Theory { lesson, file });
+            }
+            Action::Open(path) => {
+                let url = self.server.url(&path);
+                (self.opener)(&url);
+            }
+            Action::DismissError => self.error = None,
+        }
+    }
+
+    fn start(&mut self) {
+        let student = self.form.student.trim().to_string();
+        if let Some(file) = &self.prefs_file {
+            let prefs = Prefs {
+                student: student.clone(),
+                start_state: self.form.start_state,
+            };
+            // не запомнилось — не беда: в следующий раз имя наберут ещё раз
+            let _ = prefs.save(file);
+        }
+        self.busy = true;
+        self.server.send(json!({
+            "type": "start",
+            "lessonId": self.form.lesson,
+            "student": student,
+            "startState": self.form.start_state.word(),
+        }));
+    }
+
+    fn seek(&mut self, pos: f64) {
+        self.server
+            .send(json!({ "type": "transport", "action": "seek", "pos": pos.max(0.0) }));
+    }
+
+    /// К началу соседнего шага: −1 — к началу шага, который идёт (если он играет дольше 3 с), а
+    /// иначе к предыдущему; +1 — к следующему.
+    fn step_jump(&mut self, direction: i32) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let pos = self.clock.now();
+        let target = if direction < 0 {
+            let current = session.steps.iter().find(|s| pos >= s.from && pos < s.to);
+            match current {
+                Some(step) if pos - step.from > 3.0 => Some(step.from),
+                _ => Some(
+                    session
+                        .steps
+                        .iter()
+                        .rev()
+                        .find(|s| s.from < pos - 3.0)
+                        .map_or(0.0, |s| s.from),
+                ),
+            }
+        } else {
+            session.steps.iter().find(|s| s.from > pos + 0.5).map(|s| s.from)
+        };
+        if let Some(target) = target {
+            self.seek(target);
+        }
+    }
+
+    /// Клавиши урока: пробел — старт и стоп, стрелки — на 5 секунд (с Shift на 30), PageUp и
+    /// PageDown — к соседнему шагу.
+    fn keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.running() || !self.home() || self.theory.is_some() || ctx.egui_wants_keyboard_input() {
+            return actions;
+        }
+        let pos = self.clock.now();
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::Space) {
+                actions.push(Action::TogglePlay);
+            }
+            // сначала с Shift: без него клавиша подошла бы и к нажатию с Shift
+            for (modifiers, key, by) in [
+                (Modifiers::SHIFT, Key::ArrowLeft, -30.0),
+                (Modifiers::SHIFT, Key::ArrowRight, 30.0),
+                (Modifiers::NONE, Key::ArrowLeft, -5.0),
+                (Modifiers::NONE, Key::ArrowRight, 5.0),
+            ] {
+                if i.consume_key(modifiers, key) {
+                    actions.push(Action::Seek(pos + by));
+                }
+            }
+            if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                actions.push(Action::Step(-1));
+            }
+            if i.consume_key(Modifiers::NONE, Key::PageDown) {
+                actions.push(Action::Step(1));
+            }
+        });
+        actions
+    }
+
+    /// Нарисовать окно и выполнить то, что сделал человек. Вызывается на каждый кадр.
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.take_events();
+        let mut actions = self.keys(&ctx);
+
+        egui::Panel::top("status")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BAR)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| screens::status_bar(self, ui, &mut actions));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::WINDOW)
+                    .inner_margin(egui::Margin::same(0)),
+            )
+            .show(ui, |ui| self.screen(ui, &mut actions));
+        self.theory_window(&ctx, &mut actions);
+
+        for action in actions {
+            self.act(action);
+        }
+        if self.clock.playing() {
+            ctx.request_repaint_after(PLAYING_FRAME);
+        }
+    }
+
+    /// Какой экран сейчас: связи нет, режим не выбран, не тот режим, старт, урок, конец урока.
+    fn screen(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(status) = self.status.clone() else {
+            screens::connecting(ui, self.connected);
+            return;
+        };
+        if status.mode.is_none() {
+            screens::mode_picker(self, ui, &status, actions);
+            return;
+        }
+        let session = self.session.clone();
+        if !status.home || session.as_ref().is_some_and(Session::for_editor) {
+            screens::elsewhere(self, ui, &status, actions);
+            return;
+        }
+        match session {
+            Some(session) if session.finished() => screens::finished(ui, &session, actions),
+            Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
+            _ => {
+                if self.lessons.is_none() && self.connected {
+                    self.lessons = Some(Ok(Vec::new()));
+                    self.server.request(Request::Lessons);
+                }
+                screens::start(self, ui, &status, actions);
+            }
+        }
+    }
+
+    /// Урок идёт: слева подсказки, полоса урока и транспорт, справа шаг и его проверки.
+    fn lesson_screen(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+        let width = ui.available_width();
+        egui::Panel::right("step")
+            .resizable(true)
+            .default_size((width * 0.36).clamp(320.0, 520.0))
+            .size_range(280.0..=(width * 0.6).max(320.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::PANEL)
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(file) = steps::show(ui, session) {
+                            actions.push(Action::Theory(file));
+                        }
+                    });
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::WINDOW)
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
+            .show(ui, |ui| {
+                screens::lesson_hints(self, ui, session, actions);
+                let now = self.clock.now();
+                if let Some(pos) = timeline::show(ui, self.lesson.as_ref(), session, now) {
+                    actions.push(Action::Seek(pos));
+                }
+                ui.add_space(10.0);
+                screens::transport(self, ui, session, actions);
+                // до первого старта путь к пульту — в подсказке над полосой
+                if session.ever_played || self.playing() {
+                    screens::mixer_hint(ui, actions);
+                }
+            });
+    }
+
+    /// Окно с теорией поверх урока.
+    fn theory_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(theory) = &self.theory else {
+            return;
+        };
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("theory")).show(ctx, |ui| {
+            ui.set_width(600.0_f32.min(ctx.content_rect().width() - 80.0));
+            ui.label(RichText::new("Теория").font(theme::strong(18.0)));
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 200.0).max(160.0))
+                .show(ui, |ui| match &theory.text {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Загружаю…");
+                        });
+                    }
+                    Some(text) => markdown::show(ui, text),
+                });
+            ui.add_space(10.0);
+            if ui.button("Закрыть").clicked() {
+                close = true;
+            }
+        });
+        if close || modal.should_close() {
+            self.theory = None;
+        }
+        let _ = actions;
+    }
+}
+
+impl eframe::App for StudentApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}

@@ -7,6 +7,8 @@
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
 #   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
 #   окна) и выкладывается артефактом mixpilot-editor-windows. В выпуск плеера редактор не идёт.
+# - Окно ученика (в работе): снимки его экранов выкладываются артефактом mixpilot-student-screens,
+#   готовый exe — артефактом mixpilot-student-windows. В выпуск плеера окно тоже не идёт.
 # - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
 #   не лежит: сборка скачивает его с steinberg.net во временную папку и называет её библиотеке cpal
 #   переменной CPAL_ASIO_DIR.
@@ -77,11 +79,21 @@ jobs:
       - name: Редактор запускается и проходит проверку
         run: xvfb-run -a -s "-screen 0 1600x1000x24" cargo run -p mixpilot-editor --locked -- --smoke
 
+      - name: Снимки окна ученика
+        run: cargo test -p mixpilot-student --test render --locked -- --ignored --test-threads=1
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mixpilot-editor-screens
           path: target/tmp/editor/render/
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixpilot-student-screens
+          path: target/tmp/student/render/
           if-no-files-found: warn
 
   windows:
@@ -133,6 +145,24 @@ jobs:
           }
           Invoke-Editor '--version' 60
           Invoke-Editor '--smoke' 240
+
+      # Окно ученика без программы MixPilot только ждёт связи, поэтому здесь проверяется, что exe
+      # собрался и запускается. Окна консоли у него тоже нет: вывод берём из файла.
+      - name: Сборка окна ученика
+        run: cargo build --release --locked -p mixpilot-student
+
+      - name: Окно ученика запускается
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'student.out.txt'
+          $p = Start-Process -FilePath (Resolve-Path target\release\mixpilot-student.exe).Path -ArgumentList '--version' -PassThru -RedirectStandardOutput $out
+          $null = $p.Handle  # иначе PowerShell не узнает код завершения
+          if (-not $p.WaitForExit(60000)) {
+            $p.Kill()
+            throw "mixpilot-student --version не закончил работу за 60 с"
+          }
+          Get-Content $out -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "mixpilot-student --version, код завершения $($p.ExitCode)" }
 
       - name: LLVM для генерации привязок к SDK ASIO
         shell: pwsh
@@ -187,15 +217,18 @@ jobs:
       - name: Файлы и контрольные суммы
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist, dist-editor | Out-Null
+          New-Item -ItemType Directory -Force dist, dist-editor, dist-student | Out-Null
           Copy-Item target\release\mixpilot-probe.exe, target\release\mixpilot-audio.exe dist\
           Copy-Item target\release\mixpilot-editor.exe dist-editor\
-          # Чужие библиотеки (а у редактора и шрифты), вошедшие в программы, и тексты их лицензий.
+          Copy-Item target\release\mixpilot-student.exe dist-student\
+          # Чужие библиотеки (а у окон и шрифты), вошедшие в программы, и тексты их лицензий.
           python tools\third_party.py dist\THIRD-PARTY.txt
           if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек плеера" }
           python tools\third_party.py --editor dist-editor\THIRD-PARTY.txt
           if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек редактора" }
-          foreach ($dir in 'dist', 'dist-editor') {
+          python tools\third_party.py --student dist-student\THIRD-PARTY.txt
+          if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек окна ученика" }
+          foreach ($dir in 'dist', 'dist-editor', 'dist-student') {
             Copy-Item LICENSE "$dir\LICENSE.txt"
             Get-ChildItem $dir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
               "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
@@ -215,6 +248,13 @@ jobs:
         with:
           name: mixpilot-editor-windows
           path: dist-editor/
+          if-no-files-found: error
+
+      # Окно ученика тоже отдельно и тоже не входит в выпуск плеера.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixpilot-student-windows
+          path: dist-student/
           if-no-files-found: error
 
   release:
