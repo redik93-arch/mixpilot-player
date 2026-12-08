@@ -6,7 +6,8 @@
 #   отрисовка и выкладывает артефактом mixpilot-editor-screens: на них можно посмотреть, не
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
 #   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
-#   окна) и выкладывается артефактом mixpilot-editor-windows. В выпуск плеера редактор не идёт.
+#   окна) и выкладывается артефактом mixpilot-editor-windows — с именем «MixPilot Studio» и значком
+#   в файле. В выпуск плеера редактор не идёт.
 # - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
 #   не лежит: сборка скачивает его с steinberg.net во временную папку и называет её библиотеке cpal
 #   переменной CPAL_ASIO_DIR.
@@ -133,6 +134,13 @@ jobs:
           }
           Invoke-Editor '--version' 60
           Invoke-Editor '--smoke' 240
+          # Имя в файле программы: по нему диспетчер задач называет редактор «MixPilot Studio»,
+          # а проводник показывает его значок (build.rs редактора).
+          $info = (Get-Item $exe).VersionInfo
+          "описание: $($info.FileDescription) · продукт: $($info.ProductName) · версия: $($info.ProductVersion) · файл: $($info.OriginalFilename)"
+          if ($info.FileDescription -ne 'MixPilot Studio' -or $info.ProductName -ne 'MixPilot Studio') {
+            throw "в mixpilot-editor.exe нет имени «MixPilot Studio»: диспетчер задач назовёт редактор по имени файла"
+          }
 
       - name: LLVM для генерации привязок к SDK ASIO
         shell: pwsh

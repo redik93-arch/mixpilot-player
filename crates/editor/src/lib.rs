@@ -19,6 +19,7 @@ pub mod dialogs;
 pub mod drag;
 pub mod editor;
 pub mod effects;
+pub mod icon;
 pub mod lesson;
 pub mod media;
 pub mod meters;

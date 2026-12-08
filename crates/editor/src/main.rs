@@ -126,14 +126,19 @@ const LESSON_SIZE: [f32; 2] = [1500.0, 820.0];
 /// `maximized` — открыть окно во весь экран: так открывается урок, чтобы панель урока не ушла за
 /// край небольшого экрана.
 fn options(size: [f32; 2], maximized: bool) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_app_id("mixpilot-editor")
+        .with_inner_size(size)
+        .with_min_inner_size([820.0, 420.0])
+        .with_maximized(maximized)
+        .with_drag_and_drop(true);
+    // значок окна, панели задач и Alt+Tab — тот же, что у файла программы
+    if let Some(icon) = mixpilot_editor::icon::window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_app_id("mixpilot-editor")
-            .with_inner_size(size)
-            .with_min_inner_size([820.0, 420.0])
-            .with_maximized(maximized)
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     }
 }

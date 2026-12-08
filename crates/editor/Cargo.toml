@@ -41,5 +41,10 @@ serde_json = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }
 
+[build-dependencies]
+# Имя «MixPilot Studio» и значок в файле программы для Windows (build.rs): ресурсы собирает rc.exe
+# из Windows SDK, а при сборке из Linux — windres из MinGW.
+winresource = { version = "0.1.34", default-features = false }
+
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }
