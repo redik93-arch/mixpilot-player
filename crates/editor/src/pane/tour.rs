@@ -33,11 +33,20 @@ const CARD_WIDTH: f32 = 430.0;
 const GAP: f32 = 16.0;
 /// Отступ подсказки от краёв окна.
 const MARGIN: f32 = 10.0;
-/// Чем притемнено окно вокруг места, о котором объяснение. Окно и так тёмное: притемнение
-/// должно быть заметным, чтобы место выделялось.
-const DIM: Color32 = Color32::from_black_alpha(165);
+/// Чем притемнено окно вокруг места, о котором объяснение. Тёмное окно притемнено сильнее:
+/// притемнение должно быть заметным, чтобы место выделялось.
+fn veil() -> Color32 {
+    if theme::is_light() {
+        Color32::from_black_alpha(110)
+    } else {
+        Color32::from_black_alpha(165)
+    }
+}
+
 /// Фон подсказки: светлее окна, чтобы она читалась поверх него.
-const FILL: Color32 = theme::BAR;
+fn fill() -> Color32 {
+    theme::bar()
+}
 
 /// С какой стороны места окна стоит подсказка.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,8 +427,8 @@ fn has_task(session: &LessonSession) -> bool {
 /// Рамка подсказки и карточки урока.
 fn frame() -> Frame {
     Frame::new()
-        .fill(FILL)
-        .stroke(Stroke::new(1.5, theme::ACCENT))
+        .fill(fill())
+        .stroke(Stroke::new(1.5, theme::accent()))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 12))
         .shadow(Shadow {
@@ -466,7 +475,7 @@ fn grow_up_to(ui: &mut Ui, screen: Rect) {
 fn spotlight(ctx: &Context, screen: Rect, target: Option<Rect>) {
     let painter = ctx.layer_painter(LayerId::background());
     let Some(target) = target else {
-        painter.rect_filled(screen, 0.0, DIM);
+        painter.rect_filled(screen, 0.0, veil());
         return;
     };
     let hole = target.expand(4.0).intersect(screen);
@@ -478,7 +487,7 @@ fn spotlight(ctx: &Context, screen: Rect, target: Option<Rect>) {
     ];
     for band in bands {
         if band.is_positive() {
-            painter.rect_filled(band, 0.0, DIM);
+            painter.rect_filled(band, 0.0, veil());
         }
     }
 }
@@ -490,13 +499,13 @@ fn ring(painter: &Painter, target: Rect) {
     painter.rect_stroke(
         rect.expand(2.0),
         CornerRadius::same(8),
-        Stroke::new(5.0, theme::ACCENT.gamma_multiply(0.3)),
+        Stroke::new(5.0, theme::accent().gamma_multiply(0.3)),
         StrokeKind::Outside,
     );
     painter.rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(2.0, theme::ACCENT),
+        Stroke::new(2.0, theme::accent()),
         StrokeKind::Outside,
     );
 }
@@ -547,8 +556,8 @@ fn arrow(painter: &Painter, bubble: Rect, target: Rect, side: Side) {
         }
         Side::Inside | Side::Middle => return,
     };
-    painter.add(Shape::convex_polygon(vec![a, tip, b], FILL, Stroke::NONE));
-    let edge = Stroke::new(1.5, theme::ACCENT);
+    painter.add(Shape::convex_polygon(vec![a, tip, b], fill(), Stroke::NONE));
+    let edge = Stroke::new(1.5, theme::accent());
     painter.line_segment([a, tip], edge);
     painter.line_segment([tip, b], edge);
 }

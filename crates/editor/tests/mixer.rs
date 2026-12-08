@@ -296,9 +296,10 @@ fn a_strip_has_the_same_buttons_and_numbers_as_the_track_panel() {
     // щелчок по столбику выбирает дорожку
     harness.state_mut().editor.select_track(first);
     let strip = harness.get_by_label("Столбик дорожки 2 в микшере").rect();
+    // пустое место столбика: справа от индикатора, ниже цифры пика
     press(
         &mut harness,
-        Pos2::new(strip.right() - 3.0, strip.top() + 33.0),
+        Pos2::new(strip.right() - 3.0, strip.top() + 100.0),
         Modifiers::NONE,
     );
     assert_eq!(harness.state().editor.selected_track(), Some(second));

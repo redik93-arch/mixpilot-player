@@ -1,6 +1,12 @@
-Inter-Regular.otf, Inter-SemiBold.otf: шрифт Inter 4.0
-https://github.com/rsms/inter
+Шрифты этой папки распространяются по лицензии SIL Open Font License 1.1 (текст ниже).
 
+TildaSans-Regular.ttf, TildaSans-Semibold.ttf, TildaSans-Bold.ttf: шрифт Tilda Sans 1.009
+(надписи окон)
+https://tilda.cc/lp/tildasans/
+Copyright (c) 2021 ParaType Ltd., with Reserved Font Name "Tilda Sans".
+
+Inter-Regular.otf: шрифт Inter 4.0 (стрелки и знаки, которых нет в Tilda Sans)
+https://github.com/rsms/inter
 Copyright (c) 2016-2023 The Inter Project Authors (https://github.com/rsms/inter)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.

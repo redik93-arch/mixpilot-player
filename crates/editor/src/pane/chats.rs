@@ -125,7 +125,7 @@ impl Chats {
                 ui.label(dim("ИИ думает…"));
             });
         } else if let Some(why) = &talk.failure {
-            ui.label(RichText::new(why).color(theme::WARNING));
+            ui.label(RichText::new(why).color(theme::warning()));
         }
     }
 }
@@ -146,7 +146,7 @@ impl Talk {
                     match turn.speaker {
                         Speaker::Student => {
                             let plate = Frame::new()
-                                .fill(theme::ACCENT.gamma_multiply(0.22))
+                                .fill(theme::accent().gamma_multiply(0.22))
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {

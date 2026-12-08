@@ -1907,6 +1907,7 @@ name = "mixpilot-ui"
 version = "0.1.0-alpha.1"
 dependencies = [
  "egui",
+ "serde_json",
 ]
 
 [[package]]
