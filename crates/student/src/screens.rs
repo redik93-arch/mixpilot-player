@@ -1135,6 +1135,11 @@ pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, action
 /// проверки по шагам, уровни и пульт в конце урока ([`report`]).
 pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     let count = |status: CheckStatus| session.checks.iter().filter(|c| c.status == status).count();
+    // сводка — только этого отчёта: у прошлого урока она своя
+    let summary = app
+        .report
+        .as_ref()
+        .filter(|r| session.report_file.as_ref() == Some(&r.file));
     centered(ui, 720.0, |ui| {
         ui.label(RichText::new("Урок закончен").font(theme::strong(26.0)));
         ui.add_space(4.0);
@@ -1167,7 +1172,7 @@ pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions
             } else {
                 format!("всего проверок {}", session.checks.len())
             };
-            if let Some(changes) = report::changes(app.report.as_ref()) {
+            if let Some(changes) = report::changes(summary) {
                 rest.push_str(&format!(" · движений на пульте {changes}"));
             }
             muted(ui, rest);
@@ -1191,7 +1196,7 @@ pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions
             account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
         }
         ui.add_space(20.0);
-        if let Some(file) = report::show(ui, session, app.report.as_ref()) {
+        if let Some(file) = report::show(ui, session, summary) {
             actions.push(Action::Theory(file));
         }
         if let Some(file) = &session.report_file {

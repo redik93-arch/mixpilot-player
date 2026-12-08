@@ -50,6 +50,8 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
     }
 
     match report.and_then(|r| r.summary.as_ref()) {
+        // отчёт не записался: сводки не будет
+        None if session.report_file.is_none() => {}
         None => {
             ui.add_space(14.0);
             ui.horizontal(|ui| {

@@ -163,3 +163,27 @@ fn a_lesson_without_mistakes() {
         "теория — только у ошибок"
     );
 }
+
+#[test]
+fn an_old_summary_does_not_stick_to_the_next_lesson() {
+    let mut test = finished();
+    test.arrive(vec![Event::Summary(Ok(summary()))]);
+    assert!(test.shows("Уровни по метрам"));
+    // следующий урок закончился, а отчёт у него не записался
+    let mut next = finished_session();
+    next["reportFile"] = Value::Null;
+    test.state(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        next,
+    );
+    assert!(
+        !test.shows("Уровни по метрам"),
+        "уровни прошлого урока не показываем"
+    );
+    assert!(!test.shows_part("движений на пульте"));
+    assert!(!test.shows("Отчёт в браузере"), "отчёта нет — и открывать нечего");
+    assert!(
+        !test.shows("Загружаю уровни и пульт в конце урока…"),
+        "и ждать нечего"
+    );
+}
