@@ -177,8 +177,8 @@ fn graph_freqs(rect: Rect) -> Vec<f64> {
 
 /// Фон графика, сетка частот и подписи громкости слева.
 fn grid(painter: &Painter, rect: Rect, low: f32, high: f32, levels: &[(f32, String)]) {
-    painter.rect_filled(rect, 4.0, theme::LANE);
-    let faint = Stroke::new(1.0, theme::LANE_LINE);
+    painter.rect_filled(rect, 4.0, theme::lane());
+    let faint = Stroke::new(1.0, theme::lane_line());
     let font = FontId::proportional(10.5);
     for (hz, label) in FREQ_GRID {
         let x = x_of(rect, hz);
@@ -188,7 +188,7 @@ fn grid(painter: &Painter, rect: Rect, low: f32, high: f32, levels: &[(f32, Stri
             Align2::CENTER_BOTTOM,
             label,
             font.clone(),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     for (db, label) in levels {
@@ -199,7 +199,7 @@ fn grid(painter: &Painter, rect: Rect, low: f32, high: f32, levels: &[(f32, Stri
             Align2::LEFT_BOTTOM,
             label,
             font.clone(),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
 }
@@ -267,7 +267,7 @@ impl EffectsWindow {
                 ui.painter().vline(
                     row.inner,
                     row.response.rect.y_range(),
-                    Stroke::new(1.0, theme::PANEL_EDGE),
+                    Stroke::new(1.0, theme::panel_edge()),
                 );
             });
         if self.pending.is_some() && !self.pending_seen {
@@ -353,7 +353,7 @@ impl EffectsWindow {
     // ---------------------------------------------------------------- цепочка
 
     fn chain(&mut self, ui: &mut Ui, editor: &mut Editor, track: &Track) {
-        ui.label(RichText::new("Звук идёт по цепочке сверху вниз").color(theme::TEXT_DIM));
+        ui.label(RichText::new("Звук идёт по цепочке сверху вниз").color(theme::text_dim()));
         ui.add_space(2.0);
         let count = track.fx.len();
         for (place, effect) in track.fx.iter().enumerate() {
@@ -380,7 +380,7 @@ impl EffectsWindow {
                 let chosen = editor.chosen_effect() == Some(effect.id);
                 let mut name = RichText::new(format!("{}. {}", place + 1, effect.title()));
                 if !effect.enabled {
-                    name = name.color(theme::TEXT_FAINT).strikethrough();
+                    name = name.color(theme::text_faint()).strikethrough();
                 }
                 let hint = format!(
                     "{} ({}): {}",
@@ -452,7 +452,7 @@ impl EffectsWindow {
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Потом звук идёт через громкость и панораму дорожки").color(theme::TEXT_FAINT),
+            RichText::new("Потом звук идёт через громкость и панораму дорожки").color(theme::text_faint()),
         );
     }
 
@@ -463,10 +463,10 @@ impl EffectsWindow {
             ui.heading(effect.title())
                 .on_hover_text(effect.kind.kind().english());
             if !effect.enabled {
-                ui.label(RichText::new("в обходе").color(theme::WARNING));
+                ui.label(RichText::new("в обходе").color(theme::warning()));
             }
         });
-        ui.label(RichText::new(capitalize(effect.kind.kind().hint())).color(theme::TEXT_DIM));
+        ui.label(RichText::new(capitalize(effect.kind.kind().hint())).color(theme::text_dim()));
         ui.add_space(4.0);
         // у полей каждого эффекта свои имена: жест над полем одного эффекта не переходит на такое же
         // поле другого, когда в окне выбрали другой
@@ -532,7 +532,7 @@ impl EffectsWindow {
                 "Ручки полос тянут мышью: в сторону — частота, вверх и вниз — усиление. Двойной щелчок \
                  мимо ручек ставит новую полосу.",
             )
-            .color(theme::TEXT_FAINT),
+            .color(theme::text_faint()),
         );
         let (rect, response) = ui.allocate_exact_size(GRAPH_SIZE, Sense::click_and_drag());
         response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "График эквалайзера"));
@@ -620,11 +620,11 @@ impl EffectsWindow {
         painter.hline(
             rect.x_range(),
             y_of(rect, 0.0, -GRAPH_DB, GRAPH_DB),
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         // кривая и заливка до нуля: сразу видно, что поднято, а что срезано
         let zero = y_of(rect, 0.0, -GRAPH_DB, GRAPH_DB);
-        let fill = theme::ACCENT.gamma_multiply(0.18);
+        let fill = theme::accent().gamma_multiply(0.18);
         let mut line = Vec::with_capacity(curve.len());
         for (hz, db) in freqs.iter().zip(&curve) {
             let x = x_of(rect, *hz as f32);
@@ -632,22 +632,22 @@ impl EffectsWindow {
             painter.vline(x, zero.min(y)..=zero.max(y), Stroke::new(1.0, fill));
             line.push(pos2(x, y));
         }
-        painter.add(Shape::line(line, Stroke::new(2.0, theme::ACCENT)));
+        painter.add(Shape::line(line, Stroke::new(2.0, theme::accent())));
         for (i, (band, at)) in eq.bands.iter().zip(&handles).enumerate() {
             let held = self.handle == Some(i);
             let color = if band.enabled {
-                theme::ACCENT
+                theme::accent()
             } else {
-                theme::TEXT_FAINT
+                theme::text_faint()
             };
-            let edge = if held { theme::TEXT } else { theme::WINDOW };
+            let edge = if held { theme::text() } else { theme::window() };
             painter.circle(*at, HANDLE_RADIUS, color, Stroke::new(1.5, edge));
             painter.text(
                 *at,
                 Align2::CENTER_CENTER,
                 format!("{}", i + 1),
                 FontId::proportional(10.5),
-                theme::WINDOW,
+                theme::window(),
             );
         }
         // что под указателем: частота и что с ней делает эквалайзер
@@ -655,13 +655,13 @@ impl EffectsWindow {
             let hz = hz_of(rect, pos.x);
             let db = equalizer_response(eq, rate, &[f64::from(hz)])[0];
             let text = format!("{}: {}", hertz_text(hz), decibels(db));
-            painter.vline(pos.x, rect.y_range(), Stroke::new(1.0, theme::TEXT_FAINT));
+            painter.vline(pos.x, rect.y_range(), Stroke::new(1.0, theme::text_faint()));
             painter.text(
                 rect.right_top() + vec2(-6.0, 4.0),
                 Align2::RIGHT_TOP,
                 text,
                 FontId::proportional(12.0),
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
         }
     }
@@ -678,7 +678,7 @@ impl EffectsWindow {
             .spacing(vec2(8.0, 4.0))
             .show(ui, |ui| {
                 for text in ["", "Вид", "Частота", "Усиление", "Ширина", ""] {
-                    ui.label(RichText::new(text).color(theme::TEXT_FAINT));
+                    ui.label(RichText::new(text).color(theme::text_faint()));
                 }
                 ui.end_row();
                 for (i, band) in eq.bands.iter().enumerate() {
@@ -751,7 +751,7 @@ impl EffectsWindow {
                             |gain| with(i, &|b| b.gain_db = gain),
                         );
                     } else {
-                        ui.label(RichText::new("—").color(theme::TEXT_FAINT));
+                        ui.label(RichText::new("—").color(theme::text_faint()));
                     }
                     if band.kind.has_width() {
                         self.number(
@@ -765,7 +765,7 @@ impl EffectsWindow {
                             |width| with(i, &|b| b.width = width),
                         );
                     } else {
-                        ui.label(RichText::new("—").color(theme::TEXT_FAINT));
+                        ui.label(RichText::new("—").color(theme::text_faint()));
                     }
                     let remove = ui.add(Button::new("×").small()).on_hover_text("Убрать полосу");
                     remove.widget_info(|| {
@@ -802,7 +802,9 @@ impl EffectsWindow {
                 profile_graph(ui, &profile.bins, profile.rate);
             }
             None => {
-                ui.label(RichText::new("Отпечатка шума нет: пока звук идёт как есть.").color(theme::WARNING));
+                ui.label(
+                    RichText::new("Отпечатка шума нет: пока звук идёт как есть.").color(theme::warning()),
+                );
             }
         }
         ui.add_space(4.0);
@@ -825,7 +827,7 @@ impl EffectsWindow {
                 editor.set_noise_learning(track, effect, on);
             }
             if let Some((_, _, heard)) = learning.filter(|(t, e, _)| *t == track && *e == effect) {
-                ui.label(RichText::new(format!("{} с", seconds_text(heard))).color(theme::ERROR));
+                ui.label(RichText::new(format!("{} с", seconds_text(heard))).color(theme::error()));
             }
             let reset = ui
                 .add_enabled(denoise.profile.is_some(), Button::new("Сбросить"))
@@ -841,7 +843,7 @@ impl EffectsWindow {
                      поставьте курсор в такую паузу, включите «Запоминать шум», пустите звук на секунду-две, \
                      остановите и снимите галочку.",
                 )
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
         }
         ui.add_space(6.0);
@@ -871,7 +873,7 @@ impl EffectsWindow {
                     "Насколько тише станет шум (Reduction). Глубже — тише фон, но голос может «булькать»",
                     |value| set(value, denoise.threshold_db),
                 );
-                ui.label(RichText::new("насколько тише станет шум").color(theme::TEXT_FAINT));
+                ui.label(RichText::new("насколько тише станет шум").color(theme::text_faint()));
                 ui.end_row();
                 ui.label("Порог");
                 self.number(
@@ -890,7 +892,7 @@ impl EffectsWindow {
                  вместе с тихими звуками речи; ниже — фон остаётся «пузырями»",
                     |value| set(denoise.reduction_db, value),
                 );
-                ui.label(RichText::new("на сколько выше отпечатка ещё шум").color(theme::TEXT_FAINT));
+                ui.label(RichText::new("на сколько выше отпечатка ещё шум").color(theme::text_faint()));
                 ui.end_row();
             });
     }
@@ -994,7 +996,7 @@ impl EffectsWindow {
                             set(next)
                         },
                     );
-                    ui.label(RichText::new(short).color(theme::TEXT_FAINT));
+                    ui.label(RichText::new(short).color(theme::text_faint()));
                     ui.end_row();
                 }
             });
@@ -1032,7 +1034,7 @@ fn profile_graph(ui: &mut Ui, bins: &[f32], rate: u32) {
         last_x = x;
         line.push(pos2(x, y_of(rect, *db, low, high)));
     }
-    painter.add(Shape::line(line, Stroke::new(1.5, theme::ERROR)));
+    painter.add(Shape::line(line, Stroke::new(1.5, theme::error())));
 }
 
 #[cfg(test)]

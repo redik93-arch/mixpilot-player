@@ -123,12 +123,12 @@ pub fn job(text: &str, size: f32, color: Color32) -> LayoutJob {
     for span in spans(text) {
         let (text, format) = match span {
             Span::Plain(text) => (text, TextFormat::simple(FontId::proportional(size), color)),
-            Span::Bold(text) => (text, TextFormat::simple(theme::strong(size), theme::TEXT)),
+            Span::Bold(text) => (text, TextFormat::simple(theme::strong(size), theme::text())),
             Span::Code(text) => (
                 text,
                 TextFormat {
-                    background: theme::WINDOW,
-                    ..TextFormat::simple(FontId::monospace(size - 0.5), theme::TEXT)
+                    background: theme::window(),
+                    ..TextFormat::simple(FontId::monospace(size - 0.5), theme::text())
                 },
             ),
         };
@@ -145,19 +145,19 @@ pub fn show(ui: &mut Ui, text: &str) {
         match block {
             Block::Heading(text) => {
                 ui.add_space((size * 0.15).round());
-                ui.label(strong(job(&text, size * 1.15, theme::TEXT)));
+                ui.label(strong(job(&text, size * 1.15, theme::text())));
             }
             Block::Paragraph(text) => {
-                ui.label(job(&text, size, theme::TEXT));
+                ui.label(job(&text, size, theme::text()));
             }
             Block::Item(marker, text) => {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = (size * 0.45).round();
                     let mark = vec2(size * 1.35, size * 1.35).round();
                     ui.allocate_ui_with_layout(mark, Layout::right_to_left(Align::Min), |ui| {
-                        ui.label(egui::RichText::new(marker).color(theme::TEXT_DIM));
+                        ui.label(egui::RichText::new(marker).color(theme::text_dim()));
                     });
-                    ui.vertical(|ui| ui.label(job(&text, size, theme::TEXT)));
+                    ui.vertical(|ui| ui.label(job(&text, size, theme::text())));
                 });
             }
         }

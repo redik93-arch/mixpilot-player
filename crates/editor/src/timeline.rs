@@ -703,30 +703,30 @@ pub(crate) fn pan_knob(
     painter.circle(
         center,
         radius,
-        theme::KNOB,
+        theme::knob(),
         Stroke::new(
             1.5,
             if turning.is_some() || response.hovered() {
-                theme::TEXT_DIM
+                theme::text_dim()
             } else {
-                theme::KNOB_EDGE
+                theme::knob_edge()
             },
         ),
     );
     // указатель ручки: вверх — центр, до упора — на 135° в сторону
     let angle = (value / 100.0 * 135.0 - 90.0).to_radians();
     let tip = center + vec2(angle.cos(), angle.sin()) * (radius - 2.0);
-    painter.line_segment([center, tip], Stroke::new(2.0, theme::TEXT));
+    painter.line_segment([center, tip], Stroke::new(2.0, theme::text()));
     value
 }
 
 /// Надпись кнопки M, S или FX: полужирная, а на горящей кнопке цвета `lit` — белая на красной
 /// и зелёной, тёмная на жёлтой.
 pub(crate) fn toggle_text(text: &str, on: bool, lit: Color32) -> RichText {
-    let color = match (on, lit == theme::INK) {
-        (true, true) => theme::INK,
+    let color = match (on, lit == theme::ink()) {
+        (true, true) => theme::ink(),
         (true, false) => Color32::WHITE,
-        (false, _) => theme::TEXT,
+        (false, _) => theme::text(),
     };
     RichText::new(text).font(theme::strong(11.5)).color(color)
 }
@@ -740,9 +740,9 @@ pub(crate) fn mute_button(
     size: egui::Vec2,
     name: Option<String>,
 ) -> Response {
-    let mut mute = Button::new(toggle_text("M", track.mute, theme::TEXT)).min_size(size);
+    let mut mute = Button::new(toggle_text("M", track.mute, theme::text())).min_size(size);
     if track.mute {
-        mute = mute.fill(theme::MUTE_ON);
+        mute = mute.fill(theme::mute_on());
     }
     let hint = if track.mute {
         "Дорожка заглушена. Нажмите, чтобы включить"
@@ -767,9 +767,9 @@ pub(crate) fn solo_button(
     size: egui::Vec2,
     name: Option<String>,
 ) -> Response {
-    let mut solo = Button::new(toggle_text("S", track.solo, theme::INK)).min_size(size);
+    let mut solo = Button::new(toggle_text("S", track.solo, theme::ink())).min_size(size);
     if track.solo {
-        solo = solo.fill(theme::SOLO_ON);
+        solo = solo.fill(theme::solo_on());
     }
     let hint = if track.solo {
         "Соло включено: слышны только дорожки с соло"
@@ -797,11 +797,11 @@ pub(crate) fn effects_button(
 ) -> Response {
     let open = editor.effects_track() == Some(track.id);
     let active = track.has_active_effects();
-    let mut button = Button::new(toggle_text("FX", active && !open, theme::TEXT)).min_size(size);
+    let mut button = Button::new(toggle_text("FX", active && !open, theme::text())).min_size(size);
     if open {
         button = button.selected(true);
     } else if active {
-        button = button.fill(theme::FX_ON);
+        button = button.fill(theme::fx_on());
     }
     let chain: Vec<String> = track
         .fx
@@ -999,11 +999,15 @@ fn press_or_scrub(response: &Response, ui: &Ui, playing: bool) -> Option<Pos2> {
     }
 }
 
-/// Линия кривой фейда.
-const FADE_LINE: Stroke = Stroke {
-    width: 1.25,
-    color: Color32::from_rgba_premultiplied(184, 190, 194, 204),
-};
+/// Линия кривой фейда: светлая на тёмной теме, тёмная на светлой.
+fn fade_line() -> Stroke {
+    let color = if theme::is_light() {
+        Color32::from_rgba_premultiplied(75, 76, 74, 204)
+    } else {
+        Color32::from_rgba_premultiplied(184, 190, 194, 204)
+    };
+    Stroke { width: 1.25, color }
+}
 
 /// Точки кривой фейда от `from` до `to` на ленте `lane`, в полосе `band` по высоте: внизу
 /// полосы тишина, вверху полная громкость. `None`, если фейд уже точки или не виден.
@@ -1286,23 +1290,23 @@ impl Timeline {
         self.ruler(ui, editor, &project, ruler, &ruler_response);
         let painter = ui.painter_at(full);
         // в углу над панелями дорожек окно ставит панель инструментов
-        painter.rect_filled(corner, 0.0, theme::BAR);
+        painter.rect_filled(corner, 0.0, theme::bar());
         painter.hline(
             corner.x_range(),
             corner.bottom() - 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
-        painter.rect_filled(bar_corner, 0.0, theme::PANEL);
+        painter.rect_filled(bar_corner, 0.0, theme::panel());
         painter.hline(
             bar_corner.x_range(),
             bar_corner.top() + 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         self.scrollbar(ui, editor, &project, bar);
         painter.vline(
             ruler.left() - 0.5,
             full.y_range(),
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
 
         self.samples.retain(|id, _| project.source(*id).is_some());
@@ -1437,7 +1441,7 @@ impl Timeline {
         let painter = ui
             .ctx()
             .layer_painter(LayerId::new(Order::Tooltip, ui.scope_id().with("readout")));
-        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::TEXT);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::text());
         let size = galley.size() + vec2(14.0, 8.0);
         // подпись не уходит за край окна и не закрывает место под указателем
         let left = (pointer.x + 14.0)
@@ -1449,9 +1453,14 @@ impl Timeline {
             pointer.y + 20.0
         };
         let rect = Rect::from_min_size(pos2(left, top), size);
-        painter.rect_filled(rect, 4.0, theme::PANEL);
-        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::PANEL_EDGE), StrokeKind::Inside);
-        painter.galley(rect.min + vec2(7.0, 4.0), galley, theme::TEXT);
+        painter.rect_filled(rect, 4.0, theme::panel());
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, theme::panel_edge()),
+            StrokeKind::Inside,
+        );
+        painter.galley(rect.min + vec2(7.0, 4.0), galley, theme::text());
     }
 
     /// Во время звука лента перелистывается, когда звучащее место уходит за правый край.
@@ -1623,13 +1632,13 @@ impl Timeline {
         response.widget_info(|| WidgetInfo::labeled(Role::Group, true, "Линейка времени"));
         let view = editor.view;
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::RULER);
+        painter.rect_filled(rect, 0.0, theme::ruler());
         let band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + MARKER_BAND));
-        painter.rect_filled(band, 0.0, theme::RULER_BAND);
+        painter.rect_filled(band, 0.0, theme::ruler_band());
         painter.hline(
             band.x_range(),
             band.bottom() - 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
 
         let step = ticks(view.px_per_sec, 84.0);
@@ -1646,20 +1655,20 @@ impl Timeline {
                     painter.vline(
                         x,
                         (band.bottom() + 2.0)..=rect.bottom(),
-                        Stroke::new(1.0, theme::TICK),
+                        Stroke::new(1.0, theme::tick()),
                     );
                     painter.text(
                         pos2(x + 4.0, band.bottom() + 4.0),
                         Align2::LEFT_TOP,
                         tick_label(secs, step.decimals),
                         FontId::proportional(11.5),
-                        theme::TEXT_DIM,
+                        theme::text_dim(),
                     );
                 } else {
                     painter.vline(
                         x,
                         (rect.bottom() - 6.0)..=rect.bottom(),
-                        Stroke::new(1.0, theme::TEXT_FAINT),
+                        Stroke::new(1.0, theme::text_faint()),
                     );
                 }
             }
@@ -1675,10 +1684,10 @@ impl Timeline {
                     x0.max(rect.left())..=x1.min(rect.right()),
                     band.bottom()..=rect.bottom(),
                 );
-                painter.rect_filled(fill, 0.0, theme::TIME_SEL.gamma_multiply(0.3));
+                painter.rect_filled(fill, 0.0, theme::time_sel().gamma_multiply(0.3));
                 for x in [x0, x1] {
                     if (rect.left() - 1.0..=rect.right() + 1.0).contains(&x) {
-                        painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::TIME_SEL));
+                        painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::time_sel()));
                     }
                 }
             }
@@ -1727,7 +1736,7 @@ impl Timeline {
 
         // решение преподавателя: его маркеры и регионы, пунктиром
         if let Some(ghost) = &self.ghost {
-            let stroke = Stroke::new(1.0, theme::GHOST);
+            let stroke = Stroke::new(1.0, theme::ghost());
             let seen = Rangef::new(rect.left() - 1.0, rect.right() + 1.0);
             for marker in &ghost.markers {
                 let x = screen_x(rect, &view, marker.pos);
@@ -1755,7 +1764,7 @@ impl Timeline {
                 } else {
                     short_name(&marker.name)
                 };
-                let galley = painter.layout_no_wrap(name, FontId::proportional(10.5), theme::GHOST);
+                let galley = painter.layout_no_wrap(name, FontId::proportional(10.5), theme::ghost());
                 let width = galley.size().x + 8.0;
                 // флажок не уходит за края линейки: у начала ленты слева ему нет места, а конец
                 // региона бывает правее окна
@@ -1767,12 +1776,12 @@ impl Timeline {
                     sw: 3,
                     se: 0,
                 };
-                painter.rect_filled(flag, corners, theme::WINDOW);
+                painter.rect_filled(flag, corners, theme::window());
                 painter.rect_stroke(flag, corners, stroke, StrokeKind::Inside);
                 painter.galley(
                     pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0),
                     galley,
-                    theme::GHOST,
+                    theme::ghost(),
                 );
             }
         }
@@ -1812,7 +1821,7 @@ impl Timeline {
                 let text = painter.layout_no_wrap(
                     flag_text(marker, number),
                     FontId::proportional(10.5),
-                    theme::WINDOW,
+                    theme::window(),
                 );
                 flag_of(screen_x(rect, &view, marker.pos), &text)
             })
@@ -1824,21 +1833,21 @@ impl Timeline {
                 // регион: полоса во всю свою длину
                 let x_end = screen_x(rect, &view, end);
                 let span = Rect::from_min_max(pos2(x, band.top() + 2.0), pos2(x_end, band.bottom() - 1.0));
-                painter.rect_filled(span, 0.0, theme::MARKER.gamma_multiply(0.3));
+                painter.rect_filled(span, 0.0, theme::marker().gamma_multiply(0.3));
                 painter.vline(
                     x_end,
                     rect.y_range(),
-                    Stroke::new(1.0, theme::MARKER.gamma_multiply(0.6)),
+                    Stroke::new(1.0, theme::marker().gamma_multiply(0.6)),
                 );
             }
             if x > rect.right() {
                 continue;
             }
-            painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::MARKER));
+            painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::marker()));
             let galley = painter.layout_no_wrap(
                 flag_text(marker, number),
                 FontId::proportional(10.5),
-                theme::WINDOW,
+                theme::window(),
             );
             let region = marker.is_region();
             let mut flag = flag_of(x, &galley);
@@ -1944,9 +1953,9 @@ impl Timeline {
                 });
             }
             let fill = if lit {
-                theme::MARKER.lerp_to_gamma(Color32::WHITE, 0.3)
+                theme::marker().lerp_to_gamma(Color32::WHITE, 0.3)
             } else {
-                theme::MARKER
+                theme::marker()
             };
             painter.rect_filled(
                 flag,
@@ -1961,7 +1970,7 @@ impl Timeline {
             painter.galley(
                 pos2(flag.left() + 4.0, flag.center().y - galley.size().y / 2.0),
                 galley,
-                theme::WINDOW,
+                theme::window(),
             );
         }
         match wish {
@@ -1987,14 +1996,14 @@ impl Timeline {
                 Stroke::NONE,
             ));
         };
-        head(screen_x(rect, &view, editor.cursor()), theme::CURSOR);
+        head(screen_x(rect, &view, editor.cursor()), theme::cursor());
         if let Some(playhead) = editor.playhead() {
-            head(screen_x(rect, &view, playhead), theme::PLAYHEAD);
+            head(screen_x(rect, &view, playhead), theme::playhead());
         }
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         self.marker_name_field(ui, editor, rect);
     }
@@ -2162,7 +2171,7 @@ impl Timeline {
         if gone {
             self.naming = None;
         }
-        ui.painter_at(body).rect_filled(body, 0.0, theme::WINDOW);
+        ui.painter_at(body).rect_filled(body, 0.0, theme::window());
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(body)
@@ -2231,7 +2240,7 @@ impl Timeline {
                             Align2::CENTER_CENTER,
                             "Перетащите сюда запись WAV или нажмите «Импорт»",
                             FontId::proportional(15.0),
-                            theme::TEXT_DIM,
+                            theme::text_dim(),
                         );
                     }
                 }
@@ -2311,13 +2320,13 @@ impl Timeline {
         painter.rect(
             field,
             3.0,
-            theme::WELL,
+            theme::field(),
             Stroke::new(
                 1.0,
                 if response.hovered() {
-                    theme::TEXT_FAINT
+                    theme::text_faint()
                 } else {
-                    theme::FIELD_EDGE
+                    theme::field_edge()
                 },
             ),
             StrokeKind::Inside,
@@ -2326,13 +2335,13 @@ impl Timeline {
             &painter,
             &track.name,
             theme::strong(13.0),
-            theme::TEXT,
+            theme::text(),
             field.width() - 12.0,
         );
         painter.galley(
             pos2(field.left() + 6.0, field.center().y - galley.size().y / 2.0),
             galley,
-            theme::TEXT,
+            theme::text(),
         );
         let response =
             response.on_hover_text(format!("{}. Двойной щелчок — переименовать дорожку", track.name));
@@ -2371,24 +2380,32 @@ impl Timeline {
             rect,
             0.0,
             if selected {
-                theme::PANEL_SELECTED
+                theme::panel_selected()
             } else {
-                theme::TRACK_PANEL
+                theme::track_panel()
             },
         );
         let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
-        painter.rect_filled(strip, 0.0, if selected { theme::ACCENT } else { theme::STRIP });
+        painter.rect_filled(
+            strip,
+            0.0,
+            if selected { theme::accent() } else { theme::strip() },
+        );
         painter.text(
             strip.center_top() + vec2(0.0, 9.0),
             Align2::CENTER_TOP,
             format!("{}", index + 1),
             theme::strong(12.0),
-            if selected { theme::INK } else { theme::TEXT_DIM },
+            if selected {
+                theme::on_accent()
+            } else {
+                theme::text_dim()
+            },
         );
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         let inner = Rect::from_min_max(
             pos2(strip.right() + 7.0, rect.top() + 8.0),
@@ -2476,9 +2493,9 @@ impl Timeline {
         let response = third
             .add(
                 Button::new(RichText::new(text.as_str()).size(12.0).color(if shown {
-                    Color32::WHITE
+                    theme::text()
                 } else {
-                    theme::ENVELOPE
+                    theme::envelope()
                 }))
                 .selected(shown)
                 .min_size(vec2(0.0, ROW)),
@@ -2628,20 +2645,26 @@ impl Timeline {
         painter.rect_filled(
             Rect::from_x_y_ranges(rect.x_range(), y - 2.0..=y + 2.0),
             2.0,
-            theme::WELL,
+            theme::well(),
         );
         // риска нуля: до неё ползунок не меняет громкость
         let zero = travel.min + mixer::fader_share(0.0) * travel.span();
-        painter.vline(zero, y - 6.0..=y + 6.0, Stroke::new(1.0, theme::TEXT_FAINT));
+        painter.vline(zero, y - 6.0..=y + 6.0, Stroke::new(1.0, theme::text_faint()));
         let share = held.map_or(mixer::fader_share(shown), |drag| drag.share);
         let x = travel.min + share * travel.span();
         let thumb = Rect::from_center_size(pos2(x, y), vec2(8.0, 14.0));
         let fill = if held.is_some() || response.hovered() {
-            Color32::WHITE
+            theme::thumb_hover()
         } else {
-            theme::THUMB
+            theme::thumb()
         };
         painter.rect_filled(thumb, 2.0, fill);
+        painter.rect_stroke(
+            thumb,
+            2.0,
+            Stroke::new(1.0, theme::knob_edge()),
+            StrokeKind::Inside,
+        );
         value
     }
 
@@ -2786,21 +2809,21 @@ impl Timeline {
             rect,
             0.0,
             if selected {
-                theme::PANEL_SELECTED
+                theme::panel_selected()
             } else {
-                theme::TRACK_PANEL
+                theme::track_panel()
             },
         );
         // полоска с номером тянется и вдоль огибающей: видно, чья это полоса
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),
             0.0,
-            if selected { theme::ACCENT } else { theme::STRIP },
+            if selected { theme::accent() } else { theme::strip() },
         );
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         // шкала у правого края: на той же высоте, что и линии на полосе
         for db in [ENVELOPE_MAX_DB, 0.0, -12.0, ENVELOPE_MIN_DB] {
@@ -2809,7 +2832,7 @@ impl Timeline {
                 Align2::RIGHT_CENTER,
                 scale_text(db),
                 FontId::proportional(10.5),
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
         }
         painter.text(
@@ -2817,7 +2840,7 @@ impl Timeline {
             Align2::LEFT_TOP,
             "Огибающая громкости",
             FontId::proportional(12.5),
-            theme::ENVELOPE,
+            theme::envelope(),
         );
         let points = track.volume_envelope.len();
         let hint = if points == 0 {
@@ -2830,7 +2853,7 @@ impl Timeline {
             Align2::LEFT_TOP,
             hint,
             FontId::proportional(11.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
 
@@ -2931,30 +2954,30 @@ impl Timeline {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::ENVELOPE_LANE);
+        painter.rect_filled(rect, 0.0, theme::envelope_lane());
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::LANE_LINE),
+            Stroke::new(1.0, theme::lane_line()),
         );
         for db in [6.0, -6.0, -12.0, -18.0] {
             painter.hline(
                 rect.x_range(),
                 envelope_y(rect, db),
-                Stroke::new(1.0, theme::LANE_LINE),
+                Stroke::new(1.0, theme::lane_line()),
             );
         }
         painter.hline(
             rect.x_range(),
             envelope_y(rect, 0.0),
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         // решение преподавателя: его огибающая пунктиром
         if let Some(ghost) = &self.ghost {
             for envelope in ghost.envelopes.iter().filter(|envelope| envelope.track == index) {
                 painter.extend(Shape::dashed_line(
                     &envelope_line(rect, &view, &envelope.points),
-                    Stroke::new(1.5, theme::GHOST),
+                    Stroke::new(1.5, theme::ghost()),
                     GHOST_DASH,
                     GHOST_GAP,
                 ));
@@ -2962,9 +2985,9 @@ impl Timeline {
         }
         // без точек линия бледная: громкость она не меняет
         let color = if points.is_empty() {
-            theme::ENVELOPE.gamma_multiply(0.45)
+            theme::envelope().gamma_multiply(0.45)
         } else {
-            theme::ENVELOPE
+            theme::envelope()
         };
         painter.add(Shape::line(
             envelope_line(rect, &view, points),
@@ -2977,16 +3000,16 @@ impl Timeline {
                 continue;
             }
             if held == Some(k) || hovered == Some(k) {
-                painter.circle(center, 5.0, theme::ENVELOPE, Stroke::new(1.5, theme::TEXT));
+                painter.circle(center, 5.0, theme::envelope(), Stroke::new(1.5, theme::text()));
             } else {
-                painter.circle_filled(center, 3.5, theme::ENVELOPE);
+                painter.circle_filled(center, 3.5, theme::envelope());
             }
         }
         // под указателем точка: подпись с её громкостью и местом. Пока её тянут, то же пишет
         // подпись у указателя
         if let Some(point) = hovered.and_then(|k| points.get(k)) {
             let center = pos2(screen_x(rect, &view, point.pos), envelope_y(rect, point.gain_db));
-            let galley = painter.layout_no_wrap(point_text(point), FontId::proportional(11.0), theme::TEXT);
+            let galley = painter.layout_no_wrap(point_text(point), FontId::proportional(11.0), theme::text());
             let size = galley.size() + vec2(8.0, 4.0);
             let mut min = pos2(center.x - size.x / 2.0, center.y - 9.0 - size.y);
             if min.y < rect.top() + 1.0 {
@@ -2994,8 +3017,8 @@ impl Timeline {
             }
             min.x = min.x.min(rect.right() - size.x - 2.0).max(rect.left() + 2.0);
             let tag = Rect::from_min_size(min, size);
-            painter.rect_filled(tag, 3.0, theme::PANEL);
-            painter.galley(tag.min + vec2(4.0, 2.0), galley, theme::TEXT);
+            painter.rect_filled(tag, 3.0, theme::panel());
+            painter.galley(tag.min + vec2(4.0, 2.0), galley, theme::text());
         }
         self.lines(&painter, editor, project, rect);
     }
@@ -3113,7 +3136,7 @@ impl Timeline {
         if let Some(index) = point {
             ui.label(
                 RichText::new(format!("Точка {}: {}", index + 1, point_text(&points[index])))
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
             if ui.button("Удалить точку").clicked() {
                 editor.apply(Action::RemoveEnvelopePoint { track, index });
@@ -3144,28 +3167,28 @@ impl Timeline {
         let master = &project.master;
         let painter = ui.painter_at(rect);
         let header = Rect::from_min_max(rect.min, pos2(rect.left() + HEADER_WIDTH, rect.bottom()));
-        painter.rect_filled(rect, 0.0, theme::LANE);
-        painter.rect_filled(header, 0.0, theme::MASTER_PANEL);
+        painter.rect_filled(rect, 0.0, theme::lane());
+        painter.rect_filled(header, 0.0, theme::master_panel());
         // от дорожек мастер отделён двойным швом, как в привычных редакторах
         painter.rect_filled(
             Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max),
             0.0,
-            theme::PANEL_EDGE,
+            theme::panel_edge(),
         );
         painter.vline(
             header.right() - 0.5,
             rect.y_range(),
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         let (note, color) = if master.mute {
             (
                 "Мастер заглушён: не слышно ничего, и готовый файл выйдет тихим",
-                theme::ERROR,
+                theme::error(),
             )
         } else {
             (
                 "Общий звук проекта: всё, что слышно и что уходит в готовый файл",
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             )
         };
         // справа индикатор мастера: два столбика, левый и правый канал, и цифры их пиков
@@ -3188,7 +3211,7 @@ impl Timeline {
                 Align2::CENTER_BOTTOM,
                 meters::mark_text(mark),
                 FontId::proportional(9.5),
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
         }
         for (k, (channel, name)) in channels.iter().zip(["левого", "правого"]).enumerate() {
@@ -3240,11 +3263,15 @@ impl Timeline {
             Align2::LEFT_CENTER,
             "МАСТЕР",
             theme::strong(12.0),
-            if master.mute { theme::ERROR } else { theme::TEXT },
+            if master.mute {
+                theme::error()
+            } else {
+                theme::text()
+            },
         );
-        let mut mute = Button::new(toggle_text("M", master.mute, theme::TEXT)).min_size(vec2(ROW, ROW));
+        let mut mute = Button::new(toggle_text("M", master.mute, theme::text())).min_size(vec2(ROW, ROW));
         if master.mute {
-            mute = mute.fill(theme::MUTE_ON);
+            mute = mute.fill(theme::mute_on());
         }
         let hint = if master.mute {
             "Мастер заглушён. Нажмите, чтобы включить"
@@ -3466,15 +3493,15 @@ impl Timeline {
         let painter = ui.painter_at(rect);
         // полоса выбранной дорожки чуть светлее: видно, куда ляжет импорт
         let lane = if editor.selected_track() == Some(track.id) {
-            theme::LANE_SELECTED
+            theme::lane_selected()
         } else {
-            theme::LANE
+            theme::lane()
         };
         painter.rect_filled(rect, 0.0, lane);
         painter.hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::LANE_LINE),
+            Stroke::new(1.0, theme::lane_line()),
         );
         // элемент, который тянут, рисуется последним: его края и ручки не закрыты соседями
         let in_hand = |item: &&Item| held.is_some_and(|(id, _)| id == item.id);
@@ -3499,7 +3526,7 @@ impl Timeline {
         let Some(ghost) = &self.ghost else {
             return;
         };
-        let stroke = Stroke::new(1.5, theme::GHOST);
+        let stroke = Stroke::new(1.5, theme::ghost());
         let seen = Rangef::new(lane.left() - 8.0, lane.right() + 8.0);
         let frame = Rangef::new(lane.top() + 2.5, lane.bottom() - 3.5);
         // кривые фейдов идут там же, где у элемента ученика: их можно сравнить глазами
@@ -3559,14 +3586,14 @@ impl Timeline {
             };
             for text in texts {
                 let galley =
-                    painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), theme::GHOST);
+                    painter.layout_no_wrap(text.to_string(), FontId::proportional(10.5), theme::ghost());
                 if lb - la < galley.size().x + 16.0 {
                     continue;
                 }
                 let center = pos2((la + lb) / 2.0, lane.top() + 5.0 + TITLE_HEIGHT / 2.0);
                 let tag = Rect::from_center_size(center, galley.size() + vec2(8.0, 2.0));
-                painter.rect_filled(tag, 3.0, theme::WINDOW.gamma_multiply(0.85));
-                painter.galley(tag.min + vec2(4.0, 1.0), galley, theme::GHOST);
+                painter.rect_filled(tag, 3.0, theme::window().gamma_multiply(0.85));
+                painter.galley(tag.min + vec2(4.0, 1.0), galley, theme::ghost());
                 break;
             }
         }
@@ -3598,7 +3625,7 @@ impl Timeline {
                 "Форма фейда в конце"
             })
             .size(11.5)
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         for (shape, english) in FADE_SHAPES {
             if ui
@@ -3874,13 +3901,13 @@ impl Timeline {
             let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));
             if x1 >= rect.left() && x0 <= rect.right() {
                 let band = Rect::from_x_y_ranges(x0.max(rect.left())..=x1.min(rect.right()), rect.y_range());
-                painter.rect_filled(band, 0.0, theme::TIME_SEL.gamma_multiply(0.16));
+                painter.rect_filled(band, 0.0, theme::time_sel().gamma_multiply(0.16));
                 for x in [x0, x1] {
                     if visible(x) {
                         painter.vline(
                             x,
                             rect.y_range(),
-                            Stroke::new(1.0, theme::TIME_SEL.gamma_multiply(0.7)),
+                            Stroke::new(1.0, theme::time_sel().gamma_multiply(0.7)),
                         );
                     }
                 }
@@ -3892,13 +3919,13 @@ impl Timeline {
                 painter.vline(
                     x,
                     rect.y_range(),
-                    Stroke::new(1.0, theme::MARKER.gamma_multiply(0.45)),
+                    Stroke::new(1.0, theme::marker().gamma_multiply(0.45)),
                 );
             }
         }
         // решение преподавателя: его маркеры и концы его регионов
         if let Some(ghost) = &self.ghost {
-            let stroke = Stroke::new(1.0, theme::GHOST.gamma_multiply(0.8));
+            let stroke = Stroke::new(1.0, theme::ghost().gamma_multiply(0.8));
             let times = ghost
                 .markers
                 .iter()
@@ -3912,7 +3939,7 @@ impl Timeline {
         }
         let x = screen_x(rect, &view, editor.cursor());
         if visible(x) {
-            painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::CURSOR));
+            painter.vline(x, rect.y_range(), Stroke::new(1.0, theme::cursor()));
         }
         // место, к которому прилип край, который сейчас тянут
         let snapped = editor
@@ -3922,13 +3949,13 @@ impl Timeline {
         if let Some(snapped) = snapped {
             let x = screen_x(rect, &view, snapped);
             if visible(x) {
-                painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::ACCENT));
+                painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::accent()));
             }
         }
         if let Some(playhead) = editor.playhead() {
             let x = screen_x(rect, &view, playhead);
             if visible(x) {
-                painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::PLAYHEAD));
+                painter.vline(x, rect.y_range(), Stroke::new(1.5, theme::playhead()));
             }
         }
     }
@@ -3960,14 +3987,14 @@ impl Timeline {
         let selected = editor.is_selected(item.id);
         let silent = item.mute || track.mute;
         let (fill, title_fill) = match (silent, selected) {
-            (true, _) => (theme::ITEM_MUTED, theme::ITEM_MUTED),
-            (false, true) => (theme::ITEM_SELECTED, theme::ITEM_TITLE_SELECTED),
-            (false, false) => (theme::ITEM, theme::ITEM_TITLE),
+            (true, _) => (theme::item_muted(), theme::item_muted()),
+            (false, true) => (theme::item_selected(), theme::item_title_selected()),
+            (false, false) => (theme::item(), theme::item_title()),
         };
         let edge = if selected {
-            theme::ITEM_EDGE_SELECTED
+            theme::item_edge_selected()
         } else {
-            theme::ITEM_EDGE
+            theme::item_edge()
         };
         painter.rect_filled(rect, 4.0, fill);
         let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
@@ -3990,11 +4017,15 @@ impl Timeline {
                 Align2::LEFT_CENTER,
                 caption,
                 FontId::proportional(11.0),
-                if silent { theme::TEXT_DIM } else { theme::TEXT },
+                if silent { theme::text_dim() } else { theme::text() },
             );
         }
         let area = Rect::from_x_y_ranges(rect.x_range(), wave_band(lane));
-        let color = if silent { theme::WAVE_MUTED } else { theme::WAVE };
+        let color = if silent {
+            theme::wave_muted()
+        } else {
+            theme::wave()
+        };
         self.wave(painter, editor, project, item, area, lane, color);
         self.fades(painter, &view, item, area, lane);
         let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, edge);
@@ -4005,7 +4036,7 @@ impl Timeline {
             Mark::Hover(grip) => (grip, false),
             Mark::Held(grip) => (grip, true),
         };
-        let bright = Stroke::new(2.5, theme::TEXT);
+        let bright = Stroke::new(2.5, theme::text());
         match grip {
             // край, за который возьмут или уже тянут
             Grip::Start => {
@@ -4016,7 +4047,7 @@ impl Timeline {
             }
             // элемент несут: видно, который
             Grip::Body if held => {
-                painter.rect_stroke(rect, 4.0, Stroke::new(2.0, theme::TEXT), StrokeKind::Inside);
+                painter.rect_stroke(rect, 4.0, Stroke::new(2.0, theme::text()), StrokeKind::Inside);
             }
             _ => {}
         }
@@ -4029,9 +4060,9 @@ impl Timeline {
         let (fade_in, fade_out) = fade_handles(&view, item, lane);
         for (center, handle) in [(fade_in, Grip::FadeIn), (fade_out, Grip::FadeOut)] {
             let (size, fill) = if grip == handle {
-                (vec2(12.0, 6.0), theme::TEXT)
+                (vec2(12.0, 6.0), theme::text())
             } else {
-                (vec2(10.0, 5.0), theme::TEXT_DIM)
+                (vec2(10.0, 5.0), theme::text_dim())
             };
             let tab = Rect::from_min_size(pos2(center.x - size.x / 2.0, rect.top()), size);
             let corners = CornerRadius {
@@ -4046,7 +4077,8 @@ impl Timeline {
 
     /// Затемнение над кривой фейда: видно, где и как звук нарастает и затухает.
     fn fades(&self, painter: &Painter, view: &TimeView, item: &Item, area: Rect, lane: Rect) {
-        let shade = Color32::from_black_alpha(110);
+        // на светлой теме тень мягче: светлый элемент и так виден
+        let shade = Color32::from_black_alpha(if theme::is_light() { 55 } else { 110 });
         let draw = |from: Time, to: Time, rising: bool, shape: FadeShape| {
             let Some(curve) = fade_curve(view, lane, area.y_range(), from, to, rising, shape) else {
                 return;
@@ -4063,7 +4095,7 @@ impl Timeline {
                 }
             }
             painter.add(Shape::mesh(mesh));
-            painter.line(curve, FADE_LINE);
+            painter.line(curve, fade_line());
         };
         if !item.fade_in.len.is_zero() {
             draw(item.pos, item.pos + item.fade_in.len, true, item.fade_in.shape);
@@ -4094,7 +4126,7 @@ impl Timeline {
             }
             let band = wave_band(lane);
             if let Some(curve) = fade_curve(view, lane, band, from, item.end(), false, item.fade_out.shape) {
-                painter.line(curve, FADE_LINE);
+                painter.line(curve, fade_line());
             }
         }
     }
@@ -4150,7 +4182,7 @@ impl Timeline {
                 Align2::LEFT_CENTER,
                 text,
                 FontId::proportional(11.5),
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
         };
         if let Some(why) = editor.missing(item.source) {
@@ -4165,7 +4197,7 @@ impl Timeline {
                 item,
                 area,
                 lane,
-                color != theme::WAVE,
+                color != theme::wave(),
             )
         {
             return;
@@ -4332,7 +4364,7 @@ impl Timeline {
                 Align2::RIGHT_TOP,
                 text,
                 FontId::proportional(11.0),
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
         };
         let spectrum = match editor.spectrum_of(item.source) {
@@ -4399,14 +4431,14 @@ impl Timeline {
                 clipped.hline(
                     clip.left()..=clip.left() + 4.0,
                     y,
-                    Stroke::new(1.0, theme::TEXT_DIM),
+                    Stroke::new(1.0, theme::text_dim()),
                 );
                 clipped.text(
                     pos2(clip.left() + 6.0, y),
                     Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(10.0),
-                    theme::TEXT_DIM,
+                    theme::text_dim(),
                 );
             }
         }
@@ -4421,17 +4453,17 @@ impl Timeline {
             // высота отмечена у краёв, а не линией поперёк: линия закрыла бы ту самую черту, на
             // которую указывают
             for edge in [clip.left()..=clip.left() + 8.0, clip.right() - 8.0..=clip.right()] {
-                clipped.hline(edge, pointer.y, Stroke::new(1.0, theme::TEXT));
+                clipped.hline(edge, pointer.y, Stroke::new(1.0, theme::text()));
             }
             // подпись на тёмной подложке, чтобы читалась и над ярким, и у правого края
-            let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::TEXT);
+            let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), theme::text());
             let size = galley.size();
             let mut at = pointer + vec2(12.0, -8.0 - size.y);
             if at.x + size.x > clip.right() - 4.0 {
                 at.x = pointer.x - 12.0 - size.x;
             }
-            clipped.rect_filled(Rect::from_min_size(at, size).expand(3.0), 3.0, theme::PANEL);
-            clipped.galley(at, galley, theme::TEXT);
+            clipped.rect_filled(Rect::from_min_size(at, size).expand(3.0), 3.0, theme::panel());
+            clipped.galley(at, galley, theme::text());
         }
         true
     }
@@ -4544,13 +4576,13 @@ impl Timeline {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::PANEL);
+        painter.rect_filled(rect, 0.0, theme::panel());
         painter.hline(
             rect.x_range(),
             rect.top() + 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
-        painter.rect_filled(rect.shrink2(vec2(2.0, 4.0)), 5.0, theme::WELL);
+        painter.rect_filled(rect.shrink2(vec2(2.0, 4.0)), 5.0, theme::well());
         let view = editor.view;
         let thumb_left = (view.left / total * width).min(width - thumb_width);
         let thumb = Rect::from_min_size(
@@ -4558,11 +4590,11 @@ impl Timeline {
             vec2(thumb_width as f32, rect.height() - 8.0),
         );
         let color = if response.is_pointer_button_down_on() {
-            theme::TEXT_DIM
+            theme::text_dim()
         } else if response.hovered() {
-            theme::TEXT_FAINT
+            theme::text_faint()
         } else {
-            theme::BUTTON
+            theme::button()
         };
         painter.rect_filled(thumb, 5.0, color);
     }

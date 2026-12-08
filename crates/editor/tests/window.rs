@@ -614,6 +614,39 @@ fn export_shows_what_is_in_the_file() {
     assert!(!results(&harness) && !harness.state().enabled(Command::Results));
 }
 
+/// «Вид → Оформление»: светлая или тёмная тема, как в MChat. Выбор лежит в файле, общем с
+/// окном MixPilot, и окно подхватывает тему, которую выбрали в другом окне.
+#[test]
+fn the_look_is_chosen_in_the_view_menu_and_shared() {
+    use mixpilot_editor::theme::{load_choice, save_choice, Choice};
+    let (mut harness, _) = window(vec![]);
+    let file = scratch("window-look").join("theme.json");
+    let ctx = harness.ctx.clone();
+    harness.state_mut().use_theme_file(Some(file.clone()), &ctx);
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().theme_choice(),
+        Choice::Light,
+        "пока тему не выбирали — светлая"
+    );
+    assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+
+    click(&mut harness, "Вид");
+    click(&mut harness, "Оформление");
+    click(&mut harness, "Тёмная");
+    harness.run_steps(2);
+    assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+
+    // тему сменили в окне MixPilot: редактор перечитывает файл раз в секунду
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_choice(&file, Choice::Light).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness.run_steps(3);
+    assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+    assert_eq!(harness.state().theme_choice(), Choice::Light);
+}
+
 /// Масштаб всего окна: в меню «Вид» и клавишами Ctrl+плюс и Ctrl+минус, как в браузере. Окно
 /// помнит его в файле вида.
 #[test]

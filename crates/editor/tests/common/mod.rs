@@ -22,6 +22,24 @@ const CARD_BLOCK: usize = 480;
 /// Пустая папка для одного теста. Путь к ней полный, с диском: редактор сам приводит пути к
 /// такому виду, и тесты сравнивают их как есть. (Когда тесты для Windows идут под Wine, папка
 /// сборки названа по-линуксовски, без диска.)
+/// Тема, в которой тесты снимают окно: `MIXPILOT_THEME=light` или `dark`; без переменной —
+/// тёмная, как раньше.
+pub fn test_theme() -> mixpilot_editor::theme::Choice {
+    std::env::var("MIXPILOT_THEME")
+        .ok()
+        .map(|word| mixpilot_editor::theme::Choice::from_word(word.trim()))
+        .unwrap_or(mixpilot_editor::theme::Choice::Dark)
+}
+
+/// Та же тема для помощника тестов: окно создаётся раньше, чем он ставит свою.
+pub fn harness_theme() -> egui::Theme {
+    if test_theme() == mixpilot_editor::theme::Choice::Light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    }
+}
+
 pub fn scratch(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("editor").join(name);
     let _ = fs::remove_dir_all(&dir);

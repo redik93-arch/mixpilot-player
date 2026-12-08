@@ -8,7 +8,7 @@ use crate::lesson::{Awaiting, LessonRun, Queued, Stage, REFERENCE_BUSY};
 use crate::prefs::{self, LESSON_TEXT};
 use crate::{markdown, theme};
 use egui::{
-    vec2, Align, Button, Color32, ColorImage, Layout, Response, RichText, Role, Sense, Stroke, TextureHandle,
+    vec2, Align, Button, ColorImage, Layout, Response, RichText, Role, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, WidgetInfo,
 };
 use mixpilot_editor_core::{format_clock, Time};
@@ -113,11 +113,11 @@ pub struct TourShown {
 }
 
 fn dim(text: impl Into<String>) -> RichText {
-    RichText::new(text).color(theme::TEXT_DIM)
+    RichText::new(text).color(theme::text_dim())
 }
 
 fn small(text: impl Into<String>) -> RichText {
-    RichText::new(text).small().color(theme::TEXT_DIM)
+    RichText::new(text).small().color(theme::text_dim())
 }
 
 /// Кегль обычного текста панели: от него считаются заголовки, значки и тексты урока.
@@ -135,7 +135,7 @@ fn caption(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .font(theme::strong(body(ui) * 1.05))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
     );
 }
 
@@ -143,7 +143,7 @@ fn caption(ui: &mut Ui, text: &str) {
 /// почти не виден.
 fn choices<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.scope(|ui| {
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.2, theme::TEXT_DIM);
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.2, theme::text_dim());
         add(ui)
     })
     .inner
@@ -151,7 +151,7 @@ fn choices<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// Главная кнопка панели: её видно первой.
 fn primary(text: &str) -> Button<'_> {
-    Button::new(RichText::new(text).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
+    theme::primary_button(text)
 }
 
 fn status_text(status: Status) -> &'static str {
@@ -171,11 +171,11 @@ fn status_icon(ui: &mut Ui, status: Status) -> Response {
     let (rect, response) = ui.allocate_exact_size((vec2(16.0, 18.0) * k).round(), Sense::hover());
     let painter = ui.painter();
     let (center, radius) = (rect.center(), 6.5 * k);
-    let ink = Stroke::new(1.6 * k, theme::WINDOW);
+    let ink = Stroke::new(1.6 * k, theme::window());
     let vec2 = |x: f32, y: f32| vec2(x, y) * k;
     match status {
         Status::Ok => {
-            painter.circle_filled(center, radius, theme::OK);
+            painter.circle_filled(center, radius, theme::ok());
             painter.line(
                 vec![
                     center + vec2(-3.0, 0.2),
@@ -186,23 +186,31 @@ fn status_icon(ui: &mut Ui, status: Status) -> Response {
             );
         }
         Status::Fail => {
-            painter.circle_filled(center, radius, theme::ERROR);
+            painter.circle_filled(center, radius, theme::error());
             painter.line_segment([center + vec2(-2.4, -2.4), center + vec2(2.4, 2.4)], ink);
             painter.line_segment([center + vec2(-2.4, 2.4), center + vec2(2.4, -2.4)], ink);
         }
         Status::Warn => {
-            painter.circle_filled(center, radius, theme::WARNING);
+            painter.circle_filled(center, radius, theme::warning());
             painter.line_segment([center + vec2(0.0, -3.4), center + vec2(0.0, 0.8)], ink);
-            painter.circle_filled(center + vec2(0.0, 3.0), 0.9 * k, theme::WINDOW);
+            painter.circle_filled(center + vec2(0.0, 3.0), 0.9 * k, theme::window());
         }
         Status::Pending | Status::Watching => {
-            painter.circle_stroke(center, radius - 0.75 * k, Stroke::new(1.5 * k, theme::TEXT_FAINT));
+            painter.circle_stroke(
+                center,
+                radius - 0.75 * k,
+                Stroke::new(1.5 * k, theme::text_faint()),
+            );
         }
         Status::Skipped => {
-            painter.circle_stroke(center, radius - 0.75 * k, Stroke::new(1.5 * k, theme::TEXT_FAINT));
+            painter.circle_stroke(
+                center,
+                radius - 0.75 * k,
+                Stroke::new(1.5 * k, theme::text_faint()),
+            );
             painter.line_segment(
                 [center + vec2(-2.6, 0.0), center + vec2(2.6, 0.0)],
-                Stroke::new(1.5 * k, theme::TEXT_FAINT),
+                Stroke::new(1.5 * k, theme::text_faint()),
             );
         }
     }
@@ -582,13 +590,13 @@ impl Pane {
         if !notes.is_empty() {
             ui.add_space(6.0);
             for note in notes {
-                ui.label(RichText::new(note).small().color(theme::WARNING));
+                ui.label(RichText::new(note).small().color(theme::warning()));
             }
         }
 
         if let Some(problem) = run.start_problem() {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("Урок не начался. {problem}")).color(theme::ERROR));
+            ui.label(RichText::new(format!("Урок не начался. {problem}")).color(theme::error()));
         }
         ui.add_space(10.0);
         if ui
@@ -715,8 +723,8 @@ impl Pane {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let color = match check.status {
-                        Status::Pending | Status::Watching | Status::Skipped => theme::TEXT_DIM,
-                        _ => theme::TEXT,
+                        Status::Pending | Status::Watching | Status::Skipped => theme::text_dim(),
+                        _ => theme::text(),
                     };
                     ui.label(markdown::job(&check.message, body(ui), color));
                     let mut note = check_note(check);
@@ -756,7 +764,7 @@ impl Pane {
             for (number, hint) in step.hints_shown.iter().enumerate() {
                 ui.horizontal_top(|ui| {
                     ui.label(dim(format!("{}.", number + 1)));
-                    ui.vertical(|ui| ui.label(markdown::job(hint, body(ui), theme::TEXT)));
+                    ui.vertical(|ui| ui.label(markdown::job(hint, body(ui), theme::text())));
                 });
             }
         }
@@ -829,15 +837,15 @@ impl Pane {
         let step = session.step();
         let exam = session.regime() == Regime::Exam;
         if let Some(flash) = run.flash() {
-            ui.label(RichText::new(flash).color(theme::WARNING));
+            ui.label(RichText::new(flash).color(theme::warning()));
         } else if !session.last_message().is_empty() {
             let has = |status: Status| session.checks_of(&step.id).any(|check| check.status == status);
             let color = if has(Status::Fail) {
-                theme::ERROR
+                theme::error()
             } else if has(Status::Warn) {
-                theme::WARNING
+                theme::warning()
             } else {
-                theme::OK
+                theme::ok()
             };
             ui.label(RichText::new(crate::editor::capitalize(session.last_message())).color(color));
         }
@@ -929,9 +937,10 @@ impl Pane {
         let counts = counts(session);
         let whole = mixpilot_editor_lesson::report::completed(session);
         ui.label(if whole {
-            RichText::new("Пройден до конца.").color(theme::OK)
+            RichText::new("Пройден до конца.").color(theme::ok())
         } else {
-            RichText::new("Пройден не до конца: что пропущено, видно ниже и в отчёте.").color(theme::WARNING)
+            RichText::new("Пройден не до конца: что пропущено, видно ниже и в отчёте.")
+                .color(theme::warning())
         });
         ui.label(format!("Проверок выполнено: {} из {}", counts.ok, counts.total));
         let mut rest = Vec::new();
@@ -973,7 +982,7 @@ impl Pane {
                 actions.push(PaneAction::AnswerQuiz(self.quiz_answers.clone()));
             }
             if let Some(flash) = run.flash() {
-                ui.label(RichText::new(flash).color(theme::WARNING));
+                ui.label(RichText::new(flash).color(theme::warning()));
             }
         }
 
@@ -1010,7 +1019,7 @@ fn project_note(ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneActi
     ui.add_space(4.0);
     ui.label(
         RichText::new("Открыт не проект урока. Пока он не открыт, проверки не считаются.")
-            .color(theme::WARNING),
+            .color(theme::warning()),
     );
     if ui.button("Открыть проект урока").clicked() {
         actions.push(PaneAction::OpenProject);
@@ -1091,7 +1100,7 @@ fn solution_button(ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneA
 /// Что пошло не так вокруг урока.
 fn problems(ui: &mut Ui, run: &LessonRun) {
     for problem in run.problems() {
-        ui.label(RichText::new(problem).small().color(theme::WARNING));
+        ui.label(RichText::new(problem).small().color(theme::warning()));
     }
 }
 
@@ -1115,14 +1124,14 @@ fn result_block(ui: &mut Ui, result: &ResultState) {
         ui.label(
             RichText::new(crate::editor::capitalize(why))
                 .small()
-                .color(theme::WARNING),
+                .color(theme::warning()),
         );
     }
     if result.stale {
         ui.label(
             RichText::new("Проект менялся после сборки: нажми «Проверить» ещё раз.")
                 .small()
-                .color(theme::WARNING),
+                .color(theme::warning()),
         );
     }
 }
@@ -1138,7 +1147,7 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
         ui.label(markdown::job(
             &format!("**{}. {}**", number + 1, item.q),
             body(ui),
-            theme::TEXT,
+            theme::text(),
         ));
         for (option, text) in item.options.iter().enumerate() {
             if quiz.answered {
@@ -1156,9 +1165,9 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
                         (false, false) => "не выбрано",
                     });
                     let color = if chosen || right {
-                        theme::TEXT
+                        theme::text()
                     } else {
-                        theme::TEXT_DIM
+                        theme::text_dim()
                     };
                     ui.vertical(|ui| ui.label(markdown::job(text, body(ui), color)));
                 });
