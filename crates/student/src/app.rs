@@ -10,8 +10,8 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides, stand, steps,
-    tablet, timeline, update,
+    channel, courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides, stand,
+    steps, tablet, timeline, update,
 };
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -293,6 +293,8 @@ pub struct StudentApp {
     pub(crate) issue: Option<issue::Dialog>,
     /// Тренажёр «Радиосистемы», пока он открыт.
     pub(crate) rf: Option<rf::Trainer>,
+    /// Панель канала виртуального пульта (дома), пока она открыта.
+    pub(crate) channel_panel: Option<channel::Panel>,
     /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
     /// открылся на странице в браузере.
     quit: bool,
@@ -382,6 +384,7 @@ impl StudentApp {
             lessons_app: None,
             issue: None,
             rf: None,
+            channel_panel: None,
             quit: false,
             handoff: Handoff::default(),
             starter: None,
@@ -558,6 +561,11 @@ impl StudentApp {
         match event {
             Event::Link(up) => {
                 self.connected = up;
+                // программа после обрыва панель не помнит: подписаться заново
+                if let (true, Some(panel)) = (up, &self.channel_panel) {
+                    self.server
+                        .send(json!({ "type": "mixer-detail", "channel": panel.channel }));
+                }
                 // программа могла перезапуститься с другими уроками и заданиями
                 self.lessons = LessonList::Unknown;
                 self.courses.asked = None;
@@ -871,6 +879,14 @@ impl StudentApp {
                 self.focus_again = true;
                 self.ctx.request_repaint();
             }
+            ServerMessage::MixerDetail(detail) => match (detail, &mut self.channel_panel) {
+                (Some(detail), Some(panel)) if detail.channel == panel.channel => {
+                    panel.detail = Some(*detail);
+                }
+                // программа говорит, что панели нет (уже не дома)
+                (None, Some(_)) => self.channel_panel = None,
+                _ => {}
+            },
             ServerMessage::Other => {}
         }
         self.follow_editor_run();
@@ -1183,6 +1199,39 @@ impl StudentApp {
     /// дорожки. Пока ручку тянут, значения уходят не чаще раза в 40 мс.
     fn knob(&mut self, knob: Knob) {
         let (key, command, last) = match knob {
+            Knob::Open { channel } => {
+                let again = self.channel_panel.as_ref().is_some_and(|p| p.channel == channel);
+                if again {
+                    self.close_panel();
+                } else {
+                    let name = self
+                        .mirror
+                        .as_ref()
+                        .and_then(|m| m.channels.iter().find(|c| c.index == channel))
+                        .map(|c| c.label())
+                        .unwrap_or_else(|| format!("CH {channel}"));
+                    self.channel_panel = Some(channel::Panel {
+                        channel,
+                        name,
+                        detail: None,
+                    });
+                    self.server
+                        .send(json!({ "type": "mixer-detail", "channel": channel }));
+                }
+                return;
+            }
+            Knob::Close => {
+                self.close_panel();
+                return;
+            }
+            Knob::Solo { key, on } => {
+                let command = json!({ "type": "mixer-set", "key": key, "value": u8::from(on) });
+                (key, command, true)
+            }
+            Knob::Set { key, value, last } => {
+                let command = json!({ "type": "mixer-set", "key": key, "value": value });
+                (key, command, last)
+            }
             Knob::Fader { key, db, last } => {
                 let command = json!({ "type": "mixer-set-db", "key": key, "db": db });
                 (key, command, last)
@@ -1206,6 +1255,14 @@ impl StudentApp {
             self.server.send(command);
         } else {
             self.knob_waiting.insert(key, command);
+        }
+    }
+
+    /// Закрыть панель канала и сказать программе, что она больше не нужна.
+    fn close_panel(&mut self) {
+        if self.channel_panel.take().is_some() {
+            self.server
+                .send(json!({ "type": "mixer-detail", "channel": Value::Null }));
         }
     }
 
@@ -1240,6 +1297,8 @@ impl StudentApp {
             control,
             faders: control && self.status.as_ref().is_some_and(|s| s.mixer_set_db),
             gain_offset: if control { 24.0 } else { 0.0 },
+            panel: control && self.status.as_ref().is_some_and(|s| s.mixer_detail),
+            open: self.channel_panel.as_ref().map(|p| p.channel),
         }
     }
 
@@ -1523,6 +1582,14 @@ impl StudentApp {
             return;
         };
         let session = self.session.clone();
+        // панель канала — только поверх идущего урока дома, который ведёт это окно
+        let panel_fits = self.home()
+            && self.leads()
+            && !status.editor
+            && session.as_ref().is_some_and(|s| s.running() && !s.for_editor());
+        if !panel_fits {
+            self.close_panel();
+        }
         let lesson_on = session.as_ref().is_some_and(|s| s.running() || s.finished());
         // тренажёр — только вошедшему ученику и не поверх урока: иначе он закрывается, а его звук
         // не играет дальше без кнопок
@@ -1632,11 +1699,23 @@ impl StudentApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if beside {
-                            let height = (ui.available_width() / self.video_aspect()).min(column * 0.5);
+                            // панель канала длинная: пока она открыта, видео над ней пониже
+                            let share = if self.channel_panel.is_some() { 0.3 } else { 0.5 };
+                            let height = (ui.available_width() / self.video_aspect()).min(column * share);
                             self.draw_video(ui, height, actions);
                             ui.add_space(12.0);
                         }
-                        if let Some(file) = steps::show(ui, session) {
+                        // панель канала на время встаёт на место шагов, шаг остаётся строкой
+                        if let Some(panel) = &self.channel_panel {
+                            let gr = self
+                                .mirror
+                                .as_ref()
+                                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel))
+                                .map_or(0.0, |c| c.gr);
+                            let step = steps::brief(session);
+                            let knobs = channel::show(ui, panel, gr, step.as_ref());
+                            actions.extend(knobs.into_iter().map(Action::Knob));
+                        } else if let Some(file) = steps::show(ui, session) {
                             actions.push(Action::Theory(file));
                         }
                     });
@@ -1675,7 +1754,13 @@ impl StudentApp {
                 // до первого старта путь к пульту — в подсказке над полосой
                 if started {
                     let above = ui.cursor().top();
-                    screens::mixer_hint(ui, self.mirror.is_some(), self.home(), actions);
+                    screens::mixer_hint(
+                        ui,
+                        self.mirror.is_some(),
+                        self.home(),
+                        self.mixer_setup().panel,
+                        actions,
+                    );
                     self.hint_height = ui.cursor().top() - above;
                 }
                 self.lesson_rest = Some(ui.cursor().top() - top - video - bars);

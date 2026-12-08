@@ -416,6 +416,65 @@ pub fn mixer() -> Value {
     })
 }
 
+/// Панель канала, как её присылает программа (числа выдуманы для теста).
+pub fn channel_detail(channel: u32) -> Value {
+    let p = format!("i.{}.", channel - 1);
+    let mut raw = serde_json::Map::new();
+    for (key, value) in [
+        ("eq.bypass", 0.0),
+        ("eq.hpf.freq", 0.2),
+        ("eq.hpf.slope", 0.0),
+        ("eq.lpf.freq", 1.0),
+        ("eq.lpf.slope", 0.0),
+        ("eq.b1.freq", 0.25),
+        ("eq.b1.gain", 0.5),
+        ("eq.b1.q", 0.55),
+        ("eq.b2.freq", 0.5),
+        ("eq.b2.gain", 0.5),
+        ("eq.b2.q", 0.5),
+        ("eq.b3.freq", 0.7),
+        ("eq.b3.gain", 0.35),
+        ("eq.b3.q", 0.5),
+        ("eq.b4.freq", 0.85),
+        ("eq.b4.gain", 0.5),
+        ("eq.b4.q", 0.4),
+        ("gate.bypass", 1.0),
+        ("gate.enabled", 0.0),
+        ("gate.thresh", 0.5),
+        ("gate.depth", 0.5),
+        ("gate.attack", 0.2),
+        ("gate.hold", 0.3),
+        ("gate.release", 0.3),
+        ("dyn.bypass", 0.0),
+        ("dyn.threshold", 0.75),
+        ("dyn.ratio", 0.25),
+        ("dyn.attack", 0.3),
+        ("dyn.release", 0.4),
+        ("dyn.outgain", 0.36),
+        ("dyn.softknee", 0.0),
+        ("fx.0.value", 0.0),
+        ("fx.0.mute", 0.0),
+        ("fx.0.post", 1.0),
+        ("pan", 0.5),
+        ("invert", 0.0),
+    ] {
+        raw.insert(format!("{p}{key}"), json!(value));
+    }
+    json!({
+        "type": "mixer-detail", "channel": channel, "name": "Голос", "raw": raw,
+        "limits": { format!("{p}eq.hpf.freq"): [0, 0.5], format!("{p}eq.lpf.freq"): [0.5, 1], format!("{p}dyn.ratio"): [0.02, 1] },
+        "units": {
+            "eq": { "on": true, "hpf": 80, "hpfSlope": 12, "lpf": 0, "lpfSlope": 12, "bands": [
+                { "hz": 120, "db": 0, "q": 1.37 }, { "hz": 1000, "db": 0, "q": 1 },
+                { "hz": 4000, "db": -6, "q": 1 }, { "hz": 10000, "db": 0, "q": 0.62 } ] },
+            "gate": { "on": false, "threshold": -42, "depth": -30, "attack": 2.6, "hold": 120, "release": 300 },
+            "comp": { "on": true, "threshold": -18, "ratio": 4, "attack": 10, "release": 120, "out": 2, "soft": false },
+            "sends": [ { "fx": 1, "name": "Plate", "db": null, "on": true, "post": true } ],
+            "pan": 0, "invert": false,
+        },
+    })
+}
+
 /// Проверка шага.
 pub fn check(id: &str, step: &str, status: &str, message: &str) -> Value {
     json!({

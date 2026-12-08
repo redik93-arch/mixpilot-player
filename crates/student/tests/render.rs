@@ -794,3 +794,38 @@ fn the_radio_trainer() {
     test.arrive(vec![Event::RfPack(Err("ответ 404".into()))]);
     shoot(&mut test, "48-радиосистемы-не-открылся.png");
 }
+
+/// Урок дома, программа умеет панель канала; у голоса включены EQ и компрессор, он сжимает.
+fn channel_panel(size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    mirror["channels"][0]["eq"] = json!(true);
+    mirror["channels"][0]["comp"] = json!(true);
+    mirror["channels"][0]["gr"] = json!(0.2);
+    mirror["channels"][2]["gate"] = json!(true);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test.click("Голос: панель канала");
+    test.message(common::channel_detail(1));
+    test
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_channel_panel() {
+    let mut test = channel_panel(Vec2::new(1280.0, 800.0), 1.0);
+    shoot(&mut test, "49-панель-канала-ноутбук.png");
+    test.window.get_by_label("Канал: панорама").scroll_to_me();
+    test.window.run_steps(4);
+    shoot(&mut test, "50-панель-канала-посылы.png");
+
+    let mut test = channel_panel(Vec2::new(1700.0, 1000.0), 1.0);
+    shoot(&mut test, "51-панель-канала-широкое.png");
+
+    // экран 1280×800 с масштабом 150 %
+    let mut test = channel_panel(Vec2::new(853.0, 533.0), 1.5);
+    shoot(&mut test, "52-панель-канала-150-процентов.png");
+}

@@ -966,7 +966,11 @@ pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, act
             } else {
                 ""
             };
-            let how = if app.mirror.is_some() && app.mixer_setup().faders {
+            let setup = app.mixer_setup();
+            let how = if app.mirror.is_some() && setup.faders && setup.panel {
+                "Открывай каналы прямо здесь внизу: сними MUTE, подними фейдер, а щелчок по имени канала \
+                 откроет EQ, гейт, компрессор и посылы на эффекты (или на планшете — страница /mixer)"
+            } else if app.mirror.is_some() && setup.faders {
                 "Открывай каналы прямо здесь внизу (сними MUTE, подними фейдер) или на планшете (страница \
                  /mixer, там же EQ и компрессор)"
             } else {
@@ -1037,7 +1041,7 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
 /// Под транспортом и пультом урока, когда урок уже пошёл: где остальной пульт. Дома EQ,
 /// компрессор и эффекты — на странице пульта в браузере; на стенде всё, кроме гейна дорожек, —
 /// на самом Ui24R.
-pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, actions: &mut Vec<Action>) {
+pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, panel: bool, actions: &mut Vec<Action>) {
     if !home {
         if mirror {
             ui.add_space(10.0);
@@ -1055,7 +1059,9 @@ pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, actions: &mut Ve
         return;
     }
     ui.add_space(if mirror { 10.0 } else { 18.0 });
-    let text = if mirror {
+    let text = if mirror && panel {
+        "EQ, гейт, компрессор и посылы на эффекты — щелчок по имени канала · пульт на планшете — "
+    } else if mirror {
         "EQ, компрессор и эффекты — на странице /mixer · "
     } else {
         "Пульт — страница /mixer на планшете или во втором окне · "

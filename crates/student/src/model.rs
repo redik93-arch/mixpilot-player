@@ -8,6 +8,7 @@ use crate::course::{lenient, EditorLesson, EditorSession, ProjectState};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// `null` в поле, у которого есть значение по умолчанию, — то же, что поля нет.
 fn or_default<'de, D, T>(from: D) -> Result<T, D::Error>
@@ -66,6 +67,10 @@ pub struct Status {
     /// программы старше этого поля нет, и фейдеры в окне только показывают.
     #[serde(deserialize_with = "or_default")]
     pub mixer_set_db: bool,
+    /// Программа присылает панель канала (`mixer-detail`): EQ, гейт, компрессор и посылы
+    /// крутят в окне. У программы старше этого поля их крутят на странице `/mixer`.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_detail: bool,
     /// Вход через MChat (MixPilot 0.9.0 и новее): кто вошёл, кто входил раньше, идёт ли вход по
     /// коду. У программы старше поля нет, и ученик называет себя сам.
     pub account: Option<Account>,
@@ -1125,6 +1130,23 @@ pub struct ChannelStrip {
     pub peak: f64,
     #[serde(deserialize_with = "or_default")]
     pub clip: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub solo: bool,
+    /// Сжатие компрессора сейчас, доля 0…1 (×20 дБ), как метр сжатия на странице `/mixer`.
+    #[serde(deserialize_with = "or_default")]
+    pub gr: f64,
+    /// В канале включён EQ и хоть одна полоса не в нуле.
+    #[serde(deserialize_with = "or_default")]
+    pub eq: bool,
+    /// В канале включён компрессор.
+    #[serde(deserialize_with = "or_default")]
+    pub comp: bool,
+    /// В канале включён гейт.
+    #[serde(deserialize_with = "or_default")]
+    pub gate: bool,
+    /// Срез HPF, Гц; 0 — выключен.
+    #[serde(deserialize_with = "or_default")]
+    pub hpf: f64,
 }
 
 impl Default for ChannelStrip {
@@ -1142,6 +1164,12 @@ impl Default for ChannelStrip {
             pre: SILENCE_DB,
             peak: SILENCE_DB,
             clip: false,
+            solo: false,
+            gr: 0.0,
+            eq: false,
+            comp: false,
+            gate: false,
+            hpf: 0.0,
         }
     }
 }
@@ -1155,6 +1183,128 @@ impl ChannelStrip {
             .cloned()
             .unwrap_or_else(|| format!("CH {}", self.index))
     }
+}
+
+/// Панель канала виртуального пульта (дома): EQ, гейт, компрессор, посылы на эффекты, панорама и
+/// фаза. Ручки окно крутит их положениями 0…1 (`raw`, команда `mixer-set`, как страница `/mixer`),
+/// а единицы для подписей и кривой EQ присылает программа: шкалы пульта считает она.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct ChannelDetail {
+    /// Номер канала на пульте, с единицы.
+    #[serde(deserialize_with = "or_default")]
+    pub channel: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    /// Положения ручек канала 0…1 по ключам пульта (`i.2.eq.b1.freq`).
+    #[serde(deserialize_with = "or_default")]
+    pub raw: BTreeMap<String, f64>,
+    /// Ручки, которые ходят не по всему 0…1: ключ → (от, до).
+    #[serde(deserialize_with = "or_default")]
+    pub limits: BTreeMap<String, [f64; 2]>,
+    #[serde(deserialize_with = "or_default")]
+    pub units: DetailUnits,
+}
+
+/// Что показывает панель канала, в единицах.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct DetailUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub eq: EqUnits,
+    #[serde(deserialize_with = "or_default")]
+    pub gate: GateUnits,
+    #[serde(deserialize_with = "or_default")]
+    pub comp: CompUnits,
+    #[serde(deserialize_with = "or_default")]
+    pub sends: Vec<SendUnits>,
+    /// −100 (лево)…100 (право).
+    #[serde(deserialize_with = "or_default")]
+    pub pan: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub invert: bool,
+}
+
+/// EQ канала: срезы HPF и LPF (Гц, 0 — выключен; крутизна 12 или 24 дБ на октаву) и полосы.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EqUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub hpf: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub hpf_slope: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub lpf: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub lpf_slope: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub bands: Vec<Band>,
+}
+
+/// Полоса EQ: частота, усиление и добротность.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct Band {
+    #[serde(deserialize_with = "or_default")]
+    pub hz: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub db: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub q: f64,
+}
+
+/// Гейт: порог и глубина, дБ; атака, удержание и восстановление, мс.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct GateUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub threshold: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub depth: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub attack: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub hold: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub release: f64,
+}
+
+/// Компрессор: порог и выход, дБ; атака и восстановление, мс; `ratio` `None` — ∞:1.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct CompUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub threshold: f64,
+    pub ratio: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub attack: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub release: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub out: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub soft: bool,
+}
+
+/// Посыл канала на эффект: номер эффекта с единицы, имя пресета, уровень (`None` — −∞).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct SendUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub fx: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    pub db: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub post: bool,
 }
 
 /// Сообщение программы по WebSocket.
@@ -1193,6 +1343,8 @@ pub enum ServerMessage {
     Error(String),
     /// Показать окно поверх остальных: MixPilot запустили с ярлыка, а окно уже открыто.
     Front,
+    /// Панель канала, на которую окно подписалось; `None` — панели нет (не дома).
+    MixerDetail(Option<Box<ChannelDetail>>),
     /// Сообщения для пульта, для страницы звука и прочее, что окну не нужно.
     Other,
 }
@@ -1234,6 +1386,11 @@ impl ServerMessage {
                 play,
             },
             Some("front") => ServerMessage::Front,
+            Some("mixer-detail") => ServerMessage::MixerDetail(if field("channel").is_null() {
+                None
+            } else {
+                Some(typed(value.clone(), "панель канала")?)
+            }),
             Some("error") => ServerMessage::Error(
                 field("message")
                     .as_str()

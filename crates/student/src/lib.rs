@@ -8,6 +8,7 @@
 
 mod account;
 pub mod app;
+pub mod channel;
 pub mod course;
 mod courses;
 mod editor;

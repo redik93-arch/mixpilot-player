@@ -152,6 +152,18 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
     theory
 }
 
+/// Шаг, который идёт сейчас, одной строкой — «Шаг 3 из 7 · Срежь низ» — и итоги его проверок:
+/// для панели канала, которая на время встаёт на место шагов. Вне шагов — `None`.
+pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
+    let i = usize::try_from(session.active_step).ok()?;
+    let step = session.steps.get(i)?;
+    let marks = session.checks_of(&step.id).map(|c| c.status).collect();
+    Some((
+        format!("Шаг {} из {} · {}", i + 1, session.steps.len(), step.title),
+        marks,
+    ))
+}
+
 /// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
 fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
     let mut theory = None;
