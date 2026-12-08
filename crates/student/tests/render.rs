@@ -121,23 +121,100 @@ fn the_way_to_a_lesson() {
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_window_hands_over_and_starts_mixpilot() {
-    let editor = || {
-        status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": 1 }))
-    };
+    // ученик попросил вести курс на странице в браузере
     let mut test = window(None);
-    test.hello(editor(), Value::Null, Value::Null);
-    shoot(&mut test, "26-звукоредактор-открываю-страницу.png");
+    test.hello(editor_status(json!({ "windows": 1 })), Value::Null, Value::Null);
+    test.arrive(vec![editor_lessons()]);
+    test.click("открой его на странице в браузере");
+    shoot(&mut test, "26-страница-по-просьбе.png");
     test.arrive(vec![Event::Done(
         Request::Call(Call::OpenPage),
         Err("нет tools\\launch.mjs".into()),
     )]);
-    shoot(&mut test, "27-звукоредактор-страница-не-открылась.png");
+    shoot(&mut test, "27-страница-не-открылась.png");
 
     // окно открыли само по себе, программа не ответила: окно запускает её
     let mut test = window_with(|app| app.set_starter(Duration::ZERO, Box::new(|| true)));
     test.window.run_steps(3);
     assert!(test.shows("Запускаю программу MixPilot…"));
     shoot(&mut test, "28-запускаю-mixpilot.png");
+}
+
+/// Курс «Звукоредактор» в MixPilot Studio; `changes` — что иначе.
+fn editor_status(changes: Value) -> Value {
+    let mut status = status_with(json!({
+        "mode": "editor", "home": false, "editor": true, "audio": null, "player": false, "mixer": false,
+        "editorApp": "native",
+        "editorExe": { "path": "C:\\MixPilot\\tools\\editor\\mixpilot-editor.exe", "found": true },
+        "editorRun": null,
+    }));
+    for (key, value) in changes.as_object().unwrap() {
+        status[key] = value.clone();
+    }
+    status
+}
+
+/// Уроки курса «Звукоредактор» с модулями.
+fn editor_lessons() -> Event {
+    Event::Lessons(Ok(serde_json::from_value(json!([
+        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1", "kind": "operator" },
+        { "id": "intro-1", "title": "Окно MixPilot Studio: что где", "dir": "intro-1", "kind": "editor",
+          "module": "0. Знакомство с MixPilot Studio", "reference": false, "ownReference": false },
+        { "id": "edit-1", "title": "Монтаж", "dir": "edit-1", "kind": "editor", "module": "1. Монтаж",
+          "reference": true, "ownReference": true },
+    ]))
+    .unwrap()))
+}
+
+/// Курс «Звукоредактор» в окне: стартовый экран в MixPilot Studio, открытый урок, REAPER с
+/// разделом преподавателя и пробой стенда.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_editor_course_in_the_window() {
+    let mut test = window(None);
+    let mut signed = signed_status(Some(("u-1", "Аня Смирнова")));
+    for (key, value) in editor_status(json!({})).as_object().unwrap() {
+        if key != "account" && key != "journal" && key != "outbox" && key != "version" {
+            signed[key] = value.clone();
+        }
+    }
+    test.hello(signed.clone(), Value::Null, Value::Null);
+    test.arrive(vec![editor_lessons(), courses_reply()]);
+    shoot(&mut test, "34-звукоредактор-старт.png");
+
+    signed["editorRun"] = json!({ "lessonId": "edit-1", "title": "Монтаж", "student": "Аня Смирнова",
+        "regime": "learn", "pid": 77, "startedAt": 1_765_181_100_000.0_f64, "exitedAt": null, "exitCode": null,
+        "error": null });
+    test.state(signed, Value::Null);
+    shoot(&mut test, "35-звукоредактор-урок-открыт.png");
+
+    let mut test = window(None);
+    let reaper = editor_status(json!({
+        "editorApp": "reaper", "player": true, "editorExe": null,
+        "inspector": { "file": "C:\\REAPER\\MixPilot\\state.json", "ageSeconds": 1.6, "alive": true,
+                       "seq": 42, "reaper": "7.27", "buildMs": 12, "error": null },
+    }));
+    test.hello(reaper, Value::Null, Value::Null);
+    test.arrive(vec![editor_lessons()]);
+    test.type_in("Аня");
+    test.click("Преподаватель");
+    test.click("Пробы стенда");
+    test.click("Рендер-проба");
+    let probe = json!({
+        "reaper": { "ok": true, "path": "C:/MixPilot/students/_probe/render-2026-12-08.wav", "exists": true,
+                    "ms": 812, "action": 42230, "actionText": "Render project",
+                    "measure": { "lufsI": -16.24, "truePeak": -1.13, "peak": -1.32, "lufsSmax": -12.2,
+                                 "duration": 30.5 } },
+        "ours": { "lufsIntegrated": -16.31, "truePeakDb": -1.02, "samplePeakDb": -1.32, "clipRuns": 0,
+                  "clippedSamples": 0, "leadingSilence": 0.2, "trailingSilence": 0.4, "noiseFloorDb": -70.4,
+                  "loudnessRange": 5.5, "lufsShortTermMax": -12.3, "format": { "duration": 30.5 } },
+        "totalMs": 1500,
+    });
+    test.arrive(vec![Event::Done(
+        Request::Editor(mixpilot_student::link::EditorCall::Render),
+        Ok(probe),
+    )]);
+    shoot(&mut test, "36-звукоредактор-reaper-преподаватель.png");
 }
 
 /// Состояние программы на стенде: пульт на связи, записи играет свой плеер; `changes` — что

@@ -1,4 +1,5 @@
-//! Что окно помнит между запусками: имя ученика, с чего начинать урок и калибровку видео.
+//! Что окно помнит между запусками: имя ученика, с чего начинать урок, калибровку видео и режим
+//! урока курса «Звукоредактор».
 //! Страница в браузере помнит то же самое в своём хранилище; у окна для этого маленький файл в
 //! папке программ пользователя.
 
@@ -29,12 +30,65 @@ impl StartState {
     }
 }
 
+/// Режим урока курса «Звукоредактор», как на странице ученика.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Regime {
+    /// «Обучение»: «Дальше» — когда жёсткие проверки шага зелёные; подсказки и решение.
+    #[default]
+    Learn,
+    /// «Практика»: без остановок, разбор в конце; подсказки есть.
+    Practice,
+    /// «Экзамен»: без остановок, без подсказок, теории и решения.
+    Exam,
+}
+
+impl Regime {
+    pub const ALL: [Regime; 3] = [Regime::Learn, Regime::Practice, Regime::Exam];
+
+    /// Слово, которое понимает программа MixPilot.
+    pub fn word(self) -> &'static str {
+        match self {
+            Regime::Learn => "learn",
+            Regime::Practice => "practice",
+            Regime::Exam => "exam",
+        }
+    }
+
+    /// Режим по слову программы; незнакомое слово — «Обучение».
+    pub fn from_word(word: &str) -> Regime {
+        match word {
+            "practice" => Regime::Practice,
+            "exam" => Regime::Exam,
+            _ => Regime::Learn,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Regime::Learn => "Обучение",
+            Regime::Practice => "Практика",
+            Regime::Exam => "Экзамен",
+        }
+    }
+
+    /// Что это за режим, под его названием.
+    pub fn about(self) -> &'static str {
+        match self {
+            Regime::Learn => "«Дальше» — когда жёсткие проверки шага зелёные; подсказки и решение",
+            Regime::Practice => "без остановок — разбор в конце; подсказки есть",
+            Regime::Exam => "без остановок, без подсказок, теории и решения",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prefs {
     pub student: String,
     pub start_state: StartState,
     /// Калибровка видео, мс: на столько видео идёт позже звука (клавиши `[` и `]`).
     pub calib_ms: i32,
+    /// Режим урока курса «Звукоредактор».
+    pub regime: Regime,
 }
 
 impl Prefs {
@@ -62,6 +116,7 @@ impl Prefs {
                 .and_then(Value::as_i64)
                 .map(|ms| ms.clamp(-5000, 5000) as i32)
                 .unwrap_or(0),
+            regime: Regime::from_word(value.get("regime").and_then(Value::as_str).unwrap_or("")),
         }
     }
 
@@ -73,6 +128,7 @@ impl Prefs {
             "student": self.student,
             "startState": self.start_state.word(),
             "calibMs": self.calib_ms,
+            "regime": self.regime.word(),
         });
         fs::write(file, format!("{text:#}\n"))
     }
@@ -111,12 +167,14 @@ mod tests {
             student: "Аня Смирнова".into(),
             start_state: StartState::Keep,
             calib_ms: -40,
+            regime: Regime::Exam,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);
-        // файл прежней версии окна: калибровки в нём нет
+        // файл прежней версии окна: калибровки и режима курса «Звукоредактор» в нём нет
         fs::write(&file, r#"{"student": "Аня", "startState": "keep"}"#).unwrap();
         assert_eq!(Prefs::load(&file).calib_ms, 0);
+        assert_eq!(Prefs::load(&file).regime, Regime::Learn);
         fs::write(&file, "{ испорчен").unwrap();
         assert_eq!(Prefs::load(&file), Prefs::default());
         fs::write(&file, r#"{"student": 5, "startState": "что-то"}"#).unwrap();

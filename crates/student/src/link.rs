@@ -62,6 +62,72 @@ pub enum Request {
     SelfCheck,
     /// Задержка до программы: лучший из трёх запросов.
     Latency,
+    /// Курс «Звукоредактор» в REAPER: кнопка урока, преподавателя или пробы стенда.
+    Editor(EditorCall),
+}
+
+/// Кнопки курса «Звукоредактор» в REAPER, как у страницы ученика (`EditorHome.tsx` и
+/// `EditorLesson.tsx` программы MixPilot). Действия преподавателя несут PIN, если программа его
+/// требует: сверяет его программа.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditorCall {
+    /// «Проверить»: свежий снимок проекта, а если шаг смотрит на результат — рендер и измерение.
+    Check,
+    /// Следующая подсказка шага; кончились — теория.
+    Hint,
+    /// «Показать решение»: эталон преподавателя во вкладке REAPER рядом. `force` — преподаватель
+    /// показывает его сразу, не дожидаясь неудач.
+    Solution { force: bool, pin: Option<String> },
+    /// Вернуться на вкладку своего проекта в REAPER.
+    Back,
+    /// «Дальше» (или конец урока). `force` — преподаватель пропускает шаг.
+    Next { force: bool, pin: Option<String> },
+    /// Ответы мини-теста шага (`step`) или теста после урока: номер варианта или `None`.
+    Quiz {
+        step: Option<String>,
+        answers: Vec<Option<usize>>,
+    },
+    /// «Сохранить как эталон»: проект, открытый сейчас в REAPER, — эталон урока.
+    Reference { lesson: String, pin: String },
+    /// Проба стенда: инспектор записывает снимок прямо сейчас.
+    Snapshot,
+    /// Проба стенда: рендер открытого проекта и измерение двумя способами.
+    Render,
+}
+
+/// Сколько ждать ответа на кнопку курса «Звукоредактор»: «Проверить», эталон и рендер-проба
+/// рендерят проект в REAPER, а это минуты (программа сама ждёт рендер до трёх минут).
+const EDITOR_WAIT: Duration = Duration::from_secs(200);
+
+impl EditorCall {
+    /// Куда и что отправить.
+    fn post(&self) -> (&'static str, Value) {
+        let pin = |pin: &Option<String>| pin.clone().map_or(Value::Null, Value::String);
+        match self {
+            EditorCall::Check => ("/api/editor/check", json!({})),
+            EditorCall::Hint => ("/api/editor/hint", json!({})),
+            EditorCall::Solution { force, pin: code } => (
+                "/api/editor/solution",
+                json!({ "force": force, "pin": pin(code) }),
+            ),
+            EditorCall::Back => ("/api/editor/back", json!({})),
+            EditorCall::Next { force, pin: code } => {
+                ("/api/editor/next", json!({ "force": force, "pin": pin(code) }))
+            }
+            EditorCall::Quiz { step, answers } => {
+                let mut body = json!({ "answers": answers });
+                if let Some(step) = step {
+                    body["step"] = json!(step);
+                }
+                ("/api/editor/quiz", body)
+            }
+            EditorCall::Reference { lesson, pin } => {
+                ("/api/editor/reference", json!({ "lessonId": lesson, "pin": pin }))
+            }
+            EditorCall::Snapshot => ("/api/inspector/cmd", json!({ "cmd": "snapshot" })),
+            EditorCall::Render => ("/api/inspector/render", json!({ "bounds": "project" })),
+        }
+    }
 }
 
 /// Кнопки, на которые программа отвечает своим состоянием.
@@ -473,6 +539,19 @@ fn answer(address: &Address, request: Request) -> Event {
         }
         // идёт потоком: см. self_check
         Request::SelfCheck => Event::Check(CheckEvent::Failed("самопроверка идёт потоком".into())),
+        Request::Editor(what) => {
+            let (path, body) = what.post();
+            let result = http::post_json_within(address, path, &body.to_string(), EDITOR_WAIT)
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if response.ok() {
+                        Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
+                    } else {
+                        Err(response.error())
+                    }
+                });
+            done(Request::Editor(what), result)
+        }
         Request::Journal(what) => {
             let result = match what {
                 JournalCall::Seen => call("/api/journal/notice", json!({})),

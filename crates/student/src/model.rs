@@ -93,6 +93,76 @@ pub struct Status {
     /// Стенд: записи играют, а пульт не получает звук с компьютера по USB. `None` — всё в
     /// порядке.
     pub usb_silent: Option<UsbSilent>,
+    /// Действия преподавателя закрыты PIN-кодом (config.json программы: `teacherPin`). Самого кода
+    /// окно не знает: его вводят, и программа сверяет.
+    #[serde(deserialize_with = "or_default")]
+    pub teacher_pin: bool,
+    /// Курс «Звукоредактор» в MixPilot Studio: где программа редактора и есть ли она.
+    pub editor_exe: Option<EditorExe>,
+    /// Последнее окно MixPilot Studio, которое открыла программа: урок, ученик, закрыто ли.
+    pub editor_run: Option<EditorRun>,
+    /// Курс «Звукоредактор» в REAPER: инспектор проекта внутри REAPER, который пишет снимки
+    /// проекта для проверок.
+    pub inspector: Option<Inspector>,
+}
+
+/// Программа MixPilot Studio, своего редактора MixPilot.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EditorExe {
+    #[serde(deserialize_with = "or_default")]
+    pub path: String,
+    #[serde(deserialize_with = "or_default")]
+    pub found: bool,
+}
+
+/// Окно MixPilot Studio с уроком, которое открыла программа.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditorRun {
+    #[serde(deserialize_with = "or_default")]
+    pub lesson_id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub title: String,
+    #[serde(deserialize_with = "or_default")]
+    pub student: String,
+    #[serde(deserialize_with = "or_default")]
+    pub regime: String,
+    /// Когда окно открылось, мс с 1970 года.
+    #[serde(deserialize_with = "or_default")]
+    pub started_at: f64,
+    /// Когда окно закрыли; `None` — оно открыто.
+    pub exited_at: Option<f64>,
+    pub exit_code: Option<i64>,
+    /// Программа редактора не запустилась: почему.
+    pub error: Option<String>,
+}
+
+impl EditorRun {
+    /// Окно MixPilot Studio с уроком открыто сейчас.
+    pub fn open(&self) -> bool {
+        self.exited_at.is_none() && self.error.is_none()
+    }
+}
+
+/// Инспектор проекта в REAPER: пишет ли он снимки и как давно писал последний.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Inspector {
+    /// Файл снимка.
+    pub file: Option<String>,
+    /// Секунд с последнего снимка; `None` — снимка нет (программа шлёт `Infinity`, а в JSON
+    /// это `null`).
+    pub age_seconds: Option<f64>,
+    /// Инспектор жив: снимок свежий.
+    #[serde(deserialize_with = "or_default")]
+    pub alive: bool,
+    pub seq: Option<u64>,
+    /// Версия REAPER.
+    pub reaper: Option<String>,
+    /// Сколько миллисекунд собирался последний снимок.
+    pub build_ms: Option<f64>,
+    pub error: Option<String>,
 }
 
 /// Стенд: Ui24R перестал получать звук с компьютера по USB. Так бывает после сброса USB, и
@@ -412,6 +482,16 @@ impl Status {
         self.audio.is_some()
     }
 
+    /// Курс «Звукоредактор» идёт в MixPilot Studio, своём редакторе MixPilot, а не в REAPER.
+    pub fn own_editor(&self) -> bool {
+        self.editor_app.as_deref() == Some("native")
+    }
+
+    /// Окно MixPilot Studio с уроком открыто сейчас.
+    pub fn editor_open(&self) -> bool {
+        self.editor_run.as_ref().is_some_and(EditorRun::open)
+    }
+
     /// Вход через MChat обязателен, а никто не вошёл: дальше экрана входа программа не пускает.
     pub fn needs_sign_in(&self) -> bool {
         self.account
@@ -674,12 +754,33 @@ pub struct LessonListItem {
     pub kind: Option<String>,
     /// Урок не читается: что в нём не так.
     pub error: Option<String>,
+    /// Курс «Звукоредактор»: модуль курса, «1. Монтаж».
+    pub module: Option<String>,
+    /// Курс «Звукоредактор» в REAPER: эталон преподавателя записан.
+    #[serde(deserialize_with = "or_default")]
+    pub reference: bool,
+    /// Курс «Звукоредактор» в MixPilot Studio: решение преподавателя записано.
+    #[serde(rename = "ownReference", deserialize_with = "or_default")]
+    pub own_reference: bool,
 }
 
 impl LessonListItem {
-    /// Урок звукооператора: его ведёт окно ученика.
+    /// Урок звукооператора: дома и на стенде.
     pub fn for_operator(&self) -> bool {
         self.kind.as_deref() != Some("editor")
+    }
+
+    /// Урок курса «Звукоредактор».
+    pub fn for_editor(&self) -> bool {
+        !self.for_operator()
+    }
+
+    /// Название в списке уроков: у курса «Звукоредактор» — с модулем, как на странице ученика.
+    pub fn full_title(&self) -> String {
+        match self.module.as_deref().filter(|m| !m.is_empty()) {
+            Some(module) => format!("{module} · {}", self.title),
+            None => self.title.clone(),
+        }
     }
 }
 

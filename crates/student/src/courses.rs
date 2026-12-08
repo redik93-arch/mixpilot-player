@@ -301,7 +301,13 @@ fn task_row(
                 if let Some(course) = course_name(local.kind.as_deref().or(Some("operator"))) {
                     small(ui, format!("курс «{course}»"));
                 }
-            } else if app.form.lesson == local.id {
+            } else if local.id
+                == *if local.for_editor() {
+                    &app.form.editor_lesson
+                } else {
+                    &app.form.lesson
+                }
+            {
                 small(ui, "выбран ниже");
             } else {
                 let pick = ui.add_enabled(!app.busy, Button::new("Выбрать"));

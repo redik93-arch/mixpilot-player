@@ -11,7 +11,7 @@ use egui::{Key, Modifiers, Pos2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_student::link::{Event, Request};
 use mixpilot_student::model::Setting;
-use mixpilot_student::prefs::{Prefs, StartState};
+use mixpilot_student::prefs::{Prefs, Regime, StartState};
 use serde_json::{json, Value};
 
 #[test]
@@ -155,6 +155,7 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
             student: "Аня Смирнова".into(),
             start_state: StartState::Keep,
             calib_ms: 0,
+            regime: Regime::Learn,
         }
     );
     // программа открыла урок: экран урока
@@ -414,22 +415,20 @@ fn the_end_of_the_lesson() {
 }
 
 #[test]
-fn the_editor_course_stays_in_the_browser_for_now() {
-    // программа старше 0.11.0 окна не считает: страница сама не открывается, остаётся кнопка
+fn the_editor_course_is_in_the_window_too() {
     let mut test = window(None);
     test.hello(
         status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null })),
         Value::Null,
         Value::Null,
     );
-    assert!(test.shows("звукоредактор"));
+    assert!(test.shows("MixPilot · Звукоредактор"));
     assert!(
         !test.shows("пульт: в порядке"),
         "у курса «Звукоредактор» огонька пульта нет"
     );
-    test.click("Открыть страницу в браузере");
-    assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
-    test.click("Сменить режим");
+    assert_eq!(test.requests(), [Request::Lessons], "страницу окно не просит");
+    test.click("сменить режим");
     assert_eq!(test.requests(), [Request::Mode(None)]);
 }
 

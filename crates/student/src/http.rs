@@ -107,6 +107,16 @@ pub fn post_json(address: &Address, path: &str, body: &str) -> io::Result<Respon
     post(address, path, "application/json", body, TIMEOUT)
 }
 
+/// JSON, ответ ждём до `timeout`: рендер проекта в REAPER идёт минутами.
+pub fn post_json_within(
+    address: &Address,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> io::Result<Response> {
+    post(address, path, "application/json", body, timeout)
+}
+
 /// Короткий текст, ответ ждём не дольше `timeout`: так окно, которое закрывают, прощается с
 /// программой.
 pub fn post_text(address: &Address, path: &str, body: &str, timeout: Duration) -> io::Result<Response> {

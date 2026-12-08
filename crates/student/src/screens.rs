@@ -241,6 +241,8 @@ fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
                 sound_indicator(ui, status);
             } else if status.stand() {
                 player_indicator(ui, status);
+            } else if status.editor {
+                editor_indicators(ui, status);
             }
         }
         account::badge(ui, status, app.session.is_some());
@@ -312,6 +314,54 @@ fn player_indicator(ui: &mut Ui, status: &Status) {
             indicator(ui, light, text, hint);
         }
     }
+}
+
+/// Курс «Звукоредактор»: в MixPilot Studio — есть ли программа редактора, в REAPER — отвечает ли
+/// он и пишет ли инспектор снимки проекта, как в строке состояния страницы ученика.
+fn editor_indicators(ui: &mut Ui, status: &Status) {
+    if status.own_editor() {
+        let exe = status.editor_exe.clone().unwrap_or_default();
+        let (light, text) = if exe.found {
+            (Light::Ok, "свой редактор")
+        } else {
+            (Light::Bad, "свой редактор (нет программы)")
+        };
+        let hint = if exe.path.is_empty() {
+            "MixPilot Studio, свой редактор MixPilot".to_string()
+        } else {
+            exe.path
+        };
+        indicator(ui, light, text, &hint);
+        return;
+    }
+    let text = if status.mock {
+        "REAPER (пробный)"
+    } else {
+        "REAPER"
+    };
+    let (light, hint) = if status.player {
+        (Light::Ok, "REAPER отвечает по OSC")
+    } else {
+        (Light::Bad, "REAPER не отвечает по OSC: он запускается или закрыт")
+    };
+    indicator(ui, light, text, hint);
+    let inspector = status.inspector.clone().unwrap_or_default();
+    let text = if inspector.alive {
+        "инспектор".to_string()
+    } else if let Some(age) = inspector.age_seconds {
+        format!("инспектор (молчит {} с)", age.round())
+    } else {
+        "инспектор (нет снимков)".to_string()
+    };
+    let hint = inspector
+        .file
+        .unwrap_or_else(|| "инспектор проекта в REAPER пишет снимки проекта для проверок".into());
+    indicator(
+        ui,
+        if inspector.alive { Light::Ok } else { Light::Bad },
+        &text,
+        &hint,
+    );
 }
 
 /// Связи с программой ещё нет или она только что появилась.
@@ -467,7 +517,7 @@ const EDITOR_APP: Choice = Choice {
 /// Рамка с подписью на верхней линии, как `<fieldset>` с `<legend>` на странице ученика. Рамка
 /// рисуется под подписью и содержимым, когда их размер уже известен; под подписью линия
 /// прерывается.
-fn fieldset(ui: &mut Ui, legend: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn fieldset(ui: &mut Ui, legend: &str, add: impl FnOnce(&mut Ui)) {
     let under = ui.painter().add(egui::Shape::Noop);
     let left = ui.cursor().left();
     let right = left + ui.available_width();
@@ -615,12 +665,14 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.label(RichText::new(mode_title(mode)).font(theme::strong(14.0)));
         });
         ui.add_space(10.0);
-        let why = if status.stand() && !status.editor {
+        let why = if status.editor && app.editor.to_browser {
+            "По твоей просьбе курс «Звукоредактор» на этот раз ведёт страница ученика в браузере: там всё как \
+             раньше. В следующий запуск MixPilot снова откроет курс в своём окне."
+        } else if status.editor {
+            "Урок курса «Звукоредактор» в REAPER пока ведёт страница ученика в браузере: там всё как раньше."
+        } else {
             "По твоей просьбе стенд на этот раз ведёт страница ученика в браузере: там всё как раньше. В \
              следующий запуск MixPilot снова откроет урок стенда в своём окне."
-        } else {
-            "Окно MixPilot ведёт уроки звукооператора дома и на стенде. Курс «Звукоредактор» — на странице \
-             ученика в браузере: там всё как раньше."
         };
         ui.add(Label::new(why).wrap());
         ui.add_space(10.0);
