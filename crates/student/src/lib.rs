@@ -8,6 +8,7 @@
 
 mod account;
 pub mod app;
+pub mod channel;
 pub mod course;
 mod courses;
 mod editor;
@@ -23,6 +24,7 @@ pub mod mirror;
 pub mod model;
 pub mod prefs;
 pub mod qr;
+mod report;
 pub mod rf;
 mod ribbon;
 mod screens;

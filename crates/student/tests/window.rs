@@ -411,7 +411,7 @@ fn the_end_of_the_lesson() {
     assert!(test.shows("с замечанием: 1"));
     assert!(test.shows("1 пропущено, всего проверок 5"));
     assert!(test.shows_part("Отчёт и лог сохранены: C:\\ProgramData\\MixPilot\\students"));
-    test.click("Открыть отчёт");
+    test.click("Отчёт в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/api/report/latest"]);
     test.click("Новый урок");
     assert_eq!(test.sent(), [json!({ "type": "reset" })]);

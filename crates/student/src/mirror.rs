@@ -25,6 +25,16 @@ pub enum Knob {
     Mute { key: String, on: bool },
     /// Гейн канала `channel` (номер на пульте, с единицы): громкость дорожки записи, дБ.
     Gain { channel: u32, db: f64, last: bool },
+    /// SOLO `key` (`i.0.solo`) включить или снять.
+    Solo { key: String, on: bool },
+    /// Щёлкнули по имени канала `channel` (с единицы): открыть его панель, а если она открыта —
+    /// закрыть.
+    Open { channel: u32 },
+    /// Ручка панели канала `key` встала в положение `value` (0…1, как на пульте). `last` — её
+    /// отпустили.
+    Set { key: String, value: f64, last: bool },
+    /// Панель канала закрыли.
+    Close,
 }
 
 /// Как показывать пульт.
@@ -38,6 +48,10 @@ pub struct Setup {
     /// Сдвиг шкалы гейна для показа: дома гейн подписан по шкале преампа пульта (+24 дБ), как на
     /// вкладке GAIN планшета.
     pub gain_offset: f64,
+    /// Программа присылает панель канала: щелчок по имени канала её открывает.
+    pub panel: bool,
+    /// Канал (с единицы), чья панель открыта: его имя подсвечено.
+    pub open: Option<u32>,
 }
 
 /// Ширина полосы канала.
@@ -55,7 +69,7 @@ const GAIN: (f64, f64) = (-30.0, 24.0);
 const HOLD_SECONDS: f64 = 0.6;
 
 /// Высота полосы вместе с подписями, кроме самих столбиков.
-const ROWS: f32 = 142.0;
+const ROWS: f32 = 150.0;
 /// Поля рамки пульта сверху и снизу вместе.
 const MARGINS: f32 = 16.0;
 /// Самые короткие столбики пульта; короче уровни не разглядеть.
@@ -189,7 +203,8 @@ impl Rows {
             peak: take(12.0),
             bars: take(bars),
             db: take(14.0),
-            badge: take(14.0),
+            // CLIP или метки обработки; меткам — до двух строк
+            badge: take(22.0),
             mute: take(20.0),
         }
     }
@@ -252,10 +267,16 @@ fn dim(color: Color32, muted: bool) -> Color32 {
 
 fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs: &mut Vec<Knob>) {
     let name = ch.label();
-    let rect = strip_rect(ui, STRIP, bars, theme::STRIP);
+    let open = setup.open == Some(ch.index);
+    let rect = strip_rect(
+        ui,
+        STRIP,
+        bars,
+        if open { theme::PANEL_SELECTED } else { theme::STRIP },
+    );
     let rows = Rows::of(rect, bars);
     let muted = ch.mute;
-    text(ui.painter(), rows.name, &name, 11.0, dim(theme::TEXT, muted));
+    channel_name(ui, rows.name, ch, &name, setup, knobs);
     gain(ui, rows.gain, ch, &name, setup, knobs);
     text(
         ui.painter(),
@@ -305,15 +326,128 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
     );
     if ch.clip {
         badge(ui.painter(), rows.badge, "CLIP", theme::ERROR);
+    } else {
+        processing(ui.painter(), rows.badge, ch, muted);
     }
-    mute(
-        ui,
-        rows.mute,
-        &format!("i.{}.mute", ch.index.saturating_sub(1)),
-        &name,
-        ch.mute,
-        setup,
-        knobs,
+    let channel = ch.index.saturating_sub(1);
+    if setup.control {
+        // дома рядом с MUTE — SOLO, как на странице /mixer
+        let (left, right) = halves(rows.mute);
+        mute(
+            ui,
+            left,
+            &format!("i.{channel}.mute"),
+            &name,
+            ch.mute,
+            setup,
+            knobs,
+        );
+        solo(ui, right, &format!("i.{channel}.solo"), &name, ch.solo, knobs);
+    } else {
+        mute(
+            ui,
+            rows.mute,
+            &format!("i.{channel}.mute"),
+            &name,
+            ch.mute,
+            setup,
+            knobs,
+        );
+    }
+}
+
+/// Левая и правая половины ряда кнопок.
+fn halves(row: Rect) -> (Rect, Rect) {
+    let center = row.center().x;
+    (
+        Rect::from_x_y_ranges(row.left()..=center - 1.0, row.y_range()),
+        Rect::from_x_y_ranges(center + 1.0..=row.right(), row.y_range()),
+    )
+}
+
+/// Имя канала. Дома у новой программы — кнопка: открывает панель канала (EQ, гейт, компрессор,
+/// посылы).
+fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
+    let color = dim(theme::TEXT, ch.mute);
+    if !(setup.control && setup.panel) {
+        text(ui.painter(), row, name, 11.0, color);
+        return;
+    }
+    let open = setup.open == Some(ch.index);
+    let rect = row.expand2(vec2(-2.0, 1.0));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("channel-name", ch.index)),
+        Sense::click(),
+    );
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, format!("{name}: панель канала")));
+    let response = response.on_hover_text(if open {
+        "Закрыть панель канала"
+    } else {
+        "EQ, гейт, компрессор и посылы на эффекты"
+    });
+    if response.clicked() {
+        knobs.push(Knob::Open { channel: ch.index });
+    }
+    if response.hovered() || open {
+        ui.painter().rect_filled(
+            rect,
+            3.0,
+            if open {
+                theme::TOGGLE_ON
+            } else {
+                theme::BUTTON_HOVER
+            },
+        );
+    }
+    text(ui.painter(), row, name, 11.0, color);
+    if !open {
+        ui.painter().hline(
+            rect.center().x - 10.0..=rect.center().x + 10.0,
+            rect.bottom() + 1.0,
+            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)),
+        );
+    }
+}
+
+/// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, COMP (жёлтая,
+/// пока компрессор сжимает), GATE. Не влезли в строку — переносятся на вторую.
+fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
+    let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate);
+    if names.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    for (k, name) in names.iter().enumerate() {
+        let squeezing = *name == "COMP" && ch.gr > 0.05;
+        let color = if squeezing {
+            crate::channel::SQUEEZING
+        } else {
+            theme::TEXT_DIM
+        };
+        let part = if k == 0 {
+            name.to_string()
+        } else {
+            format!(" {name}")
+        };
+        job.append(
+            &part,
+            0.0,
+            TextFormat::simple(FontId::proportional(8.5), dim(color, muted)),
+        );
+    }
+    job.wrap = TextWrapping {
+        max_width: row.width() - 4.0,
+        max_rows: 2,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    job.halign = Align::Center;
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(row.center().x, row.center().y - galley.size().y / 2.0),
+        galley,
+        theme::TEXT_DIM,
     );
 }
 
@@ -577,7 +711,9 @@ fn fader(
 /// Кнопка MUTE: красная, когда канал закрыт. На стенде — не кнопка, а знак: красный «MUTE», только
 /// когда канал закрыт на пульте, как на странице ученика.
 fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, knobs: &mut Vec<Knob>) {
-    let rect = Rect::from_center_size(row.center(), vec2(44.0, 18.0));
+    let rect = Rect::from_center_size(row.center(), vec2(row.width().min(44.0), 18.0));
+    // в половине ряда (рядом SOLO) — мельче
+    let size = if rect.width() < 40.0 { 9.0 } else { 10.0 };
     if !setup.control {
         let response = ui.interact(rect, ui.make_persistent_id(("mute", key)), Sense::hover());
         response.widget_info(|| WidgetInfo::selected(Role::Label, false, on, format!("{name}: MUTE")));
@@ -589,7 +725,7 @@ fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, k
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "MUTE",
-                FontId::proportional(10.0),
+                FontId::proportional(size),
                 theme::TEXT,
             );
         }
@@ -622,8 +758,42 @@ fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, k
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "MUTE",
-        FontId::proportional(10.0),
+        FontId::proportional(size),
         if on { theme::TEXT } else { theme::TEXT_DIM },
+    );
+}
+
+/// Кнопка SOLO дома: жёлтая, когда канал слушают один.
+fn solo(ui: &mut Ui, rect: Rect, key: &str, name: &str, on: bool, knobs: &mut Vec<Knob>) {
+    let rect = Rect::from_center_size(rect.center(), vec2(rect.width().min(30.0), 18.0));
+    let response = ui.interact(rect, ui.make_persistent_id(("solo", key)), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("{name}: SOLO")));
+    let response = response.on_hover_text(if on {
+        "Снять SOLO"
+    } else {
+        "Слушать только этот канал"
+    });
+    if response.clicked() {
+        knobs.push(Knob::Solo {
+            key: key.to_string(),
+            on: !on,
+        });
+    }
+    let fill = if on {
+        theme::SOLO_ON
+    } else if response.hovered() {
+        theme::BUTTON_HOVER
+    } else {
+        theme::BUTTON
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "SOLO",
+        FontId::proportional(9.0),
+        if on { theme::INK } else { theme::TEXT_DIM },
     );
 }
 
