@@ -14,6 +14,7 @@ use mixpilot_video::Source;
 use serde_json::{json, Value};
 use std::io;
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -62,6 +63,79 @@ pub enum Request {
     SelfCheck,
     /// Задержка до программы: лучший из трёх запросов.
     Latency,
+    /// Курс «Звукоредактор» в REAPER: кнопка урока, преподавателя или пробы стенда.
+    Editor(EditorCall),
+    /// Картинка урока по её адресу у программы: экскурсия шага.
+    Image(String),
+    /// Скачать звук по адресу у программы в файл, чтобы послушать: результат ученика или эталон.
+    Clip { path: String, to: PathBuf },
+}
+
+/// Кнопки курса «Звукоредактор» в REAPER, как у страницы ученика (`EditorHome.tsx` и
+/// `EditorLesson.tsx` программы MixPilot). Действия преподавателя несут PIN, если программа его
+/// требует: сверяет его программа.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditorCall {
+    /// «Проверить»: свежий снимок проекта, а если шаг смотрит на результат — рендер и измерение.
+    Check,
+    /// Следующая подсказка шага; кончились — теория.
+    Hint,
+    /// «Показать решение»: эталон преподавателя во вкладке REAPER рядом. `force` — преподаватель
+    /// показывает его сразу, не дожидаясь неудач.
+    Solution { force: bool, pin: Option<String> },
+    /// Вернуться на вкладку своего проекта в REAPER.
+    Back,
+    /// «Дальше» (или конец урока). `force` — преподаватель пропускает шаг.
+    Next { force: bool, pin: Option<String> },
+    /// Ответы мини-теста шага (`step`) или теста после урока: номер варианта или `None`.
+    Quiz {
+        step: Option<String>,
+        answers: Vec<Option<usize>>,
+    },
+    /// «Сохранить как эталон»: проект, открытый сейчас в REAPER, — эталон урока.
+    Reference { lesson: String, pin: String },
+    /// Проба стенда: инспектор записывает снимок прямо сейчас.
+    Snapshot,
+    /// Проба стенда: рендер открытого проекта и измерение двумя способами.
+    Render,
+}
+
+/// Сколько ждать ответа на кнопку курса «Звукоредактор»: «Проверить», эталон и рендер-проба
+/// рендерят проект в REAPER, а это минуты (программа сама ждёт рендер до трёх минут).
+const EDITOR_WAIT: Duration = Duration::from_secs(200);
+
+/// Сколько ждать звука, который скачивается послушать: запись урока бывает на десятки мегабайт.
+const CLIP_WAIT: Duration = Duration::from_secs(60);
+
+impl EditorCall {
+    /// Куда и что отправить.
+    fn post(&self) -> (&'static str, Value) {
+        let pin = |pin: &Option<String>| pin.clone().map_or(Value::Null, Value::String);
+        match self {
+            EditorCall::Check => ("/api/editor/check", json!({})),
+            EditorCall::Hint => ("/api/editor/hint", json!({})),
+            EditorCall::Solution { force, pin: code } => (
+                "/api/editor/solution",
+                json!({ "force": force, "pin": pin(code) }),
+            ),
+            EditorCall::Back => ("/api/editor/back", json!({})),
+            EditorCall::Next { force, pin: code } => {
+                ("/api/editor/next", json!({ "force": force, "pin": pin(code) }))
+            }
+            EditorCall::Quiz { step, answers } => {
+                let mut body = json!({ "answers": answers });
+                if let Some(step) = step {
+                    body["step"] = json!(step);
+                }
+                ("/api/editor/quiz", body)
+            }
+            EditorCall::Reference { lesson, pin } => {
+                ("/api/editor/reference", json!({ "lessonId": lesson, "pin": pin }))
+            }
+            EditorCall::Snapshot => ("/api/inspector/cmd", json!({ "cmd": "snapshot" })),
+            EditorCall::Render => ("/api/inspector/render", json!({ "bounds": "project" })),
+        }
+    }
 }
 
 /// Кнопки, на которые программа отвечает своим состоянием.
@@ -210,6 +284,30 @@ pub enum Event {
     Check(CheckEvent),
     /// Задержка до программы, мс; `None` — программа не ответила.
     Latency(Option<f64>),
+    /// Картинка урока: адрес и сама картинка (или почему её нет).
+    Image(String, Result<Picture, String>),
+    /// Звук скачан: адрес и файл (или почему не вышло).
+    Clip(String, Result<PathBuf, String>),
+}
+
+/// Картинка, готовая к показу: ширина, высота и точки RGBA по строкам.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    /// Разобрать PNG (или JPEG) из ответа программы.
+    pub fn decode(bytes: &[u8]) -> Result<Picture, String> {
+        let image = image::load_from_memory(bytes).map_err(|e| format!("картинка не читается: {e}"))?;
+        let rgba = image.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        Ok(Picture {
+            size,
+            rgba: rgba.into_raw(),
+        })
+    }
 }
 
 /// Чем открывать видео урока: путь на сервере программы → кадры. Вызывается в потоке видео.
@@ -473,6 +571,48 @@ fn answer(address: &Address, request: Request) -> Event {
         }
         // идёт потоком: см. self_check
         Request::SelfCheck => Event::Check(CheckEvent::Failed("самопроверка идёт потоком".into())),
+        Request::Editor(what) => {
+            let (path, body) = what.post();
+            let result = http::post_json_within(address, path, &body.to_string(), EDITOR_WAIT)
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if response.ok() {
+                        Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
+                    } else {
+                        Err(response.error())
+                    }
+                });
+            done(Request::Editor(what), result)
+        }
+        Request::Image(path) => {
+            let picture = http::get(address, &path)
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if response.ok() {
+                        Picture::decode(&response.body)
+                    } else {
+                        Err("нет картинки".to_string())
+                    }
+                });
+            Event::Image(path, picture)
+        }
+        Request::Clip { path, to } => {
+            let file = http::get_within(address, &path, CLIP_WAIT)
+                .map_err(|_| GONE.to_string())
+                .and_then(|response| {
+                    if !response.ok() {
+                        return Err("файла нет: его ещё не записали".to_string());
+                    }
+                    if let Some(dir) = to.parent() {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("не создаётся папка {}: {e}", dir.display()))?;
+                    }
+                    std::fs::write(&to, &response.body)
+                        .map_err(|e| format!("не записывается {}: {e}", to.display()))?;
+                    Ok(to)
+                });
+            Event::Clip(path, file)
+        }
         Request::Journal(what) => {
             let result = match what {
                 JournalCall::Seen => call("/api/journal/notice", json!({})),

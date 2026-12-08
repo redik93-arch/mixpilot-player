@@ -4,6 +4,7 @@
 //! MixPilot). Поля, которых окно не знает, пропускаются, а недостающие берутся пустыми: так окно
 //! переживает и программу новее себя, и программу старше.
 
+use crate::course::{lenient, EditorLesson, EditorSession, ProjectState};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -93,6 +94,76 @@ pub struct Status {
     /// Стенд: записи играют, а пульт не получает звук с компьютера по USB. `None` — всё в
     /// порядке.
     pub usb_silent: Option<UsbSilent>,
+    /// Действия преподавателя закрыты PIN-кодом (config.json программы: `teacherPin`). Самого кода
+    /// окно не знает: его вводят, и программа сверяет.
+    #[serde(deserialize_with = "or_default")]
+    pub teacher_pin: bool,
+    /// Курс «Звукоредактор» в MixPilot Studio: где программа редактора и есть ли она.
+    pub editor_exe: Option<EditorExe>,
+    /// Последнее окно MixPilot Studio, которое открыла программа: урок, ученик, закрыто ли.
+    pub editor_run: Option<EditorRun>,
+    /// Курс «Звукоредактор» в REAPER: инспектор проекта внутри REAPER, который пишет снимки
+    /// проекта для проверок.
+    pub inspector: Option<Inspector>,
+}
+
+/// Программа MixPilot Studio, своего редактора MixPilot.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct EditorExe {
+    #[serde(deserialize_with = "or_default")]
+    pub path: String,
+    #[serde(deserialize_with = "or_default")]
+    pub found: bool,
+}
+
+/// Окно MixPilot Studio с уроком, которое открыла программа.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditorRun {
+    #[serde(deserialize_with = "or_default")]
+    pub lesson_id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub title: String,
+    #[serde(deserialize_with = "or_default")]
+    pub student: String,
+    #[serde(deserialize_with = "or_default")]
+    pub regime: String,
+    /// Когда окно открылось, мс с 1970 года.
+    #[serde(deserialize_with = "or_default")]
+    pub started_at: f64,
+    /// Когда окно закрыли; `None` — оно открыто.
+    pub exited_at: Option<f64>,
+    pub exit_code: Option<i64>,
+    /// Программа редактора не запустилась: почему.
+    pub error: Option<String>,
+}
+
+impl EditorRun {
+    /// Окно MixPilot Studio с уроком открыто сейчас.
+    pub fn open(&self) -> bool {
+        self.exited_at.is_none() && self.error.is_none()
+    }
+}
+
+/// Инспектор проекта в REAPER: пишет ли он снимки и как давно писал последний.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Inspector {
+    /// Файл снимка.
+    pub file: Option<String>,
+    /// Секунд с последнего снимка; `None` — снимка нет (программа шлёт `Infinity`, а в JSON
+    /// это `null`).
+    pub age_seconds: Option<f64>,
+    /// Инспектор жив: снимок свежий.
+    #[serde(deserialize_with = "or_default")]
+    pub alive: bool,
+    pub seq: Option<u64>,
+    /// Версия REAPER.
+    pub reaper: Option<String>,
+    /// Сколько миллисекунд собирался последний снимок.
+    pub build_ms: Option<f64>,
+    pub error: Option<String>,
 }
 
 /// Стенд: Ui24R перестал получать звук с компьютера по USB. Так бывает после сброса USB, и
@@ -412,6 +483,16 @@ impl Status {
         self.audio.is_some()
     }
 
+    /// Курс «Звукоредактор» идёт в MixPilot Studio, своём редакторе MixPilot, а не в REAPER.
+    pub fn own_editor(&self) -> bool {
+        self.editor_app.as_deref() == Some("native")
+    }
+
+    /// Окно MixPilot Studio с уроком открыто сейчас.
+    pub fn editor_open(&self) -> bool {
+        self.editor_run.as_ref().is_some_and(EditorRun::open)
+    }
+
     /// Вход через MChat обязателен, а никто не вошёл: дальше экрана входа программа не пускает.
     pub fn needs_sign_in(&self) -> bool {
         self.account
@@ -674,12 +755,33 @@ pub struct LessonListItem {
     pub kind: Option<String>,
     /// Урок не читается: что в нём не так.
     pub error: Option<String>,
+    /// Курс «Звукоредактор»: модуль курса, «1. Монтаж».
+    pub module: Option<String>,
+    /// Курс «Звукоредактор» в REAPER: эталон преподавателя записан.
+    #[serde(deserialize_with = "or_default")]
+    pub reference: bool,
+    /// Курс «Звукоредактор» в MixPilot Studio: решение преподавателя записано.
+    #[serde(rename = "ownReference", deserialize_with = "or_default")]
+    pub own_reference: bool,
 }
 
 impl LessonListItem {
-    /// Урок звукооператора: его ведёт окно ученика.
+    /// Урок звукооператора: дома и на стенде.
     pub fn for_operator(&self) -> bool {
         self.kind.as_deref() != Some("editor")
+    }
+
+    /// Урок курса «Звукоредактор».
+    pub fn for_editor(&self) -> bool {
+        !self.for_operator()
+    }
+
+    /// Название в списке уроков: у курса «Звукоредактор» — с модулем, как на странице ученика.
+    pub fn full_title(&self) -> String {
+        match self.module.as_deref().filter(|m| !m.is_empty()) {
+            Some(module) => format!("{module} · {}", self.title),
+            None => self.title.clone(),
+        }
     }
 }
 
@@ -786,6 +888,10 @@ pub struct Session {
     pub checks: Vec<Check>,
     /// Где лежит отчёт закончившегося урока.
     pub report_file: Option<String>,
+    /// Урок курса «Звукоредактор» в REAPER: его ход целиком (шаги с заданиями, проверки,
+    /// результат, тест). У урока звукооператора — `None`.
+    #[serde(skip)]
+    pub editor: Option<Box<EditorSession>>,
 }
 
 impl Session {
@@ -797,7 +903,7 @@ impl Session {
         self.status == "finished"
     }
 
-    /// Урок курса «Звукоредактор»: его окно ученика не ведёт.
+    /// Урок курса «Звукоредактор».
     pub fn for_editor(&self) -> bool {
         self.mode == "editor"
     }
@@ -1058,8 +1164,12 @@ pub enum ServerMessage {
     Hello {
         status: Box<Status>,
         lesson: Option<Box<Lesson>>,
+        /// Урок курса «Звукоредактор», если открыт он.
+        editor_lesson: Option<Box<EditorLesson>>,
         session: Option<Box<Session>>,
         mirror: Option<Box<Mirror>>,
+        /// Снимок проекта от инспектора REAPER (курс «Звукоредактор»).
+        project: Option<Box<ProjectState>>,
         pos: Option<f64>,
         play: bool,
     },
@@ -1070,8 +1180,13 @@ pub enum ServerMessage {
         session: Option<Box<Session>>,
         mirror: Option<Box<Mirror>>,
     },
-    /// Открыт другой урок (или никакой).
-    Lesson(Option<Box<Lesson>>),
+    /// Открыт другой урок (или никакой): урок звукооператора или курса «Звукоредактор».
+    Lesson {
+        lesson: Option<Box<Lesson>>,
+        editor: Option<Box<EditorLesson>>,
+    },
+    /// Новый снимок проекта, открытого в REAPER.
+    Project(Option<Box<ProjectState>>),
     /// Позиция плеера.
     Pos { pos: f64, play: bool },
     /// Команда окна не выполнилась.
@@ -1091,20 +1206,29 @@ impl ServerMessage {
         let field = |name: &str| value.get(name).cloned().unwrap_or(Value::Null);
         let play = field("play").as_bool().unwrap_or(false);
         Ok(match value.get("type").and_then(Value::as_str) {
-            Some("hello") => ServerMessage::Hello {
-                status: typed(field("status"), "состояние программы")?,
-                lesson: lesson(field("lesson"))?,
-                session: typed(field("session"), "состояние урока")?,
-                mirror: typed(field("mirror"), "состояние пульта")?,
-                pos: field("pos").as_f64(),
-                play,
-            },
+            Some("hello") => {
+                let (lesson, editor_lesson) = lesson(field("lesson"))?;
+                ServerMessage::Hello {
+                    status: typed(field("status"), "состояние программы")?,
+                    lesson,
+                    editor_lesson,
+                    session: session(field("session"))?,
+                    mirror: typed(field("mirror"), "состояние пульта")?,
+                    project: project(field("project"))?,
+                    pos: field("pos").as_f64(),
+                    play,
+                }
+            }
             Some("state") => ServerMessage::State {
                 status: typed(field("status"), "состояние программы")?,
-                session: typed(field("session"), "состояние урока")?,
+                session: session(field("session"))?,
                 mirror: typed(field("mirror"), "состояние пульта")?,
             },
-            Some("lesson") => ServerMessage::Lesson(lesson(field("lesson"))?),
+            Some("lesson") => {
+                let (lesson, editor) = lesson(field("lesson"))?;
+                ServerMessage::Lesson { lesson, editor }
+            }
+            Some("project") => ServerMessage::Project(project(field("state"))?),
             Some("pos") => ServerMessage::Pos {
                 pos: field("pos").as_f64().unwrap_or(0.0),
                 play,
@@ -1126,12 +1250,36 @@ fn typed<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| format!("непонятное {what}: {e}"))
 }
 
-/// Урок из сообщения. Урок курса «Звукоредактор» устроен иначе, и окну он не нужен: его будто
-/// нет.
-fn lesson(value: Value) -> Result<Option<Box<Lesson>>, String> {
-    let lesson: Option<Box<Lesson>> =
-        serde_json::from_value(value).map_err(|e| format!("непонятный урок: {e}"))?;
-    Ok(lesson.filter(|l| l.kind.as_deref() != Some("editor")))
+/// Урок из сообщения: урок звукооператора или курса «Звукоредактор» — он устроен иначе.
+#[allow(clippy::type_complexity)]
+fn lesson(value: Value) -> Result<(Option<Box<Lesson>>, Option<Box<EditorLesson>>), String> {
+    if value.get("kind").and_then(Value::as_str) == Some("editor") {
+        let lesson = lenient(value).map_err(|e| format!("непонятный урок курса «Звукоредактор»: {e}"))?;
+        return Ok((None, Some(lesson)));
+    }
+    let lesson = serde_json::from_value(value).map_err(|e| format!("непонятный урок: {e}"))?;
+    Ok((lesson, None))
+}
+
+/// Ход урока; у урока курса «Звукоредактор» — ещё и всё, что нужно его экрану.
+fn session(value: Value) -> Result<Option<Box<Session>>, String> {
+    let mut session: Option<Box<Session>> = typed(value.clone(), "состояние урока")?;
+    if let Some(session) = session.as_mut().filter(|s| s.for_editor()) {
+        session.editor = Some(
+            lenient(value).map_err(|e| format!("непонятное состояние урока курса «Звукоредактор»: {e}"))?,
+        );
+    }
+    Ok(session)
+}
+
+/// Снимок проекта от инспектора REAPER.
+fn project(value: Value) -> Result<Option<Box<ProjectState>>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    lenient(value)
+        .map(Some)
+        .map_err(|e| format!("непонятный снимок проекта: {e}"))
 }
 
 #[cfg(test)]
@@ -1162,10 +1310,13 @@ mod tests {
             mirror,
             pos,
             play,
+            editor_lesson,
+            project,
         } = ServerMessage::parse(text).unwrap()
         else {
             panic!("не hello");
         };
+        assert!(editor_lesson.is_none() && project.is_none());
         assert_eq!(status.mode.as_deref(), Some("home"));
         assert!(status.home && status.mixer && status.native_sound());
         assert_eq!(status.audio.as_ref().unwrap().device.as_deref(), Some("Динамики"));
@@ -1239,13 +1390,85 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_lesson_is_not_for_this_window() {
-        let text = r#"{"type":"lesson","lesson":{"kind":"editor","id":"e1","title":"Монтаж",
+    fn the_editor_lesson_comes_apart_from_the_operator_lesson() {
+        let text = r#"{"type":"lesson","lesson":{"kind":"editor","id":"e1","title":"Монтаж","module":"1. Монтаж",
+            "materialPath":null,"screencast":null,"solutionAfter":3,"ribbon":true,
+            "reference":{"available":true,"rpp":true,"wav":"/media/e1/reference","view":null},
             "steps":[{"id":"s","title":"Шаг","text":"","hints":2,"checks":1,"slides":0,"quiz":0}]}}"#;
-        assert_eq!(ServerMessage::parse(text).unwrap(), ServerMessage::Lesson(None));
+        let ServerMessage::Lesson { lesson, editor } = ServerMessage::parse(text).unwrap() else {
+            panic!("не lesson");
+        };
+        assert!(lesson.is_none());
+        let editor = editor.unwrap();
+        assert_eq!((editor.id.as_str(), editor.solution_after), ("e1", 3));
+        assert_eq!(editor.reference.wav.as_deref(), Some("/media/e1/reference"));
         assert_eq!(
             ServerMessage::parse(r#"{"type":"lesson","lesson":null}"#).unwrap(),
-            ServerMessage::Lesson(None)
+            ServerMessage::Lesson {
+                lesson: None,
+                editor: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_editor_session_and_the_project_snapshot() {
+        let text = r#"{"type":"state","status":{"mode":"editor","editor":true},
+            "session":{"mode":"editor","regime":"learn","student":"Аня","lessonId":"e1","lessonTitle":"Монтаж",
+                "status":"running","activeStep":0,
+                "steps":[{"id":"s","title":"Края","text":"Тяни","status":"active","attempts":2,"failures":1,
+                    "hintsTotal":3,"hintsShown":["Наведи мышь"],"slides":[{"image":"img/a.png","text":"Край"}],
+                    "quiz":null,"passed":false,"forced":false,"seconds":40}],
+                "checks":[{"id":"c","stepId":"s","type":"item","severity":"hard","message":"Начало",
+                    "when":"live","target":"у маркера","tracks":[1],"status":"watching","value":"0,5 с","detail":""}],
+                "project":{"file":"D:/a.rpp","dir":"D:/","active":true,"openName":"a","alive":true},
+                "canAdvance":false,"canShowSolution":false,"solutionShown":false,"checking":false,
+                "result":null,"reference":{"available":false,"wav":false,"measure":null},"target":null,
+                "lastMessage":"","quiz":null}}"#;
+        let ServerMessage::State { session, .. } = ServerMessage::parse(text).unwrap() else {
+            panic!("не state");
+        };
+        let session = session.unwrap();
+        assert!(session.for_editor() && session.running());
+        let editor = session.editor.as_ref().unwrap();
+        let step = editor.step().unwrap();
+        assert_eq!((step.attempts, step.hints_left()), (2, 2));
+        assert_eq!(step.slides[0].image.as_deref(), Some("img/a.png"));
+        assert!(editor.hard_red("s"));
+        // урок звукооператора хода урока «Звукоредактора» не несёт
+        let text =
+            r#"{"type":"state","status":{"mode":"home"},"session":{"mode":"practice","status":"running"}}"#;
+        let ServerMessage::State { session, .. } = ServerMessage::parse(text).unwrap() else {
+            panic!("не state");
+        };
+        assert!(session.unwrap().editor.is_none());
+
+        let text = r#"{"type":"project","state":{"v":1,"seq":7,"reaper":"7.2",
+            "project":{"name":"a","file":"D:/a.rpp","dirty":true,"srate":48000,"srateUse":true,"length":12.5,
+                "lastAction":"Разрез","tabs":1},
+            "transport":{"playing":false,"recording":false,"playPos":0,"cursor":3.5,"timeSel":[1,2]},
+            "master":{"vol":0,"mute":false,"fx":[]},
+            "tracks":[{"index":1,"name":"Речь","vol":-3,"pan":0,"mute":false,"solo":0,"armed":false,
+                "fx":[{"index":0,"name":"VST: ReaEQ (Cockos)","enabled":true,"offline":false}],
+                "envelopes":[],"sends":[{"dest":null,"vol":0,"mute":false}],
+                "items":[{"pos":0.5,"len":10,"fadeIn":0.01,"fadeOut":0.2,"vol":0,"mute":false,"selected":true,
+                    "take":{"name":"speech.wav","offs":1,"rate":1,"chanMode":0,"file":"D:/speech.wav"}}]}],
+            "markers":[{"idx":1,"name":"начало","pos":1.5,"region":false,"color":0}],
+            "render":{"file":"D:/out","pattern":"$project","format":"ZXZh","srate":48000,"channels":2,"bounds":1}}}"#;
+        let ServerMessage::Project(Some(project)) = ServerMessage::parse(text).unwrap() else {
+            panic!("не project");
+        };
+        assert_eq!(project.seq, 7);
+        assert_eq!(project.transport.selection(), Some((1.0, 2.0)));
+        assert_eq!(
+            project.tracks[0].items[0].take.as_ref().unwrap().name,
+            "speech.wav"
+        );
+        assert_eq!(project.tracks[0].sends[0].dest, None);
+        assert_eq!(project.render.format_name(), "WAV");
+        assert_eq!(
+            ServerMessage::parse(r#"{"type":"project","state":null}"#).unwrap(),
+            ServerMessage::Project(None)
         );
     }
 
