@@ -346,7 +346,7 @@ fn every_symbol_of_the_panel_is_in_the_fonts() {
         egui::FontId::monospace(12.0),
     ];
     let mut missing = Vec::new();
-    for file in ["src/channel.rs", "src/mirror.rs"] {
+    for file in ["src/channel.rs", "src/mirror.rs", "src/report.rs", "src/steps.rs"] {
         let text = std::fs::read_to_string(crate_dir.join(file)).unwrap();
         for (line, c) in drawn(&text) {
             for font in &fonts {

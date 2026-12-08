@@ -8,6 +8,7 @@
 use crate::http::{self, Address};
 use crate::model::{
     CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Setting,
+    Summary,
 };
 use crate::rf::song::{self, Loaded, SongAsk};
 use mixpilot_rf::Pack;
@@ -75,6 +76,8 @@ pub enum Request {
     RfPack,
     /// Голоса и фон для звука тренажёра: ход приходит событиями, в конце — готовые дорожки.
     RfSong(SongAsk),
+    /// Сводка закончившегося урока: уровни по метрам и пульт в конце урока.
+    Summary,
 }
 
 /// Кнопки курса «Звукоредактор» в REAPER, как у страницы ученика (`EditorHome.tsx` и
@@ -296,6 +299,8 @@ pub enum Event {
     Clip(String, Result<PathBuf, String>),
     /// Площадки тренажёра «Радиосистемы» (или почему их нет).
     RfPack(Result<Pack, String>),
+    /// Сводка закончившегося урока (или почему её нет).
+    Summary(Result<Summary, String>),
     /// Голоса тренажёра грузятся: сколько дорожек готово из скольких.
     RfSongProgress(u32, u32),
     /// Голоса тренажёра готовы (что не загрузилось, поёт синтезатор).
@@ -633,6 +638,7 @@ fn answer(address: &Address, request: Request) -> Event {
             Event::Clip(path, file)
         }
         Request::RfPack => Event::RfPack(read(address, "/api/rf/pack", "площадки тренажёра")),
+        Request::Summary => Event::Summary(read(address, "/api/report/summary", "сводка урока")),
         // ход загрузки идёт событиями: см. `Remote::request`
         Request::RfSong(ask) => Event::RfSong(song::load(address, &ask, &|_, _| {})),
         Request::Journal(what) => {

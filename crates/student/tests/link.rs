@@ -225,6 +225,19 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
         ),
         ("GET", "/api/status") => (200, "application/json", json!({ "home": true }).to_string(), false),
         ("GET", "/api/rf/pack") => (200, "application/json", rf_pack().to_string(), false),
+        // −∞ в JSON программы — null
+        ("GET", "/api/report/summary") => (
+            200,
+            "application/json",
+            json!({ "changes": 3, "stand": {
+                "channels": [{ "index": 2, "name": "Голос", "fader": null, "mute": true, "hpf": 0, "gain": null, "changes": 3 }],
+                "fx": [], "master": { "fader": -3, "changes": 0 },
+                "levels": { "channels": [{ "name": "2 Голос", "peak": null, "avg": null, "clips": 0, "signal": false }],
+                            "master": { "name": "мастер", "peak": -6, "avg": -20, "clips": 1, "signal": true } },
+            } })
+            .to_string(),
+            false,
+        ),
         // у пробной записи есть дорожки голоса первого певца (канал 5) и музыки (канал 1); голоса
         // второго (канал 6) в уроке нет
         ("GET", "/api/lesson/probe-rf") => (
@@ -812,4 +825,26 @@ fn the_radio_trainer_gets_its_halls_and_the_recording_from_the_program() {
         .collect();
     stems.sort();
     assert_eq!(stems, ["/media/probe-rf/stem/1/0", "/media/probe-rf/stem/5/0"]);
+}
+
+#[test]
+fn the_lesson_summary_comes_by_http() {
+    use mixpilot_student::model::SILENCE_DB;
+    let program = FakeMixPilot::start();
+    let mut remote = Remote::connect(Address::local(program.port), Arc::new(|| {}));
+    wait_for(&mut remote, "связи", |e| *e == Event::Link(true));
+    remote.request(Request::Summary);
+    let events = wait_for(&mut remote, "сводки", |e| matches!(e, Event::Summary(_)));
+    let Some(Event::Summary(Ok(summary))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(summary.changes, 3);
+    let stand = summary.stand.as_ref().expect("пульт в конце урока");
+    assert_eq!(stand.channels[0].fader, SILENCE_DB, "null — −∞");
+    assert_eq!(stand.channels[0].gain, None);
+    assert!(stand.channels[0].mute);
+    let levels = stand.levels.as_ref().expect("уровни");
+    assert_eq!(levels.channels[0].peak, SILENCE_DB);
+    assert_eq!(levels.master.clips, 1);
+    assert_eq!(levels.master.advice(), Some("перегруз — убавить гейн"));
 }

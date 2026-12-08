@@ -6,7 +6,7 @@ use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Setting, Status};
 use crate::prefs::StartState;
 use crate::timeline::mmss;
-use crate::{account, courses, issue, journal, media, rf, stand, steps, tablet, update};
+use crate::{account, courses, issue, journal, media, report, rf, stand, steps, tablet, update};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -1131,10 +1131,11 @@ pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, action
     });
 }
 
-/// Урок закончен: итоги проверок, отчёт, новый урок, что с итогом для MChat.
+/// Урок закончен: итоги проверок, новый урок, что с итогом для MChat и отчёт — что разобрать,
+/// проверки по шагам, уровни и пульт в конце урока ([`report`]).
 pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     let count = |status: CheckStatus| session.checks.iter().filter(|c| c.status == status).count();
-    centered(ui, 560.0, |ui| {
+    centered(ui, 720.0, |ui| {
         ui.label(RichText::new("Урок закончен").font(theme::strong(26.0)));
         ui.add_space(4.0);
         muted(ui, format!("{} · {}", session.student, session.lesson_title));
@@ -1161,28 +1162,40 @@ pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions
                 ui.add_space(10.0);
             }
             let skipped = count(CheckStatus::Skipped);
-            let rest = if skipped > 0 {
+            let mut rest = if skipped > 0 {
                 format!("{skipped} пропущено, всего проверок {}", session.checks.len())
             } else {
                 format!("всего проверок {}", session.checks.len())
             };
+            if let Some(changes) = report::changes(app.report.as_ref()) {
+                rest.push_str(&format!(" · движений на пульте {changes}"));
+            }
             muted(ui, rest);
         });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if ui.add(primary("Открыть отчёт")).clicked() {
-                actions.push(Action::Open("/api/report/latest".into()));
-            }
-            if ui.button("Новый урок").clicked() {
+            if ui.add(primary("Новый урок")).clicked() {
                 actions.push(Action::Reset);
+            }
+            if session.report_file.is_some()
+                && ui
+                    .button("Отчёт в браузере")
+                    .on_hover_text("Тот же отчёт страницей: распечатать или переслать")
+                    .clicked()
+            {
+                actions.push(Action::Open("/api/report/latest".into()));
             }
         });
         if let Some(status) = &app.status {
             ui.add_space(8.0);
             account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
         }
+        ui.add_space(20.0);
+        if let Some(file) = report::show(ui, session, app.report.as_ref()) {
+            actions.push(Action::Theory(file));
+        }
         if let Some(file) = &session.report_file {
-            ui.add_space(8.0);
+            ui.add_space(18.0);
             small(ui, format!("Отчёт и лог сохранены: {file}"));
         }
     });

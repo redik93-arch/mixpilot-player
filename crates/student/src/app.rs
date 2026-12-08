@@ -234,6 +234,14 @@ pub(crate) enum Action {
     Rf(rf::Call),
 }
 
+/// Сводка закончившегося урока: к какому отчёту и что пришло от программы.
+pub(crate) struct Report {
+    /// Отчёт, к которому сводка: у следующего урока она своя.
+    pub file: String,
+    /// `None` — ещё не пришла; ошибка — программа её не отдала (старая программа или обрыв).
+    pub summary: Option<Result<crate::model::Summary, String>>,
+}
+
 pub struct StudentApp {
     pub(crate) server: Box<dyn Server>,
     pub(crate) connected: bool,
@@ -295,6 +303,8 @@ pub struct StudentApp {
     pub(crate) rf: Option<rf::Trainer>,
     /// Панель канала виртуального пульта (дома), пока она открыта.
     pub(crate) channel_panel: Option<channel::Panel>,
+    /// Сводка закончившегося урока для экрана «Урок закончен».
+    pub(crate) report: Option<Report>,
     /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
     /// открылся на странице в браузере.
     quit: bool,
@@ -385,6 +395,7 @@ impl StudentApp {
             issue: None,
             rf: None,
             channel_panel: None,
+            report: None,
             quit: false,
             handoff: Handoff::default(),
             starter: None,
@@ -566,6 +577,13 @@ impl StudentApp {
                     self.server
                         .send(json!({ "type": "mixer-detail", "channel": panel.channel }));
                 }
+                // сводка не пришла из-за обрыва — спросить ещё раз
+                if let (true, Some(report)) = (up, &mut self.report) {
+                    if matches!(report.summary, Some(Err(_))) {
+                        report.summary = None;
+                        self.server.request(Request::Summary);
+                    }
+                }
                 // программа могла перезапуститься с другими уроками и заданиями
                 self.lessons = LessonList::Unknown;
                 self.courses.asked = None;
@@ -633,6 +651,11 @@ impl StudentApp {
             Event::RfPack(result) => {
                 if let Some(trainer) = &mut self.rf {
                     trainer.pack_arrived(result);
+                }
+            }
+            Event::Summary(result) => {
+                if let Some(report) = &mut self.report {
+                    report.summary = Some(result);
                 }
             }
             Event::RfSongProgress(done, total) => {
@@ -1258,6 +1281,21 @@ impl StudentApp {
         }
     }
 
+    /// Спросить у программы сводку урока, который только что закончился: у каждого отчёта своя.
+    fn want_summary(&mut self, session: &Session) {
+        let Some(file) = &session.report_file else {
+            return;
+        };
+        if self.report.as_ref().is_some_and(|r| &r.file == file) {
+            return;
+        }
+        self.report = Some(Report {
+            file: file.clone(),
+            summary: None,
+        });
+        self.server.request(Request::Summary);
+    }
+
     /// Закрыть панель канала и сказать программе, что она больше не нужна.
     fn close_panel(&mut self) {
         if self.channel_panel.take().is_some() {
@@ -1632,7 +1670,10 @@ impl StudentApp {
         }
         self.handoff = Handoff::default();
         match session {
-            Some(session) if session.finished() => screens::finished(self, ui, &session, actions),
+            Some(session) if session.finished() => {
+                self.want_summary(&session);
+                screens::finished(self, ui, &session, actions);
+            }
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
             _ if self.check.open => selfcheck::screen(self, ui, actions),
             _ => {

@@ -475,6 +475,34 @@ pub fn channel_detail(channel: u32) -> Value {
     })
 }
 
+/// Сводка закончившегося урока, как её отдаёт программа (`/api/report/summary`): уровни по метрам и
+/// пульт в конце урока. Числа выдуманы; −∞ в JSON — `null`.
+pub fn report_summary() -> Value {
+    json!({
+        "student": "Аня", "lesson": "probe-1", "title": "Пробный урок: громкость и баланс", "mode": "practice",
+        "completed": false, "changes": 14,
+        "counts": { "ok": 2, "fail": 1, "warn": 1, "skipped": 1, "total": 5 },
+        "stand": {
+            "channels": [
+                { "index": 1, "name": "Голос", "fader": -6, "mute": false, "hpf": 80, "gain": 3, "changes": 4 },
+                { "index": 2, "name": "Музыка", "fader": null, "mute": true, "hpf": 0, "gain": 0, "changes": 2 },
+                { "index": 3, "name": "Бас", "fader": 0, "mute": false, "hpf": 40, "gain": null, "changes": 0 },
+            ],
+            "fx": [{ "index": 1, "preset": "Plate", "fader": -12.5, "mute": false, "changes": 1 }],
+            "master": { "fader": -3.5, "changes": 7 },
+            "levels": {
+                "channels": [
+                    { "name": "1 Голос", "peak": -9, "avg": -18, "clips": 0, "signal": true },
+                    { "name": "2 Музыка", "peak": null, "avg": null, "clips": 0, "signal": false },
+                    { "name": "3 Бас", "peak": 0.4, "avg": -12, "clips": 2, "signal": true },
+                ],
+                "master": { "name": "мастер", "peak": -4, "avg": -34, "clips": 0, "signal": true },
+            },
+        },
+        "checks": [],
+    })
+}
+
 /// Проверка шага.
 pub fn check(id: &str, step: &str, status: &str, message: &str) -> Value {
     json!({

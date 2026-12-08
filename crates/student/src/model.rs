@@ -1002,11 +1002,177 @@ pub struct Check {
     pub value: String,
     #[serde(deserialize_with = "or_default")]
     pub detail: String,
+    /// Вид проверки: `fader`, `reaction` и другие.
+    #[serde(rename = "type", deserialize_with = "or_default")]
+    pub kind: String,
+    /// Время реакции, с (у проверки `reaction`).
+    pub reaction: Option<f64>,
+    /// Когда проверка решилась, с от начала записи.
+    pub decided_at: Option<f64>,
 }
 
 impl Check {
     pub fn soft(&self) -> bool {
         self.severity == "soft"
+    }
+}
+
+/// Сводка закончившегося урока, как её пишет программа рядом с отчётом (`GET /api/report/summary`):
+/// сколько раз трогали пульт, уровни по метрам и пульт в конце урока. Шаги и проверки окно
+/// берёт из хода урока.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Summary {
+    /// Движений на пульте за урок.
+    #[serde(deserialize_with = "or_default")]
+    pub changes: u32,
+    pub stand: Option<StandSnapshot>,
+}
+
+/// Пульт в конце урока: каналы урока, возвраты эффектов, мастер — и сколько раз ученик трогал
+/// каждый.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct StandSnapshot {
+    #[serde(deserialize_with = "or_default")]
+    pub channels: Vec<SnapshotChannel>,
+    #[serde(deserialize_with = "or_default")]
+    pub fx: Vec<SnapshotFx>,
+    #[serde(deserialize_with = "or_default")]
+    pub master: SnapshotMaster,
+    /// Уровни за урок по метрам; нет метров — `None`.
+    pub levels: Option<Levels>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SnapshotChannel {
+    #[serde(deserialize_with = "or_default")]
+    pub index: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    /// Фейдер, дБ.
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub mute: bool,
+    /// HPF, Гц; 0 — выключен.
+    #[serde(deserialize_with = "or_default")]
+    pub hpf: f64,
+    /// Гейн, дБ; `None` — у канала его нет.
+    pub gain: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub changes: u32,
+}
+
+impl Default for SnapshotChannel {
+    fn default() -> Self {
+        SnapshotChannel {
+            index: 0,
+            name: String::new(),
+            fader: SILENCE_DB,
+            mute: false,
+            hpf: 0.0,
+            gain: None,
+            changes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SnapshotFx {
+    #[serde(deserialize_with = "or_default")]
+    pub index: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub preset: String,
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub mute: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub changes: u32,
+}
+
+impl Default for SnapshotFx {
+    fn default() -> Self {
+        SnapshotFx {
+            index: 0,
+            preset: String::new(),
+            fader: SILENCE_DB,
+            mute: false,
+            changes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct SnapshotMaster {
+    #[serde(deserialize_with = "level")]
+    pub fader: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub changes: u32,
+}
+
+impl Default for SnapshotMaster {
+    fn default() -> Self {
+        SnapshotMaster {
+            fader: SILENCE_DB,
+            changes: 0,
+        }
+    }
+}
+
+/// Уровни за урок по метрам: входы урока и мастер.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Levels {
+    #[serde(deserialize_with = "or_default")]
+    pub channels: Vec<LevelRow>,
+    #[serde(deserialize_with = "or_default")]
+    pub master: LevelRow,
+}
+
+/// Уровень одного входа за урок: пик и среднее при сигнале (дБFS), сколько раз клиповал.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct LevelRow {
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(deserialize_with = "level")]
+    pub peak: f64,
+    #[serde(deserialize_with = "level")]
+    pub avg: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub clips: u32,
+    /// Сигнал за урок вообще был.
+    #[serde(deserialize_with = "or_default")]
+    pub signal: bool,
+}
+
+impl Default for LevelRow {
+    fn default() -> Self {
+        LevelRow {
+            name: String::new(),
+            peak: SILENCE_DB,
+            avg: SILENCE_DB,
+            clips: 0,
+            signal: false,
+        }
+    }
+}
+
+impl LevelRow {
+    /// Совет по уровню, как в отчёте: перегруз — убавить гейн, тихо — прибавить.
+    pub fn advice(&self) -> Option<&'static str> {
+        if self.clips > 0 {
+            Some("перегруз — убавить гейн")
+        } else if self.signal && self.avg < -30.0 {
+            Some("тихо — прибавить гейн")
+        } else {
+            None
+        }
     }
 }
 

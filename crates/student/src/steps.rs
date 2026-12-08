@@ -165,7 +165,7 @@ pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
 }
 
 /// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
-fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
+pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
     let mut theory = None;
     egui::Frame::NONE
         .fill(theme::TRACK_PANEL)
@@ -191,7 +191,12 @@ fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
                             ui.label(RichText::new(" · мягкая").color(theme::TEXT_FAINT));
                         }
                     });
-                    let detail: Vec<&str> = [&check.target, &check.value, &check.detail]
+                    // у проверки реакции — за сколько среагировали
+                    let reaction = match (check.kind.as_str(), check.reaction) {
+                        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
+                        _ => String::new(),
+                    };
+                    let detail: Vec<&str> = [&check.target, &reaction, &check.value, &check.detail]
                         .into_iter()
                         .map(String::as_str)
                         .filter(|s| !s.is_empty())

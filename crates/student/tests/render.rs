@@ -829,3 +829,28 @@ fn the_channel_panel() {
     let mut test = channel_panel(Vec2::new(853.0, 533.0), 1.5);
     shoot(&mut test, "52-панель-канала-150-процентов.png");
 }
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_lesson_report() {
+    let mut test = window_sized(None, Vec2::new(1280.0, 800.0), 1.0);
+    let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
+    test.hello(status, lesson(), session("running", 1, 52.0));
+    let mut done = session("finished", -1, 180.0);
+    done["checks"][0]["decidedAt"] = json!(20.0);
+    done["checks"][1]["decidedAt"] = json!(30.0);
+    done["checks"][2]["decidedAt"] = json!(60.0);
+    done["checks"][3]["status"] = json!("warn");
+    done["checks"][3]["decidedAt"] = json!(45.0);
+    done["checks"][4]["status"] = json!("skipped");
+    test.state(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        done,
+    );
+    let summary = serde_json::from_value(common::report_summary()).unwrap();
+    test.arrive(vec![Event::Summary(Ok(summary))]);
+    shoot(&mut test, "53-отчёт-урока.png");
+    test.window.get_by_label("Пульт в конце урока").scroll_to_me();
+    test.window.run_steps(4);
+    shoot(&mut test, "54-отчёт-уровни-и-пульт.png");
+}
