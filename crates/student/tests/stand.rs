@@ -133,9 +133,8 @@ fn the_mixer_address_is_changed_on_the_start_screen() {
     )]);
     assert!(test.shows("«192.168.0.50» не похоже на адрес пульта"));
     assert!(test.shows("Сохранить"));
-    // Enter в поле — то же, что «Сохранить»
-    field(&test, "  192.168.0.50 ").focus();
-    test.window.run_steps(2);
+    // курсор снова в поле: опечатку правят сразу, а Enter в поле — то же, что «Сохранить»
+    assert!(field(&test, "  192.168.0.50 ").is_focused());
     test.key(Modifiers::NONE, Key::Enter);
     assert_eq!(
         test.requests(),

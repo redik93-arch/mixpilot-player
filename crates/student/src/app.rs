@@ -627,7 +627,11 @@ impl StudentApp {
                 self.stand.host_busy = false;
                 match result {
                     Ok(_) => self.stand.host = None,
-                    Err(why) => self.stand.host_error = Some(why),
+                    Err(why) => {
+                        self.stand.host_error = Some(why);
+                        // курсор — снова в поле: опечатку правят сразу, не щёлкая по нему
+                        self.stand.host_focus = true;
+                    }
                 }
             }
         }

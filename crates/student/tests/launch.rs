@@ -121,7 +121,7 @@ fn the_stand_goes_to_the_page_only_when_asked_and_comes_back_next_time() {
         [Request::Call(Call::OpenPage)],
         "ученик попросил страницу: окно просит программу открыть её"
     );
-    assert!(test.shows_part("Стенд на этот раз ведёт страница ученика в браузере"));
+    assert!(test.shows_part("стенд на этот раз ведёт страница ученика в браузере"));
     test.arrive(vec![Event::Done(Request::Call(Call::OpenPage), Ok(Value::Null))]);
     test.state(stand(1), Value::Null);
     assert!(!test.window.state().quitting(), "страница ещё не подключилась");
