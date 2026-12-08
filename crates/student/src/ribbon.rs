@@ -573,7 +573,14 @@ pub(crate) fn show(
             let envs: Vec<String> = t
                 .envelopes
                 .iter()
-                .map(|e| format!("{} ({} точек)", e.name, e.count))
+                .map(|e| {
+                    let count = e.count;
+                    format!(
+                        "{} ({count} {})",
+                        e.name,
+                        plural(count, "точка", "точки", "точек")
+                    )
+                })
                 .collect();
             parts.push(format!("огибающие: {}", envs.join(", ")));
         }

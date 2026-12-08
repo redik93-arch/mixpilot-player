@@ -527,3 +527,53 @@ fn the_status_bar_finishes_the_lesson_early() {
     test.click("закончить урок");
     assert_eq!(test.sent(), [json!({ "type": "finish" })]);
 }
+
+#[test]
+fn long_step_names_and_paths_stay_inside_the_window() {
+    // живая проверка 0.15.0: плашки шагов с длинными именами сжимались до «4 …», «5 …», а колонка
+    // с лентой проекта и путями уезжала за правый край окна
+    let titles = [
+        "Найди, где начинается и кончается речь",
+        "Обрежь начало",
+        "Обрежь конец",
+        "Смягчи края фейдами",
+        "Отрендери и проверь",
+    ];
+    let steps: Vec<Value> = titles
+        .iter()
+        .enumerate()
+        .map(|(k, t)| step(&format!("s{k}"), t, if k == 0 { "active" } else { "pending" }))
+        .collect();
+    let dir = "C:\\Ученики\\Анна-Мария Константинопольская\\edit-trim-01_2026-12-08T10-50-33\\проект урока";
+    let mut test = in_lesson(
+        reaper(json!({})),
+        lesson(
+            json!({ "materialPath": "D:\\Материалы курса «Звукоредактор»\\Проповеди\\2026\\воскресная-проповедь-сырая.wav" }),
+        ),
+        session(
+            "learn",
+            0,
+            json!({ "steps": steps, "checks": [],
+                    "project": { "file": format!("{dir}\\edit-trim-01.rpp"), "dir": dir, "active": true,
+                                 "openName": "edit-trim-01", "alive": true } }),
+        ),
+    );
+    test.message(project());
+    let right = 1280.0;
+    for title in &titles[1..] {
+        let pill = test.window.get_by_label(title).rect();
+        assert!(pill.max.x <= right, "{title}: {pill:?}");
+        assert!(
+            pill.width() > 60.0,
+            "{title}: имя шага целиком, а не «…»: {pill:?}"
+        );
+    }
+    let ribbon = test.window.get_by_label("Лента проекта").rect();
+    assert!(ribbon.max.x <= right, "лента проекта в окне: {ribbon:?}");
+    for link in test.window.get_all_by_label("копировать") {
+        let rect = link.rect();
+        assert!(rect.max.x <= right, "«копировать» в окне: {rect:?}");
+    }
+    let path = test.window.get_by_label(dir).rect();
+    assert!(path.max.x <= right, "длинный путь переносится: {path:?}");
+}

@@ -702,6 +702,13 @@ fn step_pills(ui: &mut Ui, session: &EditorSession) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (k, s) in session.steps.iter().enumerate() {
+            // поля плашки, кружок с номером, зазор, имя шага, рамка
+            let text = ui
+                .painter()
+                .layout_no_wrap(s.title.clone(), egui::FontId::proportional(12.0), theme::TEXT)
+                .size()
+                .x;
+            wrap_before(ui, 6.0 + 18.0 + 6.0 + text + 10.0 + 4.0);
             let active = s.status == "active";
             let (mark, color, word) = if s.done() {
                 if s.passed {
@@ -864,7 +871,8 @@ fn quiz_form(
                             CheckStatus::Fail
                         },
                     );
-                    ui.label(RichText::new(format!("{}. {}", k + 1, item.q)).strong());
+                    // в строке со значком текст сам не переносится: длинный вопрос раздвинул бы карточку
+                    ui.add(egui::Label::new(RichText::new(format!("{}. {}", k + 1, item.q)).strong()).wrap());
                 });
                 let chosen = item
                     .chosen
@@ -1245,13 +1253,33 @@ fn paths(app: &mut StudentApp, ui: &mut Ui, session: &EditorSession, lesson: Opt
 
 /// Путь моноширинным на тёмном фоне.
 fn code(ui: &mut Ui, text: &str) {
+    let font = egui::FontId::monospace(12.0);
+    let width = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, theme::TEXT)
+        .size()
+        .x;
+    wrap_before(ui, width + 12.0);
     egui::Frame::NONE
         .fill(CODE_FILL)
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).monospace().size(12.0).color(theme::TEXT));
+            // длинный путь переносится внутри плашки, а не уводит колонку за край окна
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(12.0).color(theme::TEXT))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
         });
+}
+
+/// В строке с переносом рамка (плашка шага, путь) сама на новую строку не уходит, а сжимается
+/// до остатка строки и вылезает за край колонки. Перенести её заранее, если не влезает.
+fn wrap_before(ui: &mut Ui, width: f32) {
+    let at_start = ui.cursor().min.x <= ui.max_rect().min.x + 0.5;
+    if !at_start && width > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
 }
 
 // --- конец урока
@@ -1323,7 +1351,7 @@ pub(crate) fn finished(
                         TextFormat::simple(FontId::proportional(size - 1.0), theme::TEXT_DIM),
                     );
                 }
-                ui.label(job);
+                ui.add(egui::Label::new(job).wrap());
             });
         }
         if let Some(quiz) = &session.quiz {
