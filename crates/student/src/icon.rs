@@ -41,12 +41,41 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_file_has_every_size_windows_asks_for() {
+        let count = usize::from(u16::from_le_bytes([ICO[4], ICO[5]]));
+        let widths: Vec<u32> = (0..count)
+            .map(|i| {
+                let w = ICO[6 + 16 * i];
+                if w == 0 {
+                    256
+                } else {
+                    u32::from(w)
+                }
+            })
+            .collect();
+        // проводник, панель задач и Alt+Tab берут свои размеры: без мелких значок мылится
+        for size in [16, 24, 32, 48, 256] {
+            assert!(
+                widths.contains(&size),
+                "в значке нет картинки {size} точек: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_broken_icon_file_gives_no_picture() {
         assert_eq!(largest_png(b""), None);
         assert_eq!(largest_png(&ICO[..40]), None);
-        // запись указывает за конец файла
-        let mut cut = ICO.to_vec();
-        cut.truncate(ICO.len() - 1);
-        assert!(largest_png(&cut).is_some_and(|png| png.len() < 1000));
+        // запись самой крупной картинки указывает за конец файла: берётся следующая по размеру
+        let count = usize::from(u16::from_le_bytes([ICO[4], ICO[5]]));
+        let big = (0..count)
+            .find(|i| ICO[6 + 16 * i] == 0)
+            .expect("в значке есть картинка 256 точек");
+        let mut broken = ICO.to_vec();
+        broken[6 + 16 * big + 8..6 + 16 * big + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let smaller =
+            eframe::icon_data::from_png_bytes(largest_png(&broken).expect("остальные картинки целы"))
+                .expect("картинка читается");
+        assert!(smaller.width < 256, "взята картинка {} точек", smaller.width);
     }
 }
