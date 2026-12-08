@@ -10,7 +10,7 @@ use crate::link::EditorCall;
 use crate::model::{LessonListItem, Setting, Status};
 use crate::prefs::Regime;
 use crate::screens::{centered, fieldset, muted, notice, primary, small, tinted};
-use crate::{account, courses, journal};
+use crate::{account, courses, journal, rf};
 use egui::{pos2, vec2, Button, Color32, Id, Key, Label, RichText, Sense, Ui};
 use mixpilot_ui::theme;
 use serde::Deserialize;
@@ -641,7 +641,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 "Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3",
                 connected,
             ) {
-                actions.push(Action::Open("/rf".into()));
+                actions.push(Action::Rf(rf::Call::Open));
             }
         });
 

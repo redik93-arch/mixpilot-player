@@ -6,7 +6,7 @@ use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Setting, Status};
 use crate::prefs::StartState;
 use crate::timeline::mmss;
-use crate::{account, courses, issue, journal, media, stand, steps, tablet, update};
+use crate::{account, courses, issue, journal, media, rf, stand, steps, tablet, update};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -623,17 +623,16 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
             }
             ui.add_space(8.0);
         }
-        // тренажёр радиосистем — страница в браузере
+        // тренажёр радиосистем — свой экран окна
         if card(
             ui,
             "Радиосистемы",
             "Настройка радиомикрофонов",
-            "Sennheiser ew 500 G3: база, передатчик, антенны в зале и звук — без пульта и REAPER. \
-             Откроется в браузере",
+            "Sennheiser ew 500 G3: база, передатчик, антенны в зале и звук — без пульта и REAPER",
             Tint::Rf,
             app.connected,
         ) {
-            actions.push(Action::Open("/rf".into()));
+            actions.push(Action::Rf(rf::Call::Open));
         }
         ui.add_space(14.0);
         courses::card(app, ui, None, actions);
@@ -925,7 +924,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 )
                 .clicked()
             {
-                actions.push(Action::Open("/rf".into()));
+                actions.push(Action::Rf(rf::Call::Open));
             }
         });
         if stand {

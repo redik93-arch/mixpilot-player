@@ -2024,16 +2024,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mixpilot-rf"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mixpilot-student"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 dependencies = [
  "chrono",
+ "cpal",
  "eframe",
  "egui",
  "egui_kittest",
  "image",
  "mixpilot-editor-audio",
  "mixpilot-editor-core",
+ "mixpilot-rf",
  "mixpilot-ui",
  "mixpilot-video",
  "qrcodegen",

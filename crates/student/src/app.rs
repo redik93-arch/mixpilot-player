@@ -10,8 +10,8 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    courses, editor_lesson, issue, listen, media, ribbon, screens, selfcheck, slides, stand, steps, tablet,
-    timeline, update,
+    courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides, stand, steps,
+    tablet, timeline, update,
 };
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -230,6 +230,8 @@ pub(crate) enum Action {
     SendIssue,
     /// Сохранить отправленное обращение папкой на рабочий стол.
     SaveIssue,
+    /// Тренажёр «Радиосистемы»: открыть, закрыть, начать заново, звук.
+    Rf(rf::Call),
 }
 
 pub struct StudentApp {
@@ -289,6 +291,8 @@ pub struct StudentApp {
     lessons_app: Option<String>,
     /// Окно «Сообщить о проблеме», пока оно открыто.
     pub(crate) issue: Option<issue::Dialog>,
+    /// Тренажёр «Радиосистемы», пока он открыт.
+    pub(crate) rf: Option<rf::Trainer>,
     /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
     /// открылся на странице в браузере.
     quit: bool,
@@ -377,6 +381,7 @@ impl StudentApp {
             listen: listen::Listen::default(),
             lessons_app: None,
             issue: None,
+            rf: None,
             quit: false,
             handoff: Handoff::default(),
             starter: None,
@@ -617,6 +622,21 @@ impl StudentApp {
             }
             Event::Image(path, picture) => self.pictures.arrived(&self.ctx, path, picture),
             Event::Clip(path, file) => self.listen.fetched(&path, file),
+            Event::RfPack(result) => {
+                if let Some(trainer) = &mut self.rf {
+                    trainer.pack_arrived(result);
+                }
+            }
+            Event::RfSongProgress(done, total) => {
+                if let Some(trainer) = &mut self.rf {
+                    trainer.song_progress(done, total);
+                }
+            }
+            Event::RfSong(loaded) => {
+                if let Some(trainer) = &mut self.rf {
+                    trainer.song_arrived(loaded);
+                }
+            }
             Event::Theory(result) => {
                 if let Some(theory) = &mut self.theory {
                     theory.text = Some(result.unwrap_or_else(|why| why));
@@ -1014,6 +1034,7 @@ impl StudentApp {
                 let url = self.server.url(&path);
                 (self.opener)(&url);
             }
+            Action::Rf(call) => self.rf_call(call),
             Action::DismissError => self.error = None,
             Action::Knob(knob) => self.knob(knob),
             Action::Account(call) => {
@@ -1457,6 +1478,44 @@ impl StudentApp {
         }
     }
 
+    /// Тренажёр «Радиосистемы»: открыть (площадки спрашиваются у программы), закрыть, начать
+    /// заново, звук.
+    fn rf_call(&mut self, call: rf::Call) {
+        match call {
+            rf::Call::Open => {
+                if self.rf.is_none() {
+                    let file = self
+                        .prefs_file
+                        .as_deref()
+                        .and_then(|f| f.parent())
+                        .map(|dir| dir.join(rf::FILE));
+                    self.rf = Some(rf::Trainer::open(file));
+                }
+                if let Some(trainer) = &mut self.rf {
+                    if !matches!(trainer.pack, rf::PackState::Ready(_)) {
+                        trainer.pack = rf::PackState::Waiting;
+                    }
+                }
+                self.server.request(Request::RfPack);
+            }
+            rf::Call::Close => self.rf = None,
+            rf::Call::Restart(start, venue) => {
+                if let Some(trainer) = &mut self.rf {
+                    trainer.restart(start, &venue, &mut *self.server);
+                }
+            }
+            rf::Call::Sound(on) => {
+                if let Some(trainer) = &mut self.rf {
+                    if on {
+                        trainer.sound_on(&mut *self.server);
+                    } else {
+                        trainer.sound_off();
+                    }
+                }
+            }
+        }
+    }
+
     /// Какой экран сейчас: связи нет, режим не выбран, не тот режим, старт, урок, конец урока.
     fn screen(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Some(status) = self.status.clone() else {
@@ -1465,6 +1524,15 @@ impl StudentApp {
         };
         let session = self.session.clone();
         let lesson_on = session.as_ref().is_some_and(|s| s.running() || s.finished());
+        // тренажёр — только вошедшему ученику и не поверх урока: иначе он закрывается, а его звук
+        // не играет дальше без кнопок
+        if self.rf.is_some() && (lesson_on || status.needs_sign_in()) {
+            self.rf = None;
+        }
+        if self.rf.is_some() {
+            rf::screen(self, ui, actions);
+            return;
+        }
         // MixPilot начинается со входа через MChat: пока никто не вошёл, дальше этого экрана не
         // пускаем. Идущий и законченный урок экран входа не прячет — их ученик записан при старте
         if status.needs_sign_in() && !lesson_on {

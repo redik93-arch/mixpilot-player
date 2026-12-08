@@ -36,9 +36,12 @@ fn waits_for_the_program_then_offers_the_modes() {
     test.click("Звукооператор: Со стендом");
     assert_eq!(test.requests(), Vec::<Request>::new());
     test.arrive(vec![Event::Saved(Ok(()))]);
-    // тренажёр радиосистем — страница в браузере
+    // тренажёр радиосистем — свой экран окна: площадки спрашиваются у программы
     test.click("Радиосистемы: Настройка радиомикрофонов");
-    assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/rf"]);
+    assert_eq!(test.requests(), [Request::RfPack]);
+    assert!(test.shows("Жду площадки тренажёра от программы MixPilot…"));
+    assert!(test.opened.borrow().is_empty());
+    test.click("← MixPilot");
     // выбор звука для дома: окну нужна своя программа
     test.click("Своя программа MixPilot");
     assert_eq!(
