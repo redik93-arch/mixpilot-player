@@ -9,6 +9,8 @@ use crate::http::{self, Address};
 use crate::model::{
     CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Setting,
 };
+use crate::rf::song::{self, Loaded, SongAsk};
+use mixpilot_rf::Pack;
 use mixpilot_video::mp4::{self, Timeline};
 use mixpilot_video::Source;
 use serde_json::{json, Value};
@@ -69,6 +71,10 @@ pub enum Request {
     Image(String),
     /// Скачать звук по адресу у программы в файл, чтобы послушать: результат ученика или эталон.
     Clip { path: String, to: PathBuf },
+    /// Площадки тренажёра «Радиосистемы» и запись, которую поют певцы.
+    RfPack,
+    /// Голоса и фон для звука тренажёра: ход приходит событиями, в конце — готовые дорожки.
+    RfSong(SongAsk),
 }
 
 /// Кнопки курса «Звукоредактор» в REAPER, как у страницы ученика (`EditorHome.tsx` и
@@ -288,6 +294,12 @@ pub enum Event {
     Image(String, Result<Picture, String>),
     /// Звук скачан: адрес и файл (или почему не вышло).
     Clip(String, Result<PathBuf, String>),
+    /// Площадки тренажёра «Радиосистемы» (или почему их нет).
+    RfPack(Result<Pack, String>),
+    /// Голоса тренажёра грузятся: сколько дорожек готово из скольких.
+    RfSongProgress(u32, u32),
+    /// Голоса тренажёра готовы (что не загрузилось, поёт синтезатор).
+    RfSong(Loaded),
 }
 
 /// Картинка, готовая к показу: ширина, высота и точки RGBA по строкам.
@@ -411,10 +423,17 @@ impl Server for Remote {
                 }
                 sent
             };
-            if request == Request::SelfCheck {
-                self_check(&address, &tell);
-            } else {
-                tell(answer(&address, request));
+            match request {
+                Request::SelfCheck => self_check(&address, &tell),
+                Request::RfSong(ask) => {
+                    let loaded = song::load(&address, &ask, &|done, total| {
+                        tell(Event::RfSongProgress(done, total));
+                    });
+                    tell(Event::RfSong(loaded));
+                }
+                request => {
+                    tell(answer(&address, request));
+                }
             }
         });
     }
@@ -613,6 +632,9 @@ fn answer(address: &Address, request: Request) -> Event {
                 });
             Event::Clip(path, file)
         }
+        Request::RfPack => Event::RfPack(read(address, "/api/rf/pack", "площадки тренажёра")),
+        // ход загрузки идёт событиями: см. `Remote::request`
+        Request::RfSong(ask) => Event::RfSong(song::load(address, &ask, &|_, _| {})),
         Request::Journal(what) => {
             let result = match what {
                 JournalCall::Seen => call("/api/journal/notice", json!({})),

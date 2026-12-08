@@ -159,6 +159,10 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
         self_check_stream(&mut stream);
         return;
     }
+    if let Some(channel) = path.strip_prefix("/media/probe-rf/stem/") {
+        stem_piece(&mut stream, channel, &head);
+        return;
+    }
     let (status, kind, body, chunked) = match (method.as_str(), path.as_str()) {
         ("GET", "/api/lessons") => (
             200,
@@ -220,6 +224,19 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
             true,
         ),
         ("GET", "/api/status") => (200, "application/json", json!({ "home": true }).to_string(), false),
+        ("GET", "/api/rf/pack") => (200, "application/json", rf_pack().to_string(), false),
+        // у пробной записи есть дорожки голоса первого певца (канал 5) и музыки (канал 1); голоса
+        // второго (канал 6) в уроке нет
+        ("GET", "/api/lesson/probe-rf") => (
+            200,
+            "application/json",
+            json!({ "id": "probe-rf", "stems": [
+                { "channel": 5, "items": [{ "url": "/media/probe-rf/stem/5/0", "position": 0.0, "soffs": 0.0, "length": 3.0 }] },
+                { "channel": 1, "items": [{ "url": "/media/probe-rf/stem/1/0", "position": 0.5, "soffs": 0.0, "length": 2.5 }] },
+            ] })
+            .to_string(),
+            false,
+        ),
         ("POST", "/api/hotspot/prepare") => (
             409,
             "application/json",
@@ -278,6 +295,70 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
         )
         .into_bytes()
     };
+    let _ = stream.write_all(&reply);
+}
+
+/// Площадки тренажёра «Радиосистемы», как их отдаёт программа: придуманный учебный зал и пробная
+/// запись, у которой поют двое.
+fn rf_pack() -> Value {
+    let mut pack = serde_json::to_value(mixpilot_rf::pack::example()).unwrap();
+    pack["song"] = json!({
+        "lesson": "probe-rf", "title": "Пробная запись", "fromS": 1.0, "toS": 2.0,
+        "voices": { "one": 5, "two": 6 }, "music": [{ "ch": 1, "pan": -0.5 }],
+    });
+    pack
+}
+
+/// Дорожка пробной записи: WAV, 16 бит, моно, 8 кГц, 3 с синуса. Отдаётся кусками по `Range`, как
+/// отдаёт файлы express.
+fn stem_piece(stream: &mut TcpStream, channel: &str, head: &str) {
+    let hz = if channel.starts_with('5') { 440.0 } else { 220.0 };
+    let samples: Vec<i16> = (0..24_000)
+        .map(|n| ((std::f64::consts::TAU * hz * f64::from(n) / 8_000.0).sin() * 16_000.0) as i16)
+        .collect();
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8_000u32.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let total = wav.len();
+    let range = head.lines().find_map(|l| {
+        let l = l.to_ascii_lowercase();
+        let spec = l.strip_prefix("range: bytes=")?.to_string();
+        let (a, b) = spec.split_once('-')?;
+        Some((a.trim().parse::<usize>().ok()?, b.trim().parse::<usize>().ok()?))
+    });
+    let Some((from, to)) = range else {
+        let _ =
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    if from >= total {
+        let _ = stream.write_all(
+            format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        );
+        return;
+    }
+    let to = to.min(total - 1);
+    let body = &wav[from..=to];
+    let mut reply = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {from}-{to}/{total}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(body);
     let _ = stream.write_all(&reply);
 }
 
@@ -666,4 +747,69 @@ fn the_self_check_and_a_problem_report_go_by_http() {
         "/api/hotspot/prepare".into(),
         r#"{"loopback":true}"#.into()
     )));
+}
+
+#[test]
+fn the_radio_trainer_gets_its_halls_and_the_recording_from_the_program() {
+    use mixpilot_student::rf::song::SongAsk;
+    let program = FakeMixPilot::start();
+    let mut remote = Remote::connect(Address::local(program.port), Arc::new(|| {}));
+    wait_for(&mut remote, "связи", |e| *e == Event::Link(true));
+
+    remote.request(Request::RfPack);
+    let events = wait_for(&mut remote, "площадок", |e| matches!(e, Event::RfPack(_)));
+    let Some(Event::RfPack(Ok(pack))) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(pack.ready.len(), 1);
+    assert_eq!(pack.ready[0].venue.name, "Учебный зал");
+    let song = pack.song.clone().expect("запись для звука");
+    assert_eq!(song.title, "Пробная запись");
+    assert!(pack.check().is_ok());
+
+    // голоса четырёх певцов: у первого запись, у второго дорожки нет, третий и четвёртый в записи не
+    // поют — за них синтезатор; музыка — с канала 1
+    let order: Vec<String> = ["one", "two", "three", "four"].map(String::from).to_vec();
+    remote.request(Request::RfSong(SongAsk {
+        recording: Some(song),
+        order,
+        rate: 16_000,
+    }));
+    let events = wait_for(&mut remote, "голосов", |e| matches!(e, Event::RfSong(_)));
+    let progress: Vec<(u32, u32)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::RfSongProgress(done, total) => Some((*done, *total)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(progress.first(), Some(&(0, 3)), "три дорожки: 5, 6 и 1");
+    assert_eq!(progress.last(), Some(&(3, 3)));
+    let Some(Event::RfSong(loaded)) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(loaded.synth, 3);
+    assert_eq!(loaded.detail, None);
+    let song = &loaded.song;
+    assert_eq!(song.rate, 16_000);
+    assert_eq!(song.voices.len(), 4);
+    // секунда петли на частоте карты; запись — синус из урока, а не синтезатор
+    assert_eq!(song.voices[0].len(), 16_000);
+    let peak = song.voices[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(peak > 0.3, "голос первого певца тихий: {peak}");
+    assert_eq!(song.music.len(), 1);
+    assert_eq!(song.music[0].pan, -0.5);
+    assert_eq!(song.music[0].data.len(), 16_000);
+    // файл короткий: весь кусок петли пришёл с первым запросом, по одному на дорожку
+    let mut stems: Vec<String> = program
+        .seen
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(_, path, _)| path.starts_with("/media/probe-rf/"))
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    stems.sort();
+    assert_eq!(stems, ["/media/probe-rf/stem/1/0", "/media/probe-rf/stem/5/0"]);
 }

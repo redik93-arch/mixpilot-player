@@ -103,7 +103,7 @@ pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Re
         (206, Some(total)) => Ok((response.body, total)),
         (416, Some(total)) => Ok((Vec::new(), total)),
         _ => Err(bad(&format!(
-            "программа не отдаёт видео кусками (ответ {})",
+            "программа не отдаёт файл кусками (ответ {})",
             response.status
         ))),
     }

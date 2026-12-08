@@ -1,7 +1,7 @@
 [package]
 name = "mixpilot-student"
 description = "Окно ученика MixPilot: урок звукооператора дома — шаги и проверки, полоса урока, транспорт. Говорит с программой MixPilot, как страница ученика"
-version = "0.1.0-beta.5"
+version = "0.1.0-beta.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -44,6 +44,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # редактора MixPilot Studio.
 mixpilot-editor-core = { path = "../editor-core" }
 mixpilot-editor-audio = { path = "../editor-audio" }
+# Тренажёр «Радиосистемы»: модель радиосистем ew 500 G3 и её звук. Площадки и запись присылает
+# программа MixPilot.
+mixpilot-rf = { path = "../rf" }
+
+[target.'cfg(windows)'.dependencies]
+# Звук тренажёра «Радиосистемы» — в устройство вывода, выбранное в Windows.
+cpal = { workspace = true }
 
 [build-dependencies]
 # Имя «MixPilot» и значок в файле программы для Windows (build.rs): ресурсы собирает rc.exe из

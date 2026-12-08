@@ -719,3 +719,78 @@ fn the_tools_at_home() {
     )]);
     shoot(&mut test, "25-обращение-в-очереди.png");
 }
+
+/// Тренажёр «Радиосистемы» в окне: открыть со стартового экрана, площадки от программы.
+fn radio_trainer(size: Vec2) -> Test {
+    let mut test = window_sized(None, size, 1.0);
+    test.hello(home_status(), Value::Null, Value::Null);
+    test.requests();
+    test.arrive(vec![lessons_event()]);
+    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    assert_eq!(test.requests(), [Request::RfPack]);
+    test.arrive(vec![Event::RfPack(Ok(mixpilot_rf::pack::example()))]);
+    test
+}
+
+/// Модель и карта приёма считаются по часам: дать им досчитать.
+fn rf_settles(test: &mut Test) {
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(60));
+        test.window.step();
+    }
+    test.window.run_steps(2);
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_radio_trainer() {
+    let mut test = radio_trainer(Vec2::new(1700.0, 1000.0));
+    rf_settles(&mut test);
+    shoot(&mut test, "41-радиосистемы-широкое.png");
+    // всё сразу: высокое окно
+    let mut whole = radio_trainer(Vec2::new(1700.0, 1500.0));
+    whole.click("Понятно");
+    rf_settles(&mut whole);
+    shoot(&mut whole, "42-радиосистемы-целиком.png");
+
+    let mut test = radio_trainer(Vec2::new(1280.0, 800.0));
+    test.click("Понятно");
+    rf_settles(&mut test);
+    shoot(&mut test, "43-радиосистемы-ноутбук.png");
+    // меню базы и Sync
+    test.click("База 1: SET");
+    test.click("База 1: ▶");
+    test.click("База 1: SET");
+    for _ in 0..3 {
+        test.click("База 1: ▶");
+    }
+    shoot(&mut test, "44-радиосистемы-меню-базы.png");
+    test.click("База 1: SET");
+    shoot(&mut test, "45-радиосистемы-sync.png");
+
+    let mut narrow = radio_trainer(Vec2::new(900.0, 1500.0));
+    rf_settles(&mut narrow);
+    shoot(&mut narrow, "46-радиосистемы-узкое.png");
+
+    // готовый комплект, выбрана антенна A, карта приёма досчитана
+    let mut test = radio_trainer(Vec2::new(1700.0, 1500.0));
+    test.click("Понятно");
+    test.click("Готовый комплект");
+    test.click("Да, начать");
+    let plan = test.window.get_by_label("План зала").rect();
+    let k = plan.width() / 17.4;
+    test.press(Pos2::new(plan.left() + 3.7 * k, plan.top() + 7.2 * k));
+    std::thread::sleep(Duration::from_millis(300));
+    rf_settles(&mut test);
+    std::thread::sleep(Duration::from_millis(1500));
+    rf_settles(&mut test);
+    shoot(&mut test, "47-радиосистемы-готовый-комплект-антенна.png");
+
+    // старая программа: площадок нет
+    let mut test = window_sized(None, Vec2::new(1280.0, 800.0), 1.0);
+    test.hello(home_status(), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event()]);
+    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    test.arrive(vec![Event::RfPack(Err("ответ 404".into()))]);
+    shoot(&mut test, "48-радиосистемы-не-открылся.png");
+}
