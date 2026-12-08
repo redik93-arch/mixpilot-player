@@ -1,0 +1,1833 @@
+//! Снимки окна.
+//!
+//! Этим тестам нужна видеокарта или программная отрисовка (в Linux это lavapipe из пакета
+//! `mesa-vulkan-drivers`), поэтому они отключены в обычном прогоне и запускаются отдельно:
+//!
+//! ```text
+//! cargo test -p mixpilot-editor --test render -- --ignored
+//! ```
+//!
+//! Снимки ложатся в `target/tmp/editor/render/`: на них смотрят глазами. Сам тест проверяет
+//! только то, что можно проверить без глаз: окно не пустое, панели, элементы и волна на месте.
+
+mod common;
+
+use common::window::{
+    click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
+    window_with_card, Window,
+};
+use common::{deaf_player, scratch, secs, steady_tone, tone, write_solution, RATE};
+use egui::{Key, Modifiers, Pos2, Vec2};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+use mixpilot_editor::app::EditorApp;
+use mixpilot_editor::autosave::Autosave;
+use mixpilot_editor::dialogs::Scripted;
+use mixpilot_editor::editor::Editor;
+use mixpilot_editor::pane::PaneAction;
+use mixpilot_editor::probe;
+use mixpilot_editor::smoke::looks_right;
+use mixpilot_editor::theme;
+use mixpilot_editor::view::TimeView;
+use mixpilot_editor_audio::{SampleFormat, WavWriter};
+use mixpilot_editor_core::{file, Action, Band, BandKind, Channels, EffectType, FadeShape, Session, Time};
+use mixpilot_editor_lesson::session::Regime;
+use std::path::{Path, PathBuf};
+
+fn window(scale: f32) -> Window {
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 760.0))
+        .with_pixels_per_point(scale)
+        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default())));
+    harness.run_steps(2);
+    harness
+}
+
+/// Куда ложатся снимки.
+fn shots() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("editor")
+        .join("render");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Снять окно в файл и вернуть снимок для проверки.
+fn shoot(harness: &mut Window, name: &str) -> egui::ColorImage {
+    let image = harness.render().expect("окно нарисовалось");
+    image.save(shots().join(name)).unwrap();
+    egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    )
+}
+
+/// Проект, на котором видно всё, что умеет лента: две дорожки, разрез, фейды, выделение,
+/// заглушённая дорожка, маркеры и курсор.
+fn busy_project(harness: &mut Window, name: &str) {
+    let dir = scratch(name);
+    let (voice, music) = (dir.join("голос ведущего.wav"), dir.join("музыка.wav"));
+    tone(&voice, RATE, 1, 6.0);
+    tone(&music, 44_100, 2, 9.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[voice, music]), 2);
+    editor.clear_selection();
+    let (top, bottom) = {
+        let project = editor.project();
+        (project.tracks[0].items[0].id, project.tracks[1].items[0].id)
+    };
+    editor.click_item(top, false);
+    editor.set_cursor(secs(2.5));
+    editor.split();
+    let fade = |len: f64, shape| (secs(len), shape);
+    let (len, shape) = fade(0.8, FadeShape::Smooth);
+    editor.apply(Action::SetFadeIn {
+        item: top,
+        len,
+        shape,
+    });
+    let (len, shape) = fade(2.0, FadeShape::EqualPower);
+    editor.apply(Action::SetFadeOut {
+        item: bottom,
+        len,
+        shape,
+    });
+    editor.apply(Action::SetItemGain {
+        item: bottom,
+        gain_db: -6.0,
+    });
+    let track = editor.project().tracks[1].id;
+    editor.apply(Action::SetTrackGain { track, gain_db: -4.5 });
+    editor.apply(Action::AddMarker {
+        pos: secs(1.0),
+        name: "начало".into(),
+    });
+    editor.apply(Action::AddMarker {
+        pos: secs(7.5),
+        name: String::new(),
+    });
+    editor.apply(Action::AddRegion {
+        from: secs(4.0),
+        to: secs(5.5),
+        name: "припев".into(),
+    });
+    editor.set_cursor(secs(3.25));
+    editor.fit_pending = true;
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_empty_window() {
+    let mut harness = window(1.0);
+    let image = shoot(&mut harness, "01-пустой-проект.png");
+    assert_eq!(image.size, [1280, 760]);
+    // записи нет: нет ни элементов, ни волны
+    assert!(looks_right(&image).is_err());
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_project_on_the_tape() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-project");
+    settle(&mut harness);
+    let image = shoot(&mut harness, "02-проект.png");
+    looks_right(&image).unwrap();
+
+    // заглушённая дорожка сереет
+    let track = harness.state().editor.project().tracks[0].id;
+    harness.state_mut().editor.set_track_mute(track, true);
+    harness.run_steps(2);
+    shoot(&mut harness, "03-дорожка-заглушена.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_sharp_screen_draws_the_same_window_with_twice_the_detail() {
+    let mut harness = window(2.0);
+    busy_project(&mut harness, "render-sharp");
+    settle(&mut harness);
+    let image = shoot(&mut harness, "04-экран-двойной-плотности.png");
+    assert_eq!(image.size, [2560, 1520]);
+    looks_right(&image).unwrap();
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn zooming_in_goes_down_to_single_samples() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-zoom");
+    settle(&mut harness);
+    // до десятков кадров на точку экрана: волна читается из самой записи
+    for _ in 0..10 {
+        harness.state_mut().editor.zoom(1.5);
+    }
+    harness.run_steps(2);
+    shoot(&mut harness, "05-крупно.png");
+    // до отдельных сэмплов: ломаная с точками
+    for _ in 0..11 {
+        harness.state_mut().editor.zoom(1.5);
+    }
+    harness.run_steps(2);
+    shoot(&mut harness, "06-сэмплы.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_menu_and_the_unsaved_question() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-menu");
+    settle(&mut harness);
+    harness.get_by_label("Правка").click();
+    harness.run_steps(3);
+    shoot(&mut harness, "07-меню.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run_steps(3);
+    assert!(harness.state().asking());
+    shoot(&mut harness, "08-вопрос-о-несохранённом.png");
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn gestures_show_what_they_do() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-gestures");
+    settle(&mut harness);
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let x_of = |harness: &Window, time: Time| {
+        lane(harness, 1).left() + harness.state().editor.view.x_of(time) as f32
+    };
+    let (top, bottom) = (lane(&harness, 1), lane(&harness, 2));
+    let title = top.top() + 5.0 + 8.5;
+
+    // указатель над ручкой фейда: видно, за что он возьмёт
+    harness.event(egui::Event::PointerMoved(Pos2::new(
+        x_of(&harness, secs(0.8)),
+        title,
+    )));
+    harness.run_steps(2);
+    shoot(&mut harness, "09-указатель-над-ручкой-фейда.png");
+
+    // правый край левого элемента тянут к маркеру: край прилип, рядом подпись
+    let grab = Pos2::new(x_of(&harness, secs(2.5)) - 2.0, top.center().y);
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab - egui::vec2(120.0, 0.0));
+    let near_marker = Pos2::new(x_of(&harness, secs(1.0)) + 4.0, top.center().y);
+    move_to(&mut harness, near_marker);
+    assert_eq!(harness.state().editor.drag().unwrap().snapped(), Some(secs(1.0)));
+    shoot(&mut harness, "10-край-прилип-к-маркеру.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    up(&mut harness, near_marker);
+
+    // правую половину верхней дорожки несут на нижнюю. После разреза выделены обе половины:
+    // выделение снято, чтобы ехала одна
+    harness.state_mut().editor.clear_selection();
+    let grab = Pos2::new(x_of(&harness, secs(4.5)), top.center().y);
+    let over = Pos2::new(grab.x + 60.0, bottom.center().y);
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab + egui::vec2(30.0, 40.0));
+    move_to(&mut harness, over);
+    shoot(&mut harness, "11-элемент-несут-на-другую-дорожку.png");
+    up(&mut harness, over);
+    assert_eq!(harness.state().editor.project().tracks[1].items.len(), 2);
+
+    // фейд в конце нижнего элемента делают длиннее
+    let item = harness.state().editor.project().tracks[1].items[0].clone();
+    let handle = Pos2::new(
+        x_of(&harness, item.end() - item.fade_out.len),
+        bottom.top() + 5.0 + 8.5,
+    );
+    down(&mut harness, handle, Modifiers::NONE);
+    move_to(&mut harness, handle - egui::vec2(40.0, 0.0));
+    move_to(&mut harness, handle - egui::vec2(90.0, 0.0));
+    shoot(&mut harness, "12-фейд-тянут-за-ручку.png");
+    up(&mut harness, handle - egui::vec2(90.0, 0.0));
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_exported_file_and_its_numbers() {
+    let mut harness = window(1.0);
+    let dir = scratch("render-export");
+    let wav = dir.join("диктор.wav");
+    steady_tone(&wav, RATE, 6.0, 1000.0, -14.0);
+    {
+        let editor = &mut harness.state_mut().editor;
+        editor.set_cursor(secs(0.75));
+        assert_eq!(editor.import_files(&[wav]), 1);
+        // жёсткий стык без фейда: в готовом файле он щёлкнет
+        editor.clear_selection();
+        for at in [secs(3.0), secs(3.4) + Time::from_frames(12, RATE)] {
+            editor.set_cursor(at);
+            editor.split();
+        }
+        let middle = editor.project().tracks[0].items[1].id;
+        editor.click_item(middle, false);
+        editor.delete(true);
+        editor.export_wav(&dir.join("выпуск 12.wav"));
+    }
+    settle(&mut harness);
+    assert!(harness.state().editor.last_export().is_some());
+    harness.get_by_label("выпуск 12.wav");
+    let image = shoot(&mut harness, "13-готовый-файл.png");
+    looks_right(&image).unwrap();
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn markers_are_named_and_carried_by_their_flags() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-markers");
+    settle(&mut harness);
+    let ruler = harness.get_by_label("Линейка времени").rect();
+    let x_of = |harness: &Window, time: Time| ruler.left() + harness.state().editor.view.x_of(time) as f32;
+
+    // новый маркер с именем: поле стоит на линейке у его флажка, имя набирают сразу
+    harness.state_mut().editor.set_cursor(secs(8.4));
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::M);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("коне".into()));
+    harness.run_steps(2);
+    assert!(harness.state().naming_marker().is_some());
+    shoot(&mut harness, "14-имя-маркера-набирают.png");
+    harness.event(egui::Event::Text("ц".into()));
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert!(harness.state().naming_marker().is_none());
+    let names: Vec<&str> = harness
+        .state()
+        .editor
+        .project()
+        .markers
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(names, ["начало", "припев", "", "конец"]);
+
+    // указатель постоял над флажком: подсказка говорит, что с ним можно сделать
+    let grab = harness.get_by_label("Маркер начало").rect().center();
+    harness.event(egui::Event::PointerMoved(grab));
+    harness.run_steps(6);
+    harness.get_by_label_contains("Двойной щелчок — имя");
+    shoot(&mut harness, "15-указатель-над-флажком.png");
+
+    // флажок «начало» несут к стыку элементов: маркер прилип, рядом подпись, а подсказки уже нет
+    let near_joint = Pos2::new(
+        grab.x + x_of(&harness, secs(2.5)) - x_of(&harness, secs(1.0)) - 4.0,
+        grab.y,
+    );
+    down(&mut harness, grab, Modifiers::NONE);
+    move_to(&mut harness, grab + egui::vec2(40.0, 0.0));
+    move_to(&mut harness, near_joint);
+    assert_eq!(harness.state().editor.drag().unwrap().snapped(), Some(secs(2.5)));
+    assert!(harness.query_by_label_contains("Двойной щелчок — имя").is_none());
+    shoot(&mut harness, "16-маркер-несут-за-флажок.png");
+    up(&mut harness, near_joint);
+    assert_eq!(harness.state().editor.project().markers[0].pos, secs(2.5));
+
+    // меню флажка по правой кнопке
+    harness.get_by_label("Маркер конец").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Удалить маркер");
+    shoot(&mut harness, "17-меню-флажка.png");
+}
+
+/// Регион из выделения времени: Shift+R кладёт его полосу на линейку, у региона своё меню.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_region_is_made_from_the_selected_time() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-regions");
+    settle(&mut harness);
+    let tape = Tape::of(&harness);
+    let (flags, _) = tape.flags();
+    // полоса будущего региона правее его флажка с номером
+    let band = Tape::cut(flags, tape.x(6.0) + 20.0, tape.x(7.0) - 3.0);
+    let area = (band.width() * band.height()) as usize;
+    let image = harness.render().expect("окно нарисовалось");
+    let before = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    assert_eq!(amber_pixels(&before, band), 0, "до региона полосы нет");
+    let chorus = Tape::cut(flags, tape.x(4.0) + 60.0, tape.x(5.5) - 3.0);
+    assert!(
+        amber_pixels(&before, chorus) * 2 > (chorus.width() * chorus.height()) as usize,
+        "полоса региона «припев»: {}",
+        amber_pixels(&before, chorus)
+    );
+
+    harness.state_mut().editor.select_time(secs(6.0), secs(7.0));
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::R);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Регион 3").is_some());
+    let image = shoot(&mut harness, "37-регион-из-выделения.png");
+    assert!(
+        amber_pixels(&image, band) * 2 > area,
+        "полоса нового региона: {} из {area}",
+        amber_pixels(&image, band)
+    );
+    // выделение осталось: его полоса ниже, под полосой регионов, и регион она не закрашивает
+    let (_, under_flags) = tape.flags();
+    let selected = Tape::cut(under_flags, tape.x(6.0) + 3.0, tape.x(7.0) - 3.0);
+    assert!(
+        turquoise_pixels(&image, selected) * 2 > (selected.width() * selected.height()) as usize,
+        "выделение на линейке: {}",
+        turquoise_pixels(&image, selected)
+    );
+    assert_eq!(turquoise_pixels(&image, band), 0, "полоса региона своим цветом");
+
+    // меню региона по правой кнопке
+    harness.get_by_label("Регион припев").click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label("Курсор в конец региона");
+    shoot(&mut harness, "38-меню-региона.png");
+}
+
+/// Имя элемента набирают прямо на ленте, на полосе его имени (F2 или двойной щелчок).
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn an_item_name_is_typed_on_the_tape() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-item-name");
+    settle(&mut harness);
+    let item = harness.state().editor.project().tracks[0].items[1].id;
+    harness.state_mut().editor.click_item(item, false);
+    harness.run_steps(2);
+    harness.key_press(Key::F2);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("вступление".into()));
+    harness.run_steps(3);
+    assert_eq!(harness.state().naming_item(), Some(item));
+    shoot(&mut harness, "39-имя-элемента-набирают.png");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(
+        harness
+            .state()
+            .editor
+            .project()
+            .item(item)
+            .map(|it| it.name.as_str()),
+        Some("вступление")
+    );
+}
+
+/// Повтор включён (кнопка у паузы горит синим, как включённые привязка и кроссфейд), а в часах
+/// набирают время курсора.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn repeat_and_a_typed_time_in_the_transport() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-repeat");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.select_time(secs(1.0), secs(3.0));
+    editor.set_repeat(true);
+    harness.run_steps(2);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::J);
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("12:34".into()));
+    harness.run_steps(3);
+    let on = harness.get_by_label("Повтор").rect();
+    let off = harness.get_by_label("В конец").rect();
+    let image = shoot(&mut harness, "40-повтор-и-время-курсора.png");
+    // горит только кнопка повтора
+    assert!(bluish_pixels(&image, on) > 200, "{}", bluish_pixels(&image, on));
+    assert_eq!(bluish_pixels(&image, off), 0);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert_eq!(harness.state().editor.cursor(), secs(754.0));
+}
+
+/// Мастер первой строкой над дорожками: громкость −3 дБ, M горит красным, а надпись в его строке
+/// говорит, что не слышно ничего.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_master_over_the_tracks() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-master");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.set_master_gain(-3.0);
+    editor.set_master_mute(true);
+    harness.run_steps(2);
+    let master = harness.get_by_label("M мастера").rect();
+    let track = harness.get_all_by_label("M").next().expect("M дорожки").rect();
+    let strip = egui::Rect::from_min_max(
+        egui::pos2(master.right() + 120.0, master.top() - 8.0),
+        egui::pos2(master.right() + 600.0, master.bottom() + 8.0),
+    );
+    let image = shoot(&mut harness, "41-мастер.png");
+    assert!(red_pixels(&image, master) > 200, "{}", red_pixels(&image, master));
+    assert_eq!(red_pixels(&image, track), 0, "M дорожки не горит");
+    assert!(
+        red_pixels(&image, strip) > 100,
+        "надпись о тишине: {}",
+        red_pixels(&image, strip)
+    );
+}
+
+/// Панели дорожек: у выбранной номер на синей полосе слева, у каждой ползунок громкости и ручка
+/// панорамы, под дорожками кнопка новой дорожки.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_track_panels() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-tracks");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    let first = editor.project().tracks[0].id;
+    editor.apply(Action::SetTrackPan {
+        track: first,
+        pan: -0.3,
+    });
+    editor.add_track(true);
+    editor.select_track(first);
+    harness.run_steps(2);
+    let stripe = |number: usize| {
+        let panel = harness.get_by_label(&format!("Панель дорожки {number}")).rect();
+        egui::Rect::from_min_size(panel.min, egui::vec2(3.0, panel.height()))
+    };
+    let (chosen, other) = (stripe(1), stripe(2));
+    assert!(harness.query_by_label("+ Новая дорожка").is_some());
+    let image = shoot(&mut harness, "42-дорожки.png");
+    looks_right(&image).unwrap();
+    assert!(
+        accent_pixels(&image, chosen) > 200,
+        "{}",
+        accent_pixels(&image, chosen)
+    );
+    assert_eq!(accent_pixels(&image, other), 0, "другая дорожка не выбрана");
+}
+
+/// Режим каналов: одна и та же запись, у которой звучит только левый канал, на двух дорожках.
+/// Сверху стерео (две волны, правая пустая), снизу моно из левого канала (одна волна посередине
+/// и подпись «моно L» у имени). Потом меню элемента с подменю «Режим каналов».
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_channel_mode_on_the_tape() {
+    let mut harness = window(1.0);
+    let dir = scratch("render-channels");
+    let wav = dir.join("интервью.wav");
+    let frames = 6 * RATE as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / f64::from(RATE);
+        let voice =
+            0.6 * (2.0 * std::f64::consts::PI * 220.0 * t).sin() * (0.3 + 0.7 * (t * 3.0).sin().abs());
+        samples.extend_from_slice(&[voice as f32, 0.0]);
+    }
+    let mut writer = WavWriter::create(&wav, RATE, 2, SampleFormat::Pcm16).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav.clone(), wav]), 2);
+    let second = editor.project().tracks[1].items[0].id;
+    editor.apply(Action::SetItemChannels {
+        item: second,
+        channels: Channels::MonoLeft,
+    });
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    settle(&mut harness);
+
+    // полоса посередине волны: у стерео там промежуток между волнами каналов, у моно — сама волна
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let middle = |harness: &Window, number: usize| {
+        let lane = lane(harness, number);
+        // волна лежит под заголовком элемента (17 точек) от верхнего края до нижнего
+        let (top, bottom) = (lane.top() + 5.0 + 17.0 + 1.0, lane.bottom() - 7.0);
+        let end = lane.left() + harness.state().editor.view.x_of(Time::from_secs_f64(6.0)) as f32;
+        egui::Rect::from_x_y_ranges(
+            lane.left() + 10.0..=end.min(lane.right()) - 10.0,
+            (top + bottom) / 2.0 - 3.0..=(top + bottom) / 2.0 + 3.0,
+        )
+    };
+    let (stereo, mono) = (middle(&harness, 1), middle(&harness, 2));
+    let image = shoot(&mut harness, "43-режим-каналов.png");
+    looks_right(&image).unwrap();
+    let (stereo_columns, mono_columns) = (wave_columns(&image, stereo), wave_columns(&image, mono));
+    let width = mono.width() as usize;
+    assert!(width > 300, "{width}");
+    assert!(
+        stereo_columns * 20 < width,
+        "у стерео посередине промежуток: {stereo_columns} из {width}"
+    );
+    assert!(
+        mono_columns * 10 > width * 9,
+        "у моно посередине волна: {mono_columns} из {width}"
+    );
+
+    // меню элемента и подменю: отмечен режим элемента
+    let at = Pos2::new(lane(&harness, 2).left() + 120.0, lane(&harness, 2).center().y);
+    right_click(&mut harness, at);
+    click(&mut harness, "Режим каналов");
+    harness.get_by_label("Моно (левый)");
+    shoot(&mut harness, "44-меню-режима-каналов.png");
+}
+
+/// Огибающая громкости: полоса под дорожкой, на ней четыре точки, которые опускают одно слово
+/// на 9 дБ, и подпись точки под указателем.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_volume_envelope_under_the_track() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-envelope").join("интервью.wav");
+    tone(&wav, RATE, 2, 6.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    let track = editor.project().tracks[0].id;
+    for (at, gain_db) in [(1.0, 0.0), (1.4, -9.0), (2.6, -9.0), (3.0, 0.0)] {
+        editor.apply(Action::AddEnvelopePoint {
+            track,
+            pos: secs(at),
+            gain_db,
+        });
+    }
+    editor.toggle_envelope(track);
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    settle(&mut harness);
+    let lane = harness.get_by_label("Полоса огибающей дорожки 1").rect();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    // под указателем вторая точка: у неё подпись с громкостью и местом
+    harness.event(egui::Event::PointerMoved(Pos2::new(
+        x(1.4),
+        envelope_y(lane, -9.0),
+    )));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "45-огибающая-громкости.png");
+    looks_right(&image).unwrap();
+    // столбец в пять точек вокруг момента `at` и полоса в девять точек вокруг громкости `db`
+    let around = |at: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(at) - 2.5..=x(at) + 2.5,
+            envelope_y(lane, db) - 4.5..=envelope_y(lane, db) + 4.5,
+        )
+    };
+    let line = |at: f64, db: f32| violet_pixels(&image, around(at, db));
+    // до первой точки и после последней линия на 0 дБ, между внутренними — на −9 дБ
+    let seen = [line(0.5, 0.0), line(2.0, -9.0), line(4.5, 0.0)];
+    assert!(seen.iter().all(|&count| count >= 3), "{seen:?}");
+    let missing = [line(0.5, -9.0), line(2.0, 0.0), line(4.5, -9.0)];
+    assert_eq!(missing, [0, 0, 0], "линия там, где её быть не должно");
+}
+
+/// Запись с фоном: шипение и гул 50 Гц всю дорогу, а со второй секунды поверх них тон.
+fn hum_and_hiss(path: &Path, seconds: f64) {
+    let frames = (RATE as f64 * seconds).round() as usize;
+    let mut seed: u32 = 7;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / RATE as f64;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let white = (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0;
+        let mut sample = 0.01 * white + 0.03 * (2.0 * std::f64::consts::PI * 50.0 * t).sin();
+        if t >= 1.0 {
+            sample += 0.3 * (2.0 * std::f64::consts::PI * 330.0 * t).sin() * (t * 2.0).sin().abs();
+        }
+        samples.extend_from_slice(&[sample as f32, sample as f32]);
+    }
+    let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Float32).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+}
+
+/// Окно эффектов дорожки: цепочка из эквалайзера, шумоподавления и гейта, график эквалайзера
+/// с ручками полос, отпечаток шума, настройки гейта. Кнопка FX дорожки нажата.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_effects_window_of_a_track() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-effects").join("проповедь.wav");
+    hum_and_hiss(&wav, 6.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    let track = editor.project().tracks[0].id;
+    editor.open_effects(track);
+    let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+    let mut body = Band::new(BandKind::Peak, 400.0);
+    body.gain_db = -4.0;
+    let mut air = Band::new(BandKind::HighShelf, 8000.0);
+    air.gain_db = 3.0;
+    let bands = vec![
+        Band::new(BandKind::HighPass, 100.0),
+        body,
+        Band::new(BandKind::Notch, 2870.0),
+        air,
+    ];
+    editor.apply(Action::SetEqualizer {
+        track,
+        effect: eq,
+        bands,
+    });
+    let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
+    editor.select_time(secs(0.1), secs(0.9));
+    assert!(editor.learn_noise_from_selection(track, denoise));
+    let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    editor.clear_selection();
+    editor.choose_effect(eq);
+    settle(&mut harness);
+    let graph = harness.get_by_label("График эквалайзера").rect();
+    // указатель над вырезом: в углу графика его частота и глубина
+    let x = graph.left() + graph.width() * (2870f32 / 20.0).ln() / 1000f32.ln();
+    harness.event(egui::Event::PointerMoved(Pos2::new(x, graph.center().y)));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "47-эффекты-эквалайзер.png");
+    looks_right(&image).unwrap();
+    assert!(
+        accent_pixels(&image, graph) > 400,
+        "кривая и ручки полос на графике"
+    );
+
+    harness.state_mut().editor.choose_effect(denoise);
+    harness.event(egui::Event::PointerMoved(Pos2::new(5.0, 700.0)));
+    harness.run_steps(3);
+    let print = harness.get_by_label("Отпечаток шума").rect();
+    let image = shoot(&mut harness, "48-эффекты-шумоподавление.png");
+    assert!(red_pixels(&image, print) > 150, "линия отпечатка шума");
+
+    harness.state_mut().editor.choose_effect(gate);
+    harness.run_steps(3);
+    shoot(&mut harness, "49-эффекты-гейт.png");
+
+    // закрытая кнопка FX горит зелёным, пока на дорожке есть включённые эффекты, а эффекты в
+    // обходе её не зажигают
+    harness.state_mut().editor.close_effects();
+    harness.run_steps(3);
+    let button = harness.get_by_label("Эффекты дорожки 1").rect();
+    let lit = green_pixels(&picture(&mut harness), button);
+    for effect in [eq, denoise, gate] {
+        harness
+            .state_mut()
+            .editor
+            .set_effect_enabled(track, effect, false);
+    }
+    harness.run_steps(3);
+    let bypassed = green_pixels(&picture(&mut harness), button);
+    assert!(
+        lit * 2 > (button.width() * button.height()) as usize && bypassed == 0,
+        "подсвечено {lit} точек из {}, в обходе {bypassed}",
+        (button.width() * button.height()) as usize
+    );
+}
+
+/// Нарисовать окно и вернуть картинку, не сохраняя её.
+fn picture(harness: &mut Window) -> egui::ColorImage {
+    let image = harness.render().expect("окно нарисовалось");
+    egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    )
+}
+
+/// Точки с заметной синевой: горящие переключатели (открытое окно FX, повтор) цвета выделения.
+fn bluish_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let pixel = image.pixels[y * image.size[0] + x];
+            i32::from(pixel.b()) - i32::from(pixel.r()) >= 60 && pixel.b() >= 120
+        })
+        .count()
+}
+
+/// Решение преподавателя с огибающей: «Показать решение» само открывает полосу огибающей, и на
+/// ней пунктиром его линия.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_teachers_envelope_opens_its_lane() {
+    let dir = scratch("render-solution-envelope");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    let mut solution = Session::new(write_solution(&lesson_dir, 0.1, 3.0));
+    let track = solution.project().tracks[0].id;
+    for (at, gain_db) in [(1.0, 0.0), (1.3, -12.0), (2.0, -12.0), (2.3, 0.0)] {
+        solution
+            .apply(Action::AddEnvelopePoint {
+                track,
+                pos: secs(at),
+                gain_db,
+            })
+            .unwrap();
+    }
+    file::save(&lesson_dir.join("reference.mixproj"), solution.project()).unwrap();
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    assert!(harness.query_by_label("Полоса огибающей дорожки 1").is_none());
+    // у второй дорожки ученика полоса открыта, но решения для неё у преподавателя нет
+    let editor = &mut harness.state_mut().editor;
+    let second = editor.add_track(true).expect("вторая дорожка");
+    editor.toggle_envelope(second);
+    settle(harness);
+    click(harness, "Проверить");
+    click(harness, "Проверить");
+    click(harness, "Показать решение");
+    harness.run_steps(3);
+    let lane = harness.get_by_label("Полоса огибающей дорожки 1").rect();
+    let image = shoot(harness, "46-огибающая-решения.png");
+    looks_right(&image).unwrap();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    let band = |from: f64, to: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(from)..=x(to),
+            envelope_y(lane, db) - 4.5..=envelope_y(lane, db) + 4.5,
+        )
+    };
+    // пунктир решения на −12 дБ между внутренними точками и на 0 дБ до первой
+    let dashed = [
+        solution_pixels(&image, band(1.4, 1.9, -12.0)),
+        solution_pixels(&image, band(0.2, 0.9, 0.0)),
+    ];
+    assert!(dashed.iter().all(|&count| count >= 20), "{dashed:?}");
+    assert_eq!(solution_pixels(&image, band(1.4, 1.9, 0.0)), 0);
+    // своих точек у ученика нет: его линия бледная, на 0 дБ
+    assert_eq!(violet_pixels(&image, band(1.4, 1.9, -12.0)), 0);
+    // на полосе второй дорожки решения нет; её пересекает только линия маркера преподавателя
+    let other = harness.get_by_label("Полоса огибающей дорожки 2").rect();
+    assert!(other.bottom() <= image.size[1] as f32, "{other:?}");
+    let on_other = |from: f64, to: f64, db: f32| {
+        egui::Rect::from_x_y_ranges(
+            x(from)..=x(to),
+            envelope_y(other, db) - 4.5..=envelope_y(other, db) + 4.5,
+        )
+    };
+    let elsewhere = [
+        solution_pixels(&image, on_other(1.4, 1.9, -12.0)),
+        solution_pixels(&image, on_other(0.2, 0.9, 0.0)),
+    ];
+    assert_eq!(elsewhere, [0, 0]);
+}
+
+/// Высота громкости `db` на полосе огибающей: +12 дБ в восьми точках от её верха, −24 дБ в
+/// восьми точках от низа.
+fn envelope_y(lane: egui::Rect, db: f32) -> f32 {
+    let (top, bottom) = (lane.top() + 8.0, lane.bottom() - 8.0);
+    top + (12.0 - db) / 36.0 * (bottom - top)
+}
+
+/// Точка нарисована цветом огибающей в полную силу: сиреневым.
+fn violet(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    b >= 200 && r >= 140 && b - g >= 70 && r - g >= 10
+}
+
+fn violet_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| violet(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Сколько столбцов области задевает волна: точки цвета волны в любой строке столбца.
+fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let wave = |pixel: egui::Color32| {
+        let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+        let near = |value: i32, of: u8| (value - i32::from(of)).abs() <= 14;
+        near(r, theme::WAVE.r()) && near(g, theme::WAVE.g()) && b >= 235
+    };
+    let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
+    (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
+        .filter(|&x| ys.clone().any(|y| wave(image.pixels[y * image.size[0] + x])))
+        .count()
+}
+
+/// Точка нарисована цветом выбора: полоса выбранной дорожки.
+fn accent(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    b >= 200 && b - r >= 120 && (120..=190).contains(&g)
+}
+
+fn accent_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| accent(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована красным: кнопка заглушения горит, надпись предупреждает.
+fn red(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r - g >= 40 && r - b >= 40
+}
+
+fn red_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| red(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована цветом звучащего места: зелёным, в том числе вполсилы на тёмном.
+fn green(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    g - r >= 20 && g - b >= 12
+}
+
+fn green_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| green(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Меню правой кнопки: у элемента — громкость, заглушение, разрез и удаление, у фейда — форма.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_item_menu_and_the_fade_shapes() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-item-menu");
+    settle(&mut harness);
+    let lane =
+        |harness: &Window, number: usize| harness.get_by_label(&format!("Лента дорожки {number}")).rect();
+    let x_of = |harness: &Window, time: Time| {
+        lane(harness, 1).left() + harness.state().editor.view.x_of(time) as f32
+    };
+
+    // правая кнопка на нижнем элементе: его меню. Громкость элемента написана и в меню, и рядом
+    // с его именем на ленте
+    let at = Pos2::new(x_of(&harness, secs(4.6)), lane(&harness, 2).center().y);
+    right_click(&mut harness, at);
+    harness.get_by_label("Заглушить элемент");
+    shoot(&mut harness, "26-меню-элемента.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Заглушить элемент").is_none());
+
+    // правая кнопка на фейде в начале верхнего элемента: формы фейда, нынешняя отмечена
+    let at = Pos2::new(x_of(&harness, secs(0.4)), lane(&harness, 1).center().y);
+    right_click(&mut harness, at);
+    harness.get_by_label("Форма фейда в начале");
+    shoot(&mut harness, "27-меню-формы-фейда.png");
+}
+
+/// Точка нарисована цветом выделения времени: бирюзовым, у которого зелёного и синего поровну.
+/// У элементов, волны и кнопок синего заметно больше, чем зелёного, у звучащего места наоборот.
+fn turquoise(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    g >= 70 && g - r >= 30 && (g - b).abs() <= 20
+}
+
+fn turquoise_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| turquoise(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована цветом маркеров вполсилы, как полоса региона: жёлтым поверх тёмного, у
+/// которого красного и зелёного заметно больше, чем синего.
+fn amber(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r - b >= 25 && g - b >= 15
+}
+
+fn amber_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| amber(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Точка нарисована цветом кривой фейда: светло-серым, у которого красного, зелёного и синего
+/// почти поровну. Волна и рамки элементов синие, курсор белый.
+fn fade_line(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    (110..235).contains(&r) && (r - g).abs() <= 25 && (g - b).abs() <= 25
+}
+
+fn fade_line_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| fade_line(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+/// Сумма яркостей точек снимка внутри `area`.
+fn brightness(image: &egui::ColorImage, area: egui::Rect) -> u64 {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let pixel = image.pixels[y * image.size[0] + x];
+            u64::from(pixel.r()) + u64::from(pixel.g()) + u64::from(pixel.b())
+        })
+        .sum()
+}
+
+/// Выделение времени: его тянут по линейке, оно лежит полосой на линейке и лёгкой заливкой на
+/// дорожках, у него своё меню, а после «Удалить выделенную область» на стыке кроссфейд.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_time_selection_on_the_tape() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-time-selection");
+    settle(&mut harness);
+    let tape = Tape::of(&harness);
+    let image = harness.render().expect("окно нарисовалось");
+    let before = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    assert_eq!(
+        turquoise_pixels(&before, tape.ruler),
+        0,
+        "до выделения бирюзового нет"
+    );
+
+    // выделение тянут по линейке: у указателя написано, что выделено
+    let y = tape.ruler.bottom() - 6.0;
+    let (from, to) = (Pos2::new(tape.x(2.0), y), Pos2::new(tape.x(3.0), y));
+    down(&mut harness, from, Modifiers::NONE);
+    move_to(&mut harness, Pos2::new(tape.x(2.5), y));
+    move_to(&mut harness, to);
+    assert!(harness
+        .state()
+        .readout()
+        .is_some_and(|text| text.starts_with("Выделено")));
+    shoot(&mut harness, "33-выделение-тянут-по-линейке.png");
+    up(&mut harness, to);
+    let (start, end) = harness.state().editor.time_selection().expect("время выделено");
+    let image = shoot(&mut harness, "34-выделение-времени.png");
+
+    // на линейке полоса во всю ширину выделения, и больше нигде
+    let (_, under_flags) = tape.flags();
+    let (x0, x1) = (
+        tape.lane.left() + tape.view.x_of(start) as f32,
+        tape.lane.left() + tape.view.x_of(end) as f32,
+    );
+    let inside = Tape::cut(under_flags, x0 + 3.0, x1 - 3.0);
+    let area = (inside.width() * inside.height()) as usize;
+    assert!(
+        turquoise_pixels(&image, inside) * 2 > area,
+        "полоса выделения на линейке: {} из {area}",
+        turquoise_pixels(&image, inside)
+    );
+    for outside in [
+        Tape::cut(tape.ruler, tape.ruler.left(), x0 - 3.0),
+        Tape::cut(tape.ruler, x1 + 3.0, tape.ruler.right()),
+    ] {
+        assert_eq!(turquoise_pixels(&image, outside), 0, "линейка вне выделения");
+    }
+    // конец выделения — линия через дорожки и место под ними. На начале стоит курсор: его
+    // белая линия рисуется поверх
+    let column = Tape::cut(tape.below, x1 - 1.5, x1 + 1.5);
+    assert!(
+        turquoise_pixels(&image, column) > 20,
+        "край выделения под дорожками"
+    );
+    assert_eq!(
+        harness.state().editor.cursor(),
+        start,
+        "курсор в начале выделения"
+    );
+    // на дорожке внутри выделения светлее, чем было, а вне его всё как было
+    let lane = Tape::cut(tape.lane, x0 + 3.0, x1 - 3.0);
+    let (was, now) = (brightness(&before, lane), brightness(&image, lane));
+    assert!(
+        now * 100 > was * 102,
+        "заливка выделения: было {was}, стало {now}"
+    );
+    let away = Tape::cut(tape.lane, tape.x(5.8), tape.x(7.0));
+    assert_eq!(
+        brightness(&image, away),
+        brightness(&before, away),
+        "вне выделения"
+    );
+
+    // правая кнопка на линейке: меню выделения
+    right_click(&mut harness, Pos2::new(tape.x(2.5), y));
+    harness.get_by_label("Снять выделение");
+    shoot(&mut harness, "35-меню-выделения.png");
+
+    // «Удалить выделенную область»: кусок ушёл, правее подтянулось, стык сошёлся кроссфейдом
+    click(&mut harness, "Удалить выделенную область");
+    assert_eq!(harness.state().editor.time_selection(), None);
+    let editor = &mut harness.state_mut().editor;
+    editor.view.px_per_sec = 4000.0;
+    editor.view.left = start.as_secs_f64() - 0.04;
+    settle(&mut harness);
+    let image = shoot(&mut harness, "36-стык-с-кроссфейдом.png");
+    let tape = Tape::of(&harness);
+    assert_eq!(turquoise_pixels(&image, tape.ruler), 0, "выделения больше нет");
+    // на стыке крест из двух кривых. У левого края кроссфейда вверху проходит только кривая
+    // затухания левого куска, хотя он лежит под правым: правый там только начинает звучать
+    let (band, _) = tape.waves();
+    let joint = start.as_secs_f64();
+    let (xa, xb) = (tape.x(joint - 0.005), tape.x(joint + 0.005));
+    let corner = egui::Rect::from_x_y_ranges(
+        xa + 2.0..=xa + (xb - xa) * 0.3,
+        band.top() - 1.0..=band.top() + band.height() * 0.2,
+    );
+    assert!(
+        fade_line_pixels(&image, corner) >= 4,
+        "кривая затухания левого куска: {} точек",
+        fade_line_pixels(&image, corner)
+    );
+    // а внизу там же только кривая нарастания правого
+    let low = egui::Rect::from_x_y_ranges(
+        xa + 2.0..=xa + (xb - xa) * 0.3,
+        band.bottom() - band.height() * 0.45..=band.bottom(),
+    );
+    assert!(
+        fade_line_pixels(&image, low) >= 4,
+        "кривая нарастания правого куска: {} точек",
+        fade_line_pixels(&image, low)
+    );
+}
+
+/// Точка нарисована цветом решения преподавателя, хотя бы вполсилы: розовым поверх тёмного. Так
+/// видны и бледные линии его маркеров, а других розовых цветов в окне нет.
+fn pink(pixel: egui::Color32) -> bool {
+    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
+    r >= 100 && r - g >= 50 && b - g >= 30
+}
+
+/// Сколько точек снимка внутри `area` нарисовано цветом решения преподавателя. Столбцы ближе
+/// трёх точек к одному из `skip` не считаются: так в счёт не попадают линии его маркеров.
+fn solution_pixels_except(image: &egui::ColorImage, area: egui::Rect, skip: &[f32]) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, _)| skip.iter().all(|column| (*x as f32 - column).abs() > 3.0))
+        .filter(|(x, y)| pink(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+fn solution_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    solution_pixels_except(image, area, &[])
+}
+
+/// Где на снимке окна лента первой дорожки, линейка и место под дорожками, и где на них
+/// момент времени.
+struct Tape {
+    lane: egui::Rect,
+    ruler: egui::Rect,
+    below: egui::Rect,
+    view: TimeView,
+}
+
+impl Tape {
+    fn of(harness: &Window) -> Tape {
+        let lane = harness.get_by_label("Лента дорожки 1").rect();
+        let ruler = harness.get_by_label("Линейка времени").rect();
+        let bar = harness.get_by_label("Прокрутка ленты").rect();
+        let below = egui::Rect::from_min_max(
+            Pos2::new(lane.left(), lane.bottom() + 4.0),
+            Pos2::new(lane.right(), bar.top() - 4.0),
+        );
+        Tape {
+            lane,
+            ruler,
+            below,
+            view: harness.state().editor.view,
+        }
+    }
+
+    fn x(&self, seconds: f64) -> f32 {
+        self.lane.left() + self.view.x_of(secs(seconds)) as f32
+    }
+
+    /// Часть `area` между точками `from` и `to` по горизонтали.
+    fn cut(area: egui::Rect, from: f32, to: f32) -> egui::Rect {
+        egui::Rect::from_min_max(
+            Pos2::new(from.max(area.left()), area.top()),
+            Pos2::new(to.min(area.right()), area.bottom()),
+        )
+    }
+
+    /// Столбец `area` шириной в пять точек вокруг момента `at`.
+    fn column(&self, area: egui::Rect, at: f64) -> egui::Rect {
+        let x = self.x(at);
+        Tape::cut(area, x - 2.5, x + 2.5)
+    }
+
+    /// Полоса имени элемента на ленте.
+    fn titles(&self) -> egui::Rect {
+        let lane = self.lane;
+        egui::Rect::from_x_y_ranges(lane.x_range(), lane.top() + 6.0..=lane.top() + 21.0)
+    }
+
+    /// Полоса ленты, где у элемента волна и кривые фейдов, и её верхняя половина: в ней край
+    /// рамки не задевает кривая фейда, которая у края у самого низа.
+    fn waves(&self) -> (egui::Rect, egui::Rect) {
+        let lane = self.lane;
+        let band = egui::Rect::from_x_y_ranges(lane.x_range(), lane.top() + 23.0..=lane.bottom() - 7.0);
+        let upper = egui::Rect::from_x_y_ranges(lane.x_range(), band.top()..=band.center().y);
+        (band, upper)
+    }
+
+    /// Полоса имён маркеров на линейке, без её краёв, и линейка под ней.
+    fn flags(&self) -> (egui::Rect, egui::Rect) {
+        let ruler = self.ruler;
+        (
+            egui::Rect::from_x_y_ranges(ruler.x_range(), ruler.top() + 5.0..=ruler.top() + 14.0),
+            egui::Rect::from_x_y_ranges(ruler.x_range(), ruler.top() + 19.0..=ruler.bottom() - 2.0),
+        )
+    }
+}
+
+/// Решение преподавателя: кнопка под кнопками шага, пунктир на ленте и описание на панели.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_teachers_solution_on_the_tape() {
+    let dir = scratch("render-solution");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    // в решении, кроме обрезки с фейдами и маркера, есть регион
+    let mut solution = Session::new(write_solution(&lesson_dir, 0.6, 3.2));
+    solution
+        .apply(Action::AddRegion {
+            from: secs(1.6),
+            to: secs(2.3),
+            name: "фраза".into(),
+        })
+        .unwrap();
+    file::save(&lesson_dir.join("reference.mixproj"), solution.project()).unwrap();
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    let tape = |harness: &Window| harness.get_by_label("Лента дорожки 1").rect();
+    // нигде в окне, кроме того, что рисует решение: на ленте, на линейке и под дорожками
+    let nowhere = |image: &egui::ColorImage, at: &Tape| {
+        let seen = [at.lane, at.ruler, at.below].map(|area| solution_pixels(image, area));
+        assert_eq!(seen, [0, 0, 0], "цветом решения нарисовано точек: {seen:?}");
+    };
+
+    // решение записано, но ученик ещё не пробовал сам: кнопка закрыта, на ленте только его запись
+    let image = shoot(harness, "28-урок-решение-закрыто.png");
+    nowhere(&image, &Tape::of(harness));
+
+    click(harness, "Проверить");
+    click(harness, "Проверить");
+    click(harness, "Показать решение");
+    // панель доезжает до описания решения
+    harness.run_steps(3);
+    let image = shoot(harness, "29-урок-решение-на-ленте.png");
+    looks_right(&image).unwrap();
+    // пунктир решения на ленте: рамка элемента преподавателя, его фейды и линия его маркера
+    let drawn = solution_pixels(&image, tape(harness));
+    assert!(drawn > 300, "цветом решения на ленте нарисовано точек: {drawn}");
+
+    // и по частям. Элемент преподавателя взял запись с 0,6 по 3,2 с, у ученика она лежит с нуля:
+    // рамка стоит с 0,6 по 3,2 с, левее и правее на ленте решения нет
+    let at = Tape::of(harness);
+    let count = |area: egui::Rect| solution_pixels(&image, area);
+    let (lane, (band, upper)) = (at.lane, at.waves());
+    let edges = [count(at.column(upper, 0.6)), count(at.column(upper, 3.2))];
+    let outside = [
+        count(Tape::cut(lane, lane.left(), at.x(0.6) - 4.0)),
+        count(Tape::cut(lane, at.x(3.2) + 4.0, lane.right())),
+    ];
+    // кривые фейдов в полосе волны: прямой 0,2 с в начале и плавный 0,5 с в конце
+    let fades = [
+        count(Tape::cut(band, at.x(0.6) + 6.0, at.x(0.8) - 6.0)),
+        count(Tape::cut(band, at.x(2.7) + 6.0, at.x(3.2) - 6.0)),
+    ];
+    // и идут в нужную сторону: в начале кривая поднимается от низа полосы, в конце опускается
+    // от её верха
+    let (low, high) = (
+        egui::Rect::from_x_y_ranges(band.x_range(), band.center().y..=band.bottom()),
+        egui::Rect::from_x_y_ranges(band.x_range(), band.top()..=band.center().y - 1.0),
+    );
+    let rising = [
+        count(Tape::cut(low, at.x(0.6) + 6.0, at.x(0.7) - 3.0)),
+        count(Tape::cut(high, at.x(0.6) + 6.0, at.x(0.7) - 3.0)),
+    ];
+    let falling = [
+        count(Tape::cut(high, at.x(2.7) + 6.0, at.x(2.9))),
+        count(Tape::cut(low, at.x(2.7) + 6.0, at.x(2.9))),
+    ];
+    // подпись «решение» в полосе имени; линии маркеров преподавателя идут и через неё
+    let lines = [at.x(1.0), at.x(1.6), at.x(2.3)];
+    let titles = Tape::cut(at.titles(), at.x(0.6) + 4.0, at.x(3.2) - 4.0);
+    let tag = solution_pixels_except(&image, titles, &lines);
+    // верх и низ рамки: пунктир во всю длину элемента преподавателя, чуть выше элемента ученика
+    let rows = |y: f32| egui::Rect::from_x_y_ranges(at.x(0.6) + 4.0..=at.x(3.2) - 4.0, y - 1.5..=y + 1.5);
+    let frame = [
+        solution_pixels_except(&image, rows(lane.top() + 2.5), &lines),
+        solution_pixels_except(&image, rows(lane.bottom() - 3.5), &lines),
+    ];
+    // флажки преподавателя слева от линии маркера «начало» и от конца региона «фраза»; левее
+    // первого и правее конца региона на линейке ничего
+    let (names, under) = at.flags();
+    let flags = [
+        count(Tape::cut(names, at.x(1.0) - 40.0, at.x(1.0) - 4.0)),
+        count(Tape::cut(names, at.x(2.3) - 30.0, at.x(2.3) - 4.0)),
+    ];
+    // регион «фраза» на линейке — пунктирная полоса с 1,6 по 2,3 с; левее его флажка только полоса
+    let edge_rows =
+        egui::Rect::from_x_y_ranges(at.ruler.x_range(), at.ruler.top() + 1.0..=at.ruler.top() + 4.0);
+    let region = count(Tape::cut(edge_rows, at.x(1.6) + 4.0, at.x(2.0)));
+    let ruler_outside = [
+        count(Tape::cut(at.ruler, at.ruler.left(), at.x(1.0) - 70.0)),
+        count(Tape::cut(at.ruler, at.x(2.3) + 4.0, at.ruler.right())),
+    ];
+    // линии маркера и обоих концов региона идут через линейку и под дорожками, а больше
+    // под дорожками ничего нет
+    let marker_lines = [
+        count(at.column(under, 1.0)),
+        count(at.column(at.below, 1.0)),
+        count(at.column(at.below, 1.6)),
+        count(at.column(at.below, 2.3)),
+    ];
+    let below_between = [count(at.column(at.below, 0.6)), count(at.column(at.below, 1.3))];
+    // пороги взяты с запасом: в Linux с программной отрисовкой точек примерно втрое больше
+    assert!(edges.iter().all(|&n| n > 30), "края рамки: {edges:?}");
+    assert!(frame.iter().all(|&n| n > 100), "верх и низ рамки: {frame:?}");
+    assert_eq!(outside, [0, 0], "решение вне рамки элемента преподавателя");
+    assert!(fades.iter().all(|&n| n > 30), "кривые фейдов: {fades:?}");
+    assert!(
+        rising[0] > 10 && rising[1] == 0,
+        "фейд в начале поднимается: {rising:?}"
+    );
+    assert!(
+        falling[0] > 10 && falling[1] == 0,
+        "фейд в конце опускается: {falling:?}"
+    );
+    assert!(tag > 60, "подпись «решение»: {tag}");
+    assert!(flags.iter().all(|&n| n > 40), "флажки преподавателя: {flags:?}");
+    assert!(region > 10, "полоса региона на линейке: {region}");
+    assert_eq!(ruler_outside, [0, 0], "на линейке вне решения");
+    let enough = marker_lines
+        .iter()
+        .zip([6, 100, 100, 100])
+        .all(|(&n, least)| n > least);
+    assert!(enough, "линии маркеров: {marker_lines:?}");
+    assert_eq!(below_between, [0, 0], "под дорожками вне линий маркеров");
+
+    // ученик режет по-своему и ставит свой маркер: видно, насколько его края разошлись с решением
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.9) });
+        editor.apply(Action::TrimEnd { item, to: secs(3.5) });
+        editor.apply(Action::SetFadeIn {
+            item,
+            len: secs(0.5),
+            shape: FadeShape::Linear,
+        });
+        editor.set_cursor(secs(1.3));
+        let marker = editor.add_marker().unwrap();
+        editor.rename_marker(marker, "начало");
+        editor.set_cursor(secs(2.0));
+    }
+    harness.run_steps(2);
+    let image = shoot(harness, "30-урок-решение-и-своя-обрезка.png");
+    assert!(solution_pixels(&image, tape(harness)) > 300);
+    // кусок записи у ученика остался на месте: и рамка решения стоит там же
+    let at = Tape::of(harness);
+    let (_, upper) = at.waves();
+    let edges = [0.6, 3.2].map(|edge| solution_pixels(&image, at.column(upper, edge)));
+    assert!(edges.iter().all(|&n| n > 30), "края рамки: {edges:?}");
+
+    // от записи ученика остался конец, которого у преподавателя нет: решение стоит там, где оно
+    // стоит у преподавателя, и на нём это написано
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::SetFadeIn {
+            item,
+            len: Time::ZERO,
+            shape: FadeShape::Linear,
+        });
+        editor.apply(Action::TrimStart { item, to: secs(3.3) });
+    }
+    harness.run_steps(2);
+    let image = shoot(harness, "31-урок-решение-без-своего-куска.png");
+    assert!(solution_pixels(&image, tape(harness)) > 300);
+    let at = Tape::of(harness);
+    let (lane, upper) = (at.lane, at.waves().1);
+    let edge = solution_pixels(&image, at.column(upper, 2.6));
+    let right = solution_pixels(&image, Tape::cut(lane, at.x(2.6) + 4.0, lane.right()));
+    let titles = Tape::cut(at.titles(), at.x(0.0) + 4.0, at.x(2.6) - 4.0);
+    let long = solution_pixels_except(&image, titles, &[at.x(1.0), at.x(1.6), at.x(2.3)]);
+    assert!(edge > 30, "правый край рамки на 2,6 с: {edge}");
+    assert_eq!(right, 0, "правее рамки решения");
+    assert!(
+        long * 2 > tag * 5,
+        "подпись про кусок записи, которого нет, длиннее «решение»: {long} против {tag}"
+    );
+
+    // «Скрыть решение»: лента снова без пунктира
+    click(harness, "Скрыть решение");
+    let image = shoot(harness, "32-урок-решение-скрыто.png");
+    nowhere(&image, &Tape::of(harness));
+}
+
+/// Панель урока на всех её экранах: первый экран, шаг со схемой и подсказкой, мини-тест, шаг с
+/// готовым файлом, итог.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_lesson_pane() {
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window("render-lesson", None, size, 1.0);
+    let harness = &mut window.harness;
+    // часы занятия в тесте двигает тест: так в итоге видно время шагов
+    let pass = |seconds: i64| window.now.set(window.now.get() + seconds * 1000);
+    let image = shoot(harness, "18-урок-первый-экран.png");
+    assert_eq!(image.size, [1500, 820]);
+    // урок ещё не начат: на ленте пусто
+    assert!(looks_right(&image).is_err());
+
+    click(harness, "Начать урок");
+    settle(harness);
+    click(harness, "Подсказка (2)");
+    let image = shoot(harness, "19-урок-шаг-со-схемой-и-подсказкой.png");
+    // панель урока ленту не закрывает: запись урока и её волна на месте
+    looks_right(&image).unwrap();
+
+    {
+        let editor = &mut harness.state_mut().editor;
+        editor.set_cursor(secs(1.0));
+        let marker = editor.add_marker().unwrap();
+        editor.rename_marker(marker, "начало");
+    }
+    pass(95);
+    harness.run_steps(2);
+    click(harness, "Проверить");
+    click(harness, "Дальше");
+    harness.run_steps(2);
+    shoot(harness, "20-урок-мини-тест.png");
+    click(harness, "Пробелом");
+    click(harness, "Ответить");
+    shoot(harness, "21-урок-мини-тест-с-разбором.png");
+    click(harness, "Дальше");
+
+    // второй шаг: край подрезан мало, «Проверить» показывает ошибку
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.2) });
+    }
+    pass(40);
+    click(harness, "Проверить");
+    shoot(harness, "22-урок-ошибка-на-шаге.png");
+    {
+        let editor = &mut harness.state_mut().editor;
+        let item = editor.project().tracks[0].items[0].id;
+        editor.apply(Action::TrimStart { item, to: secs(0.7) });
+        editor.apply(Action::Move {
+            items: vec![item],
+            delta: secs(-0.7),
+            track_delta: 0,
+        });
+    }
+    pass(75);
+    harness.run_steps(2);
+    click(harness, "Дальше");
+    pass(20);
+    click(harness, "Проверить");
+    settle_lesson(harness);
+    shoot(harness, "23-урок-готовый-файл.png");
+
+    pass(10);
+    click(harness, "Закончить урок");
+    harness.run_steps(2);
+    let image = shoot(harness, "24-урок-итог.png");
+    looks_right(&image).unwrap();
+    let ctx = harness.ctx.clone();
+    harness
+        .state_mut()
+        .act(PaneAction::AnswerQuiz(vec![Some(0)]), &ctx);
+    harness.run_steps(2);
+    shoot(harness, "25-урок-итог-с-тестом.png");
+    assert!(window.opened.borrow().is_empty());
+}
+
+/// Запись со звоном: тихое шипение, тон с гармониками, как у голоса, а с первой по вторую
+/// секунду поверх — ровный свист 2500 Гц.
+fn ringing(path: &Path, seconds: f64) {
+    let frames = (RATE as f64 * seconds).round() as usize;
+    let mut seed: u32 = 11;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / RATE as f64;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let white = (seed >> 8) as f64 / (1u32 << 24) as f64 * 2.0 - 1.0;
+        let tau = 2.0 * std::f64::consts::PI;
+        let voice = (1..=6)
+            .map(|k| 0.12 / k as f64 * (tau * 180.0 * k as f64 * t).sin())
+            .sum::<f64>()
+            * (t * 2.5).sin().abs();
+        let mut sample = 0.003 * white + voice;
+        if (1.0..2.0).contains(&t) {
+            sample += 0.05 * (tau * 2500.0 * t).sin();
+        }
+        samples.extend_from_slice(&[sample as f32, sample as f32]);
+    }
+    let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Float32).unwrap();
+    writer.write(&samples).unwrap();
+    writer.finish().unwrap();
+}
+
+/// Свист спектрограммы: самые яркие цвета её шкалы, от оранжевого к светло-жёлтому.
+fn hot(pixel: egui::Color32) -> bool {
+    pixel.r() >= 230 && pixel.g() >= 130 && pixel.b() <= 190
+}
+
+/// Сколько столбцов точек в `area`, где есть хоть одна яркая точка.
+fn hot_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
+    (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
+        .filter(|x| ys.clone().any(|y| hot(image.pixels[y * image.size[0] + x])))
+        .count()
+}
+
+/// Спектрограмма вместо волны: свист — яркая черта на своей высоте и только там, где он звучит,
+/// а под указателем — его частота.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_spectrogram_shows_a_ringing_whistle_as_a_line() {
+    let mut harness = window(1.0);
+    let wav = scratch("render-spectrogram").join("песня.wav");
+    ringing(&wav, 3.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    editor.clear_selection();
+    editor.set_cursor(Time::ZERO);
+    editor.set_spectrogram(true);
+    settle(&mut harness);
+    let lane = harness.get_by_label("Лента дорожки 1").rect();
+    let view = harness.state().editor.view;
+    let x = |at: f64| lane.left() + view.x_of(secs(at)) as f32;
+    // спектрограмма занимает полосу волны: под заголовком элемента и до нижнего края
+    let (top, bottom) = (lane.top() + 5.0 + 17.0 + 1.0, lane.bottom() - 7.0);
+    let share = (2500f32 / 40.0).ln() / 400f32.ln();
+    let y = bottom - share * (bottom - top);
+    harness.event(egui::Event::PointerMoved(Pos2::new(x(1.5), y)));
+    harness.run_steps(2);
+    let image = shoot(&mut harness, "50-спектрограмма.png");
+    let strip = |from: f64, to: f64| egui::Rect::from_x_y_ranges(x(from)..=x(to), y - 3.0..=y + 3.0);
+    let whistle = strip(1.1, 1.4);
+    let width = whistle.width() as usize;
+    let lit = hot_columns(&image, whistle);
+    assert!(
+        lit * 10 >= width * 9,
+        "черта свиста: яркое в {lit} столбцах из {width}"
+    );
+    let (before, after) = (
+        hot_columns(&image, strip(0.2, 0.8)),
+        hot_columns(&image, strip(2.2, 2.8)),
+    );
+    assert_eq!((before, after), (0, 0), "до свиста и после него черты нет");
+}
+
+/// Две дорожки ровного тона: первая на −12 дБFS, вторая на −3 дБFS и с громкостью +6 дБ, то есть
+/// громче полной шкалы. Мастер на −6 дБ. Звук «сыгран» картой полсекунды.
+fn loud_and_quiet(harness: &mut Window, card: &mut common::Card, name: &str) {
+    let dir = scratch(name);
+    let (quiet, loud) = (dir.join("голос.wav"), dir.join("музыка.wav"));
+    steady_tone(&quiet, RATE, 4.0, 440.0, -12.0);
+    steady_tone(&loud, RATE, 4.0, 220.0, -3.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[quiet, loud]), 2);
+    editor.clear_selection();
+    let (first, second) = (editor.project().tracks[0].id, editor.project().tracks[1].id);
+    editor.apply(Action::SetTrackGain {
+        track: second,
+        gain_db: 6.0,
+    });
+    // тихая дорожка уведена влево: правый столбик её индикатора пуст
+    editor.apply(Action::SetTrackPan {
+        track: first,
+        pan: -1.0,
+    });
+    editor.set_master_gain(-6.0);
+    editor.set_cursor(secs(0.5));
+    settle(harness);
+    harness.state_mut().editor.toggle_play();
+    let played = card.play(harness.state().editor.player(), RATE as usize / 2);
+    assert_eq!(played, RATE as usize / 2);
+    harness.run_steps(1);
+}
+
+/// Индикаторы уровня во время звука: у дорожек столбиком по правому краю их панелей, у мастера
+/// полосой в его строке над дорожками. Тихая дорожка зелёная, громкая дошла до красного, и её
+/// цифра пика красная. Потом то же в микшере (Ctrl+M) и окно «Параметры проекта» (Alt+Enter).
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_meters_the_mixer_and_the_project_settings() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    loud_and_quiet(&mut harness, &mut card, "render-meters");
+    // столбик индикатора — у правого края панели дорожки, во всю её высоту
+    let column = |harness: &Window, label: &str| {
+        let panel = harness.get_by_label(label).rect();
+        egui::Rect::from_min_max(
+            Pos2::new(panel.right() - 14.0, panel.top() + 8.0),
+            Pos2::new(panel.right() - 4.0, panel.bottom() - 7.0),
+        )
+    };
+    let (quiet, loud) = (
+        column(&harness, "Панель дорожки 1"),
+        column(&harness, "Панель дорожки 2"),
+    );
+    let loud_number = harness.get_by_label("Пик дорожки 2").rect();
+    let master_number = harness.get_by_label("Пик левого канала мастера").rect();
+    let master = egui::Rect::from_min_max(
+        Pos2::new(master_number.left() - 340.0, master_number.top() + 12.0),
+        Pos2::new(master_number.left() - 4.0, master_number.top() + 36.0),
+    );
+    let image = shoot(&mut harness, "51-индикаторы.png");
+    assert!(
+        green_pixels(&image, quiet) > 200,
+        "{}",
+        green_pixels(&image, quiet)
+    );
+    assert_eq!(
+        alarm_pixels(&image, quiet),
+        0,
+        "тихая дорожка до красного не дошла"
+    );
+    assert_eq!(amber_pixels(&image, quiet), 0, "и до жёлтого тоже");
+    // левый канал — левый столбик, правый — правый
+    let middle = quiet.center().x;
+    let (left_half, right_half) = (
+        egui::Rect::from_x_y_ranges(quiet.left()..=middle - 0.5, quiet.y_range()),
+        egui::Rect::from_x_y_ranges(middle + 0.5..=quiet.right(), quiet.y_range()),
+    );
+    assert!(
+        green_pixels(&image, left_half) > 100,
+        "{}",
+        green_pixels(&image, left_half)
+    );
+    assert_eq!(
+        green_pixels(&image, right_half),
+        0,
+        "тихая дорожка уведена влево: справа пусто"
+    );
+    assert!(alarm_pixels(&image, loud) > 20, "{}", alarm_pixels(&image, loud));
+    assert!(amber_pixels(&image, loud) > 40, "{}", amber_pixels(&image, loud));
+    assert!(
+        alarm_pixels(&image, loud_number) > 10,
+        "цифра пика громкой дорожки красная"
+    );
+    assert!(
+        amber_pixels(&image, master) > 40,
+        "{}",
+        amber_pixels(&image, master)
+    );
+    assert_eq!(alarm_pixels(&image, master), 0, "мастер не перегружен");
+
+    // микшер: у каждой дорожки фейдер и индикатор, слева мастер
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::M);
+    harness.run_steps(2);
+    let played = card.play(harness.state().editor.player(), RATE as usize / 4);
+    assert_eq!(played, RATE as usize / 4);
+    harness.run_steps(2);
+    let (first, second) = (
+        harness.get_by_label("Фейдер дорожки 1").rect(),
+        harness.get_by_label("Фейдер дорожки 2").rect(),
+    );
+    let loud_peak = harness.get_by_label("Пик дорожки 2 в микшере").rect();
+    harness.get_by_label("Фейдер мастера");
+    let image = shoot(&mut harness, "52-микшер.png");
+    looks_right(&image).unwrap();
+    // индикатор столбика стоит справа от фейдера, на высоту его хода: у тихой дорожки, уведённой
+    // влево, светится только левый столбик
+    let meter = egui::Rect::from_x_y_ranges(
+        first.right() + 6.0..=first.right() + 18.0,
+        first.top() + 6.0..=first.bottom() - 6.0,
+    );
+    let middle = meter.center().x;
+    let (left_half, right_half) = (
+        egui::Rect::from_x_y_ranges(meter.left()..=middle - 0.5, meter.y_range()),
+        egui::Rect::from_x_y_ranges(middle + 0.5..=meter.right(), meter.y_range()),
+    );
+    assert!(
+        green_pixels(&image, left_half) > 200,
+        "{}",
+        green_pixels(&image, left_half)
+    );
+    assert_eq!(green_pixels(&image, right_half), 0);
+    assert!(
+        alarm_pixels(&image, loud_peak) > 10,
+        "цифра пика громкой дорожки и в микшере красная"
+    );
+    // ручка фейдера: светлая плашка; у громкой дорожки (+6 дБ) она выше, чем у тихой (0 дБ)
+    let knob = |area: egui::Rect| {
+        let ys = area.top() as usize..area.bottom() as usize;
+        let x = area.center().x as usize;
+        let light: Vec<usize> = ys
+            .filter(|y| {
+                let pixel = image.pixels[y * image.size[0] + x];
+                pixel.r() >= 160 && pixel.g() >= 160 && pixel.b() >= 160
+            })
+            .collect();
+        light.iter().sum::<usize>() / light.len().max(1)
+    };
+    assert!(
+        knob(second) + 10 < knob(first),
+        "{} {}",
+        knob(second),
+        knob(first)
+    );
+
+    // параметры проекта
+    harness.state_mut().editor.toggle_play();
+    harness.key_press_modifiers(Modifiers::ALT, Key::Enter);
+    harness.run_steps(2);
+    assert!(harness.state().project_settings_open());
+    harness.get_by_label("48 кГц");
+    shoot(&mut harness, "53-параметры-проекта.png");
+}
+
+/// Редактор с записью `голос.wav` из `dir`, который пишет копию через минуту после правки.
+fn crashing_editor(dir: &Path) -> Editor {
+    let wav = dir.join("голос.wav");
+    tone(&wav, RATE, 1, 4.0);
+    let (mut editor, _card) = common::editor();
+    editor.set_autosave(Autosave::new(
+        Some(dir.join("копии")),
+        std::time::Duration::from_secs(60),
+    ));
+    editor.import_files(&[wav]);
+    editor
+}
+
+/// Довести дело до копии и бросить редактор, ничего не убрав: так выглядит сбой.
+fn crash(mut editor: Editor) {
+    let now = std::time::Instant::now();
+    editor.autosave_tick(now);
+    editor.autosave_tick(now + std::time::Duration::from_secs(60));
+    assert!(editor.autosave().copy().is_some());
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_autosave_questions() {
+    let dir = scratch("render-autosave");
+    // проект сохранили, потом правили, и редактор пропал
+    let project = dir.join("песня.mixproj");
+    let mut editor = crashing_editor(&dir);
+    assert!(editor.save_as(&project));
+    editor.apply(Action::AddMarker {
+        pos: secs(1.0),
+        name: "куплет".into(),
+    });
+    crash(editor);
+    let mut harness = window(1.0);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().open_paths(&[project], &ctx);
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label_contains("У проекта «песня» есть автосохранение от ")
+        .is_some());
+    shoot(&mut harness, "54-автосохранение-проекта.png");
+
+    // проект так и не сохранили
+    crash(crashing_editor(&dir));
+    let mut harness = window(1.0);
+    let state = harness.state_mut();
+    state.editor.set_autosave(Autosave::new(
+        Some(dir.join("копии")),
+        std::time::Duration::from_secs(60),
+    ));
+    state.offer_leftovers();
+    harness.run_steps(3);
+    assert!(harness
+        .query_by_label_contains("Осталось автосохранение от ")
+        .is_some());
+    shoot(&mut harness, "55-автосохранение-без-файла.png");
+}
+
+/// Точка нарисована красным цветом перегруза, а не жёлтым: у жёлтого зелёного много.
+fn alarm(pixel: egui::Color32) -> bool {
+    pixel.r() >= 200 && pixel.g() <= 130 && pixel.b() <= 130
+}
+
+fn alarm_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| alarm(image.pixels[y * image.size[0] + x]))
+        .count()
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_tour_lesson_hints_at_the_places_of_the_window() {
+    let dir = scratch("render-tour");
+    let lesson_dir = probe::write_tour(&dir.join("lessons")).unwrap();
+    let size = Vec2::new(1280.0, 760.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    harness.run_steps(3);
+    shoot(harness, "60-знакомство-начало.png");
+    click(harness, "Начать урок");
+    settle(harness);
+    shoot(harness, "61-знакомство-меню.png");
+    click(harness, "Дальше");
+    shoot(harness, "62-знакомство-кнопки-со-схемой.png");
+    click(harness, "Дальше");
+    shoot(harness, "63-знакомство-дорожки.png");
+    click(harness, "Дальше");
+    shoot(harness, "64-знакомство-панель-дорожки.png");
+    click(harness, "Дальше");
+    click(harness, "Подсказка (1)");
+    // у задания окно не притемнено: оно выглядит как обычно
+    let image = shoot(harness, "65-знакомство-задание.png");
+    looks_right(&image).unwrap();
+    click(harness, "Скрыть подсказку");
+    shoot(harness, "66-знакомство-подсказка-убрана.png");
+    click(harness, "Показать подсказку");
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "M")
+        .click();
+    harness.run_steps(3);
+    click(harness, "Дальше");
+    shoot(harness, "67-знакомство-мини-тест.png");
+    click(harness, "Выключает звук дорожки");
+    click(harness, "Ответить");
+    click(harness, "Дальше");
+    shoot(harness, "68-знакомство-транспорт.png");
+    click(harness, "Дальше");
+    shoot(harness, "69-знакомство-часы.png");
+    click(harness, "Закончить урок");
+    settle(harness);
+    shoot(harness, "70-знакомство-итог.png");
+}

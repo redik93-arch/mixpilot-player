@@ -1,0 +1,40 @@
+//! Звук редактора MixPilot.
+//!
+//! - `wav` — записи на диске: чтение с любого места без загрузки в память, запись готового файла;
+//! - `peaks` — волна записи для ленты;
+//! - `spectrogram` — спектрограмма записи для ленты: какие частоты где звучат;
+//! - `resample` — пересчёт частоты дискретизации;
+//! - `mix` — сведение проекта в стерео: одно и то же для воспроизведения и для файла;
+//! - `render` — готовый файл;
+//! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки,
+//!   гул, звон, полоса речи;
+//! - `fft` — быстрое преобразование Фурье;
+//! - `fx` — эффекты дорожки в звуке: эквалайзер, шумоподавление по отпечатку, гейт;
+//! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
+//!   забирает готовое;
+//! - `output` — выход на звуковую карту.
+//!
+//! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
+
+pub mod fft;
+pub mod fx;
+pub mod measure;
+pub mod mix;
+pub mod output;
+pub mod peaks;
+pub mod playback;
+pub mod render;
+pub mod resample;
+pub mod spectrogram;
+pub mod wav;
+
+pub use fx::{
+    equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
+};
+pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
+pub use mix::{db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_TRACKS};
+pub use peaks::{MinMax, Peaks};
+pub use playback::{Output, Player, PlayerState};
+pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};
+pub use spectrogram::Spectrogram;
+pub use wav::{SampleFormat, WavError, WavFile, WavInfo, WavWriter};

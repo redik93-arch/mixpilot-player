@@ -1,0 +1,2291 @@
+//! Окно редактора: меню, панель команд, лента, строка транспорта, панель урока.
+
+use crate::anchor;
+use crate::autosave::Leftover;
+use crate::commands::Command;
+use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
+use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
+use crate::effects::EffectsWindow;
+use crate::icons::{self, Icon};
+use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
+use crate::mixer::{Mixer, MIXER_HEIGHT};
+use crate::pane::{Pane, PaneAction};
+use crate::prefs::{self, Prefs};
+use crate::theme;
+use crate::timeline::{self, Timeline};
+use egui::{
+    pos2, vec2, Align, Align2, Button, Color32, FontId, Key, Layout, Rect, Response, RichText, Role, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo,
+};
+use mixpilot_editor_audio::Player;
+use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
+use mixpilot_editor_lesson::ghost::Ghost;
+use mixpilot_editor_lesson::session::Hint;
+use mixpilot_editor_lesson::{Anchor, View};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Что собирались сделать, когда выяснилось, что в проекте есть несохранённые правки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    New,
+    /// Открыть проект: названный или тот, что выберут в окне.
+    Open(Option<PathBuf>),
+    Close,
+    /// Начать урок: он соберёт и откроет проект ученика.
+    Lesson,
+}
+
+/// Действие преподавателя в уроке. Если в MixPilot задан PIN, сначала спрашивается он.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Teacher {
+    /// Записать открытый проект как решение урока.
+    SaveReference,
+    /// Пустить ученика на следующий шаг без проверок.
+    Skip,
+    /// Показать решение на ленте, не дожидаясь неудачных проверок.
+    Solution,
+}
+
+/// Вопрос урока, который ждёт ответа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LessonAsk {
+    /// PIN преподавателя: что набрано, подошёл ли он в прошлый раз, и что сделать, когда подойдёт.
+    Pin {
+        text: String,
+        wrong: bool,
+        fresh: bool,
+        then: Teacher,
+    },
+    /// В папке урока уже есть решение: заменить его?
+    Replace,
+    /// Закончить урок раньше последнего шага? `close` — после этого закрыть окно.
+    Finish { close: bool },
+}
+
+/// Открыть файл или папку тем, чем их открывает система: отчёт — в браузере, папку — в проводнике.
+fn open_in_system(path: &Path) {
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // чем кончилось, не важно: проводник Windows отвечает кодом 1 и при удаче
+    let _ = std::process::Command::new(program).arg(path).spawn();
+}
+
+enum Answer {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// Автосохранение, о котором спрашивают, вернуть ли его.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recovery {
+    /// Открывают проект, а рядом с ним копия новее его файла.
+    Project(Leftover),
+    /// Осталась копия проекта, у которого так и не было файла.
+    Unsaved(Leftover),
+}
+
+/// Что выбрали в вопросе об автосохранении.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// Открыть проект из копии.
+    Copy,
+    /// Открыть файл проекта, копию не трогать.
+    File,
+    /// Удалить копию.
+    Forget,
+    /// Ничего не делать.
+    Cancel,
+}
+
+pub struct EditorApp {
+    pub editor: Editor,
+    timeline: Timeline,
+    dialogs: Box<dyn Dialogs>,
+    /// В каких папках сейчас открываются окна выбора файла.
+    dialog_folders: Folders,
+    question: Option<Pending>,
+    /// Вопрос, вернуть ли автосохранение.
+    recovery: Option<Recovery>,
+    /// На вопрос о несохранённом уже ответили: окно можно закрывать.
+    closing: bool,
+    /// Заголовок, который сейчас стоит у окна.
+    title: String,
+    /// Открыто ли окно с измерениями готового файла.
+    results_open: bool,
+    /// Который по счёту готовый файл в нём уже показан: новый открывает окно сам.
+    results_seen: u64,
+    /// Урок, если редактор запущен с уроком, и его панель.
+    lesson: Option<LessonRun>,
+    pane: Pane,
+    lesson_ask: Option<LessonAsk>,
+    /// Чем открывается отчёт и папка ученика. Тесты ставят своё, чтобы не запускать браузер.
+    opener: Box<dyn FnMut(&Path)>,
+    /// Поле в часах транспорта, пока в нём набирают время курсора.
+    clock: Option<ClockEdit>,
+    /// Окно эффектов дорожки.
+    effects: EffectsWindow,
+    /// Микшер: полоса внизу окна с фейдерами и индикаторами (Ctrl+M).
+    mixer: Mixer,
+    /// Окно «Параметры проекта», пока оно открыто.
+    settings: Option<ProjectSettings>,
+    /// Где звук встал по кнопке «Пауза». Пока курсор там, кнопка горит, и второе нажатие
+    /// продолжает с этого места.
+    paused_at: Option<Time>,
+    /// Вид окна, который запомнен: масштаб окна и размер текста урока.
+    prefs: Prefs,
+    /// Куда он записывается. `None` — никуда: так в тестах.
+    prefs_file: Option<PathBuf>,
+}
+
+/// Окно «Параметры проекта» (Alt+Enter).
+struct ProjectSettings {
+    /// Частота, которую в нём выбрали. В проект она пишется по «ОК».
+    rate: u32,
+}
+
+/// Частоты, которые предлагает окно «Параметры проекта», и для чего каждая.
+const RATES: [(u32, &str); 4] = [
+    (44_100, "как на компакт-диске и у музыки в интернете"),
+    (
+        48_000,
+        "как в видео и на радио; на ней работают многие звуковые карты и пульты",
+    ),
+    (88_200, "вдвое выше 44,1 кГц: для записи с запасом"),
+    (96_000, "вдвое выше 48 кГц: для записи с запасом"),
+];
+
+/// Время курсора, которое набирают в часах транспорта.
+struct ClockEdit {
+    text: String,
+    /// Поле только что открылось: ему отдаются клавиши, прежнее время выделено целиком.
+    fresh: bool,
+    /// Что показывали часы, когда поле открылось.
+    was: String,
+}
+
+impl EditorApp {
+    /// Окно с пустым проектом. `player` — открытый выход на звуковую карту, `dialogs` — окна
+    /// выбора файла.
+    pub fn new(ctx: &egui::Context, player: Player, dialogs: Box<dyn Dialogs>) -> EditorApp {
+        theme::apply(ctx);
+        let mut editor = Editor::new(player);
+        let wake = ctx.clone();
+        editor.set_wake(Arc::new(move || wake.request_repaint()));
+        EditorApp {
+            editor,
+            timeline: Timeline::default(),
+            dialogs,
+            dialog_folders: Folders::default(),
+            question: None,
+            recovery: None,
+            closing: false,
+            title: String::new(),
+            results_open: false,
+            results_seen: 0,
+            lesson: None,
+            pane: Pane::default(),
+            lesson_ask: None,
+            clock: None,
+            effects: EffectsWindow::default(),
+            mixer: Mixer::default(),
+            settings: None,
+            paused_at: None,
+            opener: Box::new(open_in_system),
+            prefs: Prefs::default(),
+            prefs_file: None,
+        }
+    }
+
+    /// Помнить вид окна в файле `file`: прочитать его оттуда сейчас и записывать туда, когда
+    /// масштаб окна или размер текста урока поменяют.
+    pub fn remember_view(&mut self, file: Option<PathBuf>, ctx: &egui::Context) {
+        if let Some(file) = &file {
+            self.prefs = Prefs::load(file);
+        }
+        self.prefs_file = file;
+        ctx.set_zoom_factor(self.prefs.zoom);
+        self.pane.set_text_scale(self.prefs.lesson_text);
+    }
+
+    /// Вид окна сейчас: масштаб и размер текста урока.
+    pub fn view_prefs(&self, ctx: &egui::Context) -> Prefs {
+        Prefs {
+            zoom: ctx.zoom_factor(),
+            lesson_text: self.pane.text_scale(),
+        }
+    }
+
+    /// Масштаб окна или размер текста урока поменяли: запомнить. Файл пишется только при перемене.
+    fn keep_view(&mut self, ctx: &egui::Context) {
+        let now = self.view_prefs(ctx);
+        if now == self.prefs {
+            return;
+        }
+        self.prefs = now;
+        if let Some(file) = &self.prefs_file {
+            if let Err(why) = now.save(file) {
+                self.editor
+                    .notify(NoticeKind::Warning, format!("Вид окна не запомнился: {why}"));
+            }
+        }
+    }
+
+    /// Провести в этом окне урок: справа появляется его панель.
+    pub fn set_lesson(&mut self, run: LessonRun) {
+        self.lesson = Some(run);
+        self.pane.reset();
+    }
+
+    pub fn lesson(&self) -> Option<&LessonRun> {
+        self.lesson.as_ref()
+    }
+
+    /// Кому слать вопросы ИИ из подсказок урока («Задать вопрос ИИ»). Без него окошка нет.
+    pub fn set_ask(&mut self, transport: Option<crate::ask::Transport>) {
+        self.pane.set_ask(transport);
+    }
+
+    pub fn lesson_mut(&mut self) -> Option<&mut LessonRun> {
+        self.lesson.as_mut()
+    }
+
+    pub fn pane(&self) -> &Pane {
+        &self.pane
+    }
+
+    /// Чем открывать отчёт и папку ученика.
+    pub fn set_opener(&mut self, opener: Box<dyn FnMut(&Path)>) {
+        self.opener = opener;
+    }
+
+    fn lesson_running(&self) -> bool {
+        self.lesson
+            .as_ref()
+            .is_some_and(|lesson| lesson.stage() == Stage::Running)
+    }
+
+    fn recording_reference(&self) -> bool {
+        self.lesson.as_ref().is_some_and(LessonRun::recording_reference)
+    }
+
+    /// Предложить вернуть проект без файла, если его копия осталась после сбоя. Так окно делает
+    /// при запуске без проекта и без урока.
+    pub fn offer_leftovers(&mut self) {
+        if let Some(newest) = self.editor.leftovers().into_iter().next() {
+            self.recovery = Some(Recovery::Unsaved(newest));
+        }
+    }
+
+    /// Автосохранение, о котором сейчас спрашивают.
+    pub fn recovery(&self) -> Option<&Leftover> {
+        match &self.recovery {
+            Some(Recovery::Project(copy) | Recovery::Unsaved(copy)) => Some(copy),
+            None => None,
+        }
+    }
+
+    /// Открыть то, что назвали при запуске или бросили в окно: проект или записи.
+    pub fn open_paths(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+        if paths.is_empty() {
+            return;
+        }
+        let is_project = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(PROJECT_EXTENSION))
+        };
+        match paths.iter().find(|p| is_project(p)) {
+            Some(project) => self.guard(Pending::Open(Some(project.clone())), ctx),
+            None => {
+                self.editor.import_files(paths);
+            }
+        }
+    }
+
+    /// Работа, которой не нужен экран: забрать готовые волны, заметить конец проекта и конец
+    /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.editor.tick();
+        // правки ждут автосохранения: окно проснётся к сроку, даже если его никто не трогает
+        if let Some(due) = self.editor.autosave().due() {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        let mut measuring = false;
+        if let Some(lesson) = &mut self.lesson {
+            let waited = lesson.awaiting().is_some();
+            lesson.tick(&mut self.editor);
+            if waited && lesson.awaiting().is_none() {
+                // этот готовый файл собирал урок: его числа показывает панель урока, и окно
+                // измерений само не открывается
+                self.results_seen = self.editor.export_count();
+            }
+            measuring = lesson.busy();
+        }
+        if !self.editor.busy() && !measuring {
+            if self.editor.meters().moving() {
+                // звук кончился, а столбики индикаторов ещё опускаются
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            return;
+        }
+        // пока идёт звук или фоновая работа, окно перерисовывается само, без движения мыши
+        let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
+        if self.editor.playing() && !hidden {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+    }
+
+    /// Нарисовать окно и обработать то, что сделал человек. Вызывается на каждый кадр.
+    pub fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.keep_dialog_folders();
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        self.open_paths(&dropped, &ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            if self.recording_reference() {
+                // окно закрылось бы посреди записи решения: в папке урока остались бы готовый
+                // файл от нового решения и проект от старого
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
+            } else if self.lesson_running() {
+                // урок идёт: закрыть окно значит закончить его раньше времени
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.lesson_ask = Some(LessonAsk::Finish { close: true });
+            } else if self.editor.session().is_dirty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.question = Some(Pending::Close);
+            }
+        }
+        if self.question.is_none()
+            && self.recovery.is_none()
+            && self.lesson_ask.is_none()
+            && self.settings.is_none()
+        {
+            self.shortcuts(&ctx);
+        }
+
+        let menu = egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        anchor::mark(&ctx, Anchor::Menu, menu.response.rect);
+        if self.lesson_view() == Some(View::Pane) {
+            // урок читают, а не пробегают глазами: панель занимает больше трети окна, и её край
+            // можно двигать
+            let width = ctx.content_rect().width();
+            egui::Panel::right("lesson")
+                .resizable(true)
+                .default_size((width * LESSON_SHARE).clamp(LESSON_MIN_WIDTH, LESSON_MAX_WIDTH))
+                .size_range(LESSON_MIN_WIDTH.min(width * 0.5)..=(width * 0.7).max(LESSON_MIN_WIDTH))
+                .show(ui, |ui| self.lesson_pane(ui));
+        }
+        // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
+        // привычных звуковых редакторах
+        if self.editor.mixer_open() {
+            let mixer = egui::Panel::bottom("mixer")
+                .resizable(true)
+                .default_size(MIXER_HEIGHT)
+                .size_range(220.0..=640.0)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.mixer.show(ui, &mut self.editor));
+            anchor::mark(&ctx, Anchor::Mixer, mixer.response.rect);
+        } else {
+            self.mixer.close(&mut self.editor);
+        }
+        egui::Panel::bottom("transport")
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::BAR)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| self.transport(ui));
+        let solution = self
+            .lesson
+            .as_ref()
+            .and_then(|lesson| lesson.solution(&self.editor));
+        let mut places = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                places = Some(timeline::places(ui.available_rect_before_wrap()));
+                self.timeline.show(ui, &mut self.editor, solution);
+            });
+        if let Some(places) = places {
+            // панель инструментов — в углу над панелями дорожек, масштаб — у полосы прокрутки
+            let mut corner = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("toolbar")
+                    .max_rect(places.corner)
+                    .layout(Layout::left_to_right(Align::Min)),
+            );
+            self.toolbar(&mut corner);
+            let mut zoom = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("zoom")
+                    .max_rect(places.zoom)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.zoom_buttons(&mut zoom);
+        }
+        // урок-знакомство с окном: подсказки у мест окна, после того как все они нарисованы
+        if self.lesson_view() == Some(View::Tour) {
+            self.lesson_tour(&ctx);
+        }
+        self.results(&ctx);
+        self.effects.show(&ctx, &mut self.editor);
+        self.pane.windows(&ctx);
+        self.ask(&ctx);
+        self.ask_recovery(&ctx);
+        self.ask_lesson(&ctx);
+        self.project_settings(&ctx);
+        self.keep_view(&ctx);
+
+        let title = self.editor.title();
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    // ---- команды ----
+
+    /// Можно ли сейчас выполнить команду: неактивные пункты меню серые.
+    pub fn enabled(&self, command: Command) -> bool {
+        let editor = &self.editor;
+        match command {
+            Command::Save => editor.session().is_dirty() || editor.session().file().is_none(),
+            Command::Export => !editor.project().end().is_zero() && editor.export_progress().is_none(),
+            Command::CollectMedia => {
+                !editor.project().sources.is_empty() && editor.collect_progress().is_none()
+            }
+            Command::Results => editor.last_export().is_some(),
+            Command::Undo => editor.session().can_undo(),
+            Command::Redo => editor.session().can_redo(),
+            Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
+            Command::DeleteTimeSelection | Command::Region | Command::SplitAtSelection => {
+                editor.time_selection().is_some()
+            }
+            Command::RenameItem => editor.selection().len() == 1,
+            Command::Normalize => !editor.selection().is_empty(),
+            Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
+            Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
+            Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
+            Command::StopReturn => editor.playing(),
+            _ => true,
+        }
+    }
+
+    /// Название пункта меню. У отмены в нём видно, что именно отменится.
+    fn label(&self, command: Command) -> String {
+        match command {
+            Command::Undo => match self.editor.session().undo_label() {
+                Some(what) => format!("Отменить: {what}"),
+                None => "Отменить".into(),
+            },
+            Command::Redo => match self.editor.session().redo_label() {
+                Some(what) => format!("Вернуть: {what}"),
+                None => "Вернуть".into(),
+            },
+            Command::VolumeEnvelope => match self.editor.envelope_target() {
+                Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
+                _ => "Показать огибающую громкости".into(),
+            },
+            Command::Effects => match self.editor.envelope_target() {
+                Some(track) if self.editor.effects_track() == Some(track) => "Закрыть эффекты дорожки".into(),
+                _ => command.label().into(),
+            },
+            other => other.label().into(),
+        }
+    }
+
+    pub fn run(&mut self, command: Command, ctx: &egui::Context) {
+        match command {
+            Command::New => self.guard(Pending::New, ctx),
+            Command::Open => self.guard(Pending::Open(None), ctx),
+            Command::Save => {
+                self.save();
+            }
+            Command::SaveAs => {
+                self.save_as();
+            }
+            Command::ProjectSettings => self.open_project_settings(),
+            Command::CollectMedia => {
+                // записи собираются в папку проекта: проект без файла сначала сохраняют
+                if self.editor.session().file().is_some() || self.save_as() {
+                    self.editor.collect_media();
+                }
+            }
+            Command::Import => {
+                let paths = self.dialogs.import_audio();
+                if !paths.is_empty() {
+                    self.editor.import_files(&paths);
+                } else {
+                    self.no_dialogs("Перетащите запись WAV в окно редактора.");
+                }
+            }
+            Command::Export => {
+                let name = format!("{}.wav", self.editor.project_name());
+                match self.dialogs.export_audio(&name) {
+                    Some(path) => {
+                        self.editor.export_wav(&path);
+                    }
+                    None => self.no_dialogs("Готовый файл в этой сборке можно записать только в Windows."),
+                }
+            }
+            Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Command::Undo => self.editor.undo(),
+            Command::Redo => self.editor.redo(),
+            Command::Split => self.editor.split(),
+            Command::SplitAtSelection => self.editor.split_at_time_selection(),
+            Command::MoveToCursor => self.editor.move_to_cursor(),
+            Command::Delete => self.editor.delete(false),
+            Command::RippleDelete => self.editor.delete(true),
+            Command::DeleteTimeSelection => self.editor.delete_time_selection(),
+            Command::SelectAll => self.editor.select_all(),
+            Command::Marker => {
+                self.editor.add_marker();
+            }
+            Command::NamedMarker => {
+                if let Some(marker) = self.editor.add_marker() {
+                    self.timeline.name_marker(&mut self.editor, marker);
+                }
+            }
+            Command::Region => {
+                self.editor.add_region();
+            }
+            Command::RenameItem => match self.editor.selection().iter().copied().collect::<Vec<_>>()[..] {
+                [item] => self.timeline.name_item(&mut self.editor, item),
+                _ => self.editor.notify(
+                    NoticeKind::Info,
+                    "Имя даётся одному элементу: щёлкните по нему, потом F2",
+                ),
+            },
+            Command::Normalize => self.editor.normalize_selected(),
+            Command::NewTrack => {
+                self.editor.add_track(false);
+            }
+            Command::RenameTrack => match self.editor.selected_track() {
+                Some(track) => self.timeline.name_track(&mut self.editor, track),
+                None => self.editor.notify(
+                    NoticeKind::Info,
+                    "Сначала выберите дорожку: щёлкните по её панели слева",
+                ),
+            },
+            Command::RemoveTrack => {
+                if let Some(track) = self.editor.selected_track() {
+                    self.editor.remove_track(track);
+                }
+            }
+            Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
+            Command::Effects => self.editor.toggle_chosen_effects(),
+            Command::PlayStop => self.editor.toggle_play(),
+            Command::StopReturn => self.editor.stop_and_return(),
+            Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
+            Command::GoStart => self.editor.go_start(),
+            Command::GoEnd => self.editor.go_end(),
+            Command::GoToTime => self.open_clock(),
+            Command::ZoomIn => self.editor.zoom(1.5),
+            Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
+            Command::ZoomFit => self.editor.zoom_fit(),
+            Command::Mixer => self.editor.set_mixer_open(!self.editor.mixer_open()),
+            Command::Results => self.results_open = !self.results_open,
+        }
+    }
+
+    /// В окне выбора ничего не выбрали. Если окон на этой системе нет вовсе, подсказать, как быть.
+    fn no_dialogs(&mut self, advice: &str) {
+        if !self.dialogs.available() {
+            self.editor.notify(
+                NoticeKind::Warning,
+                format!("На этой системе нет окна выбора файла. {advice}"),
+            );
+        }
+    }
+
+    fn save(&mut self) -> bool {
+        match self.editor.save() {
+            Saved::Done => true,
+            Saved::Failed => false,
+            Saved::NeedsPath => self.save_as(),
+        }
+    }
+
+    fn save_as(&mut self) -> bool {
+        let name = format!("{}.{PROJECT_EXTENSION}", self.editor.project_name());
+        match self.dialogs.save_project(&name) {
+            Some(path) => self.editor.save_as(&path),
+            None => {
+                self.no_dialogs("Запустите редактор с именем файла проекта, чтобы сохранять в него.");
+                false
+            }
+        }
+    }
+
+    /// Сделать то, что заменит открытый проект, но сначала спросить о несохранённых правках.
+    fn guard(&mut self, pending: Pending, ctx: &egui::Context) {
+        if self.editor.session().is_dirty() {
+            self.question = Some(pending);
+        } else {
+            self.proceed(pending, ctx);
+        }
+    }
+
+    fn proceed(&mut self, pending: Pending, ctx: &egui::Context) {
+        match pending {
+            Pending::New => self.editor.new_project(),
+            Pending::Open(path) => match path.or_else(|| self.dialogs.open_project()) {
+                // в прошлый раз редактор закрылся, не сохранив правки: спросить, что открыть
+                Some(path) => match self.editor.newer_copy(&path) {
+                    Some(copy) => self.recovery = Some(Recovery::Project(copy)),
+                    None => {
+                        self.editor.open_project(&path);
+                    }
+                },
+                None => self.no_dialogs("Перетащите файл проекта в окно редактора."),
+            },
+            Pending::Close => {
+                self.closing = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            Pending::Lesson => {
+                if let Some(lesson) = &mut self.lesson {
+                    if let Err(why) = lesson.start(&mut self.editor) {
+                        self.editor
+                            .notify(NoticeKind::Error, format!("Урок не начался. {why}"));
+                    }
+                    self.pane.reset();
+                }
+            }
+        }
+    }
+
+    // ---- урок ----
+
+    /// Пока идёт урок, окна выбора файла открываются в его папках: проект сохраняют в папку
+    /// ученика для этого урока, а записи берут там, где лежит запись урока. Без урока окна
+    /// открываются там, где решит система.
+    fn keep_dialog_folders(&mut self) {
+        let folders = match &self.lesson {
+            Some(lesson) => Folders {
+                project: lesson.places().map(|places| places.work_dir.clone()),
+                audio: lesson
+                    .lesson()
+                    .material
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+            },
+            None => Folders::default(),
+        };
+        if folders != self.dialog_folders {
+            self.dialogs.set_folders(folders.clone());
+            self.dialog_folders = folders;
+        }
+    }
+
+    /// Как идёт урок: панелью справа или подсказками у мест окна. `None` — урока нет.
+    fn lesson_view(&self) -> Option<View> {
+        self.lesson.as_ref().map(|lesson| lesson.lesson().view)
+    }
+
+    /// Урок-знакомство с окном: вместо панели справа подсказки у тех мест окна, о которых идёт
+    /// речь. Рисуется после всех частей окна: тогда их места на этом кадре уже известны.
+    fn lesson_tour(&mut self, ctx: &egui::Context) {
+        // пока окно спрашивает (сохранить ли, закончить ли урок), подсказка вопросу не мешает
+        if self.question.is_some() || self.recovery.is_some() || self.lesson_ask.is_some() {
+            self.pane.tour_skipped();
+            return;
+        }
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let actions = self.pane.tour(ctx, lesson, &self.editor);
+        for action in actions {
+            self.act(action, ctx);
+        }
+    }
+
+    fn lesson_pane(&mut self, ui: &mut Ui) {
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let actions = self.pane.show(ui, lesson, &self.editor);
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            self.act(action, &ctx);
+        }
+    }
+
+    /// Выполнить то, что нажали на панели урока.
+    pub fn act(&mut self, action: PaneAction, ctx: &egui::Context) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        match action {
+            PaneAction::Regime(regime) => lesson.set_regime(regime),
+            PaneAction::Start => self.guard(Pending::Lesson, ctx),
+            PaneAction::Check => lesson.check(&mut self.editor),
+            PaneAction::Hint => {
+                if let Some(Hint::Theory(file)) = lesson.hint(&self.editor) {
+                    self.pane.open_theory(lesson, &file);
+                }
+            }
+            PaneAction::Solution(true) => {
+                lesson.show_solution(&self.editor, false);
+            }
+            PaneAction::Solution(false) => lesson.hide_solution(),
+            PaneAction::Next => {
+                lesson.next(&mut self.editor, false);
+            }
+            PaneAction::AnswerStepQuiz(answers) => {
+                lesson.answer_step_quiz(&self.editor, &answers);
+            }
+            PaneAction::AnswerQuiz(answers) => {
+                lesson.answer_quiz(&self.editor, &answers);
+            }
+            PaneAction::Finish => self.lesson_ask = Some(LessonAsk::Finish { close: false }),
+            PaneAction::OpenProject => {
+                let file = lesson
+                    .session()
+                    .and_then(|session| session.project_file())
+                    .map(Path::to_path_buf);
+                if let Some(file) = file {
+                    self.guard(Pending::Open(Some(file)), ctx);
+                }
+            }
+            PaneAction::OpenReport => {
+                if let Some(report) = lesson.report() {
+                    (self.opener)(report);
+                }
+            }
+            PaneAction::OpenFolder => {
+                if let Some(places) = lesson.places() {
+                    (self.opener)(&places.student_dir);
+                }
+            }
+            PaneAction::Again | PaneAction::Close if lesson.recording_reference() => {
+                self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
+            }
+            PaneAction::Again => {
+                lesson.again();
+                self.pane.reset();
+            }
+            PaneAction::Close => {
+                self.lesson = None;
+                self.pane.reset();
+            }
+        }
+    }
+
+    /// Действие преподавателя. С PIN-ом в настройках MixPilot сначала спрашивается он.
+    fn teacher(&mut self, action: Teacher) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        if !lesson.teacher_allowed() {
+            self.lesson_ask = Some(LessonAsk::Pin {
+                text: String::new(),
+                wrong: false,
+                fresh: true,
+                then: action,
+            });
+            return;
+        }
+        match action {
+            Teacher::SaveReference if lesson.has_reference() => self.lesson_ask = Some(LessonAsk::Replace),
+            Teacher::SaveReference => self.save_reference(),
+            Teacher::Skip => {
+                lesson.next(&mut self.editor, true);
+            }
+            Teacher::Solution => {
+                if lesson.show_solution(&self.editor, true) {
+                    self.editor
+                        .notify(NoticeKind::Info, "Решение преподавателя показано на ленте");
+                }
+            }
+        }
+    }
+
+    fn save_reference(&mut self) {
+        let Some(lesson) = &mut self.lesson else {
+            return;
+        };
+        match lesson.save_reference(&mut self.editor) {
+            Ok(()) => self.editor.notify(
+                NoticeKind::Info,
+                "Записываю решение преподавателя: собираю его готовый файл",
+            ),
+            Err(why) => self.editor.notify(NoticeKind::Warning, why),
+        }
+    }
+
+    /// Ждёт ли окно ответа на вопрос урока.
+    pub fn lesson_asking(&self) -> bool {
+        self.lesson_ask.is_some()
+    }
+
+    /// Окно решило закрыться: вопросов больше нет, система его убирает.
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    fn ask_lesson(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &mut self.lesson_ask else {
+            return;
+        };
+        // что ответили: `Some(true)` — согласие, `Some(false)` — отказ
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("lesson-ask")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            match ask {
+                LessonAsk::Pin {
+                    text, wrong, fresh, ..
+                } => {
+                    ui.heading("PIN преподавателя");
+                    ui.add_space(4.0);
+                    ui.label("Это действие преподавателя. Наберите PIN из настроек MixPilot.");
+                    ui.add_space(6.0);
+                    let field = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .password(true)
+                            .hint_text("PIN")
+                            .desired_width(160.0),
+                    );
+                    if *fresh {
+                        *fresh = false;
+                        field.request_focus();
+                    }
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        answer = Some(true);
+                    }
+                    if *wrong {
+                        ui.label(RichText::new("PIN не подошёл.").color(theme::ERROR));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Готово").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+                LessonAsk::Replace => {
+                    ui.heading("Заменить решение?");
+                    ui.add_space(4.0);
+                    ui.label(
+                        "В папке урока уже есть решение преподавателя. Открытый проект и его готовый файл \
+                         встанут на его место.",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Заменить").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+                LessonAsk::Finish { .. } => {
+                    ui.heading("Закончить урок?");
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Урок пройден не до конца. Шаги, до которых дело не дошло, попадут в отчёт как \
+                         пропущенные.",
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Закончить урок").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("Продолжить урок").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                }
+            }
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        let Some(agreed) = answer else {
+            return;
+        };
+        let Some(ask) = self.lesson_ask.take() else {
+            return;
+        };
+        if !agreed {
+            return;
+        }
+        match ask {
+            LessonAsk::Pin { text, then, .. } => {
+                if self.lesson.as_mut().is_some_and(|lesson| lesson.unlock(&text)) {
+                    self.teacher(then);
+                } else {
+                    self.lesson_ask = Some(LessonAsk::Pin {
+                        text: String::new(),
+                        wrong: true,
+                        fresh: true,
+                        then,
+                    });
+                }
+            }
+            LessonAsk::Replace => self.save_reference(),
+            LessonAsk::Finish { close } => {
+                if let Some(lesson) = &mut self.lesson {
+                    lesson.finish(&mut self.editor, "урок закрыт");
+                }
+                if close {
+                    self.guard(Pending::Close, ctx);
+                }
+            }
+        }
+    }
+
+    fn lesson_menu(&mut self, ui: &mut Ui) {
+        let Some(lesson) = &self.lesson else {
+            return;
+        };
+        let running = lesson.stage() == Stage::Running;
+        let exporting = lesson.awaiting().is_some() || self.editor.export_progress().is_some();
+        let in_project = lesson.in_project(&self.editor);
+        let (has_report, started) = (lesson.report().is_some(), lesson.places().is_some());
+        // решение показывают поверх проекта урока, и второй раз показывать показанное незачем
+        let can_show =
+            running && in_project && lesson.has_reference() && lesson.solution(&self.editor).is_none();
+        let ctx = ui.ctx().clone();
+        if ui.add_enabled(has_report, Button::new("Открыть отчёт")).clicked() {
+            ui.close();
+            self.act(PaneAction::OpenReport, &ctx);
+        }
+        if ui
+            .add_enabled(started, Button::new("Открыть папку ученика"))
+            .clicked()
+        {
+            ui.close();
+            self.act(PaneAction::OpenFolder, &ctx);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                in_project && !exporting,
+                Button::new("Преподавателю: записать решение…"),
+            )
+            .on_hover_text(
+                "Открытый проект и его готовый файл станут решением урока: с ним сравниваются работы учеников.",
+            )
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::SaveReference);
+        }
+        if ui
+            .add_enabled(running, Button::new("Преподавателю: пропустить шаг"))
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::Skip);
+        }
+        if ui
+            .add_enabled(can_show, Button::new("Преподавателю: показать решение"))
+            .on_hover_text("Решение появится на ленте ученика сразу, сколько бы проверок он ни сделал.")
+            .clicked()
+        {
+            ui.close();
+            self.teacher(Teacher::Solution);
+        }
+        ui.separator();
+        if ui.add_enabled(running, Button::new("Закончить урок…")).clicked() {
+            ui.close();
+            self.act(PaneAction::Finish, &ctx);
+        }
+    }
+
+    /// Ждёт ли окно ответа на вопрос о несохранённых правках.
+    pub fn asking(&self) -> bool {
+        self.question.is_some()
+    }
+
+    /// Имя какого маркера сейчас набирают на линейке.
+    pub fn naming_marker(&self) -> Option<MarkerId> {
+        self.timeline.naming()
+    }
+
+    /// Имя какого элемента сейчас набирают на ленте.
+    pub fn naming_item(&self) -> Option<ItemId> {
+        self.timeline.naming_item()
+    }
+
+    /// Имя какой дорожки сейчас набирают в её панели.
+    pub fn naming_track(&self) -> Option<TrackId> {
+        self.timeline.naming_track()
+    }
+
+    /// Решение преподавателя, как оно сейчас нарисовано на ленте.
+    pub fn solution_on_tape(&self) -> Option<&Ghost> {
+        self.timeline.ghost()
+    }
+
+    /// Подпись возле указателя, пока на ленте что-то тянут.
+    pub fn readout(&self) -> Option<String> {
+        self.timeline.readout_text(&self.editor)
+    }
+
+    fn ask(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.question.clone() else {
+            return;
+        };
+        let name = self.editor.project_name();
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("Сохранить изменения?");
+            ui.add_space(4.0);
+            ui.label(format!("В проекте «{name}» есть несохранённые правки."));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Сохранить").clicked() {
+                    answer = Some(Answer::Save);
+                }
+                if ui.button("Не сохранять").clicked() {
+                    answer = Some(Answer::Discard);
+                }
+                if ui.button("Отмена").clicked() {
+                    answer = Some(Answer::Cancel);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(Answer::Cancel);
+        }
+        match answer {
+            Some(Answer::Save) => {
+                self.question = None;
+                if self.save() {
+                    self.proceed(pending, ctx);
+                }
+            }
+            Some(Answer::Discard) => {
+                self.question = None;
+                self.proceed(pending, ctx);
+            }
+            Some(Answer::Cancel) => self.question = None,
+            None => {}
+        }
+    }
+
+    fn ask_recovery(&mut self, ctx: &egui::Context) {
+        let Some(recovery) = self.recovery.clone() else {
+            return;
+        };
+        let mut chosen = None;
+        let modal = egui::Modal::new(egui::Id::unique("recovery")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("Есть автосохранение");
+            ui.add_space(4.0);
+            match &recovery {
+                Recovery::Project(copy) => {
+                    let name = copy
+                        .project
+                        .as_deref()
+                        .and_then(Path::file_stem)
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    ui.label(format!(
+                        "У проекта «{name}» есть автосохранение от {}: в нём правки, которых нет в \
+                         файле проекта. Так бывает, когда редактор закрылся, не сохранив их.",
+                        copy.when()
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Открыть автосохранение").clicked() {
+                            chosen = Some(Choice::Copy);
+                        }
+                        let file = ui.button("Открыть файл проекта").on_hover_text(
+                            "Автосохранение останется, пока в проекте не появятся новые правки: \
+                             тогда на его место ляжет их копия",
+                        );
+                        if file.clicked() {
+                            chosen = Some(Choice::File);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            chosen = Some(Choice::Cancel);
+                        }
+                    });
+                }
+                Recovery::Unsaved(copy) => {
+                    ui.label(format!(
+                        "Осталось автосохранение от {}: проект так и не сохранили, редактор \
+                         закрылся раньше.",
+                        copy.when()
+                    ));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Восстановить").clicked() {
+                            chosen = Some(Choice::Copy);
+                        }
+                        if ui.button("Удалить его").clicked() {
+                            chosen = Some(Choice::Forget);
+                        }
+                        let later = ui
+                            .button("Не сейчас")
+                            .on_hover_text("Редактор спросит о нём при следующем запуске");
+                        if later.clicked() {
+                            chosen = Some(Choice::Cancel);
+                        }
+                    });
+                }
+            }
+        });
+        if modal.should_close() && chosen.is_none() {
+            chosen = Some(Choice::Cancel);
+        }
+        let Some(choice) = chosen else {
+            return;
+        };
+        self.recovery = None;
+        match (recovery, choice) {
+            (Recovery::Project(copy) | Recovery::Unsaved(copy), Choice::Copy) => {
+                self.editor.restore(&copy);
+            }
+            (Recovery::Project(copy), Choice::File) => {
+                if let Some(path) = &copy.project {
+                    self.editor.open_project(path);
+                }
+            }
+            (Recovery::Unsaved(copy), Choice::Forget) => self.editor.forget_leftover(&copy),
+            _ => {}
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        // пока человек печатает имя или число, клавиши принадлежат полю ввода. Рамка на кнопке,
+        // которую переводит Tab, клавиш не отнимает: пробел по-прежнему пускает звук
+        if ctx.text_edit_focused() {
+            return;
+        }
+        for command in Command::ALL {
+            // нажатие и повторы зажатой клавиши забираются из событий кадра: до кнопок окна они
+            // не доходят. Лишние Shift и Alt клавише не мешают, как и в самом egui
+            let (pressed, held) = ctx.input_mut(|input| {
+                let (mut pressed, mut held) = (false, false);
+                input.events.retain(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } if command
+                        .shortcuts()
+                        .iter()
+                        .any(|s| s.logical_key == *key && modifiers.matches_logically(s.modifiers)) =>
+                    {
+                        if *repeat {
+                            held = true;
+                        } else {
+                            pressed = true;
+                        }
+                        false
+                    }
+                    _ => true,
+                });
+                (pressed, held)
+            });
+            if (pressed || (held && command.repeats())) && self.enabled(command) {
+                self.run(command, ctx);
+            } else if pressed
+                && matches!(
+                    command,
+                    Command::DeleteTimeSelection
+                        | Command::Region
+                        | Command::SplitAtSelection
+                        | Command::RenameItem
+                        | Command::VolumeEnvelope
+                        | Command::Effects
+                )
+            {
+                // клавиша есть, а выделения или выбранной дорожки нет: редактор подскажет, как их
+                // сделать
+                self.run(command, ctx);
+            }
+        }
+    }
+
+    // ---- части окна ----
+
+    fn menu_item(&mut self, ui: &mut Ui, command: Command) {
+        let mut button = Button::new(self.label(command));
+        if let Some(keys) = command.shortcut_text() {
+            button = button.shortcut_text(keys);
+        }
+        if command == Command::Mixer {
+            button = button.selected(self.editor.mixer_open());
+        }
+        if ui.add_enabled(self.enabled(command), button).clicked() {
+            ui.close();
+            let ctx = ui.ctx().clone();
+            self.run(command, &ctx);
+        }
+    }
+
+    /// Меню разложены так же, как в привычных звуковых редакторах: запись вставляют через
+    /// «Вставку», режут и нормализуют через «Элемент». Справа в строке меню частота и длина
+    /// проекта и выход звука.
+    fn menu(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            let menu = ui.menu_button("Файл", |ui| {
+                for command in [
+                    Command::New,
+                    Command::Open,
+                    Command::Save,
+                    Command::SaveAs,
+                    Command::CollectMedia,
+                ] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::ProjectSettings);
+                ui.separator();
+                self.menu_item(ui, Command::Export);
+                ui.separator();
+                self.menu_item(ui, Command::Quit);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuFile, menu.response.rect);
+            let menu = ui.menu_button("Правка", |ui| {
+                self.menu_item(ui, Command::Undo);
+                self.menu_item(ui, Command::Redo);
+                ui.separator();
+                for command in [
+                    Command::Delete,
+                    Command::RippleDelete,
+                    Command::DeleteTimeSelection,
+                ] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::SelectAll);
+                ui.separator();
+                self.snap_switch(ui, None);
+                self.crossfade_switch(ui, None);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuEdit, menu.response.rect);
+            let menu = ui.menu_button("Вид", |ui| {
+                for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                ui.menu_button("Масштаб окна", zoom_menu);
+                self.spectrogram_switch(ui);
+                ui.separator();
+                self.menu_item(ui, Command::Mixer);
+                self.menu_item(ui, Command::Results);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuView, menu.response.rect);
+            let menu = ui.menu_button("Вставка", |ui| {
+                self.menu_item(ui, Command::Import);
+                ui.separator();
+                for command in [Command::Marker, Command::NamedMarker, Command::Region] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::NewTrack);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuInsert, menu.response.rect);
+            let menu = ui.menu_button("Элемент", |ui| {
+                for command in [Command::Split, Command::SplitAtSelection, Command::MoveToCursor] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::RenameItem);
+                self.menu_item(ui, Command::Normalize);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuItem, menu.response.rect);
+            let menu = ui.menu_button("Дорожка", |ui| {
+                for command in [Command::NewTrack, Command::RenameTrack, Command::RemoveTrack] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.menu_item(ui, Command::VolumeEnvelope);
+                self.menu_item(ui, Command::Effects);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuTrack, menu.response.rect);
+            let menu = ui.menu_button("Транспорт", |ui| {
+                for command in [
+                    Command::PlayStop,
+                    Command::StopReturn,
+                    Command::GoStart,
+                    Command::GoEnd,
+                    Command::GoToTime,
+                ] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                self.repeat_switch(ui, true);
+            });
+            anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
+            if self.lesson.is_some() {
+                let menu = ui.menu_button("Урок", |ui| self.lesson_menu(ui));
+                anchor::mark(ui.ctx(), Anchor::MenuLesson, menu.response.rect);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let output = self
+                    .editor
+                    .player()
+                    .output_name()
+                    .unwrap_or("нет выхода")
+                    .to_string();
+                ui.label(RichText::new(output).color(theme::TEXT_FAINT))
+                    .on_hover_text("Куда идёт звук");
+                let summary = ui
+                    .add(
+                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
+                anchor::mark(ui.ctx(), Anchor::ProjectInfo, summary.rect);
+                if summary.clicked() {
+                    self.open_project_settings();
+                }
+            });
+        });
+    }
+
+    /// Кнопка панели инструментов: значок, а в подсказке название команды и клавиши. Экранный
+    /// диктор и тесты зовут её коротким именем `name`.
+    fn tool(&mut self, ui: &mut Ui, rect: Rect, command: Command, name: &str, icon: Icon) {
+        if let Some(place) = tool_anchor(command) {
+            anchor::mark(ui.ctx(), place, rect);
+        }
+        let hint = match command.shortcut_text() {
+            Some(keys) => format!("{} ({keys})", self.label(command)),
+            None => self.label(command),
+        };
+        let enabled = self.enabled(command);
+        // огибающая — переключатель: кнопка горит, пока полоса огибающей выбранной дорожки открыта
+        let on = (command == Command::VolumeEnvelope).then(|| {
+            self.editor
+                .envelope_target()
+                .is_some_and(|track| self.editor.envelope_shown(track))
+        });
+        if tool_button(ui, rect, name, &hint, enabled, on, icon).clicked() {
+            let ctx = ui.ctx().clone();
+            self.run(command, &ctx);
+        }
+    }
+
+    /// Переключатель автокроссфейда: на панели инструментов кнопка (`place` — её место), которая
+    /// горит, пока он включён, в меню галочка.
+    fn crossfade_switch(&mut self, ui: &mut Ui, place: Option<Rect>) {
+        let on = self.editor.auto_crossfade();
+        let hint = format!(
+            "Автокроссфейд: стык после «Удалить выделенную область» сходится кроссфейдом {CROSSFADE_MS} мс, \
+             куски заходят друг на друга, и стык не щёлкает. Сейчас {}.",
+            if on { "включён" } else { "выключен" }
+        );
+        let clicked = match place {
+            Some(rect) => {
+                anchor::mark(ui.ctx(), Anchor::ToolCrossfade, rect);
+                tool_button(ui, rect, "Кроссфейд", &hint, true, Some(on), Icon::Crossfade).clicked()
+            }
+            None => {
+                let mut checked = on;
+                ui.checkbox(&mut checked, "Автокроссфейд на стыках")
+                    .on_hover_text(hint)
+                    .clicked()
+            }
+        };
+        if clicked {
+            self.editor.set_auto_crossfade(!on);
+        }
+    }
+
+    /// Спектрограмма вместо волны: галочка в меню «Вид».
+    fn spectrogram_switch(&mut self, ui: &mut Ui) {
+        let on = self.editor.spectrogram();
+        let mut checked = on;
+        let response = ui
+            .checkbox(&mut checked, "Спектрограмма вместо волны")
+            .on_hover_text(
+                "Спектрограмма (Spectrogram): по высоте частоты, внизу низкие, вверху высокие; чем ярче, \
+                 тем громче. Звон микрофона — яркая черта поперёк записи, гул сети — черта у самого низа. \
+                 Частота под указателем видна рядом с ним",
+            );
+        if response.clicked() {
+            self.editor.set_spectrogram(!on);
+        }
+    }
+
+    /// Повтор: кнопка со стрелкой по кругу у пуска или галочка в меню «Транспорт».
+    fn repeat_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+        let on = self.editor.repeat();
+        let hint = format!(
+            "Повтор (R): звук идёт по кругу в выделенном времени, а без выделения — по всему проекту. \
+             Сейчас {}.",
+            if on { "включён" } else { "выключен" }
+        );
+        let clicked = if in_menu {
+            let mut checked = on;
+            ui.checkbox(&mut checked, "Повтор по кругу")
+                .on_hover_text(hint)
+                .clicked()
+        } else {
+            let button = transport_button(ui, "Повтор", &hint, on.then_some(theme::TOGGLE_ON), Icon::Repeat);
+            anchor::mark(ui.ctx(), Anchor::Repeat, button.rect);
+            button.clicked()
+        };
+        if clicked {
+            self.editor.set_repeat(!on);
+        }
+    }
+
+    /// Открыть поле в часах транспорта: в нём прежнее время, выделенное целиком, поверх него
+    /// набирают новое.
+    fn open_clock(&mut self) {
+        let text = format_clock(self.editor.now());
+        self.clock = Some(ClockEdit {
+            text: text.clone(),
+            fresh: true,
+            was: text,
+        });
+    }
+
+    /// Часы транспорта: место курсора, а во время звука — место, которое звучит. Двойной щелчок
+    /// по ним или Ctrl+J открывает поле, в котором набирают время курсора. Enter или щелчок мимо
+    /// поля ставят курсор, Escape оставляет его на месте.
+    fn clock(&mut self, ui: &mut Ui, playing: bool) {
+        let font = FontId::monospace(20.0);
+        if let Some(edit) = self.clock.as_mut() {
+            let mut output = egui::TextEdit::singleline(&mut edit.text)
+                .font(font)
+                .desired_width(132.0)
+                .char_limit(16)
+                .hint_text("12:34")
+                .show(ui);
+            if edit.fresh {
+                edit.fresh = false;
+                output.response.request_focus();
+                let all = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(edit.text.chars().count()),
+                );
+                output.state.cursor.set_char_range(Some(all));
+                output.state.store(ui.ctx(), output.response.id);
+            }
+            if output.response.lost_focus() {
+                let escaped = ui.input(|i| i.key_pressed(Key::Escape));
+                if let Some(edit) = self.clock.take() {
+                    if !escaped && edit.text.trim() != edit.was {
+                        self.editor.go_to_typed(&edit.text);
+                    }
+                }
+            }
+            return;
+        }
+        let response = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(format_clock(self.editor.now()))
+                        .font(font)
+                        .color(if playing { theme::PLAYHEAD } else { theme::TEXT }),
+                )
+                .sense(Sense::click()),
+            )
+            .on_hover_text(
+                "Место курсора, а во время звука — место, которое звучит. Двойной щелчок (или Ctrl+J) — \
+                 набрать время",
+            );
+        if response.double_clicked() {
+            self.open_clock();
+        }
+    }
+
+    /// Микшер: кнопка в строке транспорта, которая горит, пока он открыт.
+    fn mixer_switch(&mut self, ui: &mut Ui) {
+        let on = self.editor.mixer_open();
+        let button = Button::new("Микшер")
+            .selected(on)
+            .min_size(vec2(72.0, TRANSPORT_BUTTON.y));
+        let response = ui.add(button).on_hover_text(
+            "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, слева мастер",
+        );
+        anchor::mark(ui.ctx(), Anchor::MixerButton, response.rect);
+        if response.clicked() {
+            self.editor.set_mixer_open(!on);
+        }
+    }
+
+    /// Открыть окно «Параметры проекта» (Alt+Enter). Что его открывали, видно в журнале занятия.
+    fn open_project_settings(&mut self) {
+        self.settings = Some(ProjectSettings {
+            rate: self.editor.project().sample_rate,
+        });
+        self.editor.note("project-settings");
+    }
+
+    /// Открыто ли окно «Параметры проекта».
+    pub fn project_settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Окно «Параметры проекта»: частота проекта, с которой выходит готовый файл, и частоты его
+    /// записей. «ОК» или Enter записывают выбранное, «Отмена» или Escape закрывают окно как было.
+    fn project_settings(&mut self, ctx: &egui::Context) {
+        let Some(settings) = self.settings.as_mut() else {
+            return;
+        };
+        let project = self.editor.project();
+        let mut rates: Vec<(u32, &str)> = RATES.to_vec();
+        if !rates.iter().any(|(rate, _)| *rate == project.sample_rate) {
+            // частота, которую дала первая запись, а в списке её нет
+            rates.push((project.sample_rate, "как у первой записи проекта"));
+            rates.sort_unstable();
+        }
+        let mut answer = None;
+        let modal = egui::Modal::new(egui::Id::unique("project-settings")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Параметры проекта");
+            ui.add_space(8.0);
+            ui.label(RichText::new("Частота дискретизации").strong());
+            for (rate, why) in &rates {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut settings.rate, *rate, rate_text(*rate));
+                    ui.label(RichText::new(*why).color(theme::TEXT_DIM));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "С этой частотой выходит готовый файл: WAV, 24 бита, стерео. Записи с другой частотой \
+                     пересчитываются при сведении, на ленте ничего не сдвигается.",
+                )
+                .color(theme::TEXT_DIM),
+            );
+            if !project.sources.is_empty() {
+                ui.add_space(10.0);
+                ui.label(RichText::new("Записи проекта").strong());
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for source in &project.sources {
+                        let name = Path::new(&source.path)
+                            .file_name()
+                            .map_or_else(|| source.path.clone(), |n| n.to_string_lossy().into_owned());
+                        let how = if source.sample_rate == settings.rate {
+                            "как у проекта"
+                        } else {
+                            "пересчитывается"
+                        };
+                        ui.label(format!("{name}: {}, {how}", rate_text(source.sample_rate)));
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("ОК").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Отмена").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() {
+            if modal.should_close() {
+                answer = Some(false);
+            } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                answer = Some(true);
+            }
+        }
+        match answer {
+            Some(true) => {
+                let rate = settings.rate;
+                self.settings = None;
+                self.editor.set_project_rate(rate);
+            }
+            Some(false) => self.settings = None,
+            None => {}
+        }
+    }
+
+    /// Привязка: кнопка на панели инструментов (`place` — её место) или галочка в меню «Правка».
+    fn snap_switch(&mut self, ui: &mut Ui, place: Option<Rect>) {
+        let on = self.editor.snap();
+        let hint = format!(
+            "Привязка: края элементов, маркеры, регионы, края выделения и курсор после щелчка по \
+             линейке прилипают к маркерам, краям регионов и элементов, курсору и началу проекта. \
+             Alt на время жеста меняет её. Сейчас {}.",
+            if on {
+                "включена"
+            } else {
+                "выключена"
+            }
+        );
+        let clicked = match place {
+            Some(rect) => {
+                anchor::mark(ui.ctx(), Anchor::ToolSnap, rect);
+                tool_button(ui, rect, "Привязка", &hint, true, Some(on), Icon::Snap).clicked()
+            }
+            None => {
+                let mut checked = on;
+                ui.checkbox(&mut checked, "Привязка к маркерам и краям")
+                    .on_hover_text(hint)
+                    .clicked()
+            }
+        };
+        if clicked {
+            self.editor.set_snap(!on);
+        }
+    }
+
+    /// Панель инструментов в углу над панелями дорожек: две строки значков, как в привычных
+    /// звуковых редакторах. Вверху проект, отмена, импорт и экспорт, внизу правка на ленте.
+    /// Название и клавиши каждой кнопки — в подсказке под указателем.
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        anchor::mark(ui.ctx(), Anchor::Toolbar, area);
+        ui.painter().rect_filled(area, 0.0, theme::BAR);
+        let step = TOOL_SIZE + TOOL_GAP;
+        let grid = vec2(8.0 * step - TOOL_GAP, 2.0 * step - TOOL_GAP);
+        let origin = (area.center() - grid / 2.0).round();
+        let place = |column: usize, row: usize| {
+            Rect::from_min_size(
+                origin + vec2(column as f32 * step, row as f32 * step),
+                vec2(TOOL_SIZE, TOOL_SIZE),
+            )
+        };
+        let top = [
+            (Command::New, "Новый проект", Icon::New),
+            (Command::Open, "Открыть проект", Icon::Open),
+            (Command::Save, "Сохранить проект", Icon::Save),
+            (
+                Command::ProjectSettings,
+                "Параметры проекта",
+                Icon::ProjectSettings,
+            ),
+            (Command::Undo, "Отменить", Icon::Undo),
+            (Command::Redo, "Вернуть", Icon::Redo),
+            (Command::Import, "Импорт", Icon::Import),
+            (Command::Export, "Экспорт", Icon::Export),
+        ];
+        for (column, (command, name, icon)) in top.into_iter().enumerate() {
+            self.tool(ui, place(column, 0), command, name, icon);
+        }
+        self.snap_switch(ui, Some(place(0, 1)));
+        self.crossfade_switch(ui, Some(place(1, 1)));
+        let bottom = [
+            (Command::Split, "Разрезать", Icon::Split),
+            (Command::Delete, "Удалить", Icon::Delete),
+            (Command::DeleteTimeSelection, "Удалить область", Icon::DeleteTime),
+            (Command::Marker, "Маркер", Icon::Marker),
+            (Command::Region, "Регион", Icon::Region),
+            (Command::VolumeEnvelope, "Огибающая", Icon::Envelope),
+        ];
+        for (column, (command, name, icon)) in bottom.into_iter().enumerate() {
+            self.tool(ui, place(column + 2, 1), command, name, icon);
+        }
+    }
+
+    /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
+    fn zoom_buttons(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect();
+        anchor::mark(ui.ctx(), Anchor::Zoom, area);
+        ui.painter().rect_filled(area, 0.0, theme::PANEL);
+        let mut left = area.left() + 3.0;
+        for (command, name, icon) in [
+            (Command::ZoomOut, "Мельче", Icon::ZoomOut),
+            (Command::ZoomIn, "Крупнее", Icon::ZoomIn),
+            (Command::ZoomFit, "Весь проект", Icon::ZoomFit),
+        ] {
+            let rect =
+                Rect::from_min_size(pos2(left, area.center().y - ZOOM_BUTTON.y / 2.0), ZOOM_BUTTON).round();
+            self.tool(ui, rect, command, name, icon);
+            left += ZOOM_BUTTON.x + 2.0;
+        }
+    }
+
+    /// Строка транспорта под дорожками: кнопки, часы, выделение времени; справа сообщение
+    /// редактора, ход экспорта и кнопка микшера.
+    fn transport(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let playing = self.editor.playing();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let home = transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart);
+            anchor::mark(&ctx, Anchor::Home, home.rect);
+            if home.clicked() {
+                self.run(Command::GoStart, &ctx);
+            }
+            let stop = transport_button(
+                ui,
+                "Стоп",
+                "Стоп (Shift+Пробел): звук останавливается, курсор возвращается туда, откуда начали слушать",
+                None,
+                Icon::Stop,
+            );
+            anchor::mark(&ctx, Anchor::Stop, stop.rect);
+            if stop.clicked() && playing {
+                self.run(Command::StopReturn, &ctx);
+            }
+            let play = transport_button(
+                ui,
+                "Пуск",
+                "Пуск (Пробел)",
+                playing.then_some(theme::PLAYHEAD.gamma_multiply(0.35)),
+                Icon::Play,
+            );
+            anchor::mark(&ctx, Anchor::Play, play.rect);
+            if play.clicked() && !playing {
+                self.run(Command::PlayStop, &ctx);
+            }
+            if playing {
+                // звук пошёл (кнопкой, пробелом или из меню): пауза кончилась
+                self.paused_at = None;
+            }
+            let paused = self.paused_at.is_some_and(|at| at == self.editor.cursor());
+            let pause = transport_button(
+                ui,
+                "Пауза",
+                "Пауза (Пробел): звук останавливается, курсор остаётся на месте. Второе нажатие, \
+                 как и пуск, продолжает отсюда",
+                paused.then_some(theme::TOGGLE_ON),
+                Icon::Pause,
+            );
+            anchor::mark(&ctx, Anchor::Pause, pause.rect);
+            if pause.clicked() {
+                if playing {
+                    self.run(Command::PlayStop, &ctx);
+                    self.paused_at = Some(self.editor.cursor());
+                } else if paused {
+                    self.paused_at = None;
+                    self.run(Command::PlayStop, &ctx);
+                }
+            }
+            self.repeat_switch(ui, false);
+            let end = transport_button(ui, "В конец", "В конец (End)", None, Icon::ToEnd);
+            anchor::mark(&ctx, Anchor::End, end.rect);
+            // все кнопки транспорта вместе: от «В начало» до «В конец»
+            anchor::mark(&ctx, Anchor::Transport, home.rect.union(end.rect));
+            if end.clicked() {
+                self.run(Command::GoEnd, &ctx);
+            }
+            ui.add_space(10.0);
+            self.clock_box(ui, playing);
+            // выделение времени числами, если в строке на него хватает места: рядом с панелью
+            // урока окно бывает узким, и тогда выделение видно только на линейке
+            let room = ui.available_width();
+            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + NOTICE_ROOM {
+                ui.add_space(10.0);
+                self.selection_fields(ui);
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.mixer_switch(ui);
+                if let Some(progress) = self.editor.export_progress() {
+                    if ui.button("Отмена").clicked() {
+                        self.editor.cancel_export();
+                    }
+                    let stage = match self.editor.export_stage() {
+                        Some(ExportStage::Measuring) => "Измерение",
+                        _ => "Экспорт",
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(160.0)
+                            .text(format!("{stage}: {:.0}%", progress * 100.0)),
+                    );
+                }
+                if let Some(progress) = self.editor.collect_progress() {
+                    if ui
+                        .button("Отмена")
+                        .on_hover_text("Остановить копирование записей")
+                        .clicked()
+                    {
+                        self.editor.cancel_collect();
+                    }
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(160.0)
+                            .text(format!("Копирование: {:.0}%", progress * 100.0)),
+                    );
+                }
+                // сообщение занимает всё место, что осталось между часами и правым краем
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(notice) = self.editor.notice() {
+                        let color = match notice.kind {
+                            NoticeKind::Info => theme::TEXT_DIM,
+                            NoticeKind::Warning => theme::WARNING,
+                            NoticeKind::Error => theme::ERROR,
+                        };
+                        ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate())
+                            .on_hover_text(&notice.text);
+                    }
+                });
+            });
+        });
+    }
+
+    /// Табло часов: подпись и время курсора крупными цифрами.
+    fn clock_box(&mut self, ui: &mut Ui, playing: bool) {
+        let (rect, _) = ui.allocate_exact_size(vec2(CLOCK_WIDTH, 40.0), Sense::hover());
+        anchor::mark(ui.ctx(), Anchor::Clock, rect);
+        let painter = ui.painter_at(rect.expand(1.0));
+        painter.rect(
+            rect,
+            4.0,
+            theme::WELL,
+            Stroke::new(1.0, theme::FIELD_EDGE),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.left_top() + vec2(9.0, 4.0),
+            Align2::LEFT_TOP,
+            "ПОЗИЦИЯ",
+            FontId::proportional(9.0),
+            theme::TEXT_FAINT,
+        );
+        let mut inside = ui.new_child(
+            UiBuilder::new()
+                .id_salt("clock")
+                .max_rect(Rect::from_min_max(
+                    rect.min + vec2(8.0, 13.0),
+                    rect.max - vec2(6.0, 1.0),
+                ))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        self.clock(&mut inside, playing);
+    }
+
+    /// Выделение времени числами: начало, конец и длина. Без выделения — прочерки.
+    fn selection_fields(&mut self, ui: &mut Ui) {
+        let label = ui.label(RichText::new("Выделение").size(11.5).color(theme::TEXT_DIM));
+        let mut place = label.rect;
+        let span = self.editor.time_selection();
+        let values = [
+            ("Начало выделения", span.map(|(from, _)| from)),
+            ("Конец выделения", span.map(|(_, to)| to)),
+            ("Длина выделения", span.map(|(from, to)| to - from)),
+        ];
+        for (name, value) in values {
+            let text = value.map_or_else(|| "—".to_string(), format_clock);
+            let (rect, response) = ui.allocate_exact_size(vec2(TIME_FIELD_WIDTH, 24.0), Sense::hover());
+            place = place.union(rect);
+            response.widget_info(|| {
+                let mut info = WidgetInfo::labeled(Role::Label, true, name);
+                info.current_text_value = Some(text.clone());
+                info
+            });
+            let painter = ui.painter_at(rect.expand(1.0));
+            painter.rect(
+                rect,
+                3.0,
+                theme::WELL,
+                Stroke::new(1.0, theme::FIELD_EDGE),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &text,
+                FontId::monospace(12.0),
+                if value.is_some() {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_FAINT
+                },
+            );
+            response.on_hover_text(name);
+        }
+        anchor::mark(ui.ctx(), Anchor::Selection, place);
+    }
+}
+
+/// Место окна у кнопки панели инструментов: на него показывает подсказка урока.
+fn tool_anchor(command: Command) -> Option<Anchor> {
+    Some(match command {
+        Command::New => Anchor::ToolNew,
+        Command::Open => Anchor::ToolOpen,
+        Command::Save => Anchor::ToolSave,
+        Command::ProjectSettings => Anchor::ToolSettings,
+        Command::Undo => Anchor::ToolUndo,
+        Command::Redo => Anchor::ToolRedo,
+        Command::Import => Anchor::ToolImport,
+        Command::Export => Anchor::ToolExport,
+        Command::Split => Anchor::ToolSplit,
+        Command::Delete => Anchor::ToolDelete,
+        Command::DeleteTimeSelection => Anchor::ToolDeleteArea,
+        Command::Marker => Anchor::ToolMarker,
+        Command::Region => Anchor::ToolRegion,
+        Command::VolumeEnvelope => Anchor::ToolEnvelope,
+        _ => return None,
+    })
+}
+
+/// Кнопка панели инструментов и её значок.
+const TOOL_SIZE: f32 = 26.0;
+const TOOL_GAP: f32 = 4.0;
+/// Кнопка масштаба у полосы прокрутки.
+const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
+/// Кнопка транспорта.
+const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(36.0, 30.0);
+/// Ширина табло часов.
+const CLOCK_WIDTH: f32 = 150.0;
+/// Ширина поля начала, конца или длины выделения.
+const TIME_FIELD_WIDTH: f32 = 76.0;
+/// Сколько места в строке транспорта занимает выделение: подпись и три поля.
+const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
+/// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
+const MIXER_BUTTON_ROOM: f32 = 90.0;
+const NOTICE_ROOM: f32 = 160.0;
+
+/// Какую долю окна по ширине занимает панель урока, когда её открывают, и её пределы.
+const LESSON_SHARE: f32 = 0.36;
+const LESSON_MIN_WIDTH: f32 = 380.0;
+const LESSON_MAX_WIDTH: f32 = 760.0;
+
+/// Масштаб всего окна: как Ctrl+плюс в браузере.
+fn zoom_menu(ui: &mut Ui) {
+    let now = ui.ctx().zoom_factor();
+    for zoom in prefs::ZOOMS {
+        let text = format!("{:.0} %", zoom * 100.0);
+        if ui.radio((now - zoom).abs() < 0.01, text).clicked() {
+            ui.ctx().set_zoom_factor(zoom);
+        }
+    }
+    ui.separator();
+    ui.label(
+        RichText::new("Ctrl+плюс — крупнее, Ctrl+минус — мельче")
+            .small()
+            .color(theme::TEXT_DIM),
+    );
+}
+
+/// Сколько мест щелчков показывает окно измерений.
+const CLICKS_SHOWN: usize = 4;
+/// Сколько звонов показывает окно измерений.
+const RINGS_SHOWN: usize = 3;
+
+impl EditorApp {
+    /// Окно с измерениями готового файла: что на самом деле легло на диск.
+    fn results(&mut self, ctx: &egui::Context) {
+        let count = self.editor.export_count();
+        if count != self.results_seen {
+            // новый готовый файл показывает свои измерения сам
+            self.results_seen = count;
+            self.results_open = true;
+        }
+        let Some(exported) = self.editor.last_export() else {
+            self.results_open = false;
+            return;
+        };
+        if !self.results_open {
+            return;
+        }
+        let mut open = true;
+        let mut jump = None;
+        // над строкой транспорта, у правого края
+        let corner = ctx.content_rect().right_bottom() - vec2(14.0, 68.0);
+        egui::Window::new("Готовый файл")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .default_pos(corner)
+            .show(ctx, |ui| jump = results_table(ui, exported));
+        self.results_open = open;
+        if let Some(time) = jump {
+            self.editor.set_cursor(time);
+            let width = self.editor.lane_width;
+            self.editor.view.reveal(time, width);
+        }
+    }
+}
+
+/// Секунды для показа: два знака и запятая.
+fn seconds_text(seconds: f64) -> String {
+    format!("{seconds:.2} с").replace('.', ",")
+}
+
+/// Частота для показа: «440 Гц», «2,5 кГц».
+fn hertz_text(hz: f64) -> String {
+    if hz >= 1000.0 {
+        format!("{:.1} кГц", hz / 1000.0).replace('.', ",")
+    } else {
+        format!("{} Гц", hz.round())
+    }
+}
+
+/// Строки окна измерений. Возвращает место щелчка, на которое нажали: туда нужно поставить курсор.
+fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
+    let mut jump = None;
+    let name = exported
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    ui.label(RichText::new(name).strong())
+        .on_hover_text(exported.path.display().to_string());
+    ui.add_space(4.0);
+    let row = |ui: &mut Ui, name: &str, hint: &str, value: RichText| {
+        ui.label(RichText::new(name).color(theme::TEXT_DIM))
+            .on_hover_text(hint);
+        ui.label(value);
+        ui.end_row();
+    };
+    egui::Grid::new("results")
+        .num_columns(2)
+        .spacing(vec2(18.0, 5.0))
+        .show(ui, |ui| {
+            row(ui, "Длина", "Длина готового файла", format_clock(exported.length).into());
+            let Ok(measure) = &exported.measure else {
+                return;
+            };
+            row(
+                ui,
+                "Громкость",
+                "Громкость всего файла по EBU R 128 (интегральная)",
+                format!("{} LUFS", db_text(measure.lufs_integrated as f32)).into(),
+            );
+            row(
+                ui,
+                "Истинный пик",
+                "Наибольшее значение волны, считая и то, что между сэмплами",
+                format!("{} dBTP", db_text(measure.true_peak_db as f32)).into(),
+            );
+            let clipping = if measure.clip_runs == 0 {
+                RichText::new("нет")
+            } else {
+                RichText::new(format!(
+                    "мест: {}, сэмплов: {}",
+                    measure.clip_runs, measure.clipped_samples
+                ))
+                .color(theme::WARNING)
+            };
+            row(
+                ui,
+                "Перегруз",
+                "Места, где два и больше сэмплов подряд стоят на полной шкале",
+                clipping,
+            );
+            row(
+                ui,
+                "Тишина в начале",
+                "Сколько секунд в начале файла тише −60 дБFS",
+                seconds_text(measure.leading_silence).into(),
+            );
+            row(
+                ui,
+                "Тишина в конце",
+                "Сколько секунд в конце файла тише −60 дБFS",
+                seconds_text(measure.trailing_silence).into(),
+            );
+            ui.label(RichText::new("Щелчки").color(theme::TEXT_DIM))
+                .on_hover_text(
+                    "Разрывы волны: стык или начало звука без фейда. Нажмите на время, чтобы поставить туда курсор.",
+                );
+            if measure.clicks == 0 {
+                ui.label("нет");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(measure.clicks.to_string()).color(theme::WARNING));
+                    for seconds in measure.click_times.iter().take(CLICKS_SHOWN) {
+                        let time = Time::from_secs_f64(*seconds);
+                        if ui.link(format_clock(time)).clicked() {
+                            jump = Some(time);
+                        }
+                    }
+                    if measure.clicks > CLICKS_SHOWN {
+                        ui.label("…");
+                    }
+                });
+            }
+            ui.end_row();
+            row(
+                ui,
+                "Фон",
+                "Уровень пауз: десятая доля самых тихих окон по 100 мс между началом и концом звука",
+                format!("{} дБFS", db_text(measure.noise_floor_db as f32)).into(),
+            );
+            // гул, который тише фона на 12 дБ и больше, не слышен: в паузах шум, а не сеть
+            let hum = if measure.hum_db.is_finite() && measure.hum_db > measure.noise_floor_db - 12.0 {
+                format!("{} дБFS, {} Гц", db_text(measure.hum_db as f32), measure.hum_hz)
+            } else {
+                "нет".to_string()
+            };
+            row(
+                ui,
+                "Гул сети",
+                "50 или 60 Гц с призвуками в самых тихих местах, там же, где считается фон",
+                hum.into(),
+            );
+            row(
+                ui,
+                "Полоса речи",
+                "Доля 1–4 кГц во всём звуке: здесь живёт разборчивость. Просела — голос стал глухим",
+                format!("{} дБ", db_text(measure.speech_band_db as f32)).into(),
+            );
+            ui.label(RichText::new("Звон").color(theme::TEXT_DIM))
+                .on_hover_text(
+                    "Узкий свист, который стоит на одной частоте: микрофон завёлся. Нажмите на время, чтобы поставить туда курсор.",
+                );
+            if measure.ring_count == 0 {
+                ui.label("нет");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(measure.ring_count.to_string()).color(theme::WARNING));
+                    for ring in measure.rings.iter().take(RINGS_SHOWN) {
+                        let time = Time::from_secs_f64(ring.at);
+                        let text = format!("{} на {}", hertz_text(ring.hz), format_clock(time));
+                        let link = ui.link(text).on_hover_text(format!(
+                            "{} дБFS, {}",
+                            db_text(ring.db as f32),
+                            seconds_text(ring.dur)
+                        ));
+                        if link.clicked() {
+                            jump = Some(time);
+                        }
+                    }
+                    if measure.ring_count > RINGS_SHOWN {
+                        ui.label("…");
+                    }
+                });
+            }
+            ui.end_row();
+        });
+    if let Err(why) = &exported.measure {
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Измерения нет: {why}.")).color(theme::WARNING));
+    }
+    jump
+}
+
+impl Drop for EditorApp {
+    /// Окно закрылось посреди урока: занятие кончается, сохраняет работу ученика и оставляет
+    /// отчёт. После внутренней ошибки этого не делается: проекту в памяти уже нельзя верить, а
+    /// всё, что ученик успел сделать, есть в логе занятия.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(lesson) = &mut self.lesson {
+            lesson.finish(&mut self.editor, "окно закрыто");
+        }
+        // окно закрыли как обычно: о несохранённом уже спросили, копия больше не нужна
+        self.editor.discard_copy();
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+/// Цвет значка: маркеры и регионы цвета маркеров, огибающая цвета огибающей, пуск зелёный.
+fn tint(icon: Icon) -> Color32 {
+    match icon {
+        Icon::Marker | Icon::Region => theme::MARKER,
+        Icon::Envelope => theme::ENVELOPE,
+        Icon::Play => theme::PLAYHEAD,
+        _ => theme::TEXT,
+    }
+}
+
+/// Квадратная кнопка со значком на месте `rect`. `name` — имя для экранного диктора и тестов,
+/// `hint` — подсказка под указателем. `on` — у переключателя: включён ли он (тогда кнопка синяя).
+fn tool_button(
+    ui: &mut Ui,
+    rect: Rect,
+    name: &str,
+    hint: &str,
+    enabled: bool,
+    on: Option<bool>,
+    icon: Icon,
+) -> Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let response = ui.interact(rect, ui.scope_id().with(("tool", name)), sense);
+    response.widget_info(|| match on {
+        Some(on) => WidgetInfo::selected(Role::Button, enabled, on, name),
+        None => WidgetInfo::labeled(Role::Button, enabled, name),
+    });
+    let lit = on == Some(true);
+    let fill = if lit {
+        theme::TOGGLE_ON
+    } else if enabled && response.is_pointer_button_down_on() {
+        theme::BUTTON_DOWN
+    } else if enabled && response.hovered() {
+        theme::BUTTON_HOVER
+    } else {
+        theme::TOOL
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, fill);
+    let side = (rect.width().min(rect.height()) - 8.0).clamp(10.0, 16.0);
+    let color = if !enabled {
+        theme::TEXT_FAINT
+    } else if lit {
+        Color32::WHITE
+    } else {
+        tint(icon)
+    };
+    icons::paint(
+        &painter,
+        Rect::from_center_size(rect.center(), vec2(side, side)),
+        icon,
+        color,
+    );
+    response.on_hover_text(hint)
+}
+
+/// Кнопка транспорта со значком. `fill` — цвет кнопки, пока она горит: пуск, пока звук идёт,
+/// пауза, пока звук на ней стоит, повтор, пока он включён.
+fn transport_button(ui: &mut Ui, name: &str, hint: &str, fill: Option<Color32>, icon: Icon) -> Response {
+    let (rect, response) = ui.allocate_exact_size(TRANSPORT_BUTTON, Sense::click());
+    // повтор и пауза — переключатели: горят, пока включены
+    let switch = matches!(icon, Icon::Repeat | Icon::Pause);
+    response.widget_info(|| {
+        if switch {
+            WidgetInfo::selected(Role::Button, true, fill.is_some(), name)
+        } else {
+            WidgetInfo::labeled(Role::Button, true, name)
+        }
+    });
+    let color = match fill {
+        Some(fill) => fill,
+        None if response.is_pointer_button_down_on() => theme::BUTTON_DOWN,
+        None if response.hovered() => theme::BUTTON_HOVER,
+        None => theme::BUTTON,
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, color);
+    let icon_color = if switch && fill.is_some() {
+        Color32::WHITE
+    } else {
+        tint(icon)
+    };
+    icons::paint(
+        &painter,
+        Rect::from_center_size(rect.center(), vec2(16.0, 16.0)),
+        icon,
+        icon_color,
+    );
+    response.on_hover_text(hint)
+}
