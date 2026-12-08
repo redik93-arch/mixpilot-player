@@ -2,12 +2,12 @@
 //! программе в ответ на щелчки и клавиши.
 
 use crate::account::{self, Forget, SignIn};
-use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server};
+use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server, StandCall};
 use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setting, Status, Video};
 use crate::prefs::{Prefs, StartState};
 use crate::video::{self, LessonVideo};
-use crate::{courses, issue, media, screens, selfcheck, steps, tablet, timeline, update};
+use crate::{courses, issue, media, screens, selfcheck, stand, steps, tablet, timeline, update};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
@@ -28,8 +28,9 @@ const BARS_COMFORT: f32 = 110.0;
 /// программе; дольше — остаётся кнопка «Открыть страницу в браузере».
 const HANDOFF_WAIT: Duration = Duration::from_secs(25);
 
-/// Стенд и курс «Звукоредактор» пока ведёт страница ученика в браузере: окно просит программу
-/// открыть её и уступает ей место — закрывается, когда страница подключилась.
+/// Курс «Звукоредактор» пока ведёт страница ученика в браузере, а стенд — если ученик сам
+/// попросил: окно просит программу открыть её и уступает ей место — закрывается, когда страница
+/// подключилась.
 #[derive(Debug, Default)]
 pub(crate) struct Handoff {
     /// Для какого режима окно попросило страницу: режим сменили — просит снова.
@@ -144,6 +145,12 @@ pub(crate) enum Action {
     /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
     /// в курсе «Звукоредактор».
     Setting(Setting, String),
+    /// Настройка со стартового экрана стенда: чем играть записи, адрес пульта.
+    Stand(StandCall),
+    /// Открыть поле адреса пульта с этим адресом или закрыть его (`None`).
+    EditMixerHost(Option<String>),
+    /// Вести стенд на странице ученика в браузере, как раньше: до следующего запуска MixPilot.
+    ToBrowser,
     Seek(f64),
     TogglePlay,
     Step(i32),
@@ -236,12 +243,14 @@ pub struct StudentApp {
     pub(crate) tablet: tablet::Board,
     /// «Проверить стенд».
     pub(crate) check: selfcheck::Board,
+    /// Стенд: адрес пульта, чем играть записи.
+    pub(crate) stand: stand::Board,
     /// Окно «Сообщить о проблеме», пока оно открыто.
     pub(crate) issue: Option<issue::Dialog>,
-    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или стенд
+    /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
     /// открылся на странице в браузере.
     quit: bool,
-    /// Окно открывает страницу ученика для стенда и «Звукоредактора».
+    /// Окно открывает страницу ученика для «Звукоредактора» (и для стенда, если ученик попросил).
     pub(crate) handoff: Handoff,
     /// Чем запустить MixPilot, если окно открыли без него.
     starter: Option<Starter>,
@@ -315,6 +324,7 @@ impl StudentApp {
             media: media::Board::default(),
             tablet: tablet::Board::default(),
             check: selfcheck::Board::default(),
+            stand: stand::Board::default(),
             issue: None,
             quit: false,
             handoff: Handoff::default(),
@@ -369,9 +379,17 @@ impl StudentApp {
         self.quit
     }
 
-    /// Дома, без пульта: этот режим окно и ведёт.
+    /// Дома, без пульта: окно и есть пульт урока.
     pub(crate) fn home(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.home)
+    }
+
+    /// Урок звукооператора ведёт это окно: дома и на стенде, если ученик не попросил страницу в
+    /// браузере.
+    pub(crate) fn leads(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.home || (s.stand() && !self.stand.to_browser))
     }
 
     /// Урок звукооператора идёт.
@@ -496,6 +514,7 @@ impl StudentApp {
                     self.sign_in.busy = None;
                     self.journal_busy = false;
                     self.tablet.busy = false;
+                    self.stand.host_busy = false;
                     if let Some(dialog) = &mut self.issue {
                         dialog.busy = false;
                     }
@@ -555,6 +574,7 @@ impl StudentApp {
                 self.journal_error = result.err();
             }
             Event::Done(Request::Call(call), result) => self.called(call, result),
+            Event::Done(Request::Stand(call), result) => self.stand_saved(call, result),
             Event::Done(Request::SendIssue(_), result) => {
                 if let Some(dialog) = &mut self.issue {
                     dialog.busy = false;
@@ -581,6 +601,35 @@ impl StudentApp {
             }
             Event::Check(event) => self.check.take(event),
             Event::Latency(ms) => self.check.add_window(selfcheck::latency_item(ms)),
+        }
+    }
+
+    /// Программа ответила на настройку стенда: плеер переключён (а REAPER, может быть, открыт и
+    /// держит звуковую карту пульта), адрес пульта сохранён — или почему нет.
+    fn stand_saved(&mut self, call: StandCall, result: Result<Value, String>) {
+        match call {
+            StandCall::Player(_) => {
+                self.saving = false;
+                match result {
+                    Ok(answer) => {
+                        if answer.get("reaperOpen").and_then(Value::as_bool) == Some(true) {
+                            self.stand.note = Some(stand::REAPER_OPEN.into());
+                        }
+                    }
+                    Err(why) => {
+                        self.wanted.remove(&Setting::StandPlayer);
+                        self.stand.note = Some(why);
+                    }
+                }
+                self.settle();
+            }
+            StandCall::MixerHost(_) => {
+                self.stand.host_busy = false;
+                match result {
+                    Ok(_) => self.stand.host = None,
+                    Err(why) => self.stand.host_error = Some(why),
+                }
+            }
         }
     }
 
@@ -616,10 +665,10 @@ impl StudentApp {
         }
     }
 
-    /// Стенд и «Звукоредактор» ведёт страница ученика: окно просит программу открыть её — так же,
-    /// как это делает MixPilot при запуске, окном браузера без адресной строки, — и закрывается,
-    /// когда страница подключилась: тогда окон ученика у программы два. Старая программа окон не
-    /// считает — у неё остаётся кнопка.
+    /// «Звукоредактор» (и стенд, если ученик попросил) ведёт страница ученика: окно просит
+    /// программу открыть её — так же, как это делает MixPilot при запуске, окном браузера без
+    /// адресной строки, — и закрывается, когда страница подключилась: тогда окон ученика у
+    /// программы два. Старая программа окон не считает — у неё остаётся кнопка.
     fn hand_off(&mut self, status: &Status) {
         let Some(windows) = status.windows else {
             return;
@@ -762,6 +811,27 @@ impl StudentApp {
                 self.wanted.insert(setting, value.clone());
                 self.server.request(Request::Setting(setting, value));
             }
+            Action::Stand(call) => {
+                match &call {
+                    // выбор виден сразу, пока программа переключает плеер
+                    StandCall::Player(value) => {
+                        self.saving = true;
+                        self.wanted.insert(Setting::StandPlayer, value.clone());
+                        self.stand.note = None;
+                    }
+                    StandCall::MixerHost(_) => {
+                        self.stand.host_busy = true;
+                        self.stand.host_error = None;
+                    }
+                }
+                self.server.request(Request::Stand(call));
+            }
+            Action::EditMixerHost(host) => {
+                self.stand.host_focus = host.is_some();
+                self.stand.host = host;
+                self.stand.host_error = None;
+            }
+            Action::ToBrowser => self.stand.to_browser = true,
             Action::Seek(pos) => self.seek(pos),
             Action::TogglePlay => {
                 let action = if self.playing() { "stop" } else { "play" };
@@ -952,12 +1022,14 @@ impl StudentApp {
         }
     }
 
-    /// Как показывать пульт урока: можно ли тянуть фейдеры и как подписан гейн.
+    /// Как показывать пульт урока: дома это сам пульт (можно ли тянуть фейдеры, говорит
+    /// программа), а на стенде он только показывает Ui24R, кроме гейна дорожки записи.
     pub(crate) fn mixer_setup(&self) -> mirror::Setup {
-        let status = self.status.as_ref();
+        let control = self.home();
         mirror::Setup {
-            faders: status.is_some_and(|s| s.mixer_set_db),
-            gain_offset: if self.home() { 24.0 } else { 0.0 },
+            control,
+            faders: control && self.status.as_ref().is_some_and(|s| s.mixer_set_db),
+            gain_offset: if control { 24.0 } else { 0.0 },
         }
     }
 
@@ -1048,7 +1120,7 @@ impl StudentApp {
     /// PageDown — к соседнему шагу.
     fn keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let mut actions = Vec::new();
-        if !self.running() || !self.home() || self.dialog_open() || ctx.egui_wants_keyboard_input() {
+        if !self.running() || !self.leads() || self.dialog_open() || ctx.egui_wants_keyboard_input() {
             return actions;
         }
         let pos = self.clock.now();
@@ -1123,6 +1195,16 @@ impl StudentApp {
                     .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ui, |ui| screens::status_bar(self, ui, &mut actions));
+        // стенд: Ui24R перестал получать звук с компьютера по USB
+        let alarm = self
+            .status
+            .as_ref()
+            .and_then(|s| s.usb_silent.map(|silent| (silent, s.own_player())));
+        if let Some((silent, own_player)) = alarm {
+            egui::Panel::top("usb-alarm")
+                .frame(stand::alarm_frame())
+                .show(ui, |ui| stand::usb_alarm(ui, &silent, own_player));
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1176,12 +1258,14 @@ impl StudentApp {
             if status.signed_in().is_some() {
                 self.want_lessons();
             }
-            // выбрали стенд снова — страница откроется снова
+            // выбрали «Звукоредактор» снова — страница откроется снова; стенд снова в окне
             self.handoff = Handoff::default();
+            self.stand = stand::Board::default();
             screens::mode_picker(self, ui, &status, actions);
             return;
         }
-        if !status.home || session.as_ref().is_some_and(Session::for_editor) {
+        let editor = status.editor || session.as_ref().is_some_and(Session::for_editor);
+        if editor || !self.leads() {
             self.hand_off(&status);
             screens::elsewhere(self, ui, &status, actions);
             return;
@@ -1264,7 +1348,7 @@ impl StudentApp {
                 // до первого старта путь к пульту — в подсказке над полосой
                 if started {
                     let above = ui.cursor().top();
-                    screens::mixer_hint(ui, self.mirror.is_some(), actions);
+                    screens::mixer_hint(ui, self.mirror.is_some(), self.home(), actions);
                     self.hint_height = ui.cursor().top() - above;
                 }
                 self.lesson_rest = Some(ui.cursor().top() - top - video - bars);

@@ -414,16 +414,19 @@ fn the_end_of_the_lesson() {
 }
 
 #[test]
-fn other_modes_stay_in_the_browser_for_now() {
+fn the_editor_course_stays_in_the_browser_for_now() {
+    // программа старше 0.11.0 окна не считает: страница сама не открывается, остаётся кнопка
     let mut test = window(None);
     test.hello(
-        status_with(json!({ "mode": "stand", "home": false, "homeSound": "browser" })),
+        status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null })),
         Value::Null,
         Value::Null,
     );
-    assert!(test.shows("со стендом Ui24R"));
-    assert!(test.shows("пульт: в порядке"));
-    assert!(!test.shows_part("звук"), "звук стенда в строке не показывается");
+    assert!(test.shows("звукоредактор"));
+    assert!(
+        !test.shows("пульт: в порядке"),
+        "у курса «Звукоредактор» огонька пульта нет"
+    );
     test.click("Открыть страницу в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
     test.click("Сменить режим");

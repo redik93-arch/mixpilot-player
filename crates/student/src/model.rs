@@ -88,6 +88,27 @@ pub struct Status {
     /// Сколько окон ученика сейчас открыто: это окно, страницы ученика в браузере. Нет поля —
     /// программа старая и окна не считает.
     pub windows: Option<u32>,
+    /// Адрес пульта Ui24R стенда, как он записан в настройках программы.
+    pub mixer_host: Option<String>,
+    /// Стенд: записи играют, а пульт не получает звук с компьютера по USB. `None` — всё в
+    /// порядке.
+    pub usb_silent: Option<UsbSilent>,
+}
+
+/// Стенд: Ui24R перестал получать звук с компьютера по USB. Так бывает после сброса USB, и
+/// помогает только выключить пульт по питанию.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct UsbSilent {
+    /// С какого времени, мс от 1970 года по часам компьютера.
+    #[serde(deserialize_with = "or_default")]
+    pub since: f64,
+    /// Сколько входов пульта должны звучать.
+    #[serde(deserialize_with = "or_default")]
+    pub channels: u32,
+    /// Место записи, секунды.
+    #[serde(deserialize_with = "or_default")]
+    pub pos: f64,
 }
 
 /// Копия интерфейса Ui24R для планшета.
@@ -377,6 +398,18 @@ impl Status {
     /// Дома звук считает своя программа MixPilot: окну ученика больше ничего не нужно.
     pub fn native_sound(&self) -> bool {
         self.home_sound.as_deref() == Some("native")
+    }
+
+    /// Занимаемся со стендом: настоящий пульт Ui24R, записи играет свой плеер MixPilot или
+    /// REAPER. Пробный режим со стендом (пульт и плеер ненастоящие) — тоже стенд.
+    pub fn stand(&self) -> bool {
+        self.mode.is_some() && !self.home && !self.editor
+    }
+
+    /// Записи стенда играет свой плеер MixPilot, а не REAPER: у программы есть его звуковая
+    /// карта (или слова, почему она не открылась).
+    pub fn own_player(&self) -> bool {
+        self.audio.is_some()
     }
 
     /// Вход через MChat обязателен, а никто не вошёл: дальше экрана входа программа не пускает.
