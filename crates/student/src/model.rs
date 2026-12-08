@@ -1277,7 +1277,9 @@ fn project(value: Value) -> Result<Option<Box<ProjectState>>, String> {
     if value.is_null() {
         return Ok(None);
     }
-    lenient(value).map(Some).map_err(|e| format!("непонятный снимок проекта: {e}"))
+    lenient(value)
+        .map(Some)
+        .map_err(|e| format!("непонятный снимок проекта: {e}"))
 }
 
 #[cfg(test)]
@@ -1402,7 +1404,10 @@ mod tests {
         assert_eq!(editor.reference.wav.as_deref(), Some("/media/e1/reference"));
         assert_eq!(
             ServerMessage::parse(r#"{"type":"lesson","lesson":null}"#).unwrap(),
-            ServerMessage::Lesson { lesson: None, editor: None }
+            ServerMessage::Lesson {
+                lesson: None,
+                editor: None
+            }
         );
     }
 
@@ -1431,7 +1436,8 @@ mod tests {
         assert_eq!(step.slides[0].image.as_deref(), Some("img/a.png"));
         assert!(editor.hard_red("s"));
         // урок звукооператора хода урока «Звукоредактора» не несёт
-        let text = r#"{"type":"state","status":{"mode":"home"},"session":{"mode":"practice","status":"running"}}"#;
+        let text =
+            r#"{"type":"state","status":{"mode":"home"},"session":{"mode":"practice","status":"running"}}"#;
         let ServerMessage::State { session, .. } = ServerMessage::parse(text).unwrap() else {
             panic!("не state");
         };
@@ -1454,7 +1460,10 @@ mod tests {
         };
         assert_eq!(project.seq, 7);
         assert_eq!(project.transport.selection(), Some((1.0, 2.0)));
-        assert_eq!(project.tracks[0].items[0].take.as_ref().unwrap().name, "speech.wav");
+        assert_eq!(
+            project.tracks[0].items[0].take.as_ref().unwrap().name,
+            "speech.wav"
+        );
         assert_eq!(project.tracks[0].sends[0].dest, None);
         assert_eq!(project.render.format_name(), "WAV");
         assert_eq!(

@@ -8,9 +8,14 @@
 //! даже если элемент ещё не трогали. Дорожки, на которые смотрят проверки шага, подсвечены;
 //! щелчок по ленте перематывает REAPER.
 
-use crate::course::{ItemInfo, ProjectState, ReferenceItem, ReferenceTrack, ReferenceView, TrackInfo, TrackRef};
+use crate::course::{
+    ItemInfo, ProjectState, ReferenceItem, ReferenceTrack, ReferenceView, TrackInfo, TrackRef,
+};
 use crate::screens::{plural, small};
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Rect, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui,
+    WidgetInfo,
+};
 use mixpilot_ui::theme;
 use std::collections::HashSet;
 
@@ -79,7 +84,11 @@ pub(crate) fn ticks(length: f64) -> Vec<f64> {
     const STEPS: [f64; 13] = [
         1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0,
     ];
-    let step = STEPS.iter().copied().find(|s| length / s <= 12.0).unwrap_or(3600.0);
+    let step = STEPS
+        .iter()
+        .copied()
+        .find(|s| length / s <= 12.0)
+        .unwrap_or(3600.0);
     let mut out = Vec::new();
     let mut t = 0.0;
     while t <= length + 1e-6 {
@@ -148,7 +157,12 @@ pub(crate) fn ghost_of(reference: &ReferenceItem, items: &[ItemInfo]) -> Ghost {
 fn reference_track<'a>(track: &TrackInfo, reference: &'a ReferenceView) -> Option<&'a ReferenceTrack> {
     let name = track.name.trim().to_lowercase();
     (!name.is_empty())
-        .then(|| reference.tracks.iter().find(|r| r.name.trim().to_lowercase() == name))
+        .then(|| {
+            reference
+                .tracks
+                .iter()
+                .find(|r| r.name.trim().to_lowercase() == name)
+        })
         .flatten()
         .or_else(|| reference.tracks.iter().find(|r| r.index == track.index))
 }
@@ -188,7 +202,11 @@ fn item_text(it: &ItemInfo) -> String {
     const CHAN: [&str; 5] = ["стерео", "реверс", "моно (сумма)", "моно L", "моно R"];
     let mut text = format!(
         "{} · {} – {} ({} с) · фейды {} / {} мс · громкость {} дБ",
-        it.take.as_ref().map_or("элемент", |t| if t.name.is_empty() { "элемент" } else { &t.name }),
+        it.take.as_ref().map_or("элемент", |t| if t.name.is_empty() {
+            "элемент"
+        } else {
+            &t.name
+        }),
         mmssd(it.pos),
         mmssd(it.pos + it.len),
         format!("{:.2}", it.len).replace('.', ","),
@@ -234,11 +252,21 @@ pub(crate) fn show(
         .markers
         .iter()
         .map(|m| m.end.unwrap_or(m.pos))
-        .chain(reference_shown.into_iter().flat_map(|r| r.markers.iter().map(|m| m.end.unwrap_or(m.pos))))
+        .chain(
+            reference_shown
+                .into_iter()
+                .flat_map(|r| r.markers.iter().map(|m| m.end.unwrap_or(m.pos))),
+        )
         .fold(0.0, f64::max);
-    let length = [10.0, project.project.length, project.transport.cursor + 1.0, ghost_end, marker_end]
-        .into_iter()
-        .fold(0.0, f64::max);
+    let length = [
+        10.0,
+        project.project.length,
+        project.transport.cursor + 1.0,
+        ghost_end,
+        marker_end,
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
     let playing = project.transport.playing;
     let head = project.transport.head();
     let items: usize = tracks.iter().map(|t| t.items.len()).sum();
@@ -258,7 +286,10 @@ pub(crate) fn show(
         let rate = if project.project.srate_use && project.project.srate > 0.0 {
             format!("{} Гц", project.project.srate)
         } else if project.project.srate > 0.0 {
-            format!("частота устройства (в проекте {} не включена)", project.project.srate)
+            format!(
+                "частота устройства (в проекте {} не включена)",
+                project.project.srate
+            )
         } else {
             "частота устройства".into()
         };
@@ -286,7 +317,11 @@ pub(crate) fn show(
             ("■ стоп", theme::TEXT_DIM)
         };
         ui.label(RichText::new(format!("{state} {}", mmssd(head))).color(color));
-        let button = if playing { "■ стоп" } else { "▶ играть" };
+        let button = if playing {
+            "■ стоп"
+        } else {
+            "▶ играть"
+        };
         if ui.button(button).on_hover_text("транспорт REAPER").clicked() {
             *transport = Some(if playing { Transport::Stop } else { Transport::Play });
         }
@@ -368,7 +403,11 @@ pub(crate) fn show(
             );
             painter.rect_filled(rect, 0.0, REGION);
         }
-        let color = if m.region { REGION } else { theme::MARKER.gamma_multiply(0.8) };
+        let color = if m.region {
+            REGION
+        } else {
+            theme::MARKER.gamma_multiply(0.8)
+        };
         painter.line_segment(
             [pos2(x, canvas.top() + MARKS), pos2(x, canvas.bottom())],
             Stroke::new(1.0, color),
@@ -387,7 +426,15 @@ pub(crate) fn show(
         let top = lane_top(k);
         let lane = Rect::from_min_size(pos2(canvas.left(), top), vec2(canvas.width(), LANE));
         let back = if lit(t.index) { LANE_LIT } else { LANE_BACK };
-        painter.rect_filled(lane, 0.0, if dim(t.index) { back.gamma_multiply(0.55) } else { back });
+        painter.rect_filled(
+            lane,
+            0.0,
+            if dim(t.index) {
+                back.gamma_multiply(0.55)
+            } else {
+                back
+            },
+        );
         for it in &t.items {
             let x = x_of(it.pos);
             let w = (x_of(it.pos + it.len) - x).max(2.0);
@@ -402,9 +449,18 @@ pub(crate) fn show(
             } else {
                 theme::ITEM
             };
-            painter.add(Shape::convex_polygon(item_shape(x, w, top, LANE, fi, fo), body, Stroke::NONE));
+            painter.add(Shape::convex_polygon(
+                item_shape(x, w, top, LANE, fi, fo),
+                body,
+                Stroke::NONE,
+            ));
             if it.selected {
-                painter.rect_stroke(rect, 2.0, Stroke::new(1.0, theme::ITEM_EDGE_SELECTED), StrokeKind::Inside);
+                painter.rect_stroke(
+                    rect,
+                    2.0,
+                    Stroke::new(1.0, theme::ITEM_EDGE_SELECTED),
+                    StrokeKind::Inside,
+                );
             }
             if w > 40.0 {
                 if let Some(take) = &it.take {
@@ -427,7 +483,11 @@ pub(crate) fn show(
             let fi = x_of(g.pos + g.fade_in) - x;
             let fo = x_of(g.pos + g.len) - x_of(g.pos + g.len - g.fade_out);
             let mut outline = item_shape(x, w, top, LANE, fi, fo);
-            painter.add(Shape::convex_polygon(outline.clone(), theme::GHOST.gamma_multiply(0.14), Stroke::NONE));
+            painter.add(Shape::convex_polygon(
+                outline.clone(),
+                theme::GHOST.gamma_multiply(0.14),
+                Stroke::NONE,
+            ));
             outline.push(outline[0]);
             let stroke = Stroke::new(1.5, theme::GHOST);
             painter.extend(Shape::dashed_line(&outline, stroke, 6.0, 4.0));
@@ -443,7 +503,11 @@ pub(crate) fn show(
             if hover_text.is_none() && pointer.is_some_and(|p| rect.contains(p)) {
                 hover_text = Some(format!(
                     "эталон{}: {} – {} ({} с) · фейды {} / {} мс",
-                    if g.mapped { "" } else { " (по положению в проекте эталона)" },
+                    if g.mapped {
+                        ""
+                    } else {
+                        " (по положению в проекте эталона)"
+                    },
                     mmssd(g.pos),
                     mmssd(g.pos + g.len),
                     format!("{:.2}", g.len).replace('.', ","),
@@ -463,7 +527,8 @@ pub(crate) fn show(
         info.value = Some(head);
         info
     });
-    let response = response.on_hover_text(hover_text.unwrap_or_else(|| "щелчок — перемотать REAPER сюда".into()));
+    let response =
+        response.on_hover_text(hover_text.unwrap_or_else(|| "щелчок — перемотать REAPER сюда".into()));
     if response.clicked() {
         if let Some(p) = response.interact_pointer_pos() {
             let share = ((p.x - canvas.left()) / canvas.width()).clamp(0.0, 1.0);
@@ -476,18 +541,17 @@ pub(crate) fn show(
     for t in tracks {
         let mut parts = Vec::new();
         if !t.fx.is_empty() {
-            let chain: Vec<String> = t
-                .fx
-                .iter()
-                .map(|f| {
-                    format!(
-                        "{}{}{}",
-                        f.label(),
-                        if f.enabled { "" } else { " (выкл)" },
-                        if f.offline { " (офлайн)" } else { "" }
-                    )
-                })
-                .collect();
+            let chain: Vec<String> =
+                t.fx.iter()
+                    .map(|f| {
+                        format!(
+                            "{}{}{}",
+                            f.label(),
+                            if f.enabled { "" } else { " (выкл)" },
+                            if f.offline { " (офлайн)" } else { "" }
+                        )
+                    })
+                    .collect();
             parts.push(format!("FX: {}", chain.join(" → ")));
         }
         if !t.sends.is_empty() {
@@ -521,7 +585,10 @@ pub(crate) fn show(
             ));
         }
         if !parts.is_empty() {
-            small(ui, format!("{}. {} · {}", t.index, track_name(t), parts.join(" · ")));
+            small(
+                ui,
+                format!("{}. {} · {}", t.index, track_name(t), parts.join(" · ")),
+            );
         }
     }
     if !project.master.fx.is_empty() {
@@ -533,7 +600,11 @@ pub(crate) fn show(
             .collect();
         small(
             ui,
-            format!("Мастер · FX: {} · {} дБ", chain.join(" → "), db(project.master.vol)),
+            format!(
+                "Мастер · FX: {} · {} дБ",
+                chain.join(" → "),
+                db(project.master.vol)
+            ),
         );
     }
     let render = &project.render;
@@ -549,8 +620,16 @@ pub(crate) fn show(
             },
             render.channels,
             render.bounds_name(),
-            if render.file.is_empty() { "—" } else { &render.file },
-            if render.pattern.is_empty() { "—" } else { &render.pattern },
+            if render.file.is_empty() {
+                "—"
+            } else {
+                &render.file
+            },
+            if render.pattern.is_empty() {
+                "—"
+            } else {
+                &render.pattern
+            },
         ),
     );
 }
@@ -683,8 +762,16 @@ mod tests {
     fn checks_light_tracks_by_number_and_by_name() {
         let project = ProjectState {
             tracks: vec![
-                TrackInfo { index: 1, name: "Речь".into(), ..Default::default() },
-                TrackInfo { index: 2, name: "Музыка".into(), ..Default::default() },
+                TrackInfo {
+                    index: 1,
+                    name: "Речь".into(),
+                    ..Default::default()
+                },
+                TrackInfo {
+                    index: 2,
+                    name: "Музыка".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };

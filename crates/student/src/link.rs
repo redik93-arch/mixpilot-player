@@ -604,9 +604,11 @@ fn answer(address: &Address, request: Request) -> Event {
                         return Err("файла нет: его ещё не записали".to_string());
                     }
                     if let Some(dir) = to.parent() {
-                        std::fs::create_dir_all(dir).map_err(|e| format!("не создаётся папка {}: {e}", dir.display()))?;
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("не создаётся папка {}: {e}", dir.display()))?;
                     }
-                    std::fs::write(&to, &response.body).map_err(|e| format!("не записывается {}: {e}", to.display()))?;
+                    std::fs::write(&to, &response.body)
+                        .map_err(|e| format!("не записывается {}: {e}", to.display()))?;
                     Ok(to)
                 });
             Event::Clip(path, file)

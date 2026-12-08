@@ -132,7 +132,11 @@ pub(crate) fn show(
                     }
                     muted(
                         ui,
-                        format!("картинка {} из {} · щелчок по картинке — крупно", i + 1, slides.len()),
+                        format!(
+                            "картинка {} из {} · щелчок по картинке — крупно",
+                            i + 1,
+                            slides.len()
+                        ),
                     );
                     let more = i + 1 < slides.len();
                     let next = if more {

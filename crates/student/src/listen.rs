@@ -75,7 +75,12 @@ impl Listen {
     fn now(&self) -> Option<(&Clip, f64, f64, bool)> {
         let loaded = self.loaded.as_ref()?;
         let state = self.player.as_ref()?.state();
-        Some((&loaded.clip, state.position.as_secs_f64(), loaded.length, state.playing))
+        Some((
+            &loaded.clip,
+            state.position.as_secs_f64(),
+            loaded.length,
+            state.playing,
+        ))
     }
 
     /// Звучит ли что-нибудь: окну тогда нужны кадры, чтобы время шло.
@@ -213,8 +218,16 @@ impl Listen {
                 },
             );
             let playing = now.is_some_and(|(_, _, _, p)| p);
-            let button = if playing { "■ стоп" } else { "▶ слушать" };
-            let hint = if playing { "остановить" } else { "послушать здесь, в окне" };
+            let button = if playing {
+                "■ стоп"
+            } else {
+                "▶ слушать"
+            };
+            let hint = if playing {
+                "остановить"
+            } else {
+                "послушать здесь, в окне"
+            };
             if ui
                 .add_enabled(!fetching, egui::Button::new(button).min_size(vec2(96.0, 0.0)))
                 .on_hover_text(hint)
@@ -223,7 +236,10 @@ impl Listen {
                 ask = Some(if playing {
                     Ask::Stop
                 } else {
-                    let from = now.map_or(0.0, |(_, pos, length, _)| if pos >= length - 0.05 { 0.0 } else { pos });
+                    let from = now.map_or(
+                        0.0,
+                        |(_, pos, length, _)| if pos >= length - 0.05 { 0.0 } else { pos },
+                    );
                     Ask::Play(clip.clone(), from)
                 });
             }
@@ -233,7 +249,14 @@ impl Listen {
                 return;
             }
             let (pos, length) = now.map_or((0.0, 0.0), |(_, pos, length, _)| (pos.min(length), length));
-            muted(ui, format!("{} / {}", mmss(pos), if length > 0.0 { mmss(length) } else { "—".into() }));
+            muted(
+                ui,
+                format!(
+                    "{} / {}",
+                    mmss(pos),
+                    if length > 0.0 { mmss(length) } else { "—".into() }
+                ),
+            );
             // полоса: где звук, щелчок — перемотать
             let width = (ui.available_width() - 8.0).clamp(80.0, 320.0);
             let (rect, response) = ui.allocate_exact_size(vec2(width, 8.0), Sense::click());
@@ -244,7 +267,12 @@ impl Listen {
                 let done = Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height()));
                 painter.rect_filled(done, 4.0, theme::ACCENT);
             }
-            painter.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::FIELD_EDGE), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(1.0, theme::FIELD_EDGE),
+                egui::StrokeKind::Inside,
+            );
             if response.clicked() && length > 0.0 {
                 if let Some(p) = response.interact_pointer_pos() {
                     let share = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
@@ -265,9 +293,13 @@ mod tests {
 
     #[test]
     fn a_new_render_is_a_new_address() {
-        let first = Clip::Result { at: "2026-12-08T10:00:00.000Z".into() };
+        let first = Clip::Result {
+            at: "2026-12-08T10:00:00.000Z".into(),
+        };
         assert_eq!(first.path(), "/api/editor/result?v=2026-12-08T10%3A00%3A00.000Z");
-        let reference = Clip::Reference { path: "/media/e1/reference".into() };
+        let reference = Clip::Reference {
+            path: "/media/e1/reference".into(),
+        };
         assert_eq!(reference.path(), "/media/e1/reference");
         assert_ne!(first.file(), reference.file());
     }

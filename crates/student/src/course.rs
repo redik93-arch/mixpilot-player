@@ -612,8 +612,14 @@ mod tests {
         assert!(!session.learn() && !session.exam());
         assert_eq!(session.active_step, 1);
         assert_eq!(session.checks[0].status, CheckStatus::Fail);
-        assert_eq!(session.checks[0].tracks, [TrackRef::Index(1), TrackRef::Name("Речь".into())]);
-        assert!(!session.foreign(), "проекта ученика ещё нет — чужим ничто не считается");
+        assert_eq!(
+            session.checks[0].tracks,
+            [TrackRef::Index(1), TrackRef::Name("Речь".into())]
+        );
+        assert!(
+            !session.foreign(),
+            "проекта ученика ещё нет — чужим ничто не считается"
+        );
         let measure = session.result.unwrap().measure.unwrap();
         assert_eq!((measure.lufs, measure.true_peak), (None, Some(-1.5)));
         assert_eq!(session.last_message, "");
@@ -623,7 +629,9 @@ mod tests {
     fn the_ribbon_is_shown_unless_the_lesson_says_no() {
         let lesson = |extra: Value| -> EditorLesson {
             let mut v = json!({ "kind": "editor", "id": "e1", "title": "Монтаж" });
-            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             lenient(v).unwrap()
         };
         assert!(lesson(json!({})).ribbon());
@@ -633,7 +641,13 @@ mod tests {
 
     #[test]
     fn fx_names_lose_kind_and_maker() {
-        let label = |name: &str| FxInfo { name: name.into(), ..Default::default() }.label();
+        let label = |name: &str| {
+            FxInfo {
+                name: name.into(),
+                ..Default::default()
+            }
+            .label()
+        };
         assert_eq!(label("VST: ReaEQ (Cockos)"), "ReaEQ");
         assert_eq!(label("VST3: Pro-Q 3 (FabFilter)"), "Pro-Q 3");
         assert_eq!(label("JS: loser/3BandEQ"), "loser/3BandEQ");
@@ -643,7 +657,11 @@ mod tests {
 
     #[test]
     fn render_settings_in_words() {
-        let render = RenderInfo { format: "ZXZhdxgAAQ==".into(), bounds: 1, ..Default::default() };
+        let render = RenderInfo {
+            format: "ZXZhdxgAAQ==".into(),
+            bounds: 1,
+            ..Default::default()
+        };
         assert_eq!(render.format_name(), "WAV");
         assert_eq!(render.bounds_name(), "весь проект");
         assert_eq!(RenderInfo::default().format_name(), "как в проекте");

@@ -144,7 +144,16 @@ fn callout(ui: &mut Ui, fill: Color32, edge: Color32, add: impl FnOnce(&mut Ui))
         })
         .response;
     let bar = Rect::from_min_size(response.rect.min, vec2(4.0, response.rect.height()));
-    ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, edge);
+    ui.painter().rect_filled(
+        bar,
+        egui::CornerRadius {
+            nw: 8,
+            sw: 8,
+            ne: 0,
+            se: 0,
+        },
+        edge,
+    );
 }
 
 /// Плашка над шагом: инспектор молчит, открыт чужой проект.
@@ -204,22 +213,88 @@ struct Row {
 }
 
 const ROWS: [Row; 10] = [
-    Row { title: "Громкость", value: |m| m.lufs, fmt: |v| fmt_db(v, "LUFS"), target: Some(|t| t.lufs), compact: true },
-    Row { title: "Истинный пик", value: |m| m.true_peak, fmt: |v| fmt_db(v, "dBTP"), target: Some(|t| t.true_peak), compact: true },
-    Row { title: "Пик по отсчётам", value: |m| m.peak, fmt: |v| fmt_db(v, "дБFS"), target: None, compact: false },
-    Row { title: "Клипов", value: |m| m.clips, fmt: |v| format!("{}", v.round()), target: None, compact: false },
-    Row { title: "Щелчков на стыках", value: |m| m.clicks, fmt: |v| format!("{}", v.round()), target: None, compact: false },
-    Row { title: "Тишина в начале", value: |m| m.leading_silence, fmt: fmt_sec, target: None, compact: true },
-    Row { title: "Тишина в конце", value: |m| m.trailing_silence, fmt: fmt_sec, target: None, compact: true },
-    Row { title: "Длительность", value: |m| m.duration, fmt: fmt_sec, target: None, compact: true },
-    Row { title: "Уровень фона", value: |m| m.noise_floor, fmt: |v| fmt_db(v, "дБFS"), target: None, compact: false },
-    Row { title: "Диапазон громкости", value: |m| m.lra, fmt: |v| format!("{} LU", num(v, 1)), target: None, compact: false },
+    Row {
+        title: "Громкость",
+        value: |m| m.lufs,
+        fmt: |v| fmt_db(v, "LUFS"),
+        target: Some(|t| t.lufs),
+        compact: true,
+    },
+    Row {
+        title: "Истинный пик",
+        value: |m| m.true_peak,
+        fmt: |v| fmt_db(v, "dBTP"),
+        target: Some(|t| t.true_peak),
+        compact: true,
+    },
+    Row {
+        title: "Пик по отсчётам",
+        value: |m| m.peak,
+        fmt: |v| fmt_db(v, "дБFS"),
+        target: None,
+        compact: false,
+    },
+    Row {
+        title: "Клипов",
+        value: |m| m.clips,
+        fmt: |v| format!("{}", v.round()),
+        target: None,
+        compact: false,
+    },
+    Row {
+        title: "Щелчков на стыках",
+        value: |m| m.clicks,
+        fmt: |v| format!("{}", v.round()),
+        target: None,
+        compact: false,
+    },
+    Row {
+        title: "Тишина в начале",
+        value: |m| m.leading_silence,
+        fmt: fmt_sec,
+        target: None,
+        compact: true,
+    },
+    Row {
+        title: "Тишина в конце",
+        value: |m| m.trailing_silence,
+        fmt: fmt_sec,
+        target: None,
+        compact: true,
+    },
+    Row {
+        title: "Длительность",
+        value: |m| m.duration,
+        fmt: fmt_sec,
+        target: None,
+        compact: true,
+    },
+    Row {
+        title: "Уровень фона",
+        value: |m| m.noise_floor,
+        fmt: |v| fmt_db(v, "дБFS"),
+        target: None,
+        compact: false,
+    },
+    Row {
+        title: "Диапазон громкости",
+        value: |m| m.lra,
+        fmt: |v| format!("{} LU", num(v, 1)),
+        target: None,
+        compact: false,
+    },
 ];
 
 // --- экран урока
 
 /// Урок идёт: шаг слева, лента проекта справа (в узком окне — под шагом).
-pub(crate) fn screen(app: &mut StudentApp, ui: &mut Ui, status: &Status, session: &EditorSession, actions: &mut Vec<Action>) {
+pub(crate) fn screen(
+    app: &mut StudentApp,
+    ui: &mut Ui,
+    status: &Status,
+    session: &EditorSession,
+    actions: &mut Vec<Action>,
+) {
     if app.desk.follow(session) {
         app.pictures.clear();
         app.listen.reset();
@@ -320,7 +395,8 @@ fn column(
         });
         ui.add_space(12.0);
     }
-    let open_yourself = !session.last_message.is_empty() && session.last_message.contains("Открой проект сам");
+    let open_yourself =
+        !session.last_message.is_empty() && session.last_message.contains("Открой проект сам");
     if open_yourself && !session.checking {
         banner(ui, WARN_FILL, WARN_EDGE, |ui| {
             ui.label(&session.last_message);
@@ -330,7 +406,12 @@ fn column(
 
     // шаг: задание, экскурсия, теория, скринкаст
     card(ui, theme::PANEL, CARD_EDGE, |ui| {
-        let mut head = format!("Шаг {} из {} · {}", idx + 1, session.steps.len(), session.regime_title());
+        let mut head = format!(
+            "Шаг {} из {} · {}",
+            idx + 1,
+            session.steps.len(),
+            session.regime_title()
+        );
         if step.attempts > 0 {
             head.push_str(&format!(" · проверок {}", step.attempts));
         }
@@ -342,7 +423,14 @@ fn column(
         ui.label(RichText::new(&step.title).font(theme::strong(22.0)));
         ui.add_space(8.0);
         if !step.slides.is_empty() {
-            if let Some(slide) = slides::show(ui, &mut app.pictures, &session.lesson_id, &step.slides, app.desk.slide, wide) {
+            if let Some(slide) = slides::show(
+                ui,
+                &mut app.pictures,
+                &session.lesson_id,
+                &step.slides,
+                app.desk.slide,
+                wide,
+            ) {
                 app.desk.slide = slide;
             }
             ui.add_space(8.0);
@@ -351,7 +439,9 @@ fn column(
             markdown::show(ui, &step.text);
             ui.add_space(6.0);
         }
-        let description = lesson.map(|l| l.description.as_str()).filter(|d| !d.is_empty() && idx == 0);
+        let description = lesson
+            .map(|l| l.description.as_str())
+            .filter(|d| !d.is_empty() && idx == 0);
         if (step.theory.is_some() && !exam) || description.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if let Some(theory) = step.theory.as_ref().filter(|_| !exam) {
@@ -443,7 +533,10 @@ fn column(
             "свежий снимок проекта и вердикты по всем проверкам шага"
         };
         if ui
-            .add_enabled(!busy && !session.checking && alive && !foreign, primary(text).min_size(vec2(120.0, 32.0)))
+            .add_enabled(
+                !busy && !session.checking && alive && !foreign,
+                primary(text).min_size(vec2(120.0, 32.0)),
+            )
             .on_hover_text(hint)
             .clicked()
         {
@@ -457,7 +550,10 @@ fn column(
                 "Подсказка".into()
             };
             if ui
-                .add_enabled(!busy && !session.checking, egui::Button::new(text).min_size(vec2(0.0, 32.0)))
+                .add_enabled(
+                    !busy && !session.checking,
+                    egui::Button::new(text).min_size(vec2(0.0, 32.0)),
+                )
                 .on_hover_text("следующая подсказка; когда они кончатся — теория")
                 .clicked()
             {
@@ -483,7 +579,10 @@ fn column(
                 .on_disabled_hover_text(&hint)
                 .clicked()
             {
-                actions.push(Action::Editor(EditorCall::Solution { force: false, pin: None }));
+                actions.push(Action::Editor(EditorCall::Solution {
+                    force: false,
+                    pin: None,
+                }));
             }
         }
         if session.solution_shown
@@ -495,7 +594,11 @@ fn column(
         {
             actions.push(Action::Editor(EditorCall::Back));
         }
-        let text = if last { "Закончить урок ✓" } else { "Дальше →" };
+        let text = if last {
+            "Закончить урок ✓"
+        } else {
+            "Дальше →"
+        };
         let button = if session.can_advance && !hard_red {
             primary(text)
         } else {
@@ -509,7 +612,10 @@ fn column(
             "следующий шаг"
         };
         if ui
-            .add_enabled(!busy && !session.checking && session.can_advance, button.min_size(vec2(0.0, 32.0)))
+            .add_enabled(
+                !busy && !session.checking && session.can_advance,
+                button.min_size(vec2(0.0, 32.0)),
+            )
             .on_hover_text(hint)
             .on_disabled_hover_text(hint)
             .clicked()
@@ -560,12 +666,19 @@ fn column(
         let intro = (!quiz.answered).then_some("Ответь — потом «Дальше». Разбор после ответа.");
         let picks = app.desk.picks.entry(step.id.clone()).or_default();
         let answered = quiz_form(ui, picks, quiz, &title, intro, QUIZ_FILL, QUIZ_EDGE, |ui| {
-            let text = if last { "Закончить урок ✓" } else { "Дальше →" };
+            let text = if last {
+                "Закончить урок ✓"
+            } else {
+                "Дальше →"
+            };
             if ui
                 .add_enabled(!busy && !session.checking && session.can_advance, primary(text))
                 .clicked()
             {
-                actions.push(Action::Editor(EditorCall::Next { force: false, pin: None }));
+                actions.push(Action::Editor(EditorCall::Next {
+                    force: false,
+                    pin: None,
+                }));
             }
         });
         if let Some(answers) = answered {
@@ -594,7 +707,11 @@ fn step_pills(ui: &mut Ui, session: &EditorSession) {
                 if s.passed {
                     (Some(CheckStatus::Ok), theme::OK, "зачтён")
                 } else if s.forced {
-                    (Some(CheckStatus::Skipped), theme::WARNING, "пропущен преподавателем")
+                    (
+                        Some(CheckStatus::Skipped),
+                        theme::WARNING,
+                        "пропущен преподавателем",
+                    )
                 } else {
                     (Some(CheckStatus::Fail), theme::ERROR, "не зачтён")
                 }
@@ -662,10 +779,13 @@ fn checks_list(ui: &mut Ui, checks: &[&EditorCheck], exam: bool, actions: &mut V
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             steps::mark(ui, c.status);
-            let theory = c
-                .theory
-                .as_ref()
-                .filter(|_| !exam && matches!(c.status, CheckStatus::Fail | CheckStatus::Warn | CheckStatus::Watching));
+            let theory = c.theory.as_ref().filter(|_| {
+                !exam
+                    && matches!(
+                        c.status,
+                        CheckStatus::Fail | CheckStatus::Warn | CheckStatus::Watching
+                    )
+            });
             let width = ui.available_width() - if theory.is_some() { 64.0 } else { 0.0 };
             ui.vertical(|ui| {
                 ui.set_width(width.max(120.0));
@@ -685,7 +805,11 @@ fn checks_list(ui: &mut Ui, checks: &[&EditorCheck], exam: bool, actions: &mut V
                 job.append(&c.target, 0.0, dim(theme::TEXT_DIM));
                 if !c.value.is_empty() {
                     job.append(" · ", 0.0, dim(theme::TEXT_DIM));
-                    job.append(&c.value, 0.0, TextFormat::simple(theme::strong(small_size), theme::TEXT));
+                    job.append(
+                        &c.value,
+                        0.0,
+                        TextFormat::simple(theme::strong(small_size), theme::TEXT),
+                    );
                 }
                 if !c.detail.is_empty() {
                     job.append(&format!(" · {}", c.detail), 0.0, dim(theme::TEXT_DIM));
@@ -732,7 +856,14 @@ fn quiz_form(
             if quiz.answered {
                 let correct = item.correct == Some(true);
                 ui.horizontal_top(|ui| {
-                    steps::mark(ui, if correct { CheckStatus::Ok } else { CheckStatus::Fail });
+                    steps::mark(
+                        ui,
+                        if correct {
+                            CheckStatus::Ok
+                        } else {
+                            CheckStatus::Fail
+                        },
+                    );
                     ui.label(RichText::new(format!("{}. {}", k + 1, item.q)).strong());
                 });
                 let chosen = item
@@ -855,7 +986,9 @@ fn result_block(
             ui.add_space(8.0);
         }
         if let Some(result) = mine {
-            let clip = Clip::Result { at: result.at.clone() };
+            let clip = Clip::Result {
+                at: result.at.clone(),
+            };
             if let Some(ask) = app.listen.row(ui, "Твой файл", &clip) {
                 actions.push(Action::Listen(ask));
             }
@@ -1022,7 +1155,10 @@ fn side(
             return;
         };
         let step = session.step().map(|s| s.id.as_str()).unwrap_or_default();
-        let tracks: Vec<_> = session.checks_of(step).flat_map(|c| c.tracks.iter().cloned()).collect();
+        let tracks: Vec<_> = session
+            .checks_of(step)
+            .flat_map(|c| c.tracks.iter().cloned())
+            .collect();
         let highlight = ribbon::highlighted(project, &tracks);
         let reference = lesson.and_then(|l| l.reference.view.as_ref());
         let mut shown = !app.desk.hide_reference;
@@ -1058,8 +1194,16 @@ fn paths(app: &mut StudentApp, ui: &mut Ui, session: &EditorSession, lesson: Opt
         }
     }
     let mut copy = |ui: &mut Ui, what: &'static str, text: &str, hint: &str| {
-        let word = if copied == Some(what) { "скопировано" } else { "копировать" };
-        if ui.link(RichText::new(word).size(13.0)).on_hover_text(hint).clicked() {
+        let word = if copied == Some(what) {
+            "скопировано"
+        } else {
+            "копировать"
+        };
+        if ui
+            .link(RichText::new(word).size(13.0))
+            .on_hover_text(hint)
+            .clicked()
+        {
             ui.ctx().copy_text(text.to_string());
             app.desk.copied = Some((what, Instant::now()));
         }
@@ -1068,7 +1212,12 @@ fn paths(app: &mut StudentApp, ui: &mut Ui, session: &EditorSession, lesson: Opt
         ui.spacing_mut().item_spacing.x = 6.0;
         small(ui, "Папка урока:");
         code(ui, &session.project.dir);
-        copy(ui, "dir", &session.project.dir, "скопировать путь — вставить в окно сохранения REAPER");
+        copy(
+            ui,
+            "dir",
+            &session.project.dir,
+            "скопировать путь — вставить в окно сохранения REAPER",
+        );
         match &session.project.file {
             Some(file) => {
                 small(ui, "· проект");
@@ -1084,7 +1233,12 @@ fn paths(app: &mut StudentApp, ui: &mut Ui, session: &EditorSession, lesson: Opt
             ui.spacing_mut().item_spacing.x = 6.0;
             small(ui, "Запись урока:");
             code(ui, material);
-            copy(ui, "mat", material, "скопировать путь — вставить в окно Insert → Media file");
+            copy(
+                ui,
+                "mat",
+                material,
+                "скопировать путь — вставить в окно Insert → Media file",
+            );
         });
     }
 }
@@ -1103,7 +1257,13 @@ fn code(ui: &mut Ui, text: &str) {
 // --- конец урока
 
 /// Урок закончен: шаги, проверки, тест после урока, результат рядом с эталоном, отчёт.
-pub(crate) fn finished(app: &mut StudentApp, ui: &mut Ui, status: &Status, session: &EditorSession, actions: &mut Vec<Action>) {
+pub(crate) fn finished(
+    app: &mut StudentApp,
+    ui: &mut Ui,
+    status: &Status,
+    session: &EditorSession,
+    actions: &mut Vec<Action>,
+) {
     if app.desk.follow(session) {
         app.pictures.clear();
         app.listen.reset();
@@ -1151,7 +1311,11 @@ pub(crate) fn finished(app: &mut StudentApp, ui: &mut Ui, status: &Status, sessi
                 }
                 let size = theme::body_size(ui.style());
                 let mut job = LayoutJob::default();
-                job.append(&s.title, 0.0, TextFormat::simple(FontId::proportional(size), color));
+                job.append(
+                    &s.title,
+                    0.0,
+                    TextFormat::simple(FontId::proportional(size), color),
+                );
                 if !more.is_empty() {
                     job.append(
                         &format!(" · {}", more.join(" · ")),
@@ -1176,7 +1340,8 @@ pub(crate) fn finished(app: &mut StudentApp, ui: &mut Ui, status: &Status, sessi
             );
             let picks = app.desk.picks.entry(String::new()).or_default();
             let intro = (!quiz.answered).then_some(intro.as_str());
-            if let Some(answers) = quiz_form(ui, picks, quiz, &title, intro, theme::PANEL, CARD_EDGE, |_| {}) {
+            if let Some(answers) = quiz_form(ui, picks, quiz, &title, intro, theme::PANEL, CARD_EDGE, |_| {})
+            {
                 actions.push(Action::Editor(EditorCall::Quiz { step: None, answers }));
             }
         }
@@ -1230,8 +1395,12 @@ fn tally(ui: &mut Ui, session: &EditorSession) {
         ] {
             let n = session.count(status);
             steps::mark(ui, status);
-            ui.label(RichText::new(n.to_string()).strong().color(steps::tally_color(status)))
-                .on_hover_text(format!("{word}: {n}"));
+            ui.label(
+                RichText::new(n.to_string())
+                    .strong()
+                    .color(steps::tally_color(status)),
+            )
+            .on_hover_text(format!("{word}: {n}"));
             ui.add_space(8.0);
         }
         muted(ui, rest);
@@ -1262,7 +1431,11 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui
-                .add(primary(if last { "Закончить урок" } else { "Идти дальше" }))
+                .add(primary(if last {
+                    "Закончить урок"
+                } else {
+                    "Идти дальше"
+                }))
                 .clicked()
             {
                 answer = Some(true);

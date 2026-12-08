@@ -40,7 +40,10 @@ fn disabled(test: &Test, label: &str) -> bool {
 
 /// Ответ программы на кнопку урока.
 fn answer(call: EditorCall, result: Value) -> Event {
-    Event::Done(Request::Editor(call), Ok(json!({ "ok": true, "result": result, "session": null })))
+    Event::Done(
+        Request::Editor(call),
+        Ok(json!({ "ok": true, "result": result, "session": null })),
+    )
 }
 
 /// Картинка 4×3 одного цвета.
@@ -54,8 +57,16 @@ fn picture() -> Picture {
 #[test]
 fn a_reaper_lesson_runs_in_the_window() {
     let mut test = window(None);
-    test.hello(reaper(json!({})), lesson(json!({})), session("learn", 0, json!({})));
-    assert_eq!(count(&test, "Края записи"), 2, "шаг в строке шагов и заголовок шага");
+    test.hello(
+        reaper(json!({})),
+        lesson(json!({})),
+        session("learn", 0, json!({})),
+    );
+    assert_eq!(
+        count(&test, "Края записи"),
+        2,
+        "шаг в строке шагов и заголовок шага"
+    );
     assert!(test.shows("Шаг 1 из 3 · Обучение · 1. Монтаж"));
     assert!(test.shows("Аня · Монтаж: склейка"), "в строке состояния");
     assert!(test.shows("обучение · шаг 1 из 3"));
@@ -65,13 +76,24 @@ fn a_reaper_lesson_runs_in_the_window() {
     assert!(test.shows("Учимся резать речь."), "описание урока на первом шаге");
     assert!(test.shows_part("Найди начало речи."), "задание шага");
     assert!(!test.shows("Фейд на входе"), "проверки других шагов не видны");
-    assert!(disabled(&test, "Дальше →"), "в «Обучении» дальше только после зелёных проверок");
-    assert!(disabled(&test, "Показать решение"), "решение — после неудачных проверок");
-    assert!(!test.shows("Урок курса «Звукоредактор» в REAPER пока ведёт страница ученика в браузере: там всё как раньше."));
+    assert!(
+        disabled(&test, "Дальше →"),
+        "в «Обучении» дальше только после зелёных проверок"
+    );
+    assert!(
+        disabled(&test, "Показать решение"),
+        "решение — после неудачных проверок"
+    );
+    assert!(!test.shows(
+        "Урок курса «Звукоредактор» в REAPER пока ведёт страница ученика в браузере: там всё как раньше."
+    ));
 
     // экскурсия: окно попросило картинку, картинка пришла
     let requests = test.requests();
-    assert!(requests.contains(&Request::Image("/api/theory/edit-1/img/edges.png".into())), "{requests:?}");
+    assert!(
+        requests.contains(&Request::Image("/api/theory/edit-1/img/edges.png".into())),
+        "{requests:?}"
+    );
     test.arrive(vec![Event::Image(
         "/api/theory/edit-1/img/edges.png".into(),
         Ok(picture()),
@@ -89,7 +111,11 @@ fn a_reaper_lesson_runs_in_the_window() {
     test.arrive(vec![answer(EditorCall::Check, Value::Null)]);
     test.state(
         reaper(json!({})),
-        session("learn", 0, json!({ "lastMessage": "Пока не всё: начало далеко от маркера." })),
+        session(
+            "learn",
+            0,
+            json!({ "lastMessage": "Пока не всё: начало далеко от маркера." }),
+        ),
     );
     assert!(test.shows("Проверить"));
     assert!(test.shows("Пока не всё: начало далеко от маркера."));
@@ -97,7 +123,10 @@ fn a_reaper_lesson_runs_in_the_window() {
     // подсказки: пока есть — в список, кончились — теория шага
     test.click("Подсказка (2)");
     assert_eq!(test.requests(), [Request::Editor(EditorCall::Hint)]);
-    test.arrive(vec![answer(EditorCall::Hint, json!({ "text": "Наведи мышь на край.", "kind": "hint" }))]);
+    test.arrive(vec![answer(
+        EditorCall::Hint,
+        json!({ "text": "Наведи мышь на край.", "kind": "hint" }),
+    )]);
     let mut shown = session("learn", 0, json!({}));
     shown["steps"][0]["hintsShown"] = json!(["Наведи мышь на край."]);
     test.state(reaper(json!({})), shown);
@@ -110,9 +139,15 @@ fn a_reaper_lesson_runs_in_the_window() {
         EditorCall::Hint,
         json!({ "text": "# Края\nЭлемент — окно в файл.", "kind": "theory", "theory": "edges.md" }),
     )]);
-    assert!(test.shows("Элемент — окно в файл."), "теория открылась поверх урока");
+    assert!(
+        test.shows("Элемент — окно в файл."),
+        "теория открылась поверх урока"
+    );
     test.click("Закрыть");
-    test.arrive(vec![answer(EditorCall::Hint, json!({ "text": "Подсказок больше нет.", "kind": "none" }))]);
+    test.arrive(vec![answer(
+        EditorCall::Hint,
+        json!({ "text": "Подсказок больше нет.", "kind": "none" }),
+    )]);
     assert!(test.shows("Подсказок больше нет."));
     test.click("закрыть");
     assert!(!test.shows("Подсказок больше нет."));
@@ -121,28 +156,47 @@ fn a_reaper_lesson_runs_in_the_window() {
     test.click("Теория к шагу");
     assert_eq!(
         test.requests(),
-        [Request::Theory { lesson: "edit-1".into(), file: "edges.md".into() }]
+        [Request::Theory {
+            lesson: "edit-1".into(),
+            file: "edges.md".into()
+        }]
     );
 }
 
 #[test]
 fn practice_asks_before_red_checks_and_the_step_quiz_comes_first() {
     let status = reaper(json!({}));
-    let mut test = in_lesson(status.clone(), lesson(json!({})), session("practice", 0, json!({ "canAdvance": true })));
+    let mut test = in_lesson(
+        status.clone(),
+        lesson(json!({})),
+        session("practice", 0, json!({ "canAdvance": true })),
+    );
     test.click("Дальше →");
-    assert!(test.shows("Есть невыполненные проверки"), "окно спрашивает, идти ли");
+    assert!(
+        test.shows("Есть невыполненные проверки"),
+        "окно спрашивает, идти ли"
+    );
     assert!(test.requests().is_empty());
     test.click("Остаться");
     assert!(!test.shows("Есть невыполненные проверки"));
     test.click("Дальше →");
     test.click("Идти дальше");
-    let next = EditorCall::Next { force: false, pin: None };
+    let next = EditorCall::Next {
+        force: false,
+        pin: None,
+    };
     assert_eq!(test.requests(), [Request::Editor(next.clone())]);
-    assert!(disabled(&test, "Дальше →"), "пока программа не ответила, второй раз не нажать");
+    assert!(
+        disabled(&test, "Дальше →"),
+        "пока программа не ответила, второй раз не нажать"
+    );
     test.arrive(vec![answer(next, Value::Null)]);
 
     // второй шаг: проверки зелёные, но сначала мини-тест
-    test.state(status.clone(), session("practice", 1, json!({ "canAdvance": true })));
+    test.state(
+        status.clone(),
+        session("practice", 1, json!({ "canAdvance": true })),
+    );
     assert!(test.shows("Шаг 2 из 3 · Практика · 1. Монтаж"));
     test.click("Дальше →");
     assert!(test.requests().is_empty(), "дальше — после теста");
@@ -150,7 +204,10 @@ fn practice_asks_before_red_checks_and_the_step_quiz_comes_first() {
     assert!(disabled(&test, "Ответить"), "на всё ещё не ответили");
     test.click("Чтобы не щёлкало");
     test.click("Ответить");
-    let quiz_call = EditorCall::Quiz { step: Some("fade".into()), answers: vec![Some(0)] };
+    let quiz_call = EditorCall::Quiz {
+        step: Some("fade".into()),
+        answers: vec![Some(0)],
+    };
     assert_eq!(test.requests(), [Request::Editor(quiz_call.clone())]);
     test.arrive(vec![answer(quiz_call, Value::Null)]);
     let mut answered = session("practice", 1, json!({ "canAdvance": true }));
@@ -164,12 +221,22 @@ fn practice_asks_before_red_checks_and_the_step_quiz_comes_first() {
     assert_eq!(next, 2, "кнопка под шагом и в карточке теста");
     test.window.get_all_by_label("Дальше →").last().unwrap().click();
     test.window.run_steps(3);
-    assert_eq!(test.requests(), [Request::Editor(EditorCall::Next { force: false, pin: None })]);
+    assert_eq!(
+        test.requests(),
+        [Request::Editor(EditorCall::Next {
+            force: false,
+            pin: None
+        })]
+    );
 }
 
 #[test]
 fn the_project_ribbon_follows_reaper_and_seeks_it() {
-    let mut test = in_lesson(reaper(json!({})), lesson(json!({})), session("learn", 0, json!({})));
+    let mut test = in_lesson(
+        reaper(json!({})),
+        lesson(json!({})),
+        session("learn", 0, json!({})),
+    );
     assert!(test.shows("Снимка проекта ещё нет."));
     test.message(project());
     assert!(test.shows("Лента проекта — edit-1"));
@@ -187,14 +254,24 @@ fn the_project_ribbon_follows_reaper_and_seeks_it() {
     test.press(canvas.center());
     let sent = test.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!((&sent[0]["type"], &sent[0]["action"]), (&json!("transport"), &json!("seek")));
+    assert_eq!(
+        (&sent[0]["type"], &sent[0]["action"]),
+        (&json!("transport"), &json!("seek"))
+    );
     let pos = sent[0]["pos"].as_f64().unwrap();
     assert!((pos - 6.0).abs() < 0.1, "середина ленты длиной 12 с: {pos}");
     test.click("эталон");
     assert!(test.sent().is_empty(), "призрак эталона — только на экране");
     test.click("Лента проекта — edit-1");
-    assert!(!test.shows("1 дорожка · 1 элемент · 0:12 · 48000 Гц"), "лента свёрнута");
-    assert_eq!(count(&test, "копировать"), 2, "пути на месте: папка и запись урока");
+    assert!(
+        !test.shows("1 дорожка · 1 элемент · 0:12 · 48000 Гц"),
+        "лента свёрнута"
+    );
+    assert_eq!(
+        count(&test, "копировать"),
+        2,
+        "пути на месте: папка и запись урока"
+    );
     test.click("Лента проекта — edit-1");
     assert!(test.shows("1 дорожка · 1 элемент · 0:12 · 48000 Гц"));
 }
@@ -238,7 +315,10 @@ fn the_result_sits_next_to_the_reference_and_plays_in_the_window() {
     assert!(test.shows("−15,9 LUFS") && test.shows("−1,2 dBTP"));
     assert_eq!(count(&test, "−1,0 dBTP"), 2, "эталон и цель");
     assert!(test.shows("250 мс") && test.shows("1,75 с") && test.shows("4,5 LU"));
-    assert!(test.shows("0 мс") && test.shows("1,50 с") && test.shows("4,2 LU"), "у эталона");
+    assert!(
+        test.shows("0 мс") && test.shows("1,50 с") && test.shows("4,2 LU"),
+        "у эталона"
+    );
     assert!(test.shows("Громкость −16 LUFS · по результату"));
     assert!(test.shows("−16 ± 1 LUFS · после «Проверить»"));
     assert!(test.shows("Твой файл") && test.shows("Эталон преподавателя"));
@@ -269,7 +349,10 @@ fn the_result_sits_next_to_the_reference_and_plays_in_the_window() {
         "{requests:?}"
     );
     // файла нет — так и сказано
-    test.arrive(vec![Event::Clip("/media/edit-1/reference".into(), Err("файла нет: его ещё не записали".into()))]);
+    test.arrive(vec![Event::Clip(
+        "/media/edit-1/reference".into(),
+        Err("файла нет: его ещё не записали".into()),
+    )]);
     assert!(test.shows("Не играет: файла нет: его ещё не записали"));
 }
 
@@ -313,16 +396,31 @@ fn the_teacher_skips_a_step_and_records_the_reference() {
     test.click("Пропустить шаг");
     assert_eq!(
         test.requests(),
-        [Request::Editor(EditorCall::Next { force: true, pin: Some("4321".into()) })]
+        [Request::Editor(EditorCall::Next {
+            force: true,
+            pin: Some("4321".into())
+        })]
     );
-    test.arrive(vec![answer(EditorCall::Next { force: true, pin: Some("4321".into()) }, Value::Null)]);
+    test.arrive(vec![answer(
+        EditorCall::Next {
+            force: true,
+            pin: Some("4321".into()),
+        },
+        Value::Null,
+    )]);
     test.click("Показать решение сейчас");
     assert_eq!(
         test.requests(),
-        [Request::Editor(EditorCall::Solution { force: true, pin: Some("4321".into()) })]
+        [Request::Editor(EditorCall::Solution {
+            force: true,
+            pin: Some("4321".into())
+        })]
     );
     test.arrive(vec![answer(
-        EditorCall::Solution { force: true, pin: Some("4321".into()) },
+        EditorCall::Solution {
+            force: true,
+            pin: Some("4321".into()),
+        },
         json!("Эталон открыт во вкладке «reference» рядом."),
     )]);
     assert!(test.shows("Эталон открыт во вкладке «reference» рядом."));
@@ -331,11 +429,17 @@ fn the_teacher_skips_a_step_and_records_the_reference() {
     test.click("Записать эталон");
     assert_eq!(
         test.requests(),
-        [Request::Editor(EditorCall::Reference { lesson: "edit-1".into(), pin: "4321".into() })]
+        [Request::Editor(EditorCall::Reference {
+            lesson: "edit-1".into(),
+            pin: "4321".into()
+        })]
     );
     assert!(test.shows("Записываем эталон…"));
     test.arrive(vec![Event::Done(
-        Request::Editor(EditorCall::Reference { lesson: "edit-1".into(), pin: "4321".into() }),
+        Request::Editor(EditorCall::Reference {
+            lesson: "edit-1".into(),
+            pin: "4321".into(),
+        }),
         Ok(json!({ "ok": true, "notes": ["проект сохранён", "рендер измерен"], "ms": 900 })),
     )]);
     assert!(test.shows("• рендер измерен"));
@@ -399,7 +503,10 @@ fn the_finished_lesson_asks_the_quiz_before_the_report() {
     test.click("Ответить");
     assert_eq!(
         test.requests(),
-        [Request::Editor(EditorCall::Quiz { step: None, answers: vec![Some(0)] })]
+        [Request::Editor(EditorCall::Quiz {
+            step: None,
+            answers: vec![Some(0)]
+        })]
     );
     test.state(status, finished(true));
     assert!(test.shows("Тест: 1 из 1"));
@@ -412,8 +519,11 @@ fn the_finished_lesson_asks_the_quiz_before_the_report() {
 
 #[test]
 fn the_status_bar_finishes_the_lesson_early() {
-    let mut test = in_lesson(reaper(json!({})), lesson(json!({})), session("learn", 1, json!({})));
+    let mut test = in_lesson(
+        reaper(json!({})),
+        lesson(json!({})),
+        session("learn", 1, json!({})),
+    );
     test.click("закончить урок");
     assert_eq!(test.sent(), [json!({ "type": "finish" })]);
 }
-

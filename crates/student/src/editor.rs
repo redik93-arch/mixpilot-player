@@ -950,7 +950,11 @@ pub(crate) fn done(app: &mut StudentApp, call: EditorCall, result: Result<Value,
             }
             // что программа сделала: эталон открыт во вкладке рядом или почему нет
             EditorCall::Solution { .. } => {
-                if let Some(text) = answer.get("result").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                if let Some(text) = answer
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                {
                     app.desk.note = Some(text.to_string());
                 }
             }

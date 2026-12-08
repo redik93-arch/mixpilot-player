@@ -275,7 +275,11 @@ fn the_reaper_lesson_in_the_window() {
         json!({ "lufs": lufs, "truePeak": peak, "peak": peak - 0.3, "clips": 0, "clicks": 0, "leadingSilence": lead,
                 "trailingSilence": 0.6, "duration": 31.2, "noiseFloor": -62.5, "lra": 5.1 })
     };
-    let mut done = vec![step("edges", "Края записи", "done"), step("fade", "Фейды", "done"), step("render", "Готовый файл", "active")];
+    let mut done = vec![
+        step("edges", "Края записи", "done"),
+        step("fade", "Фейды", "done"),
+        step("render", "Готовый файл", "active"),
+    ];
     done[0]["passed"] = json!(true);
     done[1]["passed"] = json!(true);
     let result = json!({
@@ -303,7 +307,11 @@ fn the_reaper_lesson_in_the_window() {
     test.click("Чтобы не щёлкало");
     shoot(&mut test, "39-звукоредактор-узкое-окно-тест.png");
 
-    let mut steps = vec![step("edges", "Края записи", "done"), step("fade", "Фейды", "done"), step("render", "Готовый файл", "done")];
+    let mut steps = vec![
+        step("edges", "Края записи", "done"),
+        step("fade", "Фейды", "done"),
+        step("render", "Готовый файл", "done"),
+    ];
     steps[0]["passed"] = json!(true);
     steps[0]["attempts"] = json!(3);
     steps[0]["seconds"] = json!(400);
@@ -321,7 +329,11 @@ fn the_reaper_lesson_in_the_window() {
                 "reportFile": "C:\\MixPilot\\students\\Аня\\edit-1-отчёт.html" }),
     );
     let mut test = window_sized(None, Vec2::new(1280.0, 1000.0), 1.0);
-    test.hello(reaper(json!({ "session": "finished" })), lesson(json!({})), finished);
+    test.hello(
+        reaper(json!({ "session": "finished" })),
+        lesson(json!({})),
+        finished,
+    );
     shoot(&mut test, "40-звукоредактор-конец-урока.png");
 }
 

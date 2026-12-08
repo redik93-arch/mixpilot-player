@@ -9,7 +9,10 @@ use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setting, Status, Video};
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
-use crate::{courses, editor_lesson, issue, listen, media, ribbon, screens, selfcheck, slides, stand, steps, tablet, timeline, update};
+use crate::{
+    courses, editor_lesson, issue, listen, media, ribbon, screens, selfcheck, slides, stand, steps, tablet,
+    timeline, update,
+};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
@@ -980,7 +983,9 @@ impl StudentApp {
                 let command = match transport {
                     ribbon::Transport::Play => json!({ "type": "transport", "action": "play" }),
                     ribbon::Transport::Stop => json!({ "type": "transport", "action": "stop" }),
-                    ribbon::Transport::Seek(pos) => json!({ "type": "transport", "action": "seek", "pos": pos }),
+                    ribbon::Transport::Seek(pos) => {
+                        json!({ "type": "transport", "action": "seek", "pos": pos })
+                    }
                 };
                 self.server.send(command);
             }
