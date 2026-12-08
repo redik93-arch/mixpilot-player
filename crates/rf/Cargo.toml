@@ -1,0 +1,15 @@
+[package]
+name = "mixpilot-rf"
+description = "Тренажёр «Радиосистемы»: модель радиомикрофонов ew 500 G3 в зале — эфир, антенный тракт, диверсити, squelch и pilot, интермодуляция, меню базы и передатчика, проверка настройки"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mixpilot_rf"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
