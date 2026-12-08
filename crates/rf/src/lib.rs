@@ -17,6 +17,7 @@ pub mod model;
 pub mod pack;
 pub mod practice;
 pub mod propagation;
+pub mod sound;
 pub mod units;
 pub mod venue;
 
