@@ -82,7 +82,7 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         )
     } else if media.phase == "error" {
         (
-            Button::new(RichText::new("Записи уроков: ошибка").color(theme::WARNING)).small(),
+            Button::new(RichText::new("Записи уроков: ошибка").color(theme::warning())).small(),
             media.error.clone().unwrap_or_default(),
         )
     } else {
@@ -134,7 +134,7 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                 format!("{} из {}{pace}", size(media.done_bytes), size(media.need_bytes)),
             );
             if let Some(retry) = &media.retry {
-                tinted(ui, retry, theme::WARNING);
+                tinted(ui, retry, theme::warning());
             }
             if media.speed.is_some_and(|s| s > 0.0 && s < 200.0 * 1024.0) {
                 small(
@@ -171,13 +171,13 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(format!("•  {}", group.group.replace('/', " — ")));
-                        ui.label(RichText::new(format!(" · {}", size(group.bytes))).color(theme::TEXT_FAINT));
+                        ui.label(RichText::new(format!(" · {}", size(group.bytes))).color(theme::text_faint()));
                     });
                 }
             }
             if let Some(error) = &error {
                 ui.add_space(4.0);
-                tinted(ui, error, theme::ERROR);
+                tinted(ui, error, theme::error());
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {

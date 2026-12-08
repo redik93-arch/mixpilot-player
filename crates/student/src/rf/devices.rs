@@ -48,19 +48,27 @@ fn hint(ui: &mut Ui, label: Option<&str>, text: &str, tail: Option<&str>) {
         job.append(
             &format!("{label}: "),
             0.0,
-            TextFormat::simple(theme::strong(size), paint::HINT_LABEL),
+            TextFormat::simple(
+                theme::strong(size),
+                // на светлом фоне жёлтый не читается — тёмно-янтарный
+                if theme::is_light() {
+                    Color32::from_rgb(0x8a, 0x5a, 0x00)
+                } else {
+                    paint::HINT_LABEL
+                },
+            ),
         );
     }
     job.append(
         text,
         0.0,
-        TextFormat::simple(FontId::proportional(size), theme::TEXT),
+        TextFormat::simple(FontId::proportional(size), theme::text()),
     );
     if let Some(tail) = tail {
         job.append(
             tail,
             0.0,
-            TextFormat::simple(FontId::proportional(size), theme::TEXT_DIM),
+            TextFormat::simple(FontId::proportional(size), theme::text_dim()),
         );
     }
     job.wrap.max_width = ui.available_width();
@@ -166,7 +174,7 @@ pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
         .inner_margin(egui::Margin::same(4))
         .corner_radius(10.0)
         .stroke(if active {
-            Stroke::new(2.0, theme::ACCENT)
+            Stroke::new(2.0, theme::accent())
         } else {
             Stroke::new(2.0, Color32::TRANSPARENT)
         });
@@ -174,7 +182,7 @@ pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             dot(ui, tx_color);
-            ui.label(RichText::new(&title).size(12.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new(&title).size(12.0).color(theme::text_dim()));
         });
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 112.0), Sense::hover());
         let painter = ui.painter_at(rect.expand(2.0));
@@ -663,15 +671,11 @@ pub(super) fn hand(ui: &mut Ui, bench: &mut Bench) {
             let button = egui::Button::new(RichText::new(format!("     {text}")).size(12.0))
                 .selected(on)
                 .stroke(if on {
-                    Stroke::new(1.0, theme::ACCENT)
+                    Stroke::new(1.0, theme::accent())
                 } else {
-                    Stroke::new(1.0, theme::FIELD_EDGE)
+                    Stroke::new(1.0, theme::field_edge())
                 })
-                .fill(if on {
-                    Color32::from_rgb(0x1f, 0x2a, 0x3a)
-                } else {
-                    theme::TOOL
-                });
+                .fill(if on { theme::accent_tint() } else { theme::tool() });
             let response = ui.add(button);
             response
                 .widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, on, &text));
@@ -899,7 +903,11 @@ pub(super) fn hand(ui: &mut Ui, bench: &mut Bench) {
             legal.text
         ))
         .size(12.0)
-        .color(if legal.ok { theme::TEXT_DIM } else { theme::ERROR }),
+        .color(if legal.ok {
+            theme::text_dim()
+        } else {
+            theme::error()
+        }),
     );
 
     // в руках у певца
@@ -908,7 +916,7 @@ pub(super) fn hand(ui: &mut Ui, bench: &mut Bench) {
     let mut patch: Option<Patch> = None;
     let mut facing: Option<f64> = None;
     egui::Frame::NONE
-        .stroke(Stroke::new(1.0, theme::FIELD_EDGE))
+        .stroke(Stroke::new(1.0, theme::field_edge()))
         .corner_radius(8.0)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -916,7 +924,7 @@ pub(super) fn hand(ui: &mut Ui, bench: &mut Bench) {
             ui.label(
                 RichText::new("В руках у певца (этого на приборе нет)")
                     .size(11.0)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
             ui.spacing_mut().slider_width = (ui.available_width() - 150.0).max(80.0);
             ui.horizontal(|ui| {

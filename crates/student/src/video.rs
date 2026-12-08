@@ -114,12 +114,12 @@ pub(crate) fn show(
         let galley = painter.layout(
             note.clone(),
             FontId::proportional(14.0),
-            theme::TEXT,
+            theme::text(),
             (rect.width() - 48.0).max(80.0),
         );
         let band = Rect::from_center_size(rect.center(), galley.size() + vec2(24.0, 14.0));
         painter.rect_filled(band, 6.0, Color32::from_black_alpha(170));
-        painter.galley(band.min + vec2(12.0, 7.0), galley, theme::TEXT);
+        painter.galley(band.min + vec2(12.0, 7.0), galley, theme::text());
     }
     if calib_ms != 0 {
         painter.text(
@@ -127,7 +127,7 @@ pub(crate) fn show(
             Align2::RIGHT_BOTTOM,
             format!("калибровка {}{calib_ms} мс", if calib_ms > 0 { "+" } else { "" }),
             FontId::proportional(11.0),
-            theme::TEXT_DIM,
+            theme::text_dim(),
         );
     }
     let mut value = note.clone().unwrap_or_else(|| match video.player.shown() {
@@ -154,7 +154,7 @@ pub(crate) fn show(
         if ui
             .put(
                 link,
-                egui::Link::new(egui::RichText::new("открыть урок в браузере").color(theme::ACCENT)),
+                egui::Link::new(egui::RichText::new("открыть урок в браузере").color(theme::accent())),
             )
             .clicked()
         {

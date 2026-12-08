@@ -151,7 +151,7 @@ fn flow(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 fn part(ui: &mut Ui, text: impl Into<String>) {
     let size = theme::body_size(ui.style()) - 1.5;
-    ui.label(RichText::new(text.into()).color(theme::TEXT_FAINT).size(size));
+    ui.label(RichText::new(text.into()).color(theme::text_faint()).size(size));
 }
 
 fn bold(ui: &mut Ui, text: impl Into<String>) {
@@ -162,7 +162,7 @@ fn bold(ui: &mut Ui, text: impl Into<String>) {
 /// Ссылка цвета ссылок: у `Link` с `RichText` без цвета текст выходит белым.
 fn link(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let size = theme::body_size(ui.style()) - 1.5;
-    let text = RichText::new(text).size(size).color(theme::ACCENT);
+    let text = RichText::new(text).size(size).color(theme::accent());
     ui.add_enabled(enabled, egui::Link::new(text)).clicked()
 }
 
@@ -188,10 +188,10 @@ pub(crate) fn toggle(ui: &mut Ui, text: &str, open: bool) -> bool {
         };
         ui.painter().add(egui::Shape::convex_polygon(
             points,
-            theme::ACCENT,
+            theme::accent(),
             egui::Stroke::NONE,
         ));
-        ui.add(egui::Link::new(RichText::new(text).color(theme::ACCENT)))
+        ui.add(egui::Link::new(RichText::new(text).color(theme::accent())))
             .clicked()
     })
     .inner
@@ -248,7 +248,7 @@ fn state_line(ui: &mut Ui, status: &Status) {
                     } else {
                         "программы своего редактора нет"
                     })
-                    .color(if exe.found { theme::OK } else { theme::ERROR })
+                    .color(if exe.found { theme::ok() } else { theme::error() })
                     .size(size),
                 )
                 .wrap(),
@@ -258,7 +258,7 @@ fn state_line(ui: &mut Ui, status: &Status) {
             }
             if let Some(run) = &status.editor_run {
                 if let Some(error) = &run.error {
-                    colored(ui, format!("редактор не запустился: {error}"), theme::ERROR);
+                    colored(ui, format!("редактор не запустился: {error}"), theme::error());
                 } else if run.open() {
                     colored(
                         ui,
@@ -268,7 +268,7 @@ fn state_line(ui: &mut Ui, status: &Status) {
                             run.student,
                             hhmm(run.started_at)
                         ),
-                        theme::OK,
+                        theme::ok(),
                     );
                 } else {
                     colored(
@@ -279,16 +279,16 @@ fn state_line(ui: &mut Ui, status: &Status) {
                             run.student,
                             hhmm(run.exited_at.unwrap_or(f64::NAN))
                         ),
-                        theme::TEXT_FAINT,
+                        theme::text_faint(),
                     );
                 }
             }
             return;
         }
         let (text, color) = if status.player {
-            ("REAPER по OSC отвечает", theme::OK)
+            ("REAPER по OSC отвечает", theme::ok())
         } else {
-            ("REAPER по OSC не отвечает", theme::ERROR)
+            ("REAPER по OSC не отвечает", theme::error())
         };
         colored(ui, text.into(), color);
         let inspector = status.inspector.clone().unwrap_or_default();
@@ -315,7 +315,11 @@ fn state_line(ui: &mut Ui, status: &Status) {
         let response = ui.add(
             Label::new(
                 RichText::new(text)
-                    .color(if inspector.alive { theme::OK } else { theme::ERROR })
+                    .color(if inspector.alive {
+                        theme::ok()
+                    } else {
+                        theme::error()
+                    })
                     .size(size),
             )
             .wrap(),
@@ -324,7 +328,7 @@ fn state_line(ui: &mut Ui, status: &Status) {
             response.on_hover_text(file);
         }
         if let Some(version) = &inspector.reaper {
-            colored(ui, format!("REAPER {version}"), theme::TEXT_FAINT);
+            colored(ui, format!("REAPER {version}"), theme::text_faint());
         }
     });
 }
@@ -375,7 +379,7 @@ fn lesson_list(app: &mut StudentApp, ui: &mut Ui) {
             });
         }
         LessonList::Failed(why) => {
-            ui.add(Label::new(RichText::new(why).color(theme::ERROR)).wrap());
+            ui.add(Label::new(RichText::new(why).color(theme::error())).wrap());
         }
         LessonList::Unknown => {
             muted(ui, "Уроки появятся, когда будет связь с программой.");
@@ -405,10 +409,14 @@ fn regime_choice(app: &mut StudentApp, ui: &mut Ui) {
                 })
                 .show(ui, |ui| {
                     ui.add(
-                        Label::new(RichText::new(regime.about()).color(theme::TEXT_FAINT).size(size))
-                            .wrap()
-                            .selectable(false)
-                            .sense(Sense::click()),
+                        Label::new(
+                            RichText::new(regime.about())
+                                .color(theme::text_faint())
+                                .size(size),
+                        )
+                        .wrap()
+                        .selectable(false)
+                        .sense(Sense::click()),
                     )
                 })
                 .inner;
@@ -442,7 +450,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 "Монтаж, запись и сведение в REAPER. Работаешь в самом REAPER, приложение видит проект, \
                  проверяет результат и подсказывает."
             })
-            .color(theme::TEXT_DIM))
+            .color(theme::text_dim()))
             .wrap(),
         );
         ui.add_space(8.0);
@@ -467,7 +475,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 .as_ref()
                 .map(|e| e.path.clone())
                 .unwrap_or_default();
-            notice(ui, theme::WARNING, |ui| {
+            notice(ui, theme::warning(), |ui| {
                 ui.add(
                     Label::new(format!(
                         "Программы MixPilot Studio нет: {path}. Она ставится вместе с MixPilot 0.7.0 и новее. \
@@ -479,7 +487,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.add_space(8.0);
         }
         if !own && !ready {
-            notice(ui, theme::WARNING, |ui| {
+            notice(ui, theme::warning(), |ui| {
                 ui.label(RichText::new("Снимков проекта нет.").font(theme::strong(14.0)));
                 ui.add(
                     Label::new(
@@ -515,7 +523,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         lesson_list(app, ui);
         let lesson = chosen(app);
         if let Some(error) = lesson.as_ref().and_then(|l| l.error.as_deref()) {
-            ui.add(Label::new(RichText::new(error).color(theme::ERROR).monospace()).wrap());
+            ui.add(Label::new(RichText::new(error).color(theme::error()).monospace()).wrap());
         }
         if let Some(lesson) = lesson.as_ref().filter(|l| l.error.is_none()) {
             ui.add_space(2.0);
@@ -523,23 +531,23 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 (true, true, _) => (
                     "Решение преподавателя записано: проверки «как у преподавателя» считаются, «Показать \
                      решение» рисует его на ленте.",
-                    theme::TEXT_FAINT,
+                    theme::text_faint(),
                 ),
                 (true, false, _) => (
                     "Решения преподавателя для своего редактора нет: проверки «как у преподавателя» не \
                      посчитаются, и «Обучение» на них остановится. Преподаватель записывает его в самом \
                      редакторе (как — ниже, «Преподаватель»).",
-                    theme::WARNING,
+                    theme::warning(),
                 ),
                 (false, _, true) => (
                     "Эталон преподавателя записан — проверки сравнивают с ним, «Показать решение» откроет его \
                      рядом.",
-                    theme::TEXT_FAINT,
+                    theme::text_faint(),
                 ),
                 (false, _, false) => (
                     "Эталон этого урока не записан: проверки «±… от эталона» не будут считаться, «Показать \
                      решение» выключено. Преподаватель записывает его ниже.",
-                    theme::WARNING,
+                    theme::warning(),
                 ),
             };
             tinted(ui, text, color);
@@ -631,7 +639,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         });
         if let Some(error) = &app.editor.error {
             ui.add_space(4.0);
-            tinted(ui, error.clone(), theme::ERROR);
+            tinted(ui, error.clone(), theme::error());
         }
         ui.add_space(8.0);
         flow(ui, |ui| {
@@ -674,11 +682,8 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
 
 /// Рамка раздела под кнопками: преподаватель, пробы стенда.
 fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(theme::TRACK_PANEL)
-        .stroke(egui::Stroke::new(1.0, theme::PANEL_EDGE))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+    theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -810,7 +815,7 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
                 .error
                 .clone()
                 .unwrap_or_else(|| "рендер не получился".into()),
-            theme::ERROR,
+            theme::error(),
         );
         return;
     }
@@ -826,7 +831,7 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
         tinted(
             ui,
             format!("файл не появился: {path} (действие {action}{named})"),
-            theme::ERROR,
+            theme::error(),
         );
         return;
     }
@@ -852,8 +857,8 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
         .spacing(vec2(16.0, 4.0))
         .show(ui, |ui| {
             ui.label("");
-            ui.label(RichText::new("REAPER (CalculateNormalization)").color(theme::TEXT_DIM));
-            ui.label(RichText::new("MixPilot (анализатор WAV)").color(theme::TEXT_DIM));
+            ui.label(RichText::new("REAPER (CalculateNormalization)").color(theme::text_dim()));
+            ui.label(RichText::new("MixPilot (анализатор WAV)").color(theme::text_dim()));
             ui.end_row();
             let rows: [(&str, String, String); 5] = [
                 (
@@ -910,7 +915,7 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
         small(ui, note.clone());
     }
     if let Some(error) = &reaper.measure_error {
-        tinted(ui, error.clone(), theme::ERROR);
+        tinted(ui, error.clone(), theme::error());
     }
 }
 

@@ -90,7 +90,7 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if let Some(error) = error(app, update) {
         let response = ui
             .add(
-                Label::new(RichText::new(&error).color(theme::ERROR))
+                Label::new(RichText::new(&error).color(theme::error()))
                     .sense(egui::Sense::click())
                     .truncate(),
             )
@@ -140,10 +140,14 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
              учеников и записи останутся на месте. MixPilot закроется на минуту и откроется снова.",
         );
         if lesson {
-            tinted(ui, "Сейчас идёт урок — обновить можно после него.", theme::ERROR);
+            tinted(
+                ui,
+                "Сейчас идёт урок — обновить можно после него.",
+                theme::error(),
+            );
         }
         if let Some(error) = error(app, update) {
-            tinted(ui, error, theme::ERROR);
+            tinted(ui, error, theme::error());
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -160,7 +164,7 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
             }
             if let Some(page) = &update.page {
                 if ui
-                    .link(RichText::new("страница загрузки").color(theme::ACCENT))
+                    .link(RichText::new("страница загрузки").color(theme::accent()))
                     .on_hover_text(page)
                     .clicked()
                 {

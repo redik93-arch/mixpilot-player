@@ -19,7 +19,7 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
     heading(ui, "Что разобрать");
     let failures = failures(session);
     if failures.is_empty() {
-        ui.label(RichText::new("Ошибок нет.").color(theme::OK));
+        ui.label(RichText::new("Ошибок нет.").color(theme::ok()));
     }
     for (n, check) in failures.iter().enumerate() {
         if let Some(file) = failure_row(ui, n + 1, check) {
@@ -32,7 +32,7 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&step.title).font(theme::strong(16.0)));
             ui.label(
-                RichText::new(format!("{}–{}", mmss(step.from), mmss(step.to))).color(theme::TEXT_FAINT),
+                RichText::new(format!("{}–{}", mmss(step.from), mmss(step.to))).color(theme::text_faint()),
             );
         });
         ui.add_space(4.0);
@@ -45,7 +45,7 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
             ui.add_space(4.0);
         }
         if !any {
-            ui.label(RichText::new("без проверок").color(theme::TEXT_FAINT));
+            ui.label(RichText::new("без проверок").color(theme::text_faint()));
         }
     }
 
@@ -56,7 +56,7 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Загружаю уровни и пульт в конце урока…").color(theme::TEXT_DIM));
+                ui.label(RichText::new("Загружаю уровни и пульт в конце урока…").color(theme::text_dim()));
             });
         }
         Some(Err(_)) => {
@@ -64,7 +64,7 @@ pub fn show(ui: &mut Ui, session: &Session, report: Option<&Report>) -> Option<S
             ui.add(
                 egui::Label::new(
                     RichText::new("Уровни по метрам и пульт в конце урока — в отчёте в браузере.")
-                        .color(theme::TEXT_FAINT),
+                        .color(theme::text_faint()),
                 )
                 .wrap(),
             );
@@ -115,11 +115,11 @@ fn failure_row(ui: &mut Ui, n: usize, check: &Check) -> Option<String> {
     let mut theory = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(format!("{n}.")).color(theme::TEXT_DIM));
+        ui.label(RichText::new(format!("{n}.")).color(theme::text_dim()));
         ui.label(
             RichText::new(mmss(check.decided_at.unwrap_or(0.0)))
                 .monospace()
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
         );
         steps::mark(ui, check.status);
         let message = ui.label(&check.message);
@@ -135,11 +135,11 @@ fn failure_row(ui: &mut Ui, n: usize, check: &Check) -> Option<String> {
             )
         });
         if !check.value.is_empty() {
-            ui.label(RichText::new(format!("({})", check.value)).color(theme::TEXT_DIM));
+            ui.label(RichText::new(format!("({})", check.value)).color(theme::text_dim()));
         }
         if let Some(file) = &check.theory {
             if ui
-                .link(RichText::new("Теория").color(theme::ACCENT))
+                .link(RichText::new("Теория").color(theme::accent()))
                 .on_hover_text("Что это и как сделать — откроется здесь же")
                 .clicked()
             {
@@ -192,7 +192,7 @@ fn levels_table(ui: &mut Ui, levels: &crate::model::Levels) {
     if !overloads.is_empty() {
         ui.add(
             egui::Label::new(
-                RichText::new(format!("Перегруз: {}.", overloads.join("; "))).color(theme::ERROR),
+                RichText::new(format!("Перегруз: {}.", overloads.join("; "))).color(theme::error()),
             )
             .wrap(),
         );
@@ -204,16 +204,16 @@ fn levels_table(ui: &mut Ui, levels: &crate::model::Levels) {
         .spacing([18.0, 6.0])
         .show(ui, |ui| {
             for title in ["канал", "пик", "в среднем", "клипов", ""] {
-                ui.label(RichText::new(title).color(theme::TEXT_FAINT).size(12.5));
+                ui.label(RichText::new(title).color(theme::text_faint()).size(12.5));
             }
             ui.end_row();
             for row in rows {
                 let tint = if row.clips > 0 {
-                    theme::ERROR
+                    theme::error()
                 } else if row.advice().is_some() {
-                    theme::WARNING
+                    theme::warning()
                 } else {
-                    theme::TEXT
+                    theme::text()
                 };
                 let name = ui.label(&row.name);
                 let words = format!(
@@ -233,16 +233,16 @@ fn levels_table(ui: &mut Ui, levels: &crate::model::Levels) {
                 if row.signal {
                     ui.label(RichText::new(level_text(row, row.avg)).monospace());
                 } else {
-                    ui.label(RichText::new("сигнала не было").color(theme::TEXT_FAINT));
+                    ui.label(RichText::new("сигнала не было").color(theme::text_faint()));
                 }
                 ui.label(if row.clips > 0 {
-                    RichText::new(row.clips.to_string()).color(theme::ERROR)
+                    RichText::new(row.clips.to_string()).color(theme::error())
                 } else {
-                    RichText::new(if row.signal { "—" } else { "" }).color(theme::TEXT_FAINT)
+                    RichText::new(if row.signal { "—" } else { "" }).color(theme::text_faint())
                 });
                 match row.advice() {
                     Some(advice) => ui.label(RichText::new(advice).color(tint)),
-                    None if row.signal => ui.label(RichText::new("в норме").color(theme::OK)),
+                    None if row.signal => ui.label(RichText::new("в норме").color(theme::ok())),
                     None => ui.label(""),
                 };
                 ui.end_row();
@@ -256,7 +256,7 @@ fn mixer_table(ui: &mut Ui, stand: &StandSnapshot) {
     heading(ui, "Пульт в конце урока");
     let db = |v: f64| format!("{} дБ", db_text(v));
     let faint = |ui: &mut Ui, text: &str| {
-        ui.label(RichText::new(text).color(theme::TEXT_FAINT));
+        ui.label(RichText::new(text).color(theme::text_faint()));
     };
     let moves = |ui: &mut Ui, n: u32| {
         if n > 0 {
@@ -267,7 +267,7 @@ fn mixer_table(ui: &mut Ui, stand: &StandSnapshot) {
     };
     let mute = |ui: &mut Ui, on: bool| {
         if on {
-            ui.label(RichText::new("MUTE").color(theme::ERROR).size(12.0));
+            ui.label(RichText::new("MUTE").color(theme::error()).size(12.0));
         } else {
             ui.label("");
         }
@@ -278,7 +278,7 @@ fn mixer_table(ui: &mut Ui, stand: &StandSnapshot) {
         .spacing([18.0, 6.0])
         .show(ui, |ui| {
             for title in ["канал", "фейдер", "", "HPF", "гейн", "движений"] {
-                ui.label(RichText::new(title).color(theme::TEXT_FAINT).size(12.5));
+                ui.label(RichText::new(title).color(theme::text_faint()).size(12.5));
             }
             ui.end_row();
             for ch in &stand.channels {

@@ -16,7 +16,9 @@ use common::window::{
     click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
     window_with_card, Window,
 };
-use common::{deaf_player, scratch, secs, steady_tone, tone, write_solution, RATE};
+use common::{
+    deaf_player, harness_theme, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
+};
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -38,16 +40,25 @@ fn window(scale: f32) -> Window {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 760.0))
         .with_pixels_per_point(scale)
-        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default())));
+        .with_theme(harness_theme())
+        .build_eframe(|cc| {
+            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default()));
+            app.set_theme(test_theme(), &cc.egui_ctx);
+            app
+        });
     harness.run_steps(2);
     harness
 }
 
 /// Куда ложатся снимки.
 fn shots() -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("editor")
-        .join("render");
+    // снимки светлой темы — в своей папке: `MIXPILOT_THEME=light`
+    let folder = if test_theme() == theme::Choice::Light {
+        "render-light"
+    } else {
+        "render"
+    };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("editor").join(folder);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -181,6 +192,14 @@ fn the_menu_and_the_unsaved_question() {
     harness.get_by_label("Правка").click();
     harness.run_steps(3);
     shoot(&mut harness, "07-меню.png");
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    // «Вид → Оформление»: светлая или тёмная тема
+    harness.get_by_label("Вид").click();
+    harness.run_steps(3);
+    harness.get_by_label("Оформление").hover();
+    harness.run_steps(3);
+    shoot(&mut harness, "07b-оформление.png");
     harness.key_press(Key::Escape);
     harness.run_steps(3);
 
@@ -731,17 +750,32 @@ fn picture(harness: &mut Window) -> egui::ColorImage {
     )
 }
 
-/// Точки с заметной синевой: горящие переключатели (открытое окно FX, повтор) цвета выделения.
+/// Цветность точки: насколько её каналы отходят от их среднего. У серого её нет.
+fn chroma(color: egui::Color32) -> [f32; 3] {
+    let (r, g, b) = (f32::from(color.r()), f32::from(color.g()), f32::from(color.b()));
+    let mean = (r + g + b) / 3.0;
+    [r - mean, g - mean, b - mean]
+}
+
+/// Окрашена ли точка в сторону цвета `color`: её цветность того же направления и не меньше доли
+/// `share` от цветности самого цвета. Так ловится и полупрозрачная заливка этим цветом поверх
+/// серого фона окна — в светлой теме и в тёмной.
+fn tinted(pixel: egui::Color32, color: egui::Color32, share: f32) -> bool {
+    let (p, c) = (chroma(pixel), chroma(color));
+    let length = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let (lp, lc) = (length(p), length(c));
+    let dot = p[0] * c[0] + p[1] * c[1] + p[2] * c[2];
+    lp >= share * lc && dot >= 0.9 * lp * lc
+}
+
+/// Точки цвета горящего переключателя (открытое окно FX, повтор).
 fn bluish_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
     let (xs, ys) = (
         area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
         area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
     );
     ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
-        .filter(|(x, y)| {
-            let pixel = image.pixels[y * image.size[0] + x];
-            i32::from(pixel.b()) - i32::from(pixel.r()) >= 60 && pixel.b() >= 120
-        })
+        .filter(|(x, y)| tinted(image.pixels[y * image.size[0] + x], theme::toggle_on(), 0.7))
         .count()
 }
 
@@ -822,10 +856,9 @@ fn envelope_y(lane: egui::Rect, db: f32) -> f32 {
     top + (12.0 - db) / 36.0 * (bottom - top)
 }
 
-/// Точка нарисована цветом огибающей в полную силу: сиреневым.
+/// Точка нарисована цветом огибающей почти в полную силу: сиреневым.
 fn violet(pixel: egui::Color32) -> bool {
-    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
-    b >= 200 && r >= 140 && b - g >= 70 && r - g >= 10
+    tinted(pixel, theme::envelope(), 0.6)
 }
 
 fn violet_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
@@ -843,7 +876,8 @@ fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
     let wave = |pixel: egui::Color32| {
         let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
         let near = |value: i32, of: u8| (value - i32::from(of)).abs() <= 14;
-        near(r, theme::WAVE.r()) && near(g, theme::WAVE.g()) && b >= 235
+        let color = theme::wave();
+        near(r, color.r()) && near(g, color.g()) && near(b, color.b())
     };
     let ys = area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]);
     (area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]))
@@ -853,8 +887,7 @@ fn wave_columns(image: &egui::ColorImage, area: egui::Rect) -> usize {
 
 /// Точка нарисована цветом выбора: полоса выбранной дорожки.
 fn accent(pixel: egui::Color32) -> bool {
-    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
-    b >= 200 && b - r >= 120 && (120..=190).contains(&g)
+    tinted(pixel, theme::accent(), 0.7)
 }
 
 fn accent_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
@@ -929,11 +962,9 @@ fn the_item_menu_and_the_fade_shapes() {
     shoot(&mut harness, "27-меню-формы-фейда.png");
 }
 
-/// Точка нарисована цветом выделения времени: бирюзовым, у которого зелёного и синего поровну.
-/// У элементов, волны и кнопок синего заметно больше, чем зелёного, у звучащего места наоборот.
+/// Точка нарисована цветом выделения времени, хотя бы вполсилы: так залита полоса на линейке.
 fn turquoise(pixel: egui::Color32) -> bool {
-    let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
-    g >= 70 && g - r >= 30 && (g - b).abs() <= 20
+    tinted(pixel, theme::time_sel(), 0.2)
 }
 
 fn turquoise_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
@@ -963,11 +994,12 @@ fn amber_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
         .count()
 }
 
-/// Точка нарисована цветом кривой фейда: светло-серым, у которого красного, зелёного и синего
-/// почти поровну. Волна и рамки элементов синие, курсор белый.
+/// Точка нарисована цветом кривой фейда: серым, у которого красного, зелёного и синего почти
+/// поровну (в тёмной теме светлым, в светлой тёмным). Волна и рамки элементов бирюзовые.
 fn fade_line(pixel: egui::Color32) -> bool {
     let (r, g, b) = (i32::from(pixel.r()), i32::from(pixel.g()), i32::from(pixel.b()));
-    (110..235).contains(&r) && (r - g).abs() <= 25 && (g - b).abs() <= 25
+    let bright = if theme::is_light() { 40..150 } else { 110..235 };
+    bright.contains(&r) && (r - g).abs() <= 25 && (g - b).abs() <= 25
 }
 
 fn fade_line_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
@@ -1060,11 +1092,12 @@ fn the_time_selection_on_the_tape() {
         start,
         "курсор в начале выделения"
     );
-    // на дорожке внутри выделения светлее, чем было, а вне его всё как было
+    // на дорожке внутри выделения заливка (в тёмной теме светлее, чем было, в светлой темнее),
+    // а вне его всё как было
     let lane = Tape::cut(tape.lane, x0 + 3.0, x1 - 3.0);
     let (was, now) = (brightness(&before, lane), brightness(&image, lane));
     assert!(
-        now * 100 > was * 102,
+        now.abs_diff(was) * 100 > was * 2,
         "заливка выделения: было {was}, стало {now}"
     );
     let away = Tape::cut(tape.lane, tape.x(5.8), tape.x(7.0));
@@ -1686,14 +1719,18 @@ fn the_meters_the_mixer_and_the_project_settings() {
         alarm_pixels(&image, loud_peak) > 10,
         "цифра пика громкой дорожки и в микшере красная"
     );
-    // ручка фейдера: светлая плашка; у громкой дорожки (+6 дБ) она выше, чем у тихой (0 дБ)
+    // ручка фейдера: плашка в рамке цвета ручек; у громкой дорожки (+6 дБ) она выше, чем у тихой
+    // (0 дБ). Середина ручки — между верхним и нижним краем рамки
     let knob = |area: egui::Rect| {
         let ys = area.top() as usize..area.bottom() as usize;
         let x = area.center().x as usize;
+        let edge = theme::knob_edge();
         let light: Vec<usize> = ys
             .filter(|y| {
                 let pixel = image.pixels[y * image.size[0] + x];
-                pixel.r() >= 160 && pixel.g() >= 160 && pixel.b() >= 160
+                pixel.r().abs_diff(edge.r()) <= 10
+                    && pixel.g().abs_diff(edge.g()) <= 10
+                    && pixel.b().abs_diff(edge.b()) <= 10
             })
             .collect();
         light.iter().sum::<usize>() / light.len().max(1)

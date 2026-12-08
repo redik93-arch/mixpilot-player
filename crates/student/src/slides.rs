@@ -7,7 +7,7 @@
 use crate::http::component;
 use crate::link::Picture;
 use crate::screens::{muted, primary};
-use egui::{vec2, Color32, ColorImage, Id, Sense, TextureHandle, TextureOptions, Ui};
+use egui::{vec2, ColorImage, Id, Sense, TextureHandle, TextureOptions, Ui};
 use mixpilot_ui::{markdown, theme};
 use std::collections::HashMap;
 
@@ -109,9 +109,9 @@ pub(crate) fn show(
     let slide = &slides[i];
     let mut turned = None;
     egui::Frame::NONE
-        .fill(Color32::from_white_alpha(5))
-        .stroke(egui::Stroke::new(1.0, theme::FIELD_EDGE))
-        .corner_radius(10.0)
+        .fill(theme::window())
+        .stroke(egui::Stroke::new(1.0, theme::border()))
+        .corner_radius(theme::RADIUS_CARD)
         .inner_margin(10)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

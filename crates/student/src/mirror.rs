@@ -149,10 +149,8 @@ pub fn bars(room: f32) -> f32 {
 pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, room: f32) -> Vec<Knob> {
     let bars = bars(room);
     let mut knobs = Vec::new();
-    egui::Frame::NONE
-        .fill(theme::PANEL)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(8, 8))
+    theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(10, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal()
@@ -213,7 +211,7 @@ impl Rows {
 /// Отвести место под полосу и залить фон.
 fn strip_rect(ui: &mut Ui, width: f32, bars: f32, fill: Color32) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height(bars)), Sense::hover());
-    ui.painter().rect_filled(rect, 6.0, fill);
+    ui.painter().rect_filled(rect, 10.0, fill);
     rect
 }
 
@@ -238,7 +236,7 @@ fn ruler(ui: &mut Ui, bars: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(RULER_W, height(bars)), Sense::hover());
     let rows = Rows::of(rect, bars);
     let painter = ui.painter();
-    text(painter, rows.name, "дБFS", 9.5, theme::TEXT_FAINT);
+    text(painter, rows.name, "дБFS", 9.5, theme::text_faint());
     for mark in RULER {
         let y = rows.bars.bottom() - meter_share(mark) as f32 * rows.bars.height();
         let label = if mark == 0.0 {
@@ -251,7 +249,7 @@ fn ruler(ui: &mut Ui, bars: f32) {
             egui::Align2::RIGHT_CENTER,
             label,
             FontId::monospace(9.5),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
 }
@@ -272,7 +270,11 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         ui,
         STRIP,
         bars,
-        if open { theme::PANEL_SELECTED } else { theme::STRIP },
+        if open {
+            theme::panel_selected()
+        } else {
+            theme::strip()
+        },
     );
     let rows = Rows::of(rect, bars);
     let muted = ch.mute;
@@ -283,7 +285,7 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         rows.peak,
         &format!("пик {}", peak_text(ch.peak)),
         10.0,
-        dim(theme::TEXT_DIM, muted),
+        dim(theme::text_dim(), muted),
     );
     // столбики: вход, после фейдера, фейдер
     let bars_x = rows.bars.center().x - 24.0;
@@ -294,7 +296,7 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         ui.painter().rect_stroke(
             input.expand(1.0),
             2.0,
-            Stroke::new(2.0, theme::ERROR),
+            Stroke::new(2.0, theme::error()),
             StrokeKind::Outside,
         );
     }
@@ -322,10 +324,10 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         rows.db,
         &db_text(shown),
         11.0,
-        dim(theme::TEXT_DIM, muted),
+        dim(theme::text_dim(), muted),
     );
     if ch.clip {
-        badge(ui.painter(), rows.badge, "CLIP", theme::ERROR);
+        badge(ui.painter(), rows.badge, "CLIP", theme::error());
     } else {
         processing(ui.painter(), rows.badge, ch, muted);
     }
@@ -368,7 +370,7 @@ fn halves(row: Rect) -> (Rect, Rect) {
 /// Имя канала. Дома у новой программы — кнопка: открывает панель канала (EQ, гейт, компрессор,
 /// посылы).
 fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
-    let color = dim(theme::TEXT, ch.mute);
+    let color = dim(theme::text(), ch.mute);
     if !(setup.control && setup.panel) {
         text(ui.painter(), row, name, 11.0, color);
         return;
@@ -394,18 +396,20 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
             rect,
             3.0,
             if open {
-                theme::TOGGLE_ON
+                theme::toggle_on()
             } else {
-                theme::BUTTON_HOVER
+                theme::button_hover()
             },
         );
     }
+    // на бирюзовой плашке открытого канала — светлые буквы, как на кнопках-переключателях
+    let color = if open { Color32::WHITE } else { color };
     text(ui.painter(), row, name, 11.0, color);
     if !open {
         ui.painter().hline(
             rect.center().x - 10.0..=rect.center().x + 10.0,
             rect.bottom() + 1.0,
-            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)),
+            Stroke::new(1.0, theme::accent().gamma_multiply(0.6)),
         );
     }
 }
@@ -421,9 +425,9 @@ fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
     for (k, name) in names.iter().enumerate() {
         let squeezing = *name == "COMP" && ch.gr > 0.05;
         let color = if squeezing {
-            crate::channel::SQUEEZING
+            crate::channel::squeezing()
         } else {
-            theme::TEXT_DIM
+            theme::text_dim()
         };
         let part = if k == 0 {
             name.to_string()
@@ -447,7 +451,7 @@ fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
     painter.galley(
         pos2(row.center().x, row.center().y - galley.size().y / 2.0),
         galley,
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
 }
 
@@ -457,16 +461,22 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
     } else {
         format!("FX{} · {}", fx.index, fx.preset)
     };
-    let rect = strip_rect(ui, STRIP, bars, Color32::from_rgb(43, 41, 52));
+    let rect = strip_rect(ui, STRIP, bars, theme::fx_panel());
     let rows = Rows::of(rect, bars);
     let muted = fx.mute;
-    text(ui.painter(), rows.name, &name, 11.0, dim(theme::TEXT, muted));
+    text(ui.painter(), rows.name, &name, 11.0, dim(theme::text(), muted));
     let kind = if fx.kind.is_empty() {
         "эффект"
     } else {
         fx.kind.as_str()
     };
-    text(ui.painter(), rows.gain, kind, 10.0, dim(theme::TEXT_FAINT, muted));
+    text(
+        ui.painter(),
+        rows.gain,
+        kind,
+        10.0,
+        dim(theme::text_faint(), muted),
+    );
     let bars_x = rows.bars.center().x - 16.0;
     let column = |left: f32, width: f32| Rect::from_x_y_ranges(left..=left + width, rows.bars.y_range());
     meter(ui.painter(), column(bars_x, 12.0), fx.meter, None, false, muted);
@@ -486,7 +496,7 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
         rows.db,
         &db_text(shown),
         11.0,
-        dim(theme::TEXT_DIM, muted),
+        dim(theme::text_dim(), muted),
     );
     mute(
         ui,
@@ -501,15 +511,15 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
 
 fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knobs: &mut Vec<Knob>) {
     let name = "Мастер";
-    let rect = strip_rect(ui, STRIP, bars, theme::MASTER_PANEL);
+    let rect = strip_rect(ui, STRIP, bars, theme::master_panel());
     let rows = Rows::of(rect, bars);
-    text(ui.painter(), rows.name, name, 11.0, theme::TEXT);
+    text(ui.painter(), rows.name, name, 11.0, theme::text());
     text(
         ui.painter(),
         rows.peak,
         &format!("пик {}", peak_text(master.peak)),
         10.0,
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
     let bars_x = rows.bars.center().x - 16.0;
     let column = |left: f32, width: f32| Rect::from_x_y_ranges(left..=left + width, rows.bars.y_range());
@@ -519,10 +529,10 @@ fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knob
         ui.painter().rect_stroke(
             level.expand(1.0),
             2.0,
-            Stroke::new(2.0, theme::ERROR),
+            Stroke::new(2.0, theme::error()),
             StrokeKind::Outside,
         );
-        badge(ui.painter(), rows.badge, "CLIP", theme::ERROR);
+        badge(ui.painter(), rows.badge, "CLIP", theme::error());
     }
     let shown = fader(
         ui,
@@ -534,20 +544,20 @@ fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knob
         knobs,
         false,
     );
-    text(ui.painter(), rows.db, &db_text(shown), 11.0, theme::TEXT_DIM);
+    text(ui.painter(), rows.db, &db_text(shown), 11.0, theme::text_dim());
     mute(ui, rows.mute, "m.mute", name, master.mute, setup, knobs);
 }
 
 /// Столбик метра снизу вверх: зелёный, у верха жёлтый, у самого нуля красный. На входе — целевая
 /// зона пиков и чёрточка пика.
 fn meter(painter: &Painter, rect: Rect, db: f64, peak: Option<f64>, zone: bool, muted: bool) {
-    painter.rect_filled(rect, 2.0, theme::WELL);
+    painter.rect_filled(rect, 2.0, theme::well());
     let y_of = |db: f64| rect.bottom() - meter_share(db) as f32 * rect.height();
     let top = y_of(db);
     for (from, to, color) in [
-        (-80.0, -16.0, theme::OK),
-        (-16.0, -3.0, theme::WARNING),
-        (-3.0, 0.0, theme::ERROR),
+        (-80.0, -16.0, theme::ok()),
+        (-16.0, -3.0, theme::warning()),
+        (-3.0, 0.0, theme::error()),
     ] {
         let (low, high) = (y_of(from), y_of(to).max(top));
         if high < low {
@@ -567,27 +577,27 @@ fn meter(painter: &Painter, rect: Rect, db: f64, peak: Option<f64>, zone: bool, 
     }
     if zone {
         let band = Rect::from_x_y_ranges(rect.x_range(), y_of(ZONE.1)..=y_of(ZONE.0));
-        painter.rect_filled(band, 0.0, theme::ACCENT.gamma_multiply(0.18));
+        painter.rect_filled(band, 0.0, theme::accent().gamma_multiply(0.18));
         painter.rect_stroke(
             band,
             0.0,
-            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)),
+            Stroke::new(1.0, theme::accent().gamma_multiply(0.5)),
             StrokeKind::Inside,
         );
     }
     if let Some(peak) = peak.filter(|p| *p > -80.0) {
         let y = y_of(peak);
-        painter.hline(rect.x_range(), y, Stroke::new(2.0, dim(theme::TEXT, muted)));
+        painter.hline(rect.x_range(), y, Stroke::new(2.0, dim(theme::text(), muted)));
     }
 }
 
 /// Значок под столбиками: «CLIP».
 fn badge(painter: &Painter, row: Rect, label: &str, fill: Color32) {
-    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(9.5), theme::TEXT);
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(9.5), Color32::WHITE);
     let size = galley.size() + vec2(8.0, 2.0);
     let rect = Rect::from_center_size(row.center(), size);
-    painter.rect_filled(rect, 3.0, fill);
-    painter.galley(rect.min + vec2(4.0, 1.0), galley, theme::TEXT);
+    painter.rect_filled(rect, 4.0, fill);
+    painter.galley(rect.min + vec2(4.0, 1.0), galley, Color32::WHITE);
 }
 
 /// Своё значение ручки, пока её держат и чуть после: (значение, до какого времени держать).
@@ -680,18 +690,18 @@ fn fader(
     response.clone().on_hover_text(hint);
 
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, 3.0, theme::well());
     painter.vline(
         rect.center().x,
         rect.top() + 4.0..=rect.bottom() - 4.0,
-        Stroke::new(2.0, theme::LANE_LINE),
+        Stroke::new(2.0, theme::lane_line()),
     );
     // отметка 0 дБ на дорожке
     let zero = rect.bottom() - fader_share(0.0) as f32 * rect.height();
     painter.hline(
         rect.x_range(),
         zero,
-        Stroke::new(1.0, theme::TICK.gamma_multiply(0.5)),
+        Stroke::new(1.0, theme::tick().gamma_multiply(0.5)),
     );
     let y = rect.bottom() - fader_share(shown) as f32 * rect.height();
     let knob = Rect::from_center_size(
@@ -699,12 +709,18 @@ fn fader(
         vec2(rect.width() - 2.0, 10.0),
     );
     let color = if response.hovered() || response.is_pointer_button_down_on() {
-        theme::TEXT
+        theme::thumb_hover()
     } else {
-        theme::THUMB
+        theme::thumb()
     };
-    painter.rect_filled(knob, 2.0, dim(color, muted));
-    painter.hline(knob.x_range(), knob.center().y, Stroke::new(1.0, theme::INK));
+    painter.rect_filled(knob, 3.0, dim(color, muted));
+    painter.rect_stroke(
+        knob,
+        3.0,
+        Stroke::new(1.0, theme::knob_edge()),
+        StrokeKind::Inside,
+    );
+    painter.hline(knob.x_range(), knob.center().y, Stroke::new(1.0, theme::ink()));
     shown
 }
 
@@ -720,13 +736,13 @@ fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, k
         if on {
             response.on_hover_text("Канал закрыт на пульте");
             let painter = ui.painter();
-            painter.rect_filled(rect, 3.0, theme::MUTE_ON);
+            painter.rect_filled(rect, 5.0, theme::mute_on());
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "MUTE",
                 FontId::proportional(size),
-                theme::TEXT,
+                Color32::WHITE,
             );
         }
         return;
@@ -746,20 +762,28 @@ fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, k
         });
     }
     let fill = if on {
-        theme::MUTE_ON
+        theme::mute_on()
     } else if response.hovered() {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else {
-        theme::BUTTON
+        theme::button()
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, fill);
+    painter.rect_filled(rect, 5.0, fill);
+    if !on && theme::is_light() {
+        painter.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0, theme::field_edge()),
+            StrokeKind::Inside,
+        );
+    }
     painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "MUTE",
         FontId::proportional(size),
-        if on { theme::TEXT } else { theme::TEXT_DIM },
+        if on { Color32::WHITE } else { theme::text_dim() },
     );
 }
 
@@ -780,11 +804,11 @@ fn solo(ui: &mut Ui, rect: Rect, key: &str, name: &str, on: bool, knobs: &mut Ve
         });
     }
     let fill = if on {
-        theme::SOLO_ON
+        theme::solo_on()
     } else if response.hovered() {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else {
-        theme::BUTTON
+        theme::button()
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, fill);
@@ -793,7 +817,7 @@ fn solo(ui: &mut Ui, rect: Rect, key: &str, name: &str, on: bool, knobs: &mut Ve
         egui::Align2::CENTER_CENTER,
         "SOLO",
         FontId::proportional(9.0),
-        if on { theme::INK } else { theme::TEXT_DIM },
+        if on { theme::ink() } else { theme::text_dim() },
     );
 }
 
@@ -809,12 +833,12 @@ fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, kno
                 row,
                 &format!("гейн {}", db_text(value)),
                 10.0,
-                dim(theme::TEXT_FAINT, muted),
+                dim(theme::text_faint(), muted),
             );
             return;
         }
         _ => {
-            text(ui.painter(), row, "—", 10.0, theme::TEXT_FAINT);
+            text(ui.painter(), row, "—", 10.0, theme::text_faint());
             return;
         }
     }
@@ -868,27 +892,32 @@ fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, kno
     painter.rect_filled(
         Rect::from_center_size(track.center(), vec2(track.width(), 4.0)),
         2.0,
-        theme::WELL,
+        theme::well(),
     );
     let share = ((shown - GAIN.0) / (GAIN.1 - GAIN.0)) as f32;
     let x = track.left() + share * track.width();
     painter.rect_filled(
         Rect::from_x_y_ranges(track.left()..=x, track.center().y - 2.0..=track.center().y + 2.0),
         2.0,
-        dim(theme::MARKER, muted),
+        dim(theme::marker(), muted),
     );
     let color = if response.hovered() || response.is_pointer_button_down_on() {
-        theme::TEXT
+        theme::thumb_hover()
     } else {
-        theme::THUMB
+        theme::thumb()
     };
-    painter.circle_filled(pos2(x, track.center().y), 5.0, dim(color, muted));
+    painter.circle(
+        pos2(x, track.center().y),
+        5.0,
+        dim(color, muted),
+        Stroke::new(1.0, theme::knob_edge()),
+    );
     text(
         painter,
         Rect::from_x_y_ranges(row.x_range(), row.top() + 14.0..=row.bottom()),
         &label,
         10.0,
-        dim(theme::TEXT_DIM, muted),
+        dim(theme::text_dim(), muted),
     );
 }
 

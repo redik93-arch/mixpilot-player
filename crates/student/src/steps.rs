@@ -17,11 +17,11 @@ pub fn check_mark(painter: &Painter, rect: Rect, status: CheckStatus) {
                     pos2(c.x - r * 0.2, c.y + r * 0.55),
                     pos2(c.x + r * 0.75, c.y - r * 0.6),
                 ],
-                Stroke::new(2.0, theme::OK),
+                Stroke::new(2.0, theme::ok()),
             ));
         }
         CheckStatus::Fail => {
-            let s = Stroke::new(2.0, theme::ERROR);
+            let s = Stroke::new(2.0, theme::error());
             let d = r * 0.6;
             painter.line_segment([pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)], s);
             painter.line_segment([pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)], s);
@@ -32,24 +32,24 @@ pub fn check_mark(painter: &Painter, rect: Rect, status: CheckStatus) {
                 pos2(c.x + r * 0.85, c.y + r * 0.7),
                 pos2(c.x - r * 0.85, c.y + r * 0.7),
             ];
-            painter.add(Shape::convex_polygon(points, theme::WARNING, Stroke::NONE));
+            painter.add(Shape::convex_polygon(points, theme::warning(), Stroke::NONE));
             painter.line_segment(
                 [pos2(c.x, c.y - r * 0.3), pos2(c.x, c.y + r * 0.2)],
-                Stroke::new(1.5, theme::INK),
+                Stroke::new(1.5, theme::ink()),
             );
-            painter.circle_filled(pos2(c.x, c.y + r * 0.45), 0.9, theme::INK);
+            painter.circle_filled(pos2(c.x, c.y + r * 0.45), 0.9, theme::ink());
         }
         CheckStatus::Watching => {
-            painter.circle_stroke(c, r * 0.55, Stroke::new(1.5, theme::ACCENT));
+            painter.circle_stroke(c, r * 0.55, Stroke::new(1.5, theme::accent()));
         }
         CheckStatus::Skipped => {
             painter.line_segment(
                 [pos2(c.x - r * 0.5, c.y), pos2(c.x + r * 0.5, c.y)],
-                Stroke::new(1.5, theme::TEXT_FAINT),
+                Stroke::new(1.5, theme::text_faint()),
             );
         }
         CheckStatus::Pending | CheckStatus::Unknown => {
-            painter.circle_filled(c, 2.0, theme::TEXT_FAINT);
+            painter.circle_filled(c, 2.0, theme::text_faint());
         }
     }
 }
@@ -95,13 +95,14 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         ui.label(RichText::new(head).font(theme::strong(18.0)));
         ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("Позиция {} — вне шагов урока.", mmss(session.pos))).color(theme::TEXT_DIM),
+            RichText::new(format!("Позиция {} — вне шагов урока.", mmss(session.pos)))
+                .color(theme::text_dim()),
         );
         if let Some(next) = next {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
-                    .color(theme::TEXT_FAINT),
+                    .color(theme::text_faint()),
             );
         }
         return None;
@@ -120,10 +121,10 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
                 mmss(shown.from),
                 mmss(shown.to)
             ))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         if shown.attempt > 1 {
-            ui.label(RichText::new(format!(" · попытка {}", shown.attempt)).color(theme::WARNING));
+            ui.label(RichText::new(format!(" · попытка {}", shown.attempt)).color(theme::warning()));
         }
     });
     ui.add_space(2.0);
@@ -145,7 +146,7 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
-                    .color(theme::TEXT_FAINT),
+                    .color(theme::text_faint()),
             );
         }
     }
@@ -167,10 +168,15 @@ pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
 /// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
 pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
     let mut theory = None;
-    egui::Frame::NONE
-        .fill(theme::TRACK_PANEL)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(8, 6))
+    // строка проверки — мягкая плашка цвета её итога: зелёная, красная, жёлтая или серая
+    let (fill, edge) = match check.status {
+        CheckStatus::Ok => (theme::ok_fill(), theme::ok_edge()),
+        CheckStatus::Fail => (theme::bad_fill(), theme::bad_edge()),
+        CheckStatus::Warn => (theme::warn_fill(), theme::warn_edge()),
+        _ => (theme::window(), theme::border()),
+    };
+    theme::notice_frame(fill, edge)
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -188,7 +194,7 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
                             )
                         });
                         if check.soft() {
-                            ui.label(RichText::new(" · мягкая").color(theme::TEXT_FAINT));
+                            ui.label(RichText::new(" · мягкая").color(theme::text_faint()));
                         }
                     });
                     // у проверки реакции — за сколько среагировали
@@ -204,14 +210,14 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
                     if !detail.is_empty() {
                         ui.label(
                             RichText::new(detail.join(" · "))
-                                .color(theme::TEXT_DIM)
+                                .color(theme::text_dim())
                                 .size(theme::body_size(ui.style()) - 1.0),
                         );
                     }
                     let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
                     if let (Some(file), true) = (&check.theory, failed) {
                         if ui
-                            .link(RichText::new("Теория").color(theme::ACCENT))
+                            .link(RichText::new("Теория").color(theme::accent()))
                             .on_hover_text("Что это и как сделать — откроется здесь же")
                             .clicked()
                         {
@@ -227,9 +233,9 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
 /// Цвет числа итогов на экране конца урока.
 pub fn tally_color(status: CheckStatus) -> Color32 {
     match status {
-        CheckStatus::Ok => theme::OK,
-        CheckStatus::Fail => theme::ERROR,
-        CheckStatus::Warn => theme::WARNING,
-        _ => theme::TEXT_DIM,
+        CheckStatus::Ok => theme::ok(),
+        CheckStatus::Fail => theme::error(),
+        CheckStatus::Warn => theme::warning(),
+        _ => theme::text_dim(),
     }
 }

@@ -26,9 +26,14 @@ use std::time::{Duration, Instant};
 
 /// Куда ложатся снимки.
 fn shots() -> PathBuf {
+    // снимки светлой темы — в своей папке: `MIXPILOT_THEME=light`
+    let folder = match std::env::var("MIXPILOT_THEME").as_deref() {
+        Ok("light") => "render-light",
+        _ => "render",
+    };
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("student")
-        .join("render");
+        .join(folder);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -72,7 +77,7 @@ fn shoot(test: &mut Test, name: &str) {
         *counts.entry(*pixel).or_insert(0usize) += 1;
     }
     let most = counts.values().max().copied().unwrap_or(0) as f64 * 100.0 / pixels.len() as f64;
-    let text = share(theme::TEXT);
+    let text = share(theme::text());
     assert!(
         most < 99.0 && text > 0.05,
         "{name}: окно нарисовано не так, как ожидалось: один цвет занимает {most:.1}% снимка, текст {text:.2}%"
@@ -100,6 +105,8 @@ fn the_way_to_a_lesson() {
     let mut test = at_start(None);
     test.type_in("Аня");
     shoot(&mut test, "03-старт.png");
+    test.click("Оформление");
+    shoot(&mut test, "03b-оформление.png");
 
     let mut test = window(None);
     test.hello(

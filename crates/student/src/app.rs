@@ -189,6 +189,8 @@ pub(crate) enum Action {
     Knob(Knob),
     /// Сдвинуть видео относительно звука, мс.
     Calibrate(i32),
+    /// Тема окна: «Как в системе», «Светлая» или «Тёмная».
+    Theme(theme::Choice),
     /// Кнопка входа через MChat.
     Account(AccountCall),
     /// Спросить, убрать ли ученика с этого компьютера.
@@ -320,6 +322,8 @@ pub struct StudentApp {
     focus_again: bool,
     ctx: egui::Context,
     prefs_file: Option<PathBuf>,
+    /// Тема окна: что выбрал человек и где это записано.
+    pub(crate) look: theme::Look,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
     /// Программа сохраняет режим или настройку с первого экрана.
@@ -353,6 +357,7 @@ impl StudentApp {
     /// Окно, которое говорит с программой `server`. `prefs_file` — где окно помнит имя ученика.
     pub fn new(ctx: &egui::Context, server: Box<dyn Server>, prefs_file: Option<PathBuf>) -> StudentApp {
         theme::apply(ctx);
+        let look = theme::Look::new(ctx, None);
         let prefs = prefs_file.as_deref().map(Prefs::load).unwrap_or_default();
         StudentApp {
             server,
@@ -378,6 +383,7 @@ impl StudentApp {
                 regime: prefs.regime,
             },
             prefs_file,
+            look,
             sign_in: SignIn::default(),
             courses: courses::Board::default(),
             journal_busy: false,
@@ -412,6 +418,17 @@ impl StudentApp {
             knob_waiting: HashMap::new(),
             opener: Box::new(open_in_browser),
         }
+    }
+
+    /// Где окно помнит тему (один файл на все окна MixPilot, [`theme::choice_file`]): тема
+    /// читается оттуда сразу.
+    pub fn use_theme_file(&mut self, file: Option<PathBuf>) {
+        self.look = theme::Look::new(&self.ctx, file);
+    }
+
+    /// Поставить тему, как если бы её выбрал человек. Тесты снимают так окно в светлой теме.
+    pub fn set_theme(&mut self, choice: theme::Choice) {
+        self.look.choose(&self.ctx, choice);
     }
 
     /// Чем открывать отчёт и страницы в браузере. Тесты подставляют сюда своё.
@@ -1075,6 +1092,7 @@ impl StudentApp {
             }
             Action::Rf(call) => self.rf_call(call),
             Action::DismissError => self.error = None,
+            Action::Theme(choice) => self.look.choose(&self.ctx, choice),
             Action::Knob(knob) => self.knob(knob),
             Action::Account(call) => {
                 self.sign_in.busy = Some(call.clone());
@@ -1512,16 +1530,24 @@ impl StudentApp {
         if std::mem::take(&mut self.focus_again) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        self.look.follow(&ctx);
         self.take_events();
         self.start_program_if_alone(&ctx);
         self.send_waiting_knobs(&ctx);
         let mut actions = self.keys(&ctx);
 
+        // строка состояния — стеклянная полоса над экраном, как шапка сайта Malitta
         egui::Panel::top("status")
+            .show_separator_line(false)
             .frame(
-                egui::Frame::NONE
-                    .fill(theme::BAR)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                theme::glass_frame()
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .outer_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 2,
+                    }),
             )
             .show(ui, |ui| screens::status_bar(self, ui, &mut actions));
         // стенд: Ui24R перестал получать звук с компьютера по USB
@@ -1531,13 +1557,14 @@ impl StudentApp {
             .and_then(|s| s.usb_silent.map(|silent| (silent, s.own_player())));
         if let Some((silent, own_player)) = alarm {
             egui::Panel::top("usb-alarm")
+                .show_separator_line(false)
                 .frame(stand::alarm_frame())
                 .show(ui, |ui| stand::usb_alarm(ui, &silent, own_player));
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::WINDOW)
+                    .fill(theme::window())
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ui, |ui| {
@@ -1726,45 +1753,56 @@ impl StudentApp {
         let column = ui.available_height() - 28.0;
         let below = self.video_below_strip(column);
         let beside = self.video.is_some() && below.is_none();
+        // шаг урока — белая плитка справа, на «земле» окна
         egui::Panel::right("step")
             .resizable(true)
+            .show_separator_line(false)
             .default_size((width * 0.36).clamp(320.0, 520.0))
             .size_range(280.0..=(width * 0.6).max(320.0))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 14)),
-            )
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 8,
+                bottom: 10,
+            }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                theme::tile_frame()
+                    .inner_margin(egui::Margin::symmetric(16, 14))
                     .show(ui, |ui| {
-                        if beside {
-                            // панель канала длинная: пока она открыта, видео над ней пониже
-                            let share = if self.channel_panel.is_some() { 0.3 } else { 0.5 };
-                            let height = (ui.available_width() / self.video_aspect()).min(column * share);
-                            self.draw_video(ui, height, actions);
-                            ui.add_space(12.0);
-                        }
-                        // панель канала на время встаёт на место шагов, шаг остаётся строкой
-                        if let Some(panel) = &self.channel_panel {
-                            let gr = self
-                                .mirror
-                                .as_ref()
-                                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel))
-                                .map_or(0.0, |c| c.gr);
-                            let step = steps::brief(session);
-                            let knobs = channel::show(ui, panel, gr, step.as_ref());
-                            actions.extend(knobs.into_iter().map(Action::Knob));
-                        } else if let Some(file) = steps::show(ui, session) {
-                            actions.push(Action::Theory(file));
-                        }
+                        ui.set_min_size(ui.available_size());
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if beside {
+                                    // панель канала длинная: пока она открыта, видео над ней пониже
+                                    let share = if self.channel_panel.is_some() { 0.3 } else { 0.5 };
+                                    let height =
+                                        (ui.available_width() / self.video_aspect()).min(column * share);
+                                    self.draw_video(ui, height, actions);
+                                    ui.add_space(12.0);
+                                }
+                                // панель канала на время встаёт на место шагов, шаг остаётся строкой
+                                if let Some(panel) = &self.channel_panel {
+                                    let gr = self
+                                        .mirror
+                                        .as_ref()
+                                        .and_then(|mirror| {
+                                            mirror.channels.iter().find(|c| c.index == panel.channel)
+                                        })
+                                        .map_or(0.0, |c| c.gr);
+                                    let step = steps::brief(session);
+                                    let knobs = channel::show(ui, panel, gr, step.as_ref());
+                                    actions.extend(knobs.into_iter().map(Action::Knob));
+                                } else if let Some(file) = steps::show(ui, session) {
+                                    actions.push(Action::Theory(file));
+                                }
+                            });
                     });
             });
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::WINDOW)
+                    .fill(theme::window())
                     .inner_margin(egui::Margin::symmetric(16, 14)),
             )
             .show(ui, |ui| {

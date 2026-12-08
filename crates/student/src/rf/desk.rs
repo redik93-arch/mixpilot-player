@@ -22,19 +22,12 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-const STRIP_FILL: Color32 = rgb(0x14181d);
-pub(super) const LINE: Color32 = rgb(0x30363d);
-const WELL: Color32 = rgb(0x07090b);
-const WELL_EDGE: Color32 = rgb(0x2a3038);
 const GREEN: Color32 = rgb(0x3fb950);
 const AMBER: Color32 = rgb(0xd29922);
 const ORANGE: Color32 = rgb(0xf0883e);
 const RED: Color32 = rgb(0xf85149);
-const HOLD: Color32 = rgb(0xe6e8eb);
 const KNOB_TOP: Color32 = rgb(0xe6e8eb);
 const KNOB_BOTTOM: Color32 = rgb(0x9aa3ad);
-const MUTE_FILL: Color32 = rgb(0x6e1f1a);
-const SOLO_FILL: Color32 = rgb(0x5c4a12);
 
 /// Доля высоты индикатора для уровня.
 fn pct(db: f64) -> f32 {
@@ -75,12 +68,12 @@ fn strips(ui: &mut Ui, bench: &mut Bench) {
     });
 }
 
-/// Полоса пульта: тёмная плашка, всё по центру.
+/// Полоса пульта: плашка цвета полос пульта MixPilot, всё по центру.
 fn strip(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
-        .fill(STRIP_FILL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(8.0)
+        .fill(theme::strip())
+        .stroke(Stroke::new(1.0, theme::border()))
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             ui.set_width(width - 12.0);
@@ -140,7 +133,7 @@ fn input(ui: &mut Ui, bench: &mut Bench, i: usize) {
             line,
             Some(format!("вход {}: база «{base_name}»", i + 5)),
         );
-        ui.label(RichText::new("Гейн").size(11.0).color(theme::TEXT_DIM));
+        ui.label(RichText::new("Гейн").size(11.0).color(theme::text_dim()));
         ui.spacing_mut().slider_width = ui.available_width();
         let mut g = gain;
         let slider = egui::Slider::new(&mut g, 0.0..=60.0)
@@ -179,8 +172,8 @@ fn input(ui: &mut Ui, bench: &mut Bench, i: usize) {
                 "MUTE",
                 &format!("MUTE входа {input}"),
                 mute,
-                MUTE_FILL,
-                RED,
+                theme::mute_on(),
+                Color32::WHITE,
                 width,
             );
             flip_solo = toggle(
@@ -188,13 +181,13 @@ fn input(ui: &mut Ui, bench: &mut Bench, i: usize) {
                 "SOLO",
                 &format!("SOLO входа {input}"),
                 solo,
-                SOLO_FILL,
-                AMBER,
+                theme::solo_on(),
+                theme::ink(),
                 width,
             );
         });
         if peak_at_base {
-            ui.label(RichText::new("PEAK на базе").size(10.0).color(theme::ERROR));
+            ui.label(RichText::new("PEAK на базе").size(10.0).color(theme::error()));
         }
     });
     if let Some(g) = new_gain {
@@ -241,7 +234,15 @@ fn music(ui: &mut Ui, bench: &mut Bench) {
                 },
             );
         });
-        flip = toggle(ui, "MUTE", "MUTE музыки", mute, MUTE_FILL, RED, 44.0);
+        flip = toggle(
+            ui,
+            "MUTE",
+            "MUTE музыки",
+            mute,
+            theme::mute_on(),
+            Color32::WHITE,
+            44.0,
+        );
     });
     if let Some(v) = new_db {
         bench.desk.music_db = v;
@@ -290,14 +291,18 @@ fn pair(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// Кнопка-переключатель MUTE или SOLO: нажатая — своим цветом. `label` — имя для экранного диктора
-/// и тестов: чья это кнопка.
-fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, fill: Color32, edge: Color32, width: f32) -> bool {
-    let mut button = egui::Button::new(RichText::new(text).size(10.0))
+/// Кнопка-переключатель MUTE или SOLO: нажатая — своим цветом (`fill`, надпись `ink`), как на пульте
+/// MixPilot. `label` — имя для экранного диктора и тестов: чья это кнопка.
+fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, fill: Color32, ink: Color32, width: f32) -> bool {
+    let mut words = RichText::new(text).size(10.0);
+    if on {
+        words = words.color(ink);
+    }
+    let mut button = egui::Button::new(words)
         .selected(on)
         .min_size(Vec2::new(width.max(36.0), 20.0));
     if on {
-        button = button.fill(fill).stroke(Stroke::new(1.0, edge));
+        button = button.fill(fill).stroke(Stroke::NONE);
     }
     let response = ui.add(button);
     response.widget_info(|| egui::WidgetInfo::selected(egui::accesskit::Role::Button, true, on, label));
@@ -308,8 +313,13 @@ fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, fill: Color32, edge: C
 fn meter(ui: &mut Ui, db: f64, hold: f64, zone: bool) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, TALL), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, WELL);
-    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, WELL_EDGE), egui::StrokeKind::Inside);
+    painter.rect_filled(rect, 3.0, theme::well());
+    painter.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, theme::border()),
+        egui::StrokeKind::Inside,
+    );
     let y = |db: f64| rect.bottom() - rect.height() * pct(db);
     if zone {
         let r = Rect::from_x_y_ranges(rect.x_range(), y(CONSOLE_ZONE.hi)..=y(CONSOLE_ZONE.lo));
@@ -338,7 +348,7 @@ fn meter(ui: &mut Ui, db: f64, hold: f64, zone: bool) {
         painter.rect_filled(
             Rect::from_x_y_ranges(rect.x_range(), at - 1.0..=at + 1.0),
             0.0,
-            HOLD,
+            theme::text(),
         );
     }
     for mark in [-6.0, -18.0, -30.0, -42.0] {
@@ -347,7 +357,7 @@ fn meter(ui: &mut Ui, db: f64, hold: f64, zone: bool) {
             Align2::LEFT_CENTER,
             sgn(mark, 0),
             FontId::proportional(9.0),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     response.on_hover_text("пики на входе пульта, dBFS");
@@ -395,8 +405,13 @@ fn fader_ui(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, f: Fader)
         Pos2::new(rect.left() + 11.0, rect.top()),
         Vec2::new(4.0, rect.height()),
     );
-    painter.rect_filled(track, 2.0, WELL);
-    painter.rect_stroke(track, 2.0, Stroke::new(1.0, WELL_EDGE), egui::StrokeKind::Inside);
+    painter.rect_filled(track, 2.0, theme::well());
+    painter.rect_stroke(
+        track,
+        2.0,
+        Stroke::new(1.0, theme::border()),
+        egui::StrokeKind::Inside,
+    );
     let k = ((shown - f.min) / (f.max - f.min)).clamp(0.0, 1.0) as f32;
     let y = rect.bottom() - rect.height() * k;
     let knob = Rect::from_center_size(Pos2::new(rect.center().x, y), Vec2::new(26.0, 14.0));

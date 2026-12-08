@@ -2,7 +2,6 @@
 //! передатчик в руках, план зала, пульт, проверка настройки и что видит база. Раскладка как у
 //! страницы тренажёра: в широком окне три колонки, в среднем две, в узком одна.
 
-use super::desk::LINE;
 use super::devices::{self, color};
 use super::{desk, plan, Bench, Call, Focus, PackState, SoundState, Trainer};
 use crate::app::{Action, StudentApp};
@@ -25,10 +24,6 @@ const HAND: f32 = 320.0;
 /// Окно шире этого — три колонки, уже `NARROW` — одна.
 const WIDE: f32 = 1500.0;
 const NARROW: f32 = 1100.0;
-
-const INTRO_FILL: Color32 = Color32::from_rgb(0x1f, 0x2a, 0x3a);
-const CONFIRM_FILL: Color32 = Color32::from_rgb(0x2a, 0x24, 0x16);
-const CARD: Color32 = Color32::from_rgb(0x14, 0x18, 0x1d);
 
 /// Тренажёр на экране окна.
 pub(crate) fn screen(app: &mut StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -61,7 +56,7 @@ pub(crate) fn screen(app: &mut StudentApp, ui: &mut Ui, actions: &mut Vec<Action
             ui.vertical_centered(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Жду площадки тренажёра от программы MixPilot…").color(theme::TEXT_DIM),
+                    RichText::new("Жду площадки тренажёра от программы MixPilot…").color(theme::text_dim()),
                 );
             });
         }
@@ -147,15 +142,20 @@ fn top(
     student: Option<&str>,
     actions: &mut Vec<Action>,
 ) {
-    egui::Frame::NONE
-        .fill(theme::PANEL)
-        .inner_margin(Margin::symmetric(16, 8))
+    theme::tile_frame()
+        .inner_margin(Margin::symmetric(16, 10))
+        .outer_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 10,
+            bottom: 2,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 if ui
-                    .link(RichText::new("← MixPilot").size(14.0).color(theme::ACCENT))
+                    .link(RichText::new("← MixPilot").size(14.0).color(theme::accent()))
                     .on_hover_text("на первый экран MixPilot")
                     .clicked()
                 {
@@ -169,14 +169,14 @@ fn top(
                     if let Some(venue) = venue {
                         sub.push_str(&format!(" · {venue}"));
                     }
-                    ui.label(RichText::new(sub).size(12.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(sub).size(12.0).color(theme::text_dim()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     link_dot(ui, connected);
                     if let Some(name) = student {
                         ui.add(
-                            egui::Label::new(RichText::new(name).size(12.0).color(theme::TEXT_DIM))
+                            egui::Label::new(RichText::new(name).size(12.0).color(theme::text_dim()))
                                 .truncate(),
                         )
                         .on_hover_text("ученик вошёл через MChat; сменить — на первом экране MixPilot");
@@ -193,11 +193,6 @@ fn top(
                 });
             }
         });
-    ui.painter().hline(
-        ui.min_rect().x_range(),
-        ui.min_rect().bottom(),
-        Stroke::new(1.0, LINE),
-    );
 }
 
 /// Кружок связи с программой MixPilot: зелёный — есть, красный — нет.
@@ -206,7 +201,7 @@ fn link_dot(ui: &mut Ui, connected: bool) {
     ui.painter().circle_filled(
         rect.center(),
         5.0,
-        if connected { theme::OK } else { theme::ERROR },
+        if connected { theme::ok() } else { theme::error() },
     );
     let text = if connected {
         "связь с программой MixPilot есть"
@@ -227,7 +222,11 @@ fn restart_choice(ui: &mut Ui, trainer: &mut Trainer) {
         return;
     };
     {
-        ui.label(RichText::new("Начать заново:").size(12.0).color(theme::TEXT_DIM));
+        ui.label(
+            RichText::new("Начать заново:")
+                .size(12.0)
+                .color(theme::text_dim()),
+        );
         let venue = bench.scene.venue.id.clone();
         for (start, name, tip) in [
             (
@@ -245,9 +244,9 @@ fn restart_choice(ui: &mut Ui, trainer: &mut Trainer) {
             let button = egui::Button::new(RichText::new(name).size(13.0))
                 .selected(on)
                 .stroke(if on {
-                    Stroke::new(1.0, theme::ACCENT)
+                    Stroke::new(1.0, theme::accent())
                 } else {
-                    Stroke::new(1.0, theme::FIELD_EDGE)
+                    Stroke::new(1.0, theme::field_edge())
                 });
             if ui.add(button).on_hover_text(tip).clicked() {
                 bench.confirm = Some((start, venue.clone()));
@@ -300,9 +299,7 @@ fn sound(ui: &mut Ui, trainer: &mut Trainer, actions: &mut Vec<Action>) {
                 if ui
                     .add_enabled(
                         ready,
-                        egui::Button::new(RichText::new("▶ Звук").strong())
-                            .fill(theme::TOGGLE_ON)
-                            .min_size(size),
+                        theme::primary_button(RichText::new("▶ Звук").strong()).min_size(size),
                     )
                     .clicked()
                 {
@@ -312,12 +309,12 @@ fn sound(ui: &mut Ui, trainer: &mut Trainer, actions: &mut Vec<Action>) {
         }
         match &trainer.sound.error {
             Some(error) => {
-                ui.add(egui::Label::new(RichText::new(error).size(12.0).color(theme::ERROR)).wrap());
+                ui.add(egui::Label::new(RichText::new(error).size(12.0).color(theme::error())).wrap());
             }
             None => {
                 let (note, detail) = sound_note(trainer);
                 let response =
-                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::TEXT_DIM)).wrap());
+                    ui.add(egui::Label::new(RichText::new(note).size(12.0).color(theme::text_dim())).wrap());
                 let device = trainer.sound.device().map(|(name, rate, why)| match why {
                     Some(why) => format!("звук: {name}, {rate} Гц ({why})"),
                     None => format!("звук: {name}, {rate} Гц"),
@@ -361,16 +358,21 @@ fn mmss(s: f64) -> String {
 /// Как заниматься: пока ученик не нажал «Понятно».
 fn intro(ui: &mut Ui, trainer: &mut Trainer) {
     let mut hide = false;
-    egui::Frame::NONE
-        .fill(INTRO_FILL)
+    theme::notice_frame(theme::info_fill(), theme::info_edge())
         .inner_margin(Margin::symmetric(16, 10))
+        .outer_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 8,
+            bottom: 0,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 let width = (ui.available_width() - 110.0).max(200.0);
                 ui.allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
                     let mut job = LayoutJob::default();
-                    job.append("Как заниматься. ", 0.0, TextFormat::simple(theme::strong(14.0), theme::TEXT));
+                    job.append("Как заниматься. ", 0.0, TextFormat::simple(theme::strong(14.0), theme::text()));
                     job.append(
                         "Это ваши ew 500 G3 в зале. «Из коробки» — все приборы после сброса: одна частота на всех, \
                          squelch 5, pilot выключен, поэтому базы слышат чужие передатчики. Настройте комплект по \
@@ -379,7 +381,7 @@ fn intro(ui: &mut Ui, trainer: &mut Trainer) {
                          слышать, что получилось. Антенны и певцов на плане зала можно двигать. «Готовый \
                          комплект» — всё уже настроено: можно ломать и слушать, что будет.",
                         0.0,
-                        TextFormat::simple(FontId::proportional(14.0), theme::TEXT),
+                        TextFormat::simple(FontId::proportional(14.0), theme::text()),
                     );
                     job.wrap.max_width = width;
                     ui.add(egui::Label::new(job).wrap());
@@ -404,9 +406,14 @@ fn confirm(ui: &mut Ui, bench: &mut Bench, venue_name: Option<String>, actions: 
         Start::Factory => "Из коробки",
     };
     let venue_name = venue_name.unwrap_or_else(|| bench.scene.venue.name.clone());
-    egui::Frame::NONE
-        .fill(CONFIRM_FILL)
+    theme::notice_frame(theme::warn_fill(), theme::warn_edge())
         .inner_margin(Margin::symmetric(16, 8))
+        .outer_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 8,
+            bottom: 0,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -417,10 +424,7 @@ fn confirm(ui: &mut Ui, bench: &mut Bench, venue_name: Option<String>, actions: 
                     ))
                     .size(14.0),
                 );
-                if ui
-                    .add(egui::Button::new("Да, начать").fill(theme::TOGGLE_ON))
-                    .clicked()
-                {
+                if ui.add(theme::primary_button("Да, начать")).clicked() {
                     bench.confirm = None;
                     actions.push(Action::Rf(Call::Restart(start, venue.clone())));
                 }
@@ -443,7 +447,7 @@ fn failed(ui: &mut Ui, why: &str, connected: bool, actions: &mut Vec<Action>) {
                     "Программа MixPilot не прислала окну площадки тренажёра: {why}. Тренажёр можно открыть на \
                      странице в браузере."
                 ))
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             )
             .wrap(),
         );
@@ -467,20 +471,17 @@ fn failed(ui: &mut Ui, why: &str, connected: bool, actions: &mut Vec<Action>) {
 
 /// Часть экрана в рамке, с заголовком и пояснением к нему.
 fn section(ui: &mut Ui, title: &str, note: Option<&str>, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(10.0)
-        .inner_margin(Margin::symmetric(12, 10))
+    theme::tile_frame()
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let mut job = LayoutJob::default();
-            job.append(title, 0.0, TextFormat::simple(theme::strong(15.0), theme::TEXT));
+            job.append(title, 0.0, TextFormat::simple(theme::strong(15.0), theme::text()));
             if let Some(note) = note {
                 job.append(
                     &format!(" {note}"),
                     0.0,
-                    TextFormat::simple(FontId::proportional(12.0), theme::TEXT_DIM),
+                    TextFormat::simple(FontId::proportional(12.0), theme::text_dim()),
                 );
             }
             job.wrap.max_width = ui.available_width();
@@ -663,14 +664,15 @@ fn tasks(ui: &mut Ui, bench: &mut Bench) {
 /// Пункт проверки; щелчок — раскрыть, как и зачем это делают. Щёлкнули ли.
 fn task_card(ui: &mut Ui, t: &mixpilot_rf::practice::PracticeTask, open: bool) -> bool {
     let (mark, mark_color) = match t.status {
-        TaskStatus::Ok => ("✓", theme::OK),
-        TaskStatus::Warn => ("!", theme::WARNING),
-        TaskStatus::Todo => ("○", theme::TEXT_DIM),
+        TaskStatus::Ok => ("✓", theme::ok()),
+        TaskStatus::Warn => ("!", theme::warning()),
+        TaskStatus::Todo => ("○", theme::text_dim()),
     };
     let shown = egui::Frame::NONE
-        .fill(CARD)
-        .corner_radius(6.0)
-        .inner_margin(Margin::symmetric(8, 6))
+        .fill(theme::window())
+        .stroke(Stroke::new(1.0, theme::border()))
+        .corner_radius(theme::RADIUS)
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
@@ -695,7 +697,7 @@ fn task_card(ui: &mut Ui, t: &mixpilot_rf::practice::PracticeTask, open: bool) -
                                 egui::Label::new(
                                     RichText::new(format!("• {issue}"))
                                         .size(12.0)
-                                        .color(Color32::from_rgb(0xc9, 0xd1, 0xd9)),
+                                        .color(theme::text()),
                                 )
                                 .wrap()
                                 .selectable(false),
@@ -706,7 +708,7 @@ fn task_card(ui: &mut Ui, t: &mixpilot_rf::practice::PracticeTask, open: bool) -
                                 egui::Label::new(
                                     RichText::new(format!("…ещё {}", t.issues.len() - 2))
                                         .size(12.0)
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::text_dim()),
                                 )
                                 .selectable(false),
                             );
@@ -714,7 +716,7 @@ fn task_card(ui: &mut Ui, t: &mixpilot_rf::practice::PracticeTask, open: bool) -
                     }
                     if open {
                         ui.add(
-                            egui::Label::new(RichText::new(t.why).size(12.0).color(theme::TEXT_DIM))
+                            egui::Label::new(RichText::new(t.why).size(12.0).color(theme::text_dim()))
                                 .wrap()
                                 .selectable(false),
                         );
@@ -732,7 +734,7 @@ fn task_card(ui: &mut Ui, t: &mixpilot_rf::practice::PracticeTask, open: bool) -
                 ne: 0,
                 se: 0,
             },
-            theme::WARNING,
+            theme::warning(),
         );
     }
     let response = ui.interact(rect, ui.make_persistent_id(("rf-task", t.id)), Sense::click());
@@ -772,7 +774,7 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
             let plain = |size: f32, c: Color32| TextFormat::simple(FontId::proportional(size), c);
             let bold = |size: f32, c: Color32| TextFormat::simple(theme::strong(size), c);
             let mut job = LayoutJob::default();
-            job.append("Слышит: ", 0.0, plain(13.0, theme::TEXT));
+            job.append("Слышит: ", 0.0, plain(13.0, theme::text()));
             match heard {
                 Some(t) => {
                     let own = mine.is_some_and(|m| m.id == t.id);
@@ -784,20 +786,20 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
                     job.append(
                         &text,
                         0.0,
-                        bold(13.0, if own { theme::TEXT } else { theme::ERROR }),
+                        bold(13.0, if own { theme::text() } else { theme::error() }),
                     );
                 }
-                None => job.append("никого", 0.0, plain(13.0, theme::TEXT_DIM)),
+                None => job.append("никого", 0.0, plain(13.0, theme::text_dim())),
             }
-            job.append(" · звук: ", 0.0, plain(13.0, theme::TEXT));
+            job.append(" · звук: ", 0.0, plain(13.0, theme::text()));
             let audio = match res.audio {
-                AudioState::Clean => theme::OK,
-                AudioState::Muted => theme::TEXT,
-                _ => theme::WARNING,
+                AudioState::Clean => theme::ok(),
+                AudioState::Muted => theme::text(),
+                _ => theme::warning(),
             };
             job.append(audio_text(res.audio), 0.0, bold(13.0, audio));
             if let Some(why) = why {
-                job.append(&format!(" ({why})"), 0.0, plain(13.0, theme::TEXT_DIM));
+                job.append(&format!(" ({why})"), 0.0, plain(13.0, theme::text_dim()));
             }
             job.wrap.max_width = ui.available_width();
             ui.add(egui::Label::new(job).wrap());
@@ -824,35 +826,35 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
                             RichText::new(name).size(12.0)
                         });
                         let c = if b.wanted_dbm > -20.0 {
-                            theme::ERROR
+                            theme::error()
                         } else if b.wanted_dbm < -60.0 {
-                            theme::WARNING
+                            theme::warning()
                         } else {
-                            theme::TEXT
+                            theme::text()
                         };
                         ui.label(RichText::new(fmt_dbm(b.wanted_dbm)).size(12.0).color(c));
                         ui.label(
                             RichText::new(dbuv(b.wanted_dbm))
                                 .size(12.0)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                         ui.label(
                             RichText::new(format!("шум {}", fmt_dbm(b.noise_dbm)))
                                 .size(12.0)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                         ui.end_row();
                     }
                 });
 
             let mut job = LayoutJob::default();
-            job.append("Сигнал над шумом (C/N): ", 0.0, plain(12.0, theme::TEXT));
+            job.append("Сигнал над шумом (C/N): ", 0.0, plain(12.0, theme::text()));
             let cnr = if res.cnr_db.is_finite() {
                 format!("{} дБ", num(js_round(res.cnr_db)))
             } else {
                 "—".into()
             };
-            job.append(&cnr, 0.0, bold(12.0, theme::TEXT));
+            job.append(&cnr, 0.0, bold(12.0, theme::text()));
             let squelch = rx
                 .squelch_dbuv
                 .map_or("выкл".to_string(), |s| format!("{} дБмкВ", num(s)));
@@ -879,9 +881,9 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
             if let (Some(c), false) = (res.console_dbfs, res.audio == AudioState::Muted) {
                 rest.push_str(&format!(" · на пульте {} dBFS", sgn(c, 0)));
             }
-            job.append(&rest, 0.0, plain(12.0, theme::TEXT));
+            job.append(&rest, 0.0, plain(12.0, theme::text()));
             if res.overload {
-                job.append(" · перегруз входа", 0.0, plain(12.0, theme::ERROR));
+                job.append(" · перегруз входа", 0.0, plain(12.0, theme::error()));
             }
             job.wrap.max_width = ui.available_width();
             ui.add(egui::Label::new(job).wrap());
@@ -889,7 +891,7 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
                 ui.label(
                     RichText::new(format!("• {}: {}", i.label, fmt_dbm(i.dbm)))
                         .size(12.0)
-                        .color(theme::WARNING),
+                        .color(theme::warning()),
                 );
             }
             let theirs = match mine {
@@ -910,7 +912,7 @@ fn diag(ui: &mut Ui, bench: &mut Bench) {
                         preset_label(rx.preset)
                     ))
                     .size(12.0)
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
                 )
                 .wrap(),
             );
@@ -943,7 +945,7 @@ fn sync_dialog(ui: &mut Ui, bench: &mut Bench) {
                     "База передаст ему частоту ({preset}), имя и pilot. Передатчик должен быть включён."
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             )
             .wrap(),
         );

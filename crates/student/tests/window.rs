@@ -461,3 +461,38 @@ fn losing_the_link_and_getting_it_back() {
     test.window.run_steps(2);
     assert_eq!(test.requests(), [Request::Lessons], "уроки спрошены заново");
 }
+
+/// «Оформление» в строке состояния: светлая или тёмная тема. Выбор лежит в файле, общем с
+/// MixPilot Studio, и окно подхватывает тему, которую выбрали в другом окне.
+#[test]
+fn the_look_is_chosen_in_the_status_bar_and_shared() {
+    use mixpilot_ui::theme::{load_choice, save_choice, Choice};
+    let file = scratch("look").join("theme.json");
+    let mut test = window(None);
+    test.window.state_mut().use_theme_file(Some(file.clone()));
+    test.window.run_steps(2);
+    assert_eq!(
+        test.window.ctx.theme(),
+        egui::Theme::Light,
+        "пока тему не выбирали, окно светлое"
+    );
+    test.click("Оформление");
+    assert!(test.shows("Как в системе"));
+    test.click("Тёмная");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+    test.click("Оформление");
+    test.click("Светлая");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Light);
+    assert_eq!(load_choice(&file), Choice::Light);
+    test.click("Оформление");
+    test.click("Тёмная");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+    // тему сменили в MixPilot Studio: окно перечитывает файл раз в секунду
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_choice(&file, Choice::Light).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    test.window.run_steps(3);
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Light);
+}

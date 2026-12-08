@@ -160,6 +160,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
                 .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
             // масштаб окна и размер текста урока — как в прошлый раз
             app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
+            // тема — та же, что у окна MixPilot
+            app.use_theme_file(mixpilot_editor::theme::choice_file(&env), &cc.egui_ctx);
             if let Some(setup) = lesson {
                 let wake = cc.egui_ctx.clone();
                 app.set_lesson(LessonRun::new(

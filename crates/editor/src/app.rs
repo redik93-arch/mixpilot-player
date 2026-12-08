@@ -139,6 +139,8 @@ pub struct EditorApp {
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
     prefs_file: Option<PathBuf>,
+    /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
+    look: theme::Look,
 }
 
 /// Окно «Параметры проекта» (Alt+Enter).
@@ -172,6 +174,7 @@ impl EditorApp {
     /// выбора файла.
     pub fn new(ctx: &egui::Context, player: Player, dialogs: Box<dyn Dialogs>) -> EditorApp {
         theme::apply(ctx);
+        let look = theme::Look::new(ctx, None);
         let mut editor = Editor::new(player);
         let wake = ctx.clone();
         editor.set_wake(Arc::new(move || wake.request_repaint()));
@@ -196,7 +199,24 @@ impl EditorApp {
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
+            look,
         }
+    }
+
+    /// Брать тему из файла `file`, общего с окном MixPilot, и записывать туда выбор из меню
+    /// «Вид → Тема». `None` — никуда: так в тестах.
+    pub fn use_theme_file(&mut self, file: Option<PathBuf>, ctx: &egui::Context) {
+        self.look = theme::Look::new(ctx, file);
+    }
+
+    /// Поставить тему, как если бы её выбрали в меню. Тесты снимают так окно в светлой теме.
+    pub fn set_theme(&mut self, choice: theme::Choice, ctx: &egui::Context) {
+        self.look.choose(ctx, choice);
+    }
+
+    /// Какая тема выбрана.
+    pub fn theme_choice(&self) -> theme::Choice {
+        self.look.choice()
     }
 
     /// Помнить вид окна в файле `file`: прочитать его оттуда сейчас и записывать туда, когда
@@ -337,6 +357,7 @@ impl EditorApp {
     /// Нарисовать окно и обработать то, что сделал человек. Вызывается на каждый кадр.
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.look.follow(&ctx);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -396,7 +417,7 @@ impl EditorApp {
         egui::Panel::bottom("transport")
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::BAR)
+                    .fill(theme::bar())
                     .inner_margin(egui::Margin::symmetric(8, 6)),
             )
             .show(ui, |ui| self.transport(ui));
@@ -812,7 +833,7 @@ impl EditorApp {
                         answer = Some(true);
                     }
                     if *wrong {
-                        ui.label(RichText::new("PIN не подошёл.").color(theme::ERROR));
+                        ui.label(RichText::new("PIN не подошёл.").color(theme::error()));
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1229,6 +1250,7 @@ impl EditorApp {
                 }
                 ui.separator();
                 ui.menu_button("Масштаб окна", zoom_menu);
+                ui.menu_button("Оформление", |ui| self.theme_menu(ui));
                 self.spectrogram_switch(ui);
                 ui.separator();
                 self.menu_item(ui, Command::Mixer);
@@ -1282,11 +1304,11 @@ impl EditorApp {
                     .output_name()
                     .unwrap_or("нет выхода")
                     .to_string();
-                ui.label(RichText::new(output).color(theme::TEXT_FAINT))
+                ui.label(RichText::new(output).color(theme::text_faint()))
                     .on_hover_text("Куда идёт звук");
                 let summary = ui
                     .add(
-                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::TEXT_DIM))
+                        egui::Label::new(RichText::new(self.editor.summary()).color(theme::text_dim()))
                             .sense(Sense::click()),
                     )
                     .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
@@ -1372,7 +1394,14 @@ impl EditorApp {
                 .on_hover_text(hint)
                 .clicked()
         } else {
-            transport_button(ui, "Повтор", &hint, on.then_some(theme::TOGGLE_ON), Icon::Repeat).clicked()
+            transport_button(
+                ui,
+                "Повтор",
+                &hint,
+                on.then_some(theme::toggle_on()),
+                Icon::Repeat,
+            )
+            .clicked()
         };
         if clicked {
             self.editor.set_repeat(!on);
@@ -1427,7 +1456,7 @@ impl EditorApp {
                 egui::Label::new(
                     RichText::new(format_clock(self.editor.now()))
                         .font(font)
-                        .color(if playing { theme::PLAYHEAD } else { theme::TEXT }),
+                        .color(if playing { theme::playhead() } else { theme::text() }),
                 )
                 .sense(Sense::click()),
             )
@@ -1489,7 +1518,7 @@ impl EditorApp {
             for (rate, why) in &rates {
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut settings.rate, *rate, rate_text(*rate));
-                    ui.label(RichText::new(*why).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(*why).color(theme::text_dim()));
                 });
             }
             ui.add_space(4.0);
@@ -1498,7 +1527,7 @@ impl EditorApp {
                     "С этой частотой выходит готовый файл: WAV, 24 бита, стерео. Записи с другой частотой \
                      пересчитываются при сведении, на ленте ничего не сдвигается.",
                 )
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
             if !project.sources.is_empty() {
                 ui.add_space(10.0);
@@ -1577,7 +1606,7 @@ impl EditorApp {
     /// Название и клавиши каждой кнопки — в подсказке под указателем.
     fn toolbar(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        ui.painter().rect_filled(area, 0.0, theme::BAR);
+        ui.painter().rect_filled(area, 0.0, theme::bar());
         let step = TOOL_SIZE + TOOL_GAP;
         let grid = vec2(8.0 * step - TOOL_GAP, 2.0 * step - TOOL_GAP);
         let origin = (area.center() - grid / 2.0).round();
@@ -1622,7 +1651,7 @@ impl EditorApp {
     /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
     fn zoom_buttons(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        ui.painter().rect_filled(area, 0.0, theme::PANEL);
+        ui.painter().rect_filled(area, 0.0, theme::panel());
         let mut left = area.left() + 3.0;
         for (command, name, icon) in [
             (Command::ZoomOut, "Мельче", Icon::ZoomOut),
@@ -1661,7 +1690,7 @@ impl EditorApp {
                 ui,
                 "Пуск",
                 "Пуск (Пробел)",
-                playing.then_some(theme::PLAYHEAD.gamma_multiply(0.35)),
+                playing.then_some(theme::playhead().gamma_multiply(0.35)),
                 Icon::Play,
             );
             if play.clicked() && !playing {
@@ -1677,7 +1706,7 @@ impl EditorApp {
                 "Пауза",
                 "Пауза (Пробел): звук останавливается, курсор остаётся на месте. Второе нажатие, \
                  как и пуск, продолжает отсюда",
-                paused.then_some(theme::TOGGLE_ON),
+                paused.then_some(theme::toggle_on()),
                 Icon::Pause,
             );
             if pause.clicked() {
@@ -1737,9 +1766,9 @@ impl EditorApp {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some(notice) = self.editor.notice() {
                         let color = match notice.kind {
-                            NoticeKind::Info => theme::TEXT_DIM,
-                            NoticeKind::Warning => theme::WARNING,
-                            NoticeKind::Error => theme::ERROR,
+                            NoticeKind::Info => theme::text_dim(),
+                            NoticeKind::Warning => theme::warning(),
+                            NoticeKind::Error => theme::error(),
                         };
                         ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate())
                             .on_hover_text(&notice.text);
@@ -1756,8 +1785,8 @@ impl EditorApp {
         painter.rect(
             rect,
             4.0,
-            theme::WELL,
-            Stroke::new(1.0, theme::FIELD_EDGE),
+            theme::field(),
+            Stroke::new(1.0, theme::field_edge()),
             StrokeKind::Inside,
         );
         painter.text(
@@ -1765,7 +1794,7 @@ impl EditorApp {
             Align2::LEFT_TOP,
             "ПОЗИЦИЯ",
             FontId::proportional(9.0),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
         let mut inside = ui.new_child(
             UiBuilder::new()
@@ -1781,7 +1810,7 @@ impl EditorApp {
 
     /// Выделение времени числами: начало, конец и длина. Без выделения — прочерки.
     fn selection_fields(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Выделение").size(11.5).color(theme::TEXT_DIM));
+        ui.label(RichText::new("Выделение").size(11.5).color(theme::text_dim()));
         let span = self.editor.time_selection();
         let values = [
             ("Начало выделения", span.map(|(from, _)| from)),
@@ -1800,8 +1829,8 @@ impl EditorApp {
             painter.rect(
                 rect,
                 3.0,
-                theme::WELL,
-                Stroke::new(1.0, theme::FIELD_EDGE),
+                theme::field(),
+                Stroke::new(1.0, theme::field_edge()),
                 StrokeKind::Inside,
             );
             painter.text(
@@ -1810,9 +1839,9 @@ impl EditorApp {
                 &text,
                 FontId::monospace(12.0),
                 if value.is_some() {
-                    theme::TEXT
+                    theme::text()
                 } else {
-                    theme::TEXT_FAINT
+                    theme::text_faint()
                 },
             );
             response.on_hover_text(name);
@@ -1855,8 +1884,28 @@ fn zoom_menu(ui: &mut Ui) {
     ui.label(
         RichText::new("Ctrl+плюс — крупнее, Ctrl+минус — мельче")
             .small()
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
     );
+}
+
+impl EditorApp {
+    /// «Вид → Оформление»: светлая, тёмная или как в системе, как в MChat. Выбор общий с окном
+    /// MixPilot.
+    fn theme_menu(&mut self, ui: &mut Ui) {
+        let now = self.look.choice();
+        for choice in theme::Choice::ALL {
+            if ui.radio(now == choice, choice.title()).clicked() {
+                let ctx = ui.ctx().clone();
+                self.look.choose(&ctx, choice);
+            }
+        }
+        ui.separator();
+        ui.label(
+            RichText::new("общее для MixPilot и MixPilot Studio")
+                .small()
+                .color(theme::text_dim()),
+        );
+    }
 }
 
 /// Сколько мест щелчков показывает окно измерений.
@@ -1926,7 +1975,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
         .on_hover_text(exported.path.display().to_string());
     ui.add_space(4.0);
     let row = |ui: &mut Ui, name: &str, hint: &str, value: RichText| {
-        ui.label(RichText::new(name).color(theme::TEXT_DIM))
+        ui.label(RichText::new(name).color(theme::text_dim()))
             .on_hover_text(hint);
         ui.label(value);
         ui.end_row();
@@ -1958,7 +2007,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                     "мест: {}, сэмплов: {}",
                     measure.clip_runs, measure.clipped_samples
                 ))
-                .color(theme::WARNING)
+                .color(theme::warning())
             };
             row(
                 ui,
@@ -1978,7 +2027,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                 "Сколько секунд в конце файла тише −60 дБFS",
                 seconds_text(measure.trailing_silence).into(),
             );
-            ui.label(RichText::new("Щелчки").color(theme::TEXT_DIM))
+            ui.label(RichText::new("Щелчки").color(theme::text_dim()))
                 .on_hover_text(
                     "Разрывы волны: стык или начало звука без фейда. Нажмите на время, чтобы поставить туда курсор.",
                 );
@@ -1986,7 +2035,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                 ui.label("нет");
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(measure.clicks.to_string()).color(theme::WARNING));
+                    ui.label(RichText::new(measure.clicks.to_string()).color(theme::warning()));
                     for seconds in measure.click_times.iter().take(CLICKS_SHOWN) {
                         let time = Time::from_secs_f64(*seconds);
                         if ui.link(format_clock(time)).clicked() {
@@ -2023,7 +2072,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                 "Доля 1–4 кГц во всём звуке: здесь живёт разборчивость. Просела — голос стал глухим",
                 format!("{} дБ", db_text(measure.speech_band_db as f32)).into(),
             );
-            ui.label(RichText::new("Звон").color(theme::TEXT_DIM))
+            ui.label(RichText::new("Звон").color(theme::text_dim()))
                 .on_hover_text(
                     "Узкий свист, который стоит на одной частоте: микрофон завёлся. Нажмите на время, чтобы поставить туда курсор.",
                 );
@@ -2031,7 +2080,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
                 ui.label("нет");
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(measure.ring_count.to_string()).color(theme::WARNING));
+                    ui.label(RichText::new(measure.ring_count.to_string()).color(theme::warning()));
                     for ring in measure.rings.iter().take(RINGS_SHOWN) {
                         let time = Time::from_secs_f64(ring.at);
                         let text = format!("{} на {}", hertz_text(ring.hz), format_clock(time));
@@ -2053,7 +2102,7 @@ fn results_table(ui: &mut Ui, exported: &Exported) -> Option<Time> {
         });
     if let Err(why) = &exported.measure {
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("Измерения нет: {why}.")).color(theme::WARNING));
+        ui.label(RichText::new(format!("Измерения нет: {why}.")).color(theme::warning()));
     }
     jump
 }
@@ -2087,10 +2136,10 @@ impl eframe::App for EditorApp {
 /// Цвет значка: маркеры и регионы цвета маркеров, огибающая цвета огибающей, пуск зелёный.
 fn tint(icon: Icon) -> Color32 {
     match icon {
-        Icon::Marker | Icon::Region => theme::MARKER,
-        Icon::Envelope => theme::ENVELOPE,
-        Icon::Play => theme::PLAYHEAD,
-        _ => theme::TEXT,
+        Icon::Marker | Icon::Region => theme::marker(),
+        Icon::Envelope => theme::envelope(),
+        Icon::Play => theme::playhead(),
+        _ => theme::text(),
     }
 }
 
@@ -2113,19 +2162,19 @@ fn tool_button(
     });
     let lit = on == Some(true);
     let fill = if lit {
-        theme::TOGGLE_ON
+        theme::toggle_on()
     } else if enabled && response.is_pointer_button_down_on() {
-        theme::BUTTON_DOWN
+        theme::button_down()
     } else if enabled && response.hovered() {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else {
-        theme::TOOL
+        theme::tool()
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, fill);
     let side = (rect.width().min(rect.height()) - 8.0).clamp(10.0, 16.0);
     let color = if !enabled {
-        theme::TEXT_FAINT
+        theme::text_faint()
     } else if lit {
         Color32::WHITE
     } else {
@@ -2155,9 +2204,9 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, fill: Option<Color32>, 
     });
     let color = match fill {
         Some(fill) => fill,
-        None if response.is_pointer_button_down_on() => theme::BUTTON_DOWN,
-        None if response.hovered() => theme::BUTTON_HOVER,
-        None => theme::BUTTON,
+        None if response.is_pointer_button_down_on() => theme::button_down(),
+        None if response.hovered() => theme::button_hover(),
+        None => theme::button(),
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, color);

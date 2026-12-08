@@ -90,6 +90,7 @@ fn main() -> ExitCode {
             let server = Remote::connect(Address::local(port), Arc::new(move || wake.request_repaint()));
             let env = |name: &str| std::env::var(name).ok();
             let mut app = StudentApp::new(&cc.egui_ctx, Box::new(server), prefs::default_file(&env));
+            app.use_theme_file(mixpilot_ui::theme::choice_file(&env));
             if let Some(launcher) = launcher {
                 app.set_starter(ALONE_AFTER, Box::new(move || start_program(&launcher)));
             }

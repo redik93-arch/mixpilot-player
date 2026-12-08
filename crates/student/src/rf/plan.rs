@@ -439,7 +439,7 @@ pub(super) fn hall(ui: &mut Ui, bench: &mut Bench) {
                     tx.name
                 ))
                 .size(12.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
             );
         }
     }
@@ -566,7 +566,7 @@ pub(super) fn hall(ui: &mut Ui, bench: &mut Bench) {
 }
 
 fn note(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::TEXT_DIM)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).size(12.0).color(theme::text_dim())).wrap());
 }
 
 /// Стены, зоны, экран — то, что не двигают.
@@ -731,7 +731,7 @@ fn figures(painter: &Painter, geo: &Geo, bench: &Bench) {
         painter.circle_filled(geo.pos(face), geo.w(0.2), PERSON);
         let fill = t.map_or(Color32::from_gray(0x88), |t| color(&t.color));
         let edge = if sel {
-            Stroke::new(geo.w(0.12), theme::ACCENT)
+            Stroke::new(geo.w(0.12), theme::accent())
         } else {
             Stroke::new(geo.w(0.06).max(1.0), PERSON)
         };
@@ -829,7 +829,7 @@ fn legend(ui: &mut Ui) {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 10.0), Sense::hover());
             ui.painter()
                 .rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(r, g, b, alpha));
-            ui.label(RichText::new(z.text).size(11.0).color(theme::TEXT_DIM));
+            ui.label(RichText::new(z.text).size(11.0).color(theme::text_dim()));
             ui.add_space(8.0);
         }
     });
@@ -866,7 +866,7 @@ fn antenna_panel(ui: &mut Ui, bench: &mut Bench, id: &str) {
     ui.separator();
     ui.label(RichText::new(format!("Антенна {}", a.id)).font(theme::strong(14.0)));
     let caption = |ui: &mut Ui, text: String| {
-        ui.label(RichText::new(text).size(12.0).color(theme::TEXT_DIM));
+        ui.label(RichText::new(text).size(12.0).color(theme::text_dim()));
     };
     ui.columns(2, |cols| {
         caption(&mut cols[0], "Модель".into());
@@ -1024,7 +1024,7 @@ fn antenna_panel(ui: &mut Ui, bench: &mut Bench, id: &str) {
             .striped(false)
             .show(ui, |ui| {
                 let head = |ui: &mut Ui, t: String| {
-                    ui.label(RichText::new(t).size(12.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(t).size(12.0).color(theme::text_dim()));
                 };
                 head(ui, "База".into());
                 head(ui, format!("Своё на {}", a.id));
@@ -1042,17 +1042,17 @@ fn antenna_panel(ui: &mut Ui, bench: &mut Bench, id: &str) {
                     let name = bench.scene.txs.get(i).map_or(r.rx.clone(), |t| t.name.clone());
                     ui.label(RichText::new(name).size(12.0));
                     let c = if b.wanted_dbm > -20.0 {
-                        theme::ERROR
+                        theme::error()
                     } else if b.wanted_dbm < -60.0 {
-                        theme::WARNING
+                        theme::warning()
                     } else {
-                        theme::OK
+                        theme::ok()
                     };
                     ui.label(RichText::new(fmt_dbm(b.wanted_dbm)).size(12.0).color(c));
                     ui.label(
                         RichText::new(fmt_dbm(b.noise_dbm))
                             .size(12.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                     ui.end_row();
                 }

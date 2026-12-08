@@ -86,9 +86,9 @@ pub fn peak_text(peak: f32) -> String {
 /// Цвет цифры пика: красный, если был перегруз.
 pub fn peak_color(channels: &[Channel]) -> Color32 {
     if channels.iter().any(Channel::clipped) {
-        theme::ERROR
+        theme::error()
     } else {
-        theme::TEXT_DIM
+        theme::text_dim()
     }
 }
 
@@ -100,16 +100,16 @@ pub fn share(db: f32) -> f32 {
 /// Столбик одного канала: снизу вверх (`vertical`) или слева направо. Цвет меняется по высоте:
 /// так видно, в какой зоне уровень, даже не глядя на шкалу.
 fn bar(painter: &Painter, rect: Rect, level_db: f32, vertical: bool) {
-    painter.rect_filled(rect, 0.0, theme::WELL);
+    painter.rect_filled(rect, 0.0, theme::well());
     let top = share(level_db);
     if top <= 0.0 {
         return;
     }
     // зоны по цвету: до −12 зелёная, до нуля жёлтая, у самого нуля и выше красная
     let zones = [
-        (FLOOR_DB, -12.0, theme::OK),
-        (-12.0, -0.5, theme::WARNING),
-        (-0.5, TOP_DB, theme::ERROR),
+        (FLOOR_DB, -12.0, theme::ok()),
+        (-12.0, -0.5, theme::warning()),
+        (-0.5, TOP_DB, theme::error()),
     ];
     for (from, to, fill) in zones {
         let (a, b) = (share(from), share(to).min(top));
@@ -163,7 +163,7 @@ pub fn draw(painter: &Painter, rect: Rect, channels: [Channel; 2], vertical: boo
     bar(painter, second, channels[1].level_db, vertical);
     for mark in [0.0, -12.0, -24.0] {
         let at = share(mark);
-        let stroke = Stroke::new(1.0, theme::PANEL_EDGE);
+        let stroke = Stroke::new(1.0, theme::panel_edge());
         if vertical {
             painter.hline(rect.x_range(), rect.bottom() - at * rect.height(), stroke);
         } else {
@@ -202,13 +202,13 @@ mod tests {
             level_db: 0.0,
             peak: 1.0,
         };
-        assert_eq!(peak_color(&[quiet, quiet]), theme::TEXT_DIM);
+        assert_eq!(peak_color(&[quiet, quiet]), theme::text_dim());
         assert_eq!(
             peak_color(&[quiet, loud]),
-            theme::ERROR,
+            theme::error(),
             "перегруз в одном канале: цифра красная"
         );
-        assert_eq!(peak_color(&[loud, quiet]), theme::ERROR);
+        assert_eq!(peak_color(&[loud, quiet]), theme::error());
     }
 
     #[test]

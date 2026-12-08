@@ -59,7 +59,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, gr: f64, step: Option<&(String, Vec<Chec
                 steps::mark(ui, *status);
             }
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT_DIM).size(12.5)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).color(theme::text_dim()).size(12.5)).wrap());
         });
     }
     ui.add_space(6.0);
@@ -67,7 +67,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, gr: f64, step: Option<&(String, Vec<Chec
     ui.add(
         egui::Label::new(
             RichText::new("Ручки ходят, как на пульте Ui24R: тяни или щёлкни в нужное место.")
-                .color(theme::TEXT_FAINT)
+                .color(theme::text_faint())
                 .size(12.5),
         )
         .wrap(),
@@ -146,13 +146,14 @@ fn heading(ui: &mut Ui, title: &str, on: bool) -> bool {
 
 /// Кнопка-переключатель: подсвечена, когда включена.
 fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
-    let fill = if on { theme::TOGGLE_ON } else { theme::BUTTON };
+    let fill = if on { theme::toggle_on() } else { theme::button() };
     let response = ui.add_enabled(
         enabled,
+        // на бирюзовой заливке включённой кнопки — светлые буквы в обеих темах
         egui::Button::new(RichText::new(text).size(12.0).color(if on {
-            theme::TEXT
+            Color32::WHITE
         } else {
-            theme::TEXT_DIM
+            theme::text_dim()
         }))
         .fill(fill)
         .min_size(vec2(36.0, 20.0)),
@@ -168,7 +169,7 @@ fn choice(ui: &mut Ui, knob: &mut Knobs, title: &str, part: &str, options: &[(&s
     ui.horizontal(|ui| {
         ui.add_sized(
             vec2(LABEL_W, 20.0),
-            egui::Label::new(RichText::new(title).color(theme::TEXT_DIM).size(12.5)),
+            egui::Label::new(RichText::new(title).color(theme::text_dim()).size(12.5)),
         );
         for (text, value) in options {
             let selected = (current - value).abs() < 0.25;
@@ -198,7 +199,12 @@ fn slider(
     ui.horizontal(|ui| {
         ui.add_sized(
             vec2(LABEL_W, 20.0),
-            egui::Label::new(RichText::new(label_tail(label)).color(theme::TEXT_DIM).size(12.5)).truncate(),
+            egui::Label::new(
+                RichText::new(label_tail(label))
+                    .color(theme::text_dim())
+                    .size(12.5),
+            )
+            .truncate(),
         );
         let gap = ui.spacing().item_spacing.x;
         let track_w = (ui.available_width() - VALUE_W - gap).max(60.0);
@@ -259,9 +265,9 @@ fn slider(
         ui.add_sized(
             vec2(VALUE_W, 20.0),
             egui::Label::new(RichText::new(text).monospace().size(12.0).color(if enabled {
-                theme::TEXT
+                theme::text()
             } else {
-                theme::TEXT_FAINT
+                theme::text_faint()
             })),
         );
     });
@@ -275,28 +281,28 @@ fn label_tail(label: &str) -> &str {
 fn paint_track(ui: &Ui, rect: Rect, share: f64, enabled: bool, active: bool) {
     let painter = ui.painter();
     let line = Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 4.0));
-    painter.rect_filled(line, 2.0, theme::WELL);
+    painter.rect_filled(line, 2.0, theme::well());
     let x = line.left() + share.clamp(0.0, 1.0) as f32 * line.width();
     let fill = Rect::from_x_y_ranges(line.left()..=x, line.y_range());
     painter.rect_filled(
         fill,
         2.0,
         if enabled {
-            theme::ACCENT.gamma_multiply(0.7)
+            theme::accent().gamma_multiply(0.7)
         } else {
-            theme::BUTTON
+            theme::button()
         },
     );
     let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(10.0, 16.0));
     let color = if !enabled {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else if active {
-        theme::TEXT
+        theme::text()
     } else {
-        theme::THUMB
+        theme::thumb()
     };
     painter.rect_filled(knob, 2.0, color);
-    painter.hline(knob.x_range(), knob.center().y, Stroke::new(1.0, theme::INK));
+    painter.hline(knob.x_range(), knob.center().y, Stroke::new(1.0, theme::ink()));
 }
 
 /// Своё положение ручки, пока её держат и чуть после.
@@ -342,7 +348,7 @@ fn eq(ui: &mut Ui, knob: &mut Knobs) {
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!("полоса {n}"))
-                .color(theme::TEXT_FAINT)
+                .color(theme::text_faint())
                 .size(12.0),
         );
         slider(
@@ -494,18 +500,18 @@ fn reduction(ui: &mut Ui, gr: f64) {
         info
     });
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, 3.0, theme::well());
     let fill = Rect::from_x_y_ranges(
         rect.left()..=rect.left() + (gr.clamp(0.0, 1.0) as f32) * rect.width(),
         rect.y_range(),
     );
-    painter.rect_filled(fill, 3.0, theme::WARNING.gamma_multiply(0.8));
+    painter.rect_filled(fill, 3.0, theme::warning().gamma_multiply(0.8));
     painter.text(
         rect.left_center() + vec2(6.0, 0.0),
         Align2::LEFT_CENTER,
         format!("сжатие {db:.0} дБ"),
         FontId::proportional(11.0),
-        theme::TEXT,
+        theme::text(),
     );
     ui.add_space(4.0);
 }
@@ -516,7 +522,7 @@ fn sends(ui: &mut Ui, knob: &mut Knobs) {
     ui.add_space(2.0);
     let list = knob.detail.units.sends.clone();
     if list.is_empty() {
-        ui.label(RichText::new("в этом уроке эффектов нет").color(theme::TEXT_FAINT));
+        ui.label(RichText::new("в этом уроке эффектов нет").color(theme::text_faint()));
     }
     for send in &list {
         let fx = send.fx.max(1);
@@ -527,7 +533,7 @@ fn sends(ui: &mut Ui, knob: &mut Knobs) {
             format!("FX{fx} · {}", send.name)
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&title).color(theme::TEXT_DIM).size(12.5));
+            ui.label(RichText::new(&title).color(theme::text_dim()).size(12.5));
             if toggle(
                 ui,
                 if send.on { "вкл" } else { "выкл" },
@@ -639,10 +645,10 @@ fn curve(ui: &mut Ui, eq: &EqUnits) {
         ui.allocate_exact_size(vec2(width, (width * 0.36).clamp(100.0, 150.0)), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Кривая EQ"));
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, theme::WELL);
+    painter.rect_filled(rect, 4.0, theme::well());
     let x = |f: f64| rect.left() + ((f / 20.0).ln() / 1102.5_f64.ln()) as f32 * rect.width();
     let y = |db: f64| rect.center().y - (db / 24.0) as f32 * rect.height() / 2.0;
-    let grid = Stroke::new(1.0, theme::LANE_LINE.gamma_multiply(1.6));
+    let grid = Stroke::new(1.0, theme::lane_line().gamma_multiply(1.6));
     let font = FontId::proportional(9.5);
     for f in GRID_HZ {
         painter.vline(x(f), rect.y_range(), grid);
@@ -656,7 +662,7 @@ fn curve(ui: &mut Ui, eq: &EqUnits) {
             Align2::LEFT_BOTTOM,
             label,
             font.clone(),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     for db in [-12.0, 0.0, 12.0] {
@@ -671,14 +677,18 @@ fn curve(ui: &mut Ui, eq: &EqUnits) {
             Align2::LEFT_BOTTOM,
             label,
             font.clone(),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     let points: Vec<_> = response_points(eq, 160)
         .into_iter()
         .map(|(f, db)| pos2(x(f), y(db).clamp(rect.top(), rect.bottom())))
         .collect();
-    let color = if eq.on { theme::ACCENT } else { theme::TEXT_FAINT };
+    let color = if eq.on {
+        theme::accent()
+    } else {
+        theme::text_faint()
+    };
     painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
     if eq.on {
         for (k, band) in eq.bands.iter().enumerate() {
@@ -686,13 +696,13 @@ fn curve(ui: &mut Ui, eq: &EqUnits) {
                 x(band.hz.max(20.0)),
                 y(band.db).clamp(rect.top() + 4.0, rect.bottom() - 4.0),
             );
-            painter.circle_filled(at, 4.0, theme::MARKER);
+            painter.circle_filled(at, 4.0, theme::marker());
             painter.text(
                 at + vec2(6.0, -4.0),
                 Align2::LEFT_BOTTOM,
                 format!("{}", k + 1),
                 font.clone(),
-                theme::MARKER,
+                theme::marker(),
             );
         }
     }
@@ -805,7 +815,9 @@ pub fn flags(hpf: f64, eq: bool, comp: bool, gate: bool) -> Vec<&'static str> {
 }
 
 /// Цвет метки COMP, когда компрессор сейчас сжимает.
-pub const SQUEEZING: Color32 = theme::WARNING;
+pub fn squeezing() -> Color32 {
+    theme::warning()
+}
 
 #[cfg(test)]
 mod tests {

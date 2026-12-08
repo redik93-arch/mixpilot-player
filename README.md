@@ -492,5 +492,6 @@ ASIO is a trademark and software of Steinberg Media Technologies GmbH.
 (Apache-2.0).
 
 Окно редактора рисует библиотека [egui](https://github.com/emilk/egui) (MIT или Apache-2.0).
-В редактор вшит шрифт [Inter](https://github.com/rsms/inter) (SIL Open Font License 1.1, текст в
-`crates/ui/assets/fonts/OFL.txt`).
+В окна вшиты шрифты [Tilda Sans](https://tilda.cc/lp/tildasans/) (ParaType) и, для стрелок и
+знаков, которых в нём нет, [Inter](https://github.com/rsms/inter); оба — SIL Open Font License 1.1,
+текст в `crates/ui/assets/fonts/OFL.txt`.

@@ -20,21 +20,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Цвета блоков урока, как у страницы.
-const CARD_EDGE: Color32 = Color32::from_rgb(48, 54, 61);
-const PILL: Color32 = Color32::from_rgb(22, 26, 31);
-const PILL_NUMBER: Color32 = Color32::from_rgb(38, 44, 52);
-const PASSED_EDGE: Color32 = Color32::from_rgb(42, 74, 48);
-const OK_FILL: Color32 = Color32::from_rgb(22, 48, 29);
-const BAD_FILL: Color32 = Color32::from_rgb(42, 26, 26);
-const BAD_EDGE: Color32 = Color32::from_rgb(90, 43, 43);
-const WARN_FILL: Color32 = Color32::from_rgb(42, 36, 22);
-const WARN_EDGE: Color32 = Color32::from_rgb(90, 74, 30);
-const HINTS_FILL: Color32 = Color32::from_rgb(31, 42, 58);
-const QUIZ_FILL: Color32 = Color32::from_rgb(27, 34, 48);
-const QUIZ_EDGE: Color32 = Color32::from_rgb(43, 58, 82);
-const CODE_FILL: Color32 = Color32::from_rgb(13, 17, 23);
-
 /// Что окно помнит об уроке сверх того, что говорит программа.
 #[derive(Debug, Default)]
 pub(crate) struct Desk {
@@ -116,10 +101,14 @@ pub(crate) fn advance(app: &mut StudentApp, confirmed: bool) -> Option<EditorCal
 
 /// Карточка: фон панели, рамка, скруглённые углы.
 fn card(ui: &mut Ui, fill: Color32, edge: Color32, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(10.0)
+    // белая карточка на «земле» — плитка с тенью и без рамки, цветная — плашка с каймой
+    let frame = if fill == theme::panel() {
+        theme::tile_frame()
+    } else {
+        theme::notice_frame(fill, edge)
+    };
+    frame
+        .corner_radius(theme::RADIUS_CARD)
         .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -158,10 +147,7 @@ fn callout(ui: &mut Ui, fill: Color32, edge: Color32, add: impl FnOnce(&mut Ui))
 
 /// Плашка над шагом: инспектор молчит, открыт чужой проект.
 fn banner(ui: &mut Ui, fill: Color32, edge: Color32, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(8.0)
+    theme::notice_frame(fill, edge)
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -353,7 +339,7 @@ fn column(
     actions: &mut Vec<Action>,
 ) {
     let Some(step) = session.step() else {
-        card(ui, theme::PANEL, CARD_EDGE, |ui| {
+        card(ui, theme::panel(), theme::border(), |ui| {
             ui.label(RichText::new("Урок без шагов").font(theme::strong(22.0)));
         });
         return;
@@ -374,7 +360,7 @@ fn column(
     ui.add_space(12.0);
 
     if !alive {
-        banner(ui, BAD_FILL, BAD_EDGE, |ui| {
+        banner(ui, theme::bad_fill(), theme::bad_edge(), |ui| {
             ui.label(RichText::new("Инспектор проекта молчит.").strong());
             ui.label(
                 "Снимков из REAPER нет — галочки не обновляются. Проверь, что REAPER открыт; если \
@@ -383,7 +369,7 @@ fn column(
         });
         ui.add_space(12.0);
     } else if foreign {
-        banner(ui, WARN_FILL, WARN_EDGE, |ui| {
+        banner(ui, theme::warn_fill(), theme::warn_edge(), |ui| {
             ui.label(RichText::new("В REAPER открыт другой проект").strong());
             ui.label(format!(
                 "(«{}»). Галочки считаются по твоему проекту — вернись на его вкладку.",
@@ -398,14 +384,14 @@ fn column(
     let open_yourself =
         !session.last_message.is_empty() && session.last_message.contains("Открой проект сам");
     if open_yourself && !session.checking {
-        banner(ui, WARN_FILL, WARN_EDGE, |ui| {
+        banner(ui, theme::warn_fill(), theme::warn_edge(), |ui| {
             ui.label(&session.last_message);
         });
         ui.add_space(12.0);
     }
 
     // шаг: задание, экскурсия, теория, скринкаст
-    card(ui, theme::PANEL, CARD_EDGE, |ui| {
+    card(ui, theme::panel(), theme::border(), |ui| {
         let mut head = format!(
             "Шаг {} из {} · {}",
             idx + 1,
@@ -488,11 +474,11 @@ fn column(
             .iter()
             .any(|p| text.starts_with(p))
         {
-            (OK_FILL, theme::OK)
+            (theme::ok_fill(), theme::ok())
         } else if text.starts_with("Пока не всё") {
-            (BAD_FILL, theme::ERROR)
+            (theme::bad_fill(), theme::error())
         } else {
-            (WARN_FILL, theme::WARNING)
+            (theme::warn_fill(), theme::warning())
         };
         callout(ui, fill, edge, |ui| {
             ui.label(text);
@@ -500,7 +486,7 @@ fn column(
         ui.add_space(12.0);
     }
     if let Some(note) = app.desk.note.clone() {
-        callout(ui, WARN_FILL, theme::WARNING, |ui| {
+        callout(ui, theme::warn_fill(), theme::warning(), |ui| {
             ui.horizontal_top(|ui| {
                 let width = ui.available_width() - 70.0;
                 ui.vertical(|ui| {
@@ -625,7 +611,7 @@ fn column(
     });
     if let Some(error) = app.editor.error.clone() {
         ui.add_space(6.0);
-        if tinted(ui, format!("{error} (закрыть)"), theme::ERROR)
+        if tinted(ui, format!("{error} (закрыть)"), theme::error())
             .interact(Sense::click())
             .on_hover_text("Щёлкните, чтобы закрыть")
             .clicked()
@@ -637,8 +623,8 @@ fn column(
     if !step.hints_shown.is_empty() {
         ui.add_space(12.0);
         egui::Frame::NONE
-            .fill(HINTS_FILL)
-            .stroke(Stroke::new(1.0, CARD_EDGE))
+            .fill(theme::info_fill())
+            .stroke(Stroke::new(1.0, theme::border()))
             .corner_radius(8.0)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
@@ -646,7 +632,7 @@ fn column(
                 ui.label(RichText::new("Подсказки").strong());
                 for (k, hint) in step.hints_shown.iter().enumerate() {
                     ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(format!("{}.", k + 1)).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(format!("{}.", k + 1)).color(theme::text_dim()));
                         ui.vertical(|ui| {
                             markdown::show(ui, hint);
                         });
@@ -665,22 +651,31 @@ fn column(
         };
         let intro = (!quiz.answered).then_some("Ответь — потом «Дальше». Разбор после ответа.");
         let picks = app.desk.picks.entry(step.id.clone()).or_default();
-        let answered = quiz_form(ui, picks, quiz, &title, intro, QUIZ_FILL, QUIZ_EDGE, |ui| {
-            let text = if last {
-                "Закончить урок ✓"
-            } else {
-                "Дальше →"
-            };
-            if ui
-                .add_enabled(!busy && !session.checking && session.can_advance, primary(text))
-                .clicked()
-            {
-                actions.push(Action::Editor(EditorCall::Next {
-                    force: false,
-                    pin: None,
-                }));
-            }
-        });
+        let answered = quiz_form(
+            ui,
+            picks,
+            quiz,
+            &title,
+            intro,
+            theme::info_fill(),
+            theme::info_edge(),
+            |ui| {
+                let text = if last {
+                    "Закончить урок ✓"
+                } else {
+                    "Дальше →"
+                };
+                if ui
+                    .add_enabled(!busy && !session.checking && session.can_advance, primary(text))
+                    .clicked()
+                {
+                    actions.push(Action::Editor(EditorCall::Next {
+                        force: false,
+                        pin: None,
+                    }));
+                }
+            },
+        );
         if let Some(answers) = answered {
             actions.push(Action::Editor(EditorCall::Quiz {
                 step: Some(step.id.clone()),
@@ -705,37 +700,37 @@ fn step_pills(ui: &mut Ui, session: &EditorSession) {
             // поля плашки, кружок с номером, зазор, имя шага, рамка
             let text = ui
                 .painter()
-                .layout_no_wrap(s.title.clone(), egui::FontId::proportional(12.0), theme::TEXT)
+                .layout_no_wrap(s.title.clone(), egui::FontId::proportional(12.0), theme::text())
                 .size()
                 .x;
             wrap_before(ui, 6.0 + 18.0 + 6.0 + text + 10.0 + 4.0);
             let active = s.status == "active";
             let (mark, color, word) = if s.done() {
                 if s.passed {
-                    (Some(CheckStatus::Ok), theme::OK, "зачтён")
+                    (Some(CheckStatus::Ok), theme::ok(), "зачтён")
                 } else if s.forced {
                     (
                         Some(CheckStatus::Skipped),
-                        theme::WARNING,
+                        theme::warning(),
                         "пропущен преподавателем",
                     )
                 } else {
-                    (Some(CheckStatus::Fail), theme::ERROR, "не зачтён")
+                    (Some(CheckStatus::Fail), theme::error(), "не зачтён")
                 }
             } else if active {
-                (None, theme::TEXT, "текущий шаг")
+                (None, theme::text(), "текущий шаг")
             } else {
-                (None, theme::TEXT_DIM, "впереди")
+                (None, theme::text_dim(), "впереди")
             };
             let edge = if active {
-                theme::ACCENT
+                theme::accent()
             } else if s.done() && s.passed {
-                PASSED_EDGE
+                theme::ok_edge()
             } else {
-                CARD_EDGE
+                theme::border()
             };
             let response = egui::Frame::NONE
-                .fill(PILL)
+                .fill(if active { theme::tile() } else { theme::rail() })
                 .stroke(Stroke::new(if active { 2.0 } else { 1.0 }, edge))
                 .corner_radius(14.0)
                 .inner_margin(Margin {
@@ -748,7 +743,11 @@ fn step_pills(ui: &mut Ui, session: &EditorSession) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                        let fill = if active { theme::ACCENT } else { PILL_NUMBER };
+                        let fill = if active {
+                            theme::accent()
+                        } else {
+                            theme::field_edge()
+                        };
                         ui.painter().circle_filled(rect.center(), 9.0, fill);
                         match mark {
                             Some(mark) => steps::check_mark(ui.painter(), rect.shrink(3.0), mark),
@@ -758,7 +757,11 @@ fn step_pills(ui: &mut Ui, session: &EditorSession) {
                                     egui::Align2::CENTER_CENTER,
                                     (k + 1).to_string(),
                                     theme::strong(11.0),
-                                    if active { theme::INK } else { theme::TEXT_DIM },
+                                    if active {
+                                        theme::on_accent()
+                                    } else {
+                                        theme::text_dim()
+                                    },
                                 );
                             }
                         }
@@ -798,30 +801,30 @@ fn checks_list(ui: &mut Ui, checks: &[&EditorCheck], exam: bool, actions: &mut V
                 ui.set_width(width.max(120.0));
                 let mut job = LayoutJob::default();
                 let plain = |color| TextFormat::simple(FontId::proportional(size), color);
-                job.append(&c.message, 0.0, plain(theme::TEXT));
+                job.append(&c.message, 0.0, plain(theme::text()));
                 if c.soft() {
-                    job.append(" · мягкая", 0.0, plain(theme::TEXT_DIM));
+                    job.append(" · мягкая", 0.0, plain(theme::text_dim()));
                 }
                 if c.on_result() {
-                    job.append(" · по результату", 0.0, plain(theme::TEXT_DIM));
+                    job.append(" · по результату", 0.0, plain(theme::text_dim()));
                 }
                 ui.label(job);
                 let small_size = size - 1.0;
                 let dim = |color| TextFormat::simple(FontId::proportional(small_size), color);
                 let mut job = LayoutJob::default();
-                job.append(&c.target, 0.0, dim(theme::TEXT_DIM));
+                job.append(&c.target, 0.0, dim(theme::text_dim()));
                 if !c.value.is_empty() {
-                    job.append(" · ", 0.0, dim(theme::TEXT_DIM));
+                    job.append(" · ", 0.0, dim(theme::text_dim()));
                     job.append(
                         &c.value,
                         0.0,
-                        TextFormat::simple(theme::strong(small_size), theme::TEXT),
+                        TextFormat::simple(theme::strong(small_size), theme::text()),
                     );
                 }
                 if !c.detail.is_empty() {
-                    job.append(&format!(" · {}", c.detail), 0.0, dim(theme::TEXT_DIM));
+                    job.append(&format!(" · {}", c.detail), 0.0, dim(theme::text_dim()));
                 } else if c.on_result() && c.status == CheckStatus::Pending {
-                    job.append(" · после «Проверить»", 0.0, dim(theme::TEXT_DIM));
+                    job.append(" · после «Проверить»", 0.0, dim(theme::text_dim()));
                 }
                 ui.label(job);
             });
@@ -945,7 +948,7 @@ fn result_block(
     }
     let mut actions = Vec::new();
     ui.add_space(12.0);
-    card(ui, theme::PANEL, CARD_EDGE, |ui| {
+    card(ui, theme::panel(), theme::border(), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Результат").strong());
             if let Some(result) = result {
@@ -958,7 +961,7 @@ fn result_block(
             }
         });
         if let Some(error) = result.and_then(|r| r.error.as_ref()) {
-            tinted(ui, format!("Рендер не получился: {error}"), theme::ERROR);
+            tinted(ui, format!("Рендер не получился: {error}"), theme::error());
         }
         if measure.is_some() || reference.is_some() {
             ui.add_space(4.0);
@@ -969,7 +972,7 @@ fn result_block(
                 .show(ui, |ui| {
                     ui.label("");
                     for head in ["ученик", "эталон", "цель"] {
-                        ui.label(RichText::new(head).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(head).color(theme::text_dim()));
                     }
                     ui.end_row();
                     for row in ROWS.iter().filter(|r| !compact || r.compact) {
@@ -983,7 +986,7 @@ fn result_block(
                             .zip(row.target)
                             .and_then(|(t, f)| f(t))
                             .map_or(String::new(), row.fmt);
-                        ui.label(RichText::new(target).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(target).color(theme::text_dim()));
                         ui.end_row();
                     }
                 });
@@ -1123,7 +1126,7 @@ fn teacher(
             rect.left_bottom(),
             rect.left_top(),
         ],
-        Stroke::new(1.0, CARD_EDGE),
+        Stroke::new(1.0, theme::border()),
         6.0,
         4.0,
     ));
@@ -1138,7 +1141,7 @@ fn side(
     project: Option<&Arc<ProjectState>>,
     actions: &mut Vec<Action>,
 ) {
-    card(ui, theme::PANEL, CARD_EDGE, |ui| {
+    card(ui, theme::panel(), theme::border(), |ui| {
         let mut title = "Лента проекта".to_string();
         if let Some(project) = project {
             let name = if project.project.name.is_empty() {
@@ -1256,18 +1259,18 @@ fn code(ui: &mut Ui, text: &str) {
     let font = egui::FontId::monospace(12.0);
     let width = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font, theme::TEXT)
+        .layout_no_wrap(text.to_string(), font, theme::text())
         .size()
         .x;
     wrap_before(ui, width + 12.0);
     egui::Frame::NONE
-        .fill(CODE_FILL)
+        .fill(theme::code_fill())
         .corner_radius(4.0)
         .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
             // длинный путь переносится внутри плашки, а не уводит колонку за край окна
             ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(12.0).color(theme::TEXT))
+                egui::Label::new(RichText::new(text).monospace().size(12.0).color(theme::text()))
                     .wrap_mode(egui::TextWrapMode::Wrap),
             );
         });
@@ -1318,11 +1321,11 @@ pub(crate) fn finished(
         for s in &session.steps {
             ui.horizontal_top(|ui| {
                 let (mark, color) = if s.passed {
-                    (CheckStatus::Ok, theme::OK)
+                    (CheckStatus::Ok, theme::ok())
                 } else if s.forced {
-                    (CheckStatus::Skipped, theme::WARNING)
+                    (CheckStatus::Skipped, theme::warning())
                 } else {
-                    (CheckStatus::Fail, theme::ERROR)
+                    (CheckStatus::Fail, theme::error())
                 };
                 steps::mark(ui, mark);
                 let mut more = Vec::new();
@@ -1348,7 +1351,7 @@ pub(crate) fn finished(
                     job.append(
                         &format!(" · {}", more.join(" · ")),
                         0.0,
-                        TextFormat::simple(FontId::proportional(size - 1.0), theme::TEXT_DIM),
+                        TextFormat::simple(FontId::proportional(size - 1.0), theme::text_dim()),
                     );
                 }
                 ui.add(egui::Label::new(job).wrap());
@@ -1368,8 +1371,16 @@ pub(crate) fn finished(
             );
             let picks = app.desk.picks.entry(String::new()).or_default();
             let intro = (!quiz.answered).then_some(intro.as_str());
-            if let Some(answers) = quiz_form(ui, picks, quiz, &title, intro, theme::PANEL, CARD_EDGE, |_| {})
-            {
+            if let Some(answers) = quiz_form(
+                ui,
+                picks,
+                quiz,
+                &title,
+                intro,
+                theme::panel(),
+                theme::border(),
+                |_| {},
+            ) {
                 actions.push(Action::Editor(EditorCall::Quiz { step: None, answers }));
             }
         }

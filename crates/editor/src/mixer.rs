@@ -13,8 +13,8 @@ use crate::timeline::{
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CursorIcon, DragValue, FontId, Key, Layout, Modifiers,
-    Rangef, Rect, Role, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, CursorIcon, DragValue, FontId, Key, Layout, Modifiers, Rangef, Rect,
+    Role, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo,
 };
 use mixpilot_editor_core::{Action, Project, Track, TrackId};
 
@@ -183,11 +183,11 @@ impl Mixer {
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let painter = ui.painter_at(full);
-        painter.rect_filled(full, 0.0, theme::PANEL);
+        painter.rect_filled(full, 0.0, theme::panel());
         painter.hline(
             full.x_range(),
             full.top() + 0.5,
-            Stroke::new(1.0, theme::PANEL_EDGE),
+            Stroke::new(1.0, theme::panel_edge()),
         );
         // столбики начинаются под чертой, отделяющей микшер от транспорта
         let full = Rect::from_min_max(pos2(full.left(), full.top() + 1.0), full.max);
@@ -218,7 +218,7 @@ impl Mixer {
                 Align2::CENTER_CENTER,
                 "Дорожек пока нет: импортируйте запись или добавьте дорожку",
                 FontId::proportional(12.5),
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
         }
         self.master_strip(ui, editor, &project, master);
@@ -274,9 +274,9 @@ impl Mixer {
             rect,
             0.0,
             if selected {
-                theme::PANEL_SELECTED
+                theme::panel_selected()
             } else {
-                theme::TRACK_PANEL
+                theme::track_panel()
             },
         );
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
@@ -382,14 +382,22 @@ impl Mixer {
         painter.rect_filled(
             parts.name.expand2(vec2(2.0, 2.0)),
             3.0,
-            if selected { theme::ACCENT } else { theme::STRIP },
+            if selected { theme::accent() } else { theme::strip() },
         );
-        let ink = if selected { theme::INK } else { theme::TEXT };
+        let ink = if selected {
+            theme::on_accent()
+        } else {
+            theme::text()
+        };
         let mut job = LayoutJob::default();
         let font = |size| {
             TextFormat::simple(
                 FontId::proportional(size),
-                if selected { theme::INK } else { theme::TEXT_DIM },
+                if selected {
+                    theme::on_accent()
+                } else {
+                    theme::text_dim()
+                },
             )
         };
         job.append(&format!("{number} "), 0.0, font(11.5));
@@ -414,7 +422,7 @@ impl Mixer {
     fn master_strip(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let master = &project.master;
         let painter = ui.painter_at(rect.expand2(vec2(2.0, 0.0)));
-        painter.rect_filled(rect, 0.0, theme::MASTER_PANEL);
+        painter.rect_filled(rect, 0.0, theme::master_panel());
         // от дорожек мастер отделён двойным швом, как и на ленте
         painter.rect_filled(
             Rect::from_min_max(
@@ -422,7 +430,7 @@ impl Mixer {
                 pos2(rect.right() + 2.0, rect.bottom()),
             ),
             0.0,
-            theme::PANEL_EDGE,
+            theme::panel_edge(),
         );
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
 
@@ -433,9 +441,9 @@ impl Mixer {
                 .max_rect(buttons)
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        let mut mute = Button::new(toggle_text("M", master.mute, theme::TEXT)).min_size(vec2(28.0, 22.0));
+        let mut mute = Button::new(toggle_text("M", master.mute, theme::text())).min_size(vec2(28.0, 22.0));
         if master.mute {
-            mute = mute.fill(theme::MUTE_ON);
+            mute = mute.fill(theme::mute_on());
         }
         let hint = if master.mute {
             "Мастер заглушён. Нажмите, чтобы включить"
@@ -457,7 +465,7 @@ impl Mixer {
                 Align2::RIGHT_CENTER,
                 side,
                 FontId::proportional(10.0),
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
             let name = if k == 0 { "левого" } else { "правого" };
             peak_number(
@@ -492,7 +500,11 @@ impl Mixer {
             Align2::CENTER_CENTER,
             "МАСТЕР",
             theme::strong(12.0),
-            if master.mute { theme::ERROR } else { theme::TEXT },
+            if master.mute {
+                theme::error()
+            } else {
+                theme::text()
+            },
         );
     }
 
@@ -564,7 +576,7 @@ impl Mixer {
         painter.rect_filled(
             Rect::from_x_y_ranges(x - 3.0..=x + 3.0, parts.travel),
             3.0,
-            theme::WELL,
+            theme::well(),
         );
         let marks: &[f32] = if parts.travel.span() >= 170.0 {
             &FADER_MARKS
@@ -576,9 +588,9 @@ impl Mixer {
         for &db in marks {
             let y = parts.fader_y(fader_share(db));
             let (reach, color) = if db == 0.0 {
-                (9.0, theme::TEXT_FAINT)
+                (9.0, theme::text_faint())
             } else {
-                (6.0, theme::PANEL_EDGE)
+                (6.0, theme::panel_edge())
             };
             painter.hline(x - reach..=x + reach, y, Stroke::new(1.0, color));
             painter.text(
@@ -586,21 +598,27 @@ impl Mixer {
                 Align2::RIGHT_CENTER,
                 meters::mark_text(db),
                 FontId::proportional(9.5),
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
         }
         let share = held.map_or(fader_share(shown), |drag| drag.share);
         let knob = Rect::from_center_size(pos2(x, parts.fader_y(share)), vec2(22.0, 12.0));
         let fill = if held.is_some() || response.hovered() {
-            Color32::WHITE
+            theme::thumb_hover()
         } else {
-            theme::THUMB
+            theme::thumb()
         };
         painter.rect_filled(knob, 3.0, fill);
+        painter.rect_stroke(
+            knob,
+            3.0,
+            Stroke::new(1.0, theme::knob_edge()),
+            egui::StrokeKind::Inside,
+        );
         painter.hline(
             knob.x_range().shrink(4.0),
             knob.center().y,
-            Stroke::new(1.0, theme::INK),
+            Stroke::new(1.0, theme::ink()),
         );
         value
     }
@@ -698,7 +716,7 @@ fn meter(painter: &egui::Painter, parts: &Parts, channels: [meters::Channel; 2])
             Align2::LEFT_CENTER,
             meters::mark_text(db),
             FontId::proportional(9.5),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
 }

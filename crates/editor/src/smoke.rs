@@ -584,9 +584,9 @@ pub fn looks_right(image: &ColorImage) -> Result<(), String> {
     };
     let total = image.pixels.len().max(1);
     let share = |n: usize| n as f64 * 100.0 / total as f64;
-    let panel = share(count(&[theme::PANEL]));
-    let item = share(count(&[theme::ITEM, theme::ITEM_SELECTED]));
-    let wave = share(count(&[theme::WAVE]));
+    let panel = share(count(&[theme::panel()]));
+    let item = share(count(&[theme::item(), theme::item_selected()]));
+    let wave = share(count(&[theme::wave()]));
     if panel < 3.0 || item < 0.5 || wave < 0.2 {
         return Err(format!(
             "окно нарисовано не так, как ожидалось: панели занимают {panel:.2}% снимка, элементы {item:.2}%, \

@@ -140,7 +140,7 @@ impl Board {
                     "{fail} {} — урок начинать рано",
                     plural(fail, "ошибка", "ошибки", "ошибок")
                 ),
-                theme::ERROR,
+                theme::error(),
             )
         } else if warn > 0 {
             (
@@ -148,10 +148,10 @@ impl Board {
                     "ошибок нет, {warn} {}",
                     plural(warn, "замечание", "замечания", "замечаний")
                 ),
-                theme::WARNING,
+                theme::warning(),
             )
         } else {
-            ("стенд готов".into(), theme::OK)
+            ("стенд готов".into(), theme::ok())
         })
     }
 
@@ -360,7 +360,7 @@ pub(crate) fn screen(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             ui.add_space(6.0);
         }
         if let Some(error) = &check.error {
-            tinted(ui, error, theme::ERROR);
+            tinted(ui, error, theme::error());
             ui.add_space(6.0);
         }
         let mut groups: Vec<&str> = Vec::new();
@@ -397,13 +397,13 @@ fn row(ui: &mut Ui, item: &CheckItem) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     ui.label(RichText::new(&item.title).font(theme::strong(13.5)));
-                    ui.label(RichText::new(format!(" · {}", label(&item.status))).color(theme::TEXT_FAINT));
+                    ui.label(RichText::new(format!(" · {}", label(&item.status))).color(theme::text_faint()));
                 });
                 if !item.detail.is_empty() {
-                    ui.add(Label::new(RichText::new(&item.detail).color(theme::TEXT_DIM)).wrap());
+                    ui.add(Label::new(RichText::new(&item.detail).color(theme::text_dim())).wrap());
                 }
                 if let Some(advice) = &item.advice {
-                    ui.add(Label::new(RichText::new(format!("→ {advice}")).color(theme::WARNING)).wrap());
+                    ui.add(Label::new(RichText::new(format!("→ {advice}")).color(theme::warning())).wrap());
                 }
             });
         })

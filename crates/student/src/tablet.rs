@@ -58,13 +58,13 @@ fn devices(n: u32) -> String {
 
 /// Адрес моноширинным шрифтом, который можно выделить и скопировать.
 fn code(ui: &mut Ui, text: &str, size: f32) {
-    ui.add(Label::new(RichText::new(text).monospace().size(size).color(theme::TEXT)).selectable(true));
+    ui.add(Label::new(RichText::new(text).monospace().size(size).color(theme::text())).selectable(true));
 }
 
 /// Строка списка с точкой.
 fn bullet(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
-        ui.label(RichText::new("•").color(theme::TEXT_DIM));
+        ui.label(RichText::new("•").color(theme::text_dim()));
         ui.vertical(|ui| add(ui));
     });
 }
@@ -96,32 +96,34 @@ pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mu
         } else {
             "Пульт: "
         };
-        part(ui, lead, theme::TEXT_FAINT);
+        part(ui, lead, theme::text_faint());
         if status.hosts.is_empty() {
             part(
                 ui,
                 "компьютер пока не подключён ни к одной сети, планшету не к чему подключиться",
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             );
         }
         for (k, host) in status.hosts.iter().enumerate() {
             if k > 0 {
-                part(ui, " или ", theme::TEXT_FAINT);
+                part(ui, " или ", theme::text_faint());
             }
             code(ui, &mixer_url(status, host), theme::body_size(ui.style()) - 1.5);
         }
         match ui24 {
-            Some(ui24) if ui24.clients > 0 => {
-                part(ui, format!(" · подключено: {}", ui24.clients), theme::TEXT_FAINT)
-            }
+            Some(ui24) if ui24.clients > 0 => part(
+                ui,
+                format!(" · подключено: {}", ui24.clients),
+                theme::text_faint(),
+            ),
             Some(_) => {}
             None => part(
                 ui,
                 " (интерфейс Ui24R появится после node tools\\ui-assets.mjs, см. «Проверить стенд»)",
-                theme::TEXT_FAINT,
+                theme::text_faint(),
             ),
         }
-        part(ui, ".", theme::TEXT_FAINT);
+        part(ui, ".", theme::text_faint());
     });
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -150,7 +152,7 @@ pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mu
 /// Надпись и цвет кнопки «Прямое подключение».
 fn direct_button(hotspot: &Hotspot) -> (String, Color32) {
     if hotspot.phase != "on" {
-        return ("Прямое подключение — без роутера".into(), theme::TEXT);
+        return ("Прямое подключение — без роутера".into(), theme::text());
     }
     let vpn = !hotspot.vpn.is_empty();
     if hotspot.dhcp.as_deref() == Some("broken") {
@@ -159,16 +161,19 @@ fn direct_button(hotspot: &Hotspot) -> (String, Color32) {
         } else {
             "Прямое подключение: планшет не получит адрес"
         };
-        (text.into(), theme::WARNING)
+        (text.into(), theme::warning())
     } else if hotspot.clients > 0 {
         (
             format!("Прямое подключение включено · {}", devices(hotspot.clients)),
-            theme::OK,
+            theme::ok(),
         )
     } else if vpn {
-        ("Прямое подключение включено · выключи VPN".into(), theme::WARNING)
+        (
+            "Прямое подключение включено · выключи VPN".into(),
+            theme::warning(),
+        )
     } else {
-        ("Прямое подключение включено".into(), theme::OK)
+        ("Прямое подключение включено".into(), theme::ok())
     }
 }
 
@@ -192,12 +197,12 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             } else {
                 "Wi-Fi для планшета: нет адресов".to_string()
             },
-            theme::WARNING,
+            theme::warning(),
         ),
-        "on" if hotspot.clients == 0 && vpn => ("Wi-Fi для планшета · 0 · VPN".to_string(), theme::WARNING),
-        "on" => (format!("Wi-Fi для планшета · {}", hotspot.clients), theme::OK),
-        "starting" => ("Wi-Fi для планшета…".to_string(), theme::TEXT_DIM),
-        _ => ("Wi-Fi для планшета: ошибка".to_string(), theme::ERROR),
+        "on" if hotspot.clients == 0 && vpn => ("Wi-Fi для планшета · 0 · VPN".to_string(), theme::warning()),
+        "on" => (format!("Wi-Fi для планшета · {}", hotspot.clients), theme::ok()),
+        "starting" => ("Wi-Fi для планшета…".to_string(), theme::text_dim()),
+        _ => ("Wi-Fi для планшета: ошибка".to_string(), theme::error()),
     };
     if ui
         .add(Button::new(RichText::new(text).color(color)).small())
@@ -245,7 +250,7 @@ fn address(ui: &mut Ui, status: &Status, host: usize, actions: &mut Vec<Action>)
             ui,
             "Компьютер пока не подключён ни к одной сети: планшету не к чему подключиться. Подключи компьютер к \
              Wi-Fi или включи прямое подключение.",
-            theme::WARNING,
+            theme::warning(),
         );
     } else {
         let k = host.min(hosts.len() - 1);
@@ -263,7 +268,7 @@ fn address(ui: &mut Ui, status: &Status, host: usize, actions: &mut Vec<Action>)
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (i, other) in hosts.iter().enumerate() {
-                            let text = RichText::new(other).color(theme::ACCENT);
+                            let text = RichText::new(other).color(theme::accent());
                             let text = if i == k { text.strong().underline() } else { text };
                             if ui.link(text).clicked() {
                                 actions.push(Action::Tablet(Some(Dialog::Address { host: i })));
@@ -277,9 +282,9 @@ fn address(ui: &mut Ui, status: &Status, host: usize, actions: &mut Vec<Action>)
     if status.hotspot.as_ref().is_some_and(|h| h.supported) {
         ui.add_space(8.0);
         flow(ui, |ui| {
-            part(ui, "Нет общей сети или роутера? ", theme::TEXT_DIM);
+            part(ui, "Нет общей сети или роутера? ", theme::text_dim());
             if ui
-                .link(RichText::new("Прямое подключение").color(theme::ACCENT))
+                .link(RichText::new("Прямое подключение").color(theme::accent()))
                 .clicked()
             {
                 actions.push(Action::DirectConnect);
@@ -287,7 +292,7 @@ fn address(ui: &mut Ui, status: &Status, host: usize, actions: &mut Vec<Action>)
             part(
                 ui,
                 " — компьютер сам станет точкой доступа Wi-Fi.",
-                theme::TEXT_DIM,
+                theme::text_dim(),
             );
         });
     }
@@ -320,7 +325,11 @@ fn direct(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Acti
     );
     ui.add_space(6.0);
     if !hotspot.supported {
-        tinted(ui, "Прямое подключение работает только в Windows.", theme::ERROR);
+        tinted(
+            ui,
+            "Прямое подключение работает только в Windows.",
+            theme::error(),
+        );
     }
     if preparing {
         wait(
@@ -349,7 +358,7 @@ fn direct(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Acti
         });
     }
     if let Some(error) = &app.tablet.error {
-        tinted(ui, error, theme::ERROR);
+        tinted(ui, error, theme::error());
     }
     if let Some(prepared) = hotspot.prepared.as_deref().filter(|_| !preparing) {
         small(ui, format!("Сделано: {prepared}."));
@@ -432,17 +441,17 @@ fn direct_on(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, action
         line.push_str(" · интернет компьютера тоже раздаётся");
     }
     let color = if hotspot.clients > 0 {
-        theme::OK
+        theme::ok()
     } else if hotspot.orphan {
-        theme::ERROR
+        theme::error()
     } else {
-        theme::TEXT_DIM
+        theme::text_dim()
     };
     ui.add(Label::new(RichText::new(line).color(color)).wrap());
     let broken = hotspot.dhcp.as_deref() == Some("broken");
     if let Some(vpn) = vpn.as_deref().filter(|_| !broken && hotspot.clients == 0) {
         ui.add_space(6.0);
-        crate::screens::notice(ui, theme::WARNING, |ui| {
+        crate::screens::notice(ui, theme::warning(), |ui| {
             ui.add(
                 Label::new(format!(
                     "На компьютере включён VPN: {vpn}. С ним планшет обычно подключается к Wi-Fi, а адреса не \
@@ -455,7 +464,7 @@ fn direct_on(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, action
     }
     ui.add_space(6.0);
     if broken {
-        crate::screens::notice(ui, theme::ERROR, |ui| {
+        crate::screens::notice(ui, theme::error(), |ui| {
             let head = if let Some(vpn) = &vpn {
                 format!(
                     "Выключи VPN на компьютере ({vpn}) и подключи планшет к сети «{ssid}» заново. Пока VPN включён, \
@@ -575,7 +584,7 @@ fn direct_on(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, action
     }
     if hotspot.firewall.as_deref() == Some("blocked") {
         ui.add_space(6.0);
-        crate::screens::notice(ui, theme::ERROR, |ui| {
+        crate::screens::notice(ui, theme::error(), |ui| {
             ui.add(
                 Label::new(
                     "Брандмауэр Windows, скорее всего, не пустит планшет к MixPilot в этой сети. Нажми «Разрешить» \
@@ -616,7 +625,7 @@ fn direct_error(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, act
                 "Не получилось включить точку доступа. {}",
                 hotspot.error.as_deref().unwrap_or("")
             ))
-            .color(theme::ERROR),
+            .color(theme::error()),
         )
         .wrap(),
     );
@@ -636,7 +645,7 @@ fn direct_error(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, act
              снова или перезагрузи компьютер. Не поможет — способ ниже.",
         ),
         Some("no-network") => {
-            crate::screens::notice(ui, theme::ACCENT, |ui| {
+            crate::screens::notice(ui, theme::accent(), |ui| {
                 ui.add(
                     Label::new(
                         "Это можно исправить один раз. MixPilot добавит в Windows виртуальный сетевой \
@@ -669,11 +678,13 @@ fn direct_error(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, act
         _ => {}
     }
     if let Some(detail) = &hotspot.detail {
-        egui::CollapsingHeader::new(RichText::new("Подробности для преподавателя").color(theme::TEXT_FAINT))
-            .id_salt("tablet-detail")
-            .show(ui, |ui| {
-                small(ui, detail);
-            });
+        egui::CollapsingHeader::new(
+            RichText::new("Подробности для преподавателя").color(theme::text_faint()),
+        )
+        .id_salt("tablet-detail")
+        .show(ui, |ui| {
+            small(ui, detail);
+        });
     }
     ui.add_space(4.0);
     if ui.add_enabled(!busy, Button::new("Попробовать снова")).clicked() {
@@ -797,7 +808,10 @@ mod tests {
         hotspot.vpn = vec!["WireGuard".into()];
         assert_eq!(
             direct_button(&hotspot),
-            ("Прямое подключение включено · выключи VPN".into(), theme::WARNING)
+            (
+                "Прямое подключение включено · выключи VPN".into(),
+                theme::warning()
+            )
         );
         hotspot.dhcp = Some("broken".into());
         assert_eq!(

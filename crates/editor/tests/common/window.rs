@@ -1,7 +1,7 @@
 //! Окно редактора в тестах. Настоящего окна нет: кадры считаются в памяти, а щелчки и клавиши
 //! приходят в них так же, как пришли бы от мыши и клавиатуры. Видеокарта этому не нужна.
 
-use super::{deaf_player, scratch, tone, Card, RATE};
+use super::{deaf_player, harness_theme, scratch, test_theme, tone, Card, RATE};
 use egui::{Key, Modifiers, PointerButton, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -39,12 +39,17 @@ pub fn live_window(answers: Vec<PathBuf>) -> (Window, Asked) {
 fn build(answers: Vec<PathBuf>, frame_secs: Option<f32>) -> (Window, Asked) {
     let dialogs = Scripted::new(answers);
     let asked = dialogs.asked.clone();
-    let mut builder = Harness::builder().with_size(Vec2::new(1280.0, 760.0));
+    let mut builder = Harness::builder()
+        .with_size(Vec2::new(1280.0, 760.0))
+        .with_theme(harness_theme());
     if let Some(secs) = frame_secs {
         builder = builder.with_step_dt(secs);
     }
-    let mut harness =
-        builder.build_eframe(|cc| EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs)));
+    let mut harness = builder.build_eframe(|cc| {
+        let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs));
+        app.set_theme(test_theme(), &cc.egui_ctx);
+        app
+    });
     harness.run_steps(2);
     (harness, asked)
 }
@@ -56,7 +61,12 @@ pub fn window_with_card(scale: f32) -> (Window, Card) {
     let mut harness = Harness::builder()
         .with_size(Vec2::new(1280.0, 760.0))
         .with_pixels_per_point(scale)
-        .build_eframe(|cc| EditorApp::new(&cc.egui_ctx, player, Box::new(Scripted::default())));
+        .with_theme(harness_theme())
+        .build_eframe(|cc| {
+            let mut app = EditorApp::new(&cc.egui_ctx, player, Box::new(Scripted::default()));
+            app.set_theme(test_theme(), &cc.egui_ctx);
+            app
+        });
     harness.run_steps(2);
     (harness, Card { callback, peak: 0.0 })
 }
@@ -112,8 +122,10 @@ pub fn lesson_window_in(
     let mut harness = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(scale)
+        .with_theme(harness_theme())
         .build_eframe(|cc| {
             let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default()));
+            app.set_theme(test_theme(), &cc.egui_ctx);
             let wake = cc.egui_ctx.clone();
             app.set_lesson(LessonRun::new(
                 setup,

@@ -200,7 +200,7 @@ fn write(ui: &mut Ui, dialog: &mut Dialog, connected: bool, actions: &mut Vec<Ac
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label("Как связаться ");
-        ui.label(RichText::new("(необязательно)").color(theme::TEXT_FAINT));
+        ui.label(RichText::new("(необязательно)").color(theme::text_faint()));
     });
     ui.add(
         egui::TextEdit::singleline(&mut dialog.contact)
@@ -243,7 +243,7 @@ fn write(ui: &mut Ui, dialog: &mut Dialog, connected: bool, actions: &mut Vec<Ac
                 tinted(
                     ui,
                     "В нём бывают имена учеников и пути к папкам на этом компьютере.",
-                    theme::WARNING,
+                    theme::warning(),
                 );
             }
             if dialog.selfcheck.is_some() && files.iter().any(|f| f.key == "selfcheck") {
@@ -263,7 +263,7 @@ fn write(ui: &mut Ui, dialog: &mut Dialog, connected: bool, actions: &mut Vec<Ac
     }
     if let Some(error) = &dialog.error {
         ui.add_space(4.0);
-        tinted(ui, error, theme::ERROR);
+        tinted(ui, error, theme::error());
     }
     ui.add_space(10.0);
     ui.horizontal(|ui| {
@@ -298,7 +298,7 @@ fn answer(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Actio
                 Some(n) => format!("Обращение № {n} принято"),
                 None => "Обращение принято".into(),
             };
-            ui.label(RichText::new(head).font(theme::strong(16.0)).color(theme::OK));
+            ui.label(RichText::new(head).font(theme::strong(16.0)).color(theme::ok()));
             let thanks = if number.is_some() {
                 "Спасибо! Номер пригодится, если будешь писать об этом ещё раз."
             } else {
@@ -314,19 +314,19 @@ fn answer(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Actio
                 tinted(
                     ui,
                     format!("Не ушли файлы: {}", skipped.join("; ")),
-                    theme::WARNING,
+                    theme::warning(),
                 );
             }
         }
         "failed" => {
             let why = state.and_then(|s| s.error.clone()).unwrap_or_default();
-            tinted(ui, format!("MChat не принял обращение: {why}"), theme::ERROR);
+            tinted(ui, format!("MChat не принял обращение: {why}"), theme::error());
         }
         "unknown" => {
             tinted(
                 ui,
                 "Обращение потерялось в очереди — напиши его ещё раз.",
-                theme::ERROR,
+                theme::error(),
             );
         }
         _ => {
@@ -373,7 +373,7 @@ fn answer(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Actio
         );
         match &dialog.saved {
             Some(folder) => {
-                tinted(ui, format!("Сохранено: {folder}"), theme::OK);
+                tinted(ui, format!("Сохранено: {folder}"), theme::ok());
             }
             None => {
                 if ui
@@ -390,7 +390,7 @@ fn answer(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Actio
     }
     if let Some(error) = &dialog.error {
         ui.add_space(4.0);
-        tinted(ui, error, theme::ERROR);
+        tinted(ui, error, theme::error());
     }
     ui.add_space(10.0);
     let close = if word == "sent" {

@@ -1,7 +1,7 @@
 [package]
 name = "mixpilot-student"
 description = "Окно ученика MixPilot: урок звукооператора дома — шаги и проверки, полоса урока, транспорт. Говорит с программой MixPilot, как страница ученика"
-version = "0.1.0-beta.7"
+version = "0.1.0-beta.8"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

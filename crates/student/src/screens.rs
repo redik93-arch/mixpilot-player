@@ -20,14 +20,6 @@ const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(40.0, 32.0);
 /// Ширина первого экрана: как колонка первого экрана страницы ученика.
 const MODE_PICKER_WIDTH: f32 = 460.0;
 
-/// Рамка карточек и выборов первого экрана (на странице ученика — `--line`).
-const LINE: Color32 = Color32::from_rgb(66, 71, 79);
-/// Рамка карточки курса «Звукоредактор»: зеленоватая, под мышью — зелёная.
-const EDITOR_LINE: Color32 = Color32::from_rgb(73, 92, 69);
-/// Рамка карточки радиосистем: рыжая, под мышью — ярче.
-const RF_LINE: Color32 = Color32::from_rgb(99, 85, 52);
-const RF_HOVER: Color32 = Color32::from_rgb(227, 163, 59);
-
 /// Карточки выбора режима: курс, название, что это — те же, что `MODE_CARDS` первого экрана
 /// страницы ученика (`Start.tsx` программы MixPilot).
 fn mode_card(mode: &str, editor_app: Option<&str>) -> (&'static str, &'static str, &'static str) {
@@ -93,12 +85,12 @@ pub(crate) fn title(ui: &mut Ui) {
 }
 
 pub(crate) fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.label(RichText::new(text.into()).color(theme::TEXT_DIM))
+    ui.label(RichText::new(text.into()).color(theme::text_dim()))
 }
 
 pub(crate) fn small(ui: &mut Ui, text: impl Into<String>) -> Response {
     let size = theme::body_size(ui.style()) - 1.5;
-    ui.add(Label::new(RichText::new(text.into()).color(theme::TEXT_FAINT).size(size)).wrap())
+    ui.add(Label::new(RichText::new(text.into()).color(theme::text_faint()).size(size)).wrap())
 }
 
 /// Мелкий текст своего цвета: предупреждение, ошибка, «сдано».
@@ -128,22 +120,27 @@ pub(crate) fn plural<'a>(n: u32, one: &'a str, few: &'a str, many: &'a str) -> &
     }
 }
 
-/// Главная кнопка экрана: синяя.
+/// Главная кнопка экрана: залита акцентом, как главные кнопки MChat.
 pub(crate) fn primary(text: impl Into<String>) -> Button<'static> {
-    Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(theme::ACCENT.gamma_multiply(0.75))
+    theme::primary_button(text.into())
 }
 
-/// Рамка с подсказкой или предупреждением.
+/// Плашка с подсказкой или предупреждением. Цвет каймы говорит, о чём она: акцент — подсказка,
+/// жёлтый — внимание, красный — ошибка; подложка той же краски, но мягкая.
 pub(crate) fn notice(ui: &mut Ui, edge: Color32, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(theme::TRACK_PANEL)
-        .stroke(Stroke::new(1.0, edge))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
+    let (fill, line) = if edge == theme::error() {
+        (theme::bad_fill(), theme::bad_edge())
+    } else if edge == theme::warning() {
+        (theme::warn_fill(), theme::warn_edge())
+    } else if edge == theme::ok() {
+        (theme::ok_fill(), theme::ok_edge())
+    } else {
+        (theme::info_fill(), theme::info_edge())
+    };
+    theme::notice_frame(fill, line).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
 }
 
 /// Огонёк в строке состояния.
@@ -157,16 +154,16 @@ enum Light {
 /// Огонёк с подписью. Для экранного диктора и тестов — подпись и состояние словами.
 fn indicator(ui: &mut Ui, light: Light, text: &str, hint: &str) {
     let (color, word) = match light {
-        Light::Ok => (theme::OK, "в порядке"),
-        Light::Warn => (theme::WARNING, "внимание"),
-        Light::Bad => (theme::ERROR, "нет"),
+        Light::Ok => (theme::ok(), "в порядке"),
+        Light::Warn => (theme::warning(), "внимание"),
+        Light::Bad => (theme::error(), "нет"),
     };
     let response = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
             ui.painter().circle_filled(dot.center(), 4.0, color);
-            ui.label(RichText::new(text).color(theme::TEXT_DIM));
+            ui.label(RichText::new(text).color(theme::text_dim()));
         })
         .response;
     response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{text}: {word}")));
@@ -189,6 +186,7 @@ pub(crate) fn status_bar(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action
         // справа налево: «Сообщить о проблеме», обновление, записи уроков, точка доступа, версия
         |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            theme_button(app, ui, actions);
             issue::button(ui, actions);
             if app.status.is_some() {
                 update::badge(app, ui, actions);
@@ -198,12 +196,57 @@ pub(crate) fn status_bar(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action
             // версия — только если огонькам слева остаётся место
             if let Some(version) = app.status.as_ref().and_then(|s| s.version.as_deref()) {
                 if ui.available_width() > 560.0 {
-                    ui.label(RichText::new(format!("MixPilot {version}")).color(theme::TEXT_FAINT));
+                    ui.label(RichText::new(format!("MixPilot {version}")).color(theme::text_faint()));
                 }
             }
         },
     );
     actions.extend(left);
+}
+
+/// Кнопка темы окна в строке состояния: значок (половина круга) и меню «Как в системе»,
+/// «Светлая», «Тёмная», как «Оформление» в настройках MChat.
+fn theme_button(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    let size = vec2(28.0, ui.spacing().interact_size.y);
+    let response = ui
+        .add(Button::new("").min_size(size))
+        .on_hover_text("Оформление: светлая или тёмная тема, как в MChat");
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Оформление"));
+    let c = response.rect.center();
+    let r = 6.5;
+    let color = theme::text_dim();
+    let painter = ui.painter();
+    painter.circle_stroke(c, r, Stroke::new(1.4, color));
+    // правая половина круга залита: «светлая и тёмная»
+    let half: Vec<egui::Pos2> = (0..=16)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 16.0;
+            c + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(half, color, Stroke::NONE));
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(170.0);
+        ui.label(RichText::new("Оформление").font(theme::strong(13.0)));
+        let now = app.look.choice();
+        for choice in theme::Choice::ALL {
+            if ui
+                .add(Button::selectable(now == choice, choice.title()))
+                .clicked()
+                && now != choice
+            {
+                actions.push(Action::Theme(choice));
+            }
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new("общее для MixPilot и MixPilot Studio")
+                    .size(11.5)
+                    .color(theme::text_faint()),
+            )
+            .wrap(),
+        );
+    });
 }
 
 /// Левая часть строки состояния: связь, пульт, звук, кто занимается, ошибка.
@@ -256,7 +299,7 @@ fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if let Some(error) = &app.error {
         let response = ui
             .add(
-                Label::new(RichText::new(error).color(theme::ERROR))
+                Label::new(RichText::new(error).color(theme::error()))
                     .sense(Sense::click())
                     .truncate(),
             )
@@ -394,8 +437,8 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
     });
 }
 
-/// Рамка карточки на первом экране, как на странице ученика: у курса «Звукоредактор» —
-/// зеленоватая, у радиосистем — рыжая, у остальных — серая; под мышью рамка ярче.
+/// Цвет курса на карточке первого экрана: у курса «Звукоредактор» — зелёный, у радиосистем —
+/// рыжий, у звукооператора — акцент. Им написан курс над названием и точка перед ним.
 #[derive(Debug, Clone, Copy)]
 enum Tint {
     Plain,
@@ -412,12 +455,11 @@ impl Tint {
         }
     }
 
-    /// Рамка: обычная и под мышью.
-    fn edges(self) -> (Color32, Color32) {
+    fn color(self) -> Color32 {
         match self {
-            Tint::Plain => (LINE, theme::ACCENT),
-            Tint::Editor => (EDITOR_LINE, theme::OK),
-            Tint::Rf => (RF_LINE, RF_HOVER),
+            Tint::Plain => theme::accent(),
+            Tint::Editor => theme::ok(),
+            Tint::Rf => theme::warning(),
         }
     }
 }
@@ -428,27 +470,28 @@ fn card(ui: &mut Ui, course: &str, name: &str, text: &str, tint: Tint, enabled: 
         .add_enabled_ui(enabled, |ui| {
             ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
                 let hovered = ui.response().hovered() && enabled;
-                let (edge, hover) = tint.edges();
-                egui::Frame::NONE
-                    .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, if hovered { hover } else { edge }))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(18, 16))
+                theme::card_frame(hovered)
+                    .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         // текст карточки не выделяется: щелчок по нему выбирает карточку
-                        ui.add(
-                            Label::new(
-                                RichText::new(course.to_uppercase())
-                                    .color(theme::TEXT_FAINT)
-                                    .size(11.0)
-                                    .extra_letter_spacing(0.7),
-                            )
-                            .selectable(false),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0, tint.color());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(course.to_uppercase())
+                                        .color(tint.color())
+                                        .size(11.0)
+                                        .extra_letter_spacing(0.7),
+                                )
+                                .selectable(false),
+                            );
+                        });
                         ui.add(Label::new(RichText::new(name).font(theme::strong(17.0))).selectable(false));
                         ui.add(
-                            Label::new(RichText::new(text).color(theme::TEXT_DIM).size(13.0))
+                            Label::new(RichText::new(text).color(theme::text_dim()).size(13.0))
                                 .wrap()
                                 .selectable(false),
                         );
@@ -517,43 +560,18 @@ const EDITOR_APP: Choice = Choice {
     ],
 };
 
-/// Рамка с подписью на верхней линии, как `<fieldset>` с `<legend>` на странице ученика. Рамка
-/// рисуется под подписью и содержимым, когда их размер уже известен; под подписью линия
-/// прерывается.
+/// Группа выборов с заголовком, как `<fieldset>` с `<legend>` на странице ученика: белая плитка,
+/// заголовок полужирным сверху, под ним выборы.
 pub(crate) fn fieldset(ui: &mut Ui, legend: &str, add: impl FnOnce(&mut Ui)) {
-    let under = ui.painter().add(egui::Shape::Noop);
-    let left = ui.cursor().left();
-    let right = left + ui.available_width();
-    let size = theme::body_size(ui.style()) - 1.0;
-    let label = ui
-        .horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new(legend).size(size).color(theme::TEXT_DIM))
-        })
-        .inner;
-    let inside = egui::Frame::NONE
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 2,
-            bottom: 10,
-        })
+    let size = theme::body_size(ui.style());
+    theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(18, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.label(RichText::new(legend).font(theme::strong(size)));
+            ui.add_space(4.0);
             add(ui);
         });
-    let top = label.rect.center().y.round();
-    let frame = Rect::from_min_max(
-        egui::pos2(left, top),
-        egui::pos2(right, inside.response.rect.bottom()),
-    );
-    ui.painter().set(
-        under,
-        egui::Shape::Vec(vec![
-            egui::Shape::rect_stroke(frame, 8.0, Stroke::new(1.0, LINE), StrokeKind::Inside),
-            egui::Shape::rect_filled(label.rect.expand2(vec2(4.0, 0.0)), 0.0, theme::WINDOW),
-        ]),
-    );
 }
 
 /// Выбор на первом экране: кружок с названием и пояснение под ним, как `<label class="radio">`
@@ -574,7 +592,7 @@ fn choice(app: &StudentApp, ui: &mut Ui, choice: &Choice, actions: &mut Vec<Acti
                 // пояснение — сразу под названием, как `<small>` в `<label>` страницы
                 let spacing = ui.spacing().item_spacing.y;
                 ui.spacing_mut().item_spacing.y = 1.0;
-                let radio = ui.radio(checked, *name);
+                let radio = theme::radio(ui, checked, *name);
                 ui.spacing_mut().item_spacing.y = spacing;
                 let note = egui::Frame::NONE
                     .inner_margin(egui::Margin {
@@ -585,7 +603,7 @@ fn choice(app: &StudentApp, ui: &mut Ui, choice: &Choice, actions: &mut Vec<Acti
                     })
                     .show(ui, |ui| {
                         ui.add(
-                            Label::new(RichText::new(*text).color(theme::TEXT_FAINT).size(size))
+                            Label::new(RichText::new(*text).color(theme::text_faint()).size(size))
                                 .wrap()
                                 .selectable(false)
                                 .sense(Sense::click()),
@@ -686,7 +704,7 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             muted(ui, "Это окно закроется само, когда страница откроется.");
         } else {
             if let Some(Err(why)) = &handoff.answer {
-                tinted(ui, format!("Страница сама не открылась: {why}"), theme::WARNING);
+                tinted(ui, format!("Страница сама не открылась: {why}"), theme::warning());
                 ui.add_space(6.0);
             } else if handoff.asked.is_some() {
                 muted(ui, "Страница так и не открылась сама — открой её кнопкой.");
@@ -762,10 +780,10 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 .unwrap_or_default();
             muted(ui, format!("Звук считает своя программа MixPilot{device}"));
             if let Some(problem) = status.audio.as_ref().and_then(|a| a.problem.as_deref()) {
-                ui.add(Label::new(RichText::new(problem).color(theme::WARNING)).wrap());
+                ui.add(Label::new(RichText::new(problem).color(theme::warning())).wrap());
             }
         } else {
-            notice(ui, theme::WARNING, |ui| {
+            notice(ui, theme::warning(), |ui| {
                 ui.add(
                     Label::new(
                         "Звук сейчас считает браузер. Окну нужна своя программа звука MixPilot — та же, \
@@ -843,14 +861,14 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 });
             }
             LessonList::Failed(why) => {
-                ui.add(Label::new(RichText::new(why).color(theme::ERROR)).wrap());
+                ui.add(Label::new(RichText::new(why).color(theme::error())).wrap());
             }
             LessonList::Unknown => {
                 muted(ui, "Уроки появятся, когда будет связь с программой.");
             }
         }
         if let Some(error) = chosen.as_ref().and_then(|l| l.error.as_deref()) {
-            ui.add(Label::new(RichText::new(error).color(theme::ERROR).monospace()).wrap());
+            ui.add(Label::new(RichText::new(error).color(theme::error()).monospace()).wrap());
         }
         ui.add_space(8.0);
 
@@ -939,7 +957,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
 /// Подсказки над полосой урока: до первого старта и когда запись доиграла.
 pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
     if !session.ever_played && !app.playing() {
-        notice(ui, theme::ACCENT, |ui| {
+        notice(ui, theme::accent(), |ui| {
             let head = if session.start_applied {
                 "Пульт в стартовом состоянии."
             } else {
@@ -997,7 +1015,7 @@ pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, act
         ui.add_space(10.0);
     }
     if session.at_end {
-        notice(ui, theme::MARKER, |ui| {
+        notice(ui, theme::marker(), |ui| {
             ui.label(RichText::new("Запись закончилась.").font(theme::strong(14.0)));
             ui.add(
                 Label::new(
@@ -1016,18 +1034,18 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
     let (rect, response) = ui.allocate_exact_size(TRANSPORT_BUTTON, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let fill = if response.is_pointer_button_down_on() {
-        theme::BUTTON_DOWN
+        theme::button_down()
     } else if response.hovered() {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else {
-        theme::BUTTON
+        theme::button()
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, fill);
     let color = if icon == Icon::Play {
-        theme::PLAYHEAD
+        theme::playhead()
     } else {
-        theme::TEXT
+        theme::text()
     };
     icons::paint(
         &painter,
@@ -1051,7 +1069,7 @@ pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, panel: bool, act
                         "Пульт урока показывает Ui24R: фейдеры, MUTE, EQ и эффекты — на самом пульте, а здесь \
                          крутится только гейн дорожек записи.",
                     )
-                    .color(theme::TEXT_FAINT),
+                    .color(theme::text_faint()),
                 )
                 .wrap(),
             );
@@ -1068,9 +1086,9 @@ pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, panel: bool, act
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(RichText::new(text).color(theme::TEXT_FAINT));
+        ui.label(RichText::new(text).color(theme::text_faint()));
         if ui
-            .link(RichText::new("открыть пульт в браузере").color(theme::ACCENT))
+            .link(RichText::new("открыть пульт в браузере").color(theme::accent()))
             .clicked()
         {
             actions.push(Action::Open("/mixer".into()));
@@ -1109,15 +1127,19 @@ pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, action
         ui.add_space(8.0);
         let clock = format!("{} / {}", mmss(app.clock.now()), mmss(session.duration));
         let (rect, _) = ui.allocate_exact_size(vec2(120.0, TRANSPORT_BUTTON.y), Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, theme::WELL);
-        ui.painter()
-            .rect_stroke(rect, 4.0, Stroke::new(1.0, theme::FIELD_EDGE), StrokeKind::Inside);
+        ui.painter().rect_filled(rect, 4.0, theme::well());
+        ui.painter().rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.0, theme::field_edge()),
+            StrokeKind::Inside,
+        );
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             clock,
             egui::FontId::monospace(14.0),
-            theme::TEXT,
+            theme::text(),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
