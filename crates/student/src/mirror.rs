@@ -1,6 +1,8 @@
 //! Пульт урока внизу окна, как на странице ученика: каналы урока с метрами входа и после фейдера,
 //! фейдером, MUTE и гейном, возвраты эффектов и мастер. Дома это сам пульт: фейдер тянут мышью,
-//! MUTE переключают щелчком, гейн дорожки крутят здесь же.
+//! MUTE переключают щелчком, гейн дорожки крутят здесь же. На стенде пульт урока показывает
+//! настоящий Ui24R: фейдеры и MUTE крутят на нём самом, а здесь — только гейн дорожки записи
+//! (у входов с USB гейна на пульте нет).
 //!
 //! Шкалы те же, что на странице: фейдер −60…+10 дБ (ниже −60 — −∞), метры −80…0 дБFS линейно по
 //! децибелам, как на пульте Ui24R.
@@ -28,6 +30,9 @@ pub enum Knob {
 /// Как показывать пульт.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Setup {
+    /// Пульт урока — сам пульт (дома): MUTE переключают здесь. На стенде он только показывает
+    /// Ui24R, кроме гейна дорожки записи.
+    pub control: bool,
     /// Программа принимает фейдер в дБ: фейдеры можно тянуть. Иначе они только показывают.
     pub faders: bool,
     /// Сдвиг шкалы гейна для показа: дома гейн подписан по шкале преампа пульта (+24 дБ), как на
@@ -307,6 +312,7 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         &format!("i.{}.mute", ch.index.saturating_sub(1)),
         &name,
         ch.mute,
+        setup,
         knobs,
     );
 }
@@ -354,6 +360,7 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
         &format!("f.{}.mute", fx.index.saturating_sub(1)),
         &name,
         fx.mute,
+        setup,
         knobs,
     );
 }
@@ -394,7 +401,7 @@ fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knob
         false,
     );
     text(ui.painter(), rows.db, &db_text(shown), 11.0, theme::TEXT_DIM);
-    mute(ui, rows.mute, "m.mute", name, master.mute, knobs);
+    mute(ui, rows.mute, "m.mute", name, master.mute, setup, knobs);
 }
 
 /// Столбик метра снизу вверх: зелёный, у верха жёлтый, у самого нуля красный. На входе — целевая
@@ -531,8 +538,10 @@ fn fader(
     });
     let hint = if setup.faders {
         "Тяни; двойной щелчок — 0 дБ"
-    } else {
+    } else if setup.control {
         "Фейдер двигается на пульте в браузере (/mixer): эта версия MixPilot не принимает фейдеры из окна"
+    } else {
+        "Фейдер двигается на самом пульте Ui24R"
     };
     response.clone().on_hover_text(hint);
 
@@ -565,9 +574,27 @@ fn fader(
     shown
 }
 
-/// Кнопка MUTE: красная, когда канал закрыт.
-fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, knobs: &mut Vec<Knob>) {
+/// Кнопка MUTE: красная, когда канал закрыт. На стенде — не кнопка, а знак: красный «MUTE», только
+/// когда канал закрыт на пульте, как на странице ученика.
+fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, knobs: &mut Vec<Knob>) {
     let rect = Rect::from_center_size(row.center(), vec2(44.0, 18.0));
+    if !setup.control {
+        let response = ui.interact(rect, ui.make_persistent_id(("mute", key)), Sense::hover());
+        response.widget_info(|| WidgetInfo::selected(Role::Label, false, on, format!("{name}: MUTE")));
+        if on {
+            response.on_hover_text("Канал закрыт на пульте");
+            let painter = ui.painter();
+            painter.rect_filled(rect, 3.0, theme::MUTE_ON);
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "MUTE",
+                FontId::proportional(10.0),
+                theme::TEXT,
+            );
+        }
+        return;
+    }
     let response = ui.interact(rect, ui.make_persistent_id(("mute", key)), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("{name}: MUTE")));
     let hint = if on {

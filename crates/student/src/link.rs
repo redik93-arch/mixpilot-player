@@ -37,6 +37,9 @@ pub enum Request {
     /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
     /// в курсе «Звукоредактор».
     Setting(Setting, String),
+    /// Настройка со стартового экрана стенда. Ответ — состояние программы и `reaperOpen`:
+    /// открыт ли REAPER, который не пустит свой плеер к звуковой карте пульта.
+    Stand(StandCall),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
     /// Кнопка входа через MChat.
@@ -84,7 +87,7 @@ pub enum Call {
     /// Сохранить обращение папкой на рабочий стол.
     SaveIssue(String),
     /// Открыть страницу ученика в браузере так же, как это делает MixPilot при запуске: окном без
-    /// адресной строки. Стенд и курс «Звукоредактор» пока ведёт она.
+    /// адресной строки. Курс «Звукоредактор» пока ведёт она, а стенд — когда ученик сам попросил.
     OpenPage,
 }
 
@@ -107,6 +110,25 @@ impl Call {
             Call::OpenPage => "/api/window/page",
         };
         (path.into(), json!({}))
+    }
+}
+
+/// Настройки стенда со стартового экрана стенда, как у страницы ученика: программа записывает
+/// их в свой config.json и сразу переподключает пульт или плеер.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandCall {
+    /// Чем играть записи: `native` — свой плеер MixPilot, `reaper` — REAPER.
+    Player(String),
+    /// Адрес пульта Ui24R в сети.
+    MixerHost(String),
+}
+
+impl StandCall {
+    fn body(&self) -> Value {
+        match self {
+            StandCall::Player(player) => json!({ "standPlayer": player }),
+            StandCall::MixerHost(host) => json!({ "mixerHost": host }),
+        }
     }
 }
 
@@ -359,6 +381,10 @@ fn answer(address: &Address, request: Request) -> Event {
         Request::Mode(mode) => Event::Saved(post("/api/mode", json!({ "mode": mode }))),
         Request::Setting(setting, value) => {
             Event::Saved(post(setting.path(), json!({ setting.key(): value })))
+        }
+        Request::Stand(what) => {
+            let result = call("/api/stand-settings", what.body());
+            done(Request::Stand(what), result)
         }
         Request::Theory { lesson, file } => Event::Theory(
             http::get(

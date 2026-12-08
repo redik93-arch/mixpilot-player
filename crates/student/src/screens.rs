@@ -1,12 +1,12 @@
-//! Экраны окна ученика: связь с программой, выбор режима, стартовый экран дома, подсказки и
-//! транспорт урока, конец урока. Экраны ничего не меняют сами: что сделал человек, они
-//! складывают в список действий, а выполняет его окно.
+//! Экраны окна ученика: связь с программой, выбор режима, стартовый экран дома и стенда,
+//! подсказки и транспорт урока, конец урока. Экраны ничего не меняют сами: что сделал человек,
+//! они складывают в список действий, а выполняет его окно.
 
 use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Setting, Status};
 use crate::prefs::StartState;
 use crate::timeline::mmss;
-use crate::{account, courses, issue, journal, media, steps, tablet, update};
+use crate::{account, courses, issue, journal, media, stand, steps, tablet, update};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -239,6 +239,8 @@ fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             }
             if status.home {
                 sound_indicator(ui, status);
+            } else if status.stand() {
+                player_indicator(ui, status);
             }
         }
         account::badge(ui, status, app.session.is_some());
@@ -281,6 +283,35 @@ fn sound_indicator(ui: &mut Ui, status: &Status) {
     };
     let light = if status.player { Light::Ok } else { Light::Bad };
     indicator(ui, light, "звук", &hint);
+}
+
+/// Стенд: чем играют записи — свой плеер MixPilot (огонёк «плеер», в подсказке звуковая карта
+/// или почему она не открылась) или REAPER.
+fn player_indicator(ui: &mut Ui, status: &Status) {
+    let light = if status.player { Light::Ok } else { Light::Bad };
+    match &status.audio {
+        Some(audio) => {
+            let hint = match (&audio.problem, &audio.device) {
+                (Some(problem), _) => problem.clone(),
+                (None, Some(device)) => format!("записи играет свой плеер MixPilot · {device}"),
+                (None, None) => "записи играет свой плеер MixPilot".into(),
+            };
+            indicator(ui, light, "плеер", &hint);
+        }
+        None => {
+            let (text, hint) = if status.mock {
+                ("REAPER (пробный)", "пробный режим: REAPER ненастоящий")
+            } else if status.player {
+                ("REAPER", "записи играет REAPER")
+            } else {
+                (
+                    "REAPER",
+                    "REAPER не отвечает: он запускается, закрыт или в нём нет проекта урока",
+                )
+            };
+            indicator(ui, light, text, hint);
+        }
+    }
 }
 
 /// Связи с программой ещё нет или она только что появилась.
@@ -573,7 +604,7 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
     });
 }
 
-/// Режим не тот, что ведёт окно: урок идёт в браузере.
+/// Урок ведёт страница ученика в браузере: курс «Звукоредактор», а стенд — если ученик попросил.
 pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     centered(ui, 560.0, |ui| {
         title(ui);
@@ -584,13 +615,14 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.label(RichText::new(mode_title(mode)).font(theme::strong(14.0)));
         });
         ui.add_space(10.0);
-        ui.add(
-            Label::new(
-                "Окно MixPilot пока ведёт уроки только дома, без пульта. Этот режим — на странице ученика \
-                 в браузере: там всё как раньше.",
-            )
-            .wrap(),
-        );
+        let why = if status.stand() && !status.editor {
+            "По твоей просьбе стенд на этот раз ведёт страница ученика в браузере: там всё как раньше. В \
+             следующий запуск MixPilot снова откроет урок стенда в своём окне."
+        } else {
+            "Окно MixPilot ведёт уроки звукооператора дома и на стенде. Курс «Звукоредактор» — на странице \
+             ученика в браузере: там всё как раньше."
+        };
+        ui.add(Label::new(why).wrap());
         ui.add_space(10.0);
         let handoff = &app.handoff;
         if handoff.waiting() {
@@ -628,12 +660,19 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
     });
 }
 
-/// Стартовый экран дома: имя ученика, урок, с чего начать.
+/// Стартовый экран дома и на стенде: имя ученика, урок, с чего начать. Дома — кто считает звук и
+/// пульт на планшете, на стенде — адрес пульта и чем играть записи.
 pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     let connected = app.connected;
     let saving = app.saving;
     let busy = app.busy;
+    let home = status.home;
+    // дома урок идёт только со своей программой звука; на стенде записи играет плеер или REAPER
     let native = app.shown(Setting::HomeSound) == Some("native");
+    let sound_ready = !home || native;
+    // строки стенда — только у настоящего стенда, не в пробном режиме, как на странице
+    let stand = status.mode.as_deref() == Some("stand");
+    let mode = status.mode.clone().unwrap_or_default();
     let gate = status.sign_in().cloned();
     centered(ui, 560.0, |ui| {
         journal::notice_box(app, ui, actions);
@@ -646,7 +685,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             muted(ui, "Сегодня: ");
-            ui.label(RichText::new(mode_title("home")).font(theme::strong(14.0)));
+            ui.label(RichText::new(mode_title(&mode)).font(theme::strong(14.0)));
             if status.modes.len() > 1 {
                 muted(ui, " · ");
                 if ui
@@ -658,7 +697,11 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             }
         });
         ui.add_space(6.0);
-        if native {
+        if stand {
+            stand::lines(app, ui, status, actions);
+        } else if !home {
+            // пробный режим со стендом: пульт и плеер ненастоящие, настраивать нечего
+        } else if native {
             let device = status
                 .audio
                 .as_ref()
@@ -777,7 +820,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         let ready = connected
             && !busy
             && !saving
-            && native
+            && sound_ready
             && !name.is_empty()
             && chosen.as_ref().is_some_and(|l| l.error.is_none());
         let text = if busy {
@@ -799,12 +842,21 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             "Музыка не пойдёт сама: подготовь пульт и нажми «Старт» (или пробел).",
         );
         ui.add_space(12.0);
-        // где открыть пульт на планшете, QR-код адреса и «Прямое подключение» без роутера
-        tablet::block(app, ui, status, actions);
-        ui.add_space(12.0);
+        if home {
+            // где открыть пульт на планшете, QR-код адреса и «Прямое подключение» без роутера
+            tablet::block(app, ui, status, actions);
+            ui.add_space(12.0);
+        }
+        let checks = if home {
+            "пульт, своя программа звука, устройство вывода, уроки, видео — до 20 секунд"
+        } else if status.own_player() {
+            "пульт, плеер, звуковая карта, уроки, видео — до 20 секунд"
+        } else {
+            "пульт, Reaper, уроки, видео — до 15 секунд"
+        };
         if ui
             .add_enabled(connected && !busy, Button::new("Проверить стенд"))
-            .on_hover_text("пульт, своя программа звука, устройство вывода, уроки, видео — до 20 секунд")
+            .on_hover_text(checks)
             .clicked()
         {
             actions.push(Action::OpenCheck);
@@ -823,6 +875,10 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 actions.push(Action::Open("/rf".into()));
             }
         });
+        if stand {
+            ui.add_space(6.0);
+            stand::browser_line(app, ui, actions);
+        }
         ui.add_space(6.0);
         journal::line(app, ui, actions, false);
     });
@@ -838,6 +894,21 @@ pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, act
                 "Пульт оставлен как есть."
             };
             ui.label(RichText::new(head).font(theme::strong(14.0)));
+            if !app.home() {
+                // стенд: пульт — настоящий Ui24R, его готовят на нём самом
+                ui.add(
+                    Label::new(
+                        "Подготовь его и нажми «Старт» или пробел. Проверки считаются только пока играет \
+                         музыка.",
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                if ui.add(primary("Старт")).clicked() {
+                    actions.push(Action::TogglePlay);
+                }
+                return;
+            }
             let closed = if session.start_applied {
                 "Все каналы закрыты — без звука. "
             } else {
@@ -911,9 +982,26 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
     response.on_hover_text(hint).clicked()
 }
 
-/// Под транспортом и пультом урока, когда урок уже пошёл: где остальной пульт. EQ, компрессор
-/// и эффекты — на странице пульта в браузере.
-pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, actions: &mut Vec<Action>) {
+/// Под транспортом и пультом урока, когда урок уже пошёл: где остальной пульт. Дома EQ,
+/// компрессор и эффекты — на странице пульта в браузере; на стенде всё, кроме гейна дорожек, —
+/// на самом Ui24R.
+pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, actions: &mut Vec<Action>) {
+    if !home {
+        if mirror {
+            ui.add_space(10.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "Пульт урока показывает Ui24R: фейдеры, MUTE, EQ и эффекты — на самом пульте, а здесь \
+                         крутится только гейн дорожек записи.",
+                    )
+                    .color(theme::TEXT_FAINT),
+                )
+                .wrap(),
+            );
+        }
+        return;
+    }
     ui.add_space(if mirror { 10.0 } else { 18.0 });
     let text = if mirror {
         "EQ, компрессор и эффекты — на странице /mixer · "

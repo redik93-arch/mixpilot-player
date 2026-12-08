@@ -1,6 +1,7 @@
-//! Окно, которое MixPilot открывает вместо страницы в браузере: стенд и «Звукоредактор» окно
-//! отдаёт странице ученика и уступает ей место, второй запуск MixPilot показывает уже открытое
-//! окно, а окно, запущенное само по себе, запускает MixPilot.
+//! Окно, которое MixPilot открывает вместо страницы в браузере: курс «Звукоредактор» окно отдаёт
+//! странице ученика и уступает ей место, стенд ведёт само (а страницу открывает, только если ученик
+//! попросил), второй запуск MixPilot показывает уже открытое окно, а окно, запущенное само по
+//! себе, запускает MixPilot.
 
 mod common;
 
@@ -12,15 +13,23 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Состояние программы в режиме стенда; `windows` — сколько окон ученика она видит.
+/// Состояние программы в курсе «Звукоредактор»; `windows` — сколько окон ученика она видит.
+fn editor(windows: u32) -> Value {
+    status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": windows }))
+}
+
+/// Состояние программы на стенде: записи играет свой плеер.
 fn stand(windows: u32) -> Value {
-    status_with(json!({ "mode": "stand", "home": false, "homeSound": "browser", "windows": windows }))
+    status_with(json!({
+        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "windows": windows,
+    }))
 }
 
 #[test]
-fn the_stand_opens_on_the_page_and_the_window_steps_aside() {
+fn the_editor_course_opens_on_the_page_and_the_window_steps_aside() {
     let mut test = window(None);
-    test.hello(stand(1), Value::Null, Value::Null);
+    test.hello(editor(1), Value::Null, Value::Null);
     assert_eq!(
         test.requests(),
         [Request::Call(Call::OpenPage)],
@@ -28,26 +37,27 @@ fn the_stand_opens_on_the_page_and_the_window_steps_aside() {
     );
     assert!(test.shows("Открываю страницу ученика в браузере…"));
     assert!(test.shows("Это окно закроется само, когда страница откроется."));
+    assert!(test.shows_part("Курс «Звукоредактор» — на странице ученика в браузере"));
     assert!(
         !test.shows("Открыть страницу в браузере"),
         "пока страница открывается, кнопки нет"
     );
     test.arrive(vec![Event::Done(Request::Call(Call::OpenPage), Ok(Value::Null))]);
-    test.state(stand(1), Value::Null);
+    test.state(editor(1), Value::Null);
     assert!(
         !test.window.state().quitting(),
         "страница ещё не подключилась — окно ждёт"
     );
     assert_eq!(test.requests(), [], "просьба одна");
     // страница подключилась к программе: окон ученика два — это окно больше не нужно
-    test.state(stand(2), Value::Null);
+    test.state(editor(2), Value::Null);
     assert!(test.window.state().quitting());
 }
 
 #[test]
 fn a_page_that_does_not_open_leaves_the_button() {
     let mut test = window(None);
-    test.hello(stand(1), Value::Null, Value::Null);
+    test.hello(editor(1), Value::Null, Value::Null);
     test.requests();
     test.arrive(vec![Event::Done(
         Request::Call(Call::OpenPage),
@@ -57,14 +67,14 @@ fn a_page_that_does_not_open_leaves_the_button() {
     test.click("Открыть страницу в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
     // страницу открыли кнопкой: окно на месте, его закрывают как обычно
-    test.state(stand(2), Value::Null);
+    test.state(editor(2), Value::Null);
     assert!(!test.window.state().quitting());
 }
 
 #[test]
-fn choosing_the_stand_again_opens_the_page_again() {
+fn choosing_the_editor_course_again_opens_the_page_again() {
     let mut test = window(None);
-    test.hello(stand(1), Value::Null, Value::Null);
+    test.hello(editor(1), Value::Null, Value::Null);
     assert_eq!(test.requests(), [Request::Call(Call::OpenPage)]);
     test.arrive(vec![Event::Done(
         Request::Call(Call::OpenPage),
@@ -75,11 +85,72 @@ fn choosing_the_stand_again_opens_the_page_again() {
     test.arrive(vec![Event::Saved(Ok(()))]);
     test.state(status_with(json!({ "mode": null, "windows": 1 })), Value::Null);
     assert!(test.shows("Как занимаемся сегодня?"));
-    test.state(stand(1), Value::Null);
+    test.state(editor(1), Value::Null);
     assert_eq!(
         test.requests(),
         [Request::Call(Call::OpenPage)],
-        "стенд выбрали снова"
+        "«Звукоредактор» выбрали снова"
+    );
+}
+
+#[test]
+fn the_stand_stays_in_the_window() {
+    let mut test = window(None);
+    test.hello(stand(1), Value::Null, Value::Null);
+    assert_eq!(
+        test.requests(),
+        [Request::Lessons],
+        "окно на стартовом экране стенда, страница не нужна"
+    );
+    assert!(test.shows("со стендом Ui24R"));
+    test.state(stand(2), Value::Null);
+    assert!(
+        !test.window.state().quitting(),
+        "вторая страница на стенде окно не закрывает"
+    );
+}
+
+#[test]
+fn the_stand_goes_to_the_page_only_when_asked_and_comes_back_next_time() {
+    let mut test = window(None);
+    test.hello(stand(1), Value::Null, Value::Null);
+    test.requests();
+    test.click("открой урок на странице в браузере");
+    assert_eq!(
+        test.requests(),
+        [Request::Call(Call::OpenPage)],
+        "ученик попросил страницу: окно просит программу открыть её"
+    );
+    assert!(test.shows_part("стенд на этот раз ведёт страница ученика в браузере"));
+    test.arrive(vec![Event::Done(Request::Call(Call::OpenPage), Ok(Value::Null))]);
+    test.state(stand(1), Value::Null);
+    assert!(!test.window.state().quitting(), "страница ещё не подключилась");
+    test.state(stand(2), Value::Null);
+    assert!(
+        test.window.state().quitting(),
+        "страница подключилась — окно уступает ей стенд"
+    );
+}
+
+#[test]
+fn after_changing_the_mode_the_stand_is_in_the_window_again() {
+    let mut test = window(None);
+    test.hello(stand(1), Value::Null, Value::Null);
+    test.requests();
+    test.click("открой урок на странице в браузере");
+    test.arrive(vec![Event::Done(
+        Request::Call(Call::OpenPage),
+        Err("не вышло".into()),
+    )]);
+    test.click("Сменить режим");
+    test.arrive(vec![Event::Saved(Ok(()))]);
+    test.state(status_with(json!({ "mode": null, "windows": 1 })), Value::Null);
+    test.requests();
+    test.state(stand(1), Value::Null);
+    assert!(test.shows("со стендом Ui24R"), "стенд снова в окне");
+    assert!(
+        !test.requests().contains(&Request::Call(Call::OpenPage)),
+        "страницу больше не просят"
     );
 }
 

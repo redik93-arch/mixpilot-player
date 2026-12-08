@@ -16,9 +16,9 @@ use common::{
     at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
     status_with, window, window_sized, window_with, Test,
 };
-use egui::{Color32, Pos2, Vec2};
+use egui::{Color32, Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_student::link::{Call, Event, Request};
+use mixpilot_student::link::{Call, Event, Request, StandCall};
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -111,34 +111,108 @@ fn the_way_to_a_lesson() {
     shoot(&mut test, "04-старт-звук-в-браузере.png");
 
     let mut test = window(None);
-    test.hello(
-        status_with(json!({ "mode": "stand", "home": false, "homeSound": "browser" })),
-        Value::Null,
-        Value::Null,
-    );
-    shoot(&mut test, "05-стенд-пока-в-браузере.png");
+    test.hello(stand_status(json!({})), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event()]);
+    test.type_in("Аня");
+    shoot(&mut test, "05-стенд-старт.png");
 }
 
-/// Стенд и «Звукоредактор» окно отдаёт странице в браузере, а окно без программы запускает её.
+/// «Звукоредактор» окно отдаёт странице в браузере, а окно без программы запускает её.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_window_hands_over_and_starts_mixpilot() {
-    let stand =
-        || status_with(json!({ "mode": "stand", "home": false, "homeSound": "browser", "windows": 1 }));
+    let editor = || {
+        status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": 1 }))
+    };
     let mut test = window(None);
-    test.hello(stand(), Value::Null, Value::Null);
-    shoot(&mut test, "26-стенд-открываю-страницу.png");
+    test.hello(editor(), Value::Null, Value::Null);
+    shoot(&mut test, "26-звукоредактор-открываю-страницу.png");
     test.arrive(vec![Event::Done(
         Request::Call(Call::OpenPage),
         Err("нет tools\\launch.mjs".into()),
     )]);
-    shoot(&mut test, "27-стенд-страница-не-открылась.png");
+    shoot(&mut test, "27-звукоредактор-страница-не-открылась.png");
 
     // окно открыли само по себе, программа не ответила: окно запускает её
     let mut test = window_with(|app| app.set_starter(Duration::ZERO, Box::new(|| true)));
     test.window.run_steps(3);
     assert!(test.shows("Запускаю программу MixPilot…"));
     shoot(&mut test, "28-запускаю-mixpilot.png");
+}
+
+/// Состояние программы на стенде: пульт на связи, записи играет свой плеер; `changes` — что
+/// иначе.
+fn stand_status(changes: Value) -> Value {
+    let mut status = status_with(json!({
+        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "audio": { "ready": true, "device": "Soundcraft USB Audio ASIO", "version": "0.1.0-beta.4", "problem": null },
+    }));
+    for (key, value) in changes.as_object().unwrap() {
+        status[key] = value.clone();
+    }
+    status
+}
+
+/// Стенд в окне: стартовый экран, адрес пульта, REAPER вместо своего плеера, урок, где пульт
+/// урока показывает Ui24R, и тревога, когда пульт перестал получать звук по USB.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_stand_in_the_window() {
+    let mut test = window(None);
+    test.hello(stand_status(json!({})), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event()]);
+    test.click("изменить адрес");
+    test.key(Modifiers::COMMAND, Key::A);
+    test.key(Modifiers::NONE, Key::Backspace);
+    test.window.event(egui::Event::Text("192.168.0.".into()));
+    test.window.run_steps(3);
+    test.click("Сохранить");
+    test.arrive(vec![Event::Done(
+        Request::Stand(StandCall::MixerHost("192.168.0.".into())),
+        Err("«192.168.0.» не похоже на адрес пульта: нужен IP вида 192.168.1.10".into()),
+    )]);
+    shoot(&mut test, "29-стенд-адрес-пульта.png");
+
+    let mut test = window(None);
+    let reaper = json!({ "standPlayer": "reaper", "audio": null, "player": false, "mixer": false });
+    test.hello(stand_status(reaper), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event()]);
+    test.click("играть своим плеером, без REAPER");
+    test.arrive(vec![Event::Done(
+        Request::Stand(StandCall::Player("native".into())),
+        Ok(json!({ "reaperOpen": true })),
+    )]);
+    test.state(
+        stand_status(json!({ "player": false, "mixer": false })),
+        Value::Null,
+    );
+    shoot(&mut test, "30-стенд-reaper-открыт.png");
+
+    let mut test = window(None);
+    let running = json!({ "lesson": "probe-1", "session": "running" });
+    let mut fresh = session("running", 0, 0.0);
+    fresh["everPlayed"] = json!(false);
+    for check in fresh["checks"].as_array_mut().unwrap() {
+        check["status"] = json!("pending");
+    }
+    test.hello(stand_status(running.clone()), lesson(), fresh.clone());
+    test.message(json!({ "type": "state", "status": stand_status(running.clone()), "session": fresh, "mirror": mixer() }));
+    shoot(&mut test, "31-стенд-урок-перед-стартом.png");
+
+    let mut test = window(None);
+    let mid = session("running", 1, 52.0);
+    test.hello(stand_status(running.clone()), lesson(), mid.clone());
+    test.message(json!({ "type": "state", "status": stand_status(running.clone()), "session": mid.clone(), "mirror": mixer() }));
+    test.message(json!({ "type": "pos", "pos": 52.0, "play": false }));
+    shoot(&mut test, "32-стенд-урок.png");
+
+    let mut alarm = running;
+    alarm["usbSilent"] = json!({ "since": 1765181100000.0_f64, "channels": 3, "pos": 52 });
+    alarm["playing"] = json!(true);
+    test.message(
+        json!({ "type": "state", "status": stand_status(alarm), "session": mid, "mirror": mixer() }),
+    );
+    shoot(&mut test, "33-стенд-тревога-usb.png");
 }
 
 /// Программа прислала пульт урока и принимает фейдеры в дБ.
