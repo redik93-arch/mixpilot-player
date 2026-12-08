@@ -2,18 +2,20 @@
 //! программе в ответ на щелчки и клавиши.
 
 use crate::account::{self, Forget, SignIn};
+use crate::course::{EditorLesson, ProjectState};
 use crate::editor::{self, Teacher};
 use crate::link::{AccountCall, Call, EditorCall, Event, JournalCall, Request, Server, StandCall};
 use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setting, Status, Video};
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
-use crate::{courses, issue, media, screens, selfcheck, stand, steps, tablet, timeline, update};
+use crate::{courses, editor_lesson, issue, listen, media, ribbon, screens, selfcheck, slides, stand, steps, tablet, timeline, update};
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Как часто перерисовывать окно, пока играет запись: бегунок и часы идут плавно.
@@ -166,6 +168,13 @@ pub(crate) enum Action {
     ConfirmReference(bool),
     /// Кнопка курса «Звукоредактор»: урок в REAPER, пробы стенда.
     Editor(EditorCall),
+    /// «Дальше» в уроке «Звукоредактора»; `true` — ученик согласился идти дальше с
+    /// невыполненными проверками.
+    Advance(bool),
+    /// Послушать свой файл или эталон, остановить.
+    Listen(listen::Ask),
+    /// Транспорт REAPER с ленты проекта.
+    Transport(ribbon::Transport),
     Seek(f64),
     TogglePlay,
     Step(i32),
@@ -225,6 +234,10 @@ pub struct StudentApp {
     pub(crate) connected: bool,
     pub(crate) status: Option<Status>,
     pub(crate) lesson: Option<Lesson>,
+    /// Урок курса «Звукоредактор» в REAPER, когда открыт он.
+    pub(crate) editor_lesson: Option<EditorLesson>,
+    /// Последний снимок проекта, открытого в REAPER.
+    pub(crate) project: Option<Arc<ProjectState>>,
     pub(crate) session: Option<Session>,
     /// Пульт урока, как его прислала программа.
     pub(crate) mirror: Option<Mirror>,
@@ -262,6 +275,12 @@ pub struct StudentApp {
     pub(crate) stand: stand::Board,
     /// Курс «Звукоредактор»: преподаватель, пробы стенда, что ждёт ответа программы.
     pub(crate) editor: editor::Board,
+    /// Урок «Звукоредактора» в REAPER: экскурсия, тест, заметка, лента.
+    pub(crate) desk: editor_lesson::Desk,
+    /// Картинки экскурсий урока.
+    pub(crate) pictures: slides::Pictures,
+    /// Послушать свой файл и эталон.
+    pub(crate) listen: listen::Listen,
     /// В чём работали в курсе «Звукоредактор», когда спрашивали уроки: у MixPilot Studio у уроков
     /// свои названия и модули, и выбор сменился — уроки спрашиваются заново.
     lessons_app: Option<String>,
@@ -321,6 +340,8 @@ impl StudentApp {
             connected: false,
             status: None,
             lesson: None,
+            editor_lesson: None,
+            project: None,
             session: None,
             mirror: None,
             video: None,
@@ -348,6 +369,9 @@ impl StudentApp {
             check: selfcheck::Board::default(),
             stand: stand::Board::default(),
             editor: editor::Board::default(),
+            desk: editor_lesson::Desk::default(),
+            pictures: slides::Pictures::default(),
+            listen: listen::Listen::default(),
             lessons_app: None,
             issue: None,
             quit: false,
@@ -588,6 +612,8 @@ impl StudentApp {
                 }
                 self.settle();
             }
+            Event::Image(path, picture) => self.pictures.arrived(&self.ctx, path, picture),
+            Event::Clip(path, file) => self.listen.fetched(&path, file),
             Event::Theory(result) => {
                 if let Some(theory) = &mut self.theory {
                     theory.text = Some(result.unwrap_or_else(|why| why));
@@ -778,15 +804,19 @@ impl StudentApp {
             ServerMessage::Hello {
                 status,
                 lesson,
+                editor_lesson,
                 session,
                 mirror,
+                project,
                 pos,
                 play,
             } => {
                 self.status = Some(*status);
                 self.lesson = lesson.map(|l| *l);
+                self.editor_lesson = editor_lesson.map(|l| *l);
                 self.set_session(session.map(|s| *s));
                 self.mirror = mirror.map(|m| *m);
+                self.project = project.map(|p| Arc::new(*p));
                 if let Some(pos) = pos {
                     self.clock.set(pos, play);
                 }
@@ -800,7 +830,11 @@ impl StudentApp {
                 self.set_session(session.map(|s| *s));
                 self.mirror = mirror.map(|m| *m);
             }
-            ServerMessage::Lesson(lesson) => self.lesson = lesson.map(|l| *l),
+            ServerMessage::Lesson { lesson, editor } => {
+                self.lesson = lesson.map(|l| *l);
+                self.editor_lesson = editor.map(|l| *l);
+            }
+            ServerMessage::Project(project) => self.project = project.map(|p| Arc::new(*p)),
             ServerMessage::Pos { pos, play } => self.clock.set(pos, play),
             ServerMessage::Error(text) => {
                 self.busy = false;
@@ -928,6 +962,27 @@ impl StudentApp {
                     self.editor.probe = None;
                 }
                 self.server.request(Request::Editor(call));
+            }
+            Action::Advance(confirmed) => {
+                if let Some(call) = editor_lesson::advance(self, confirmed) {
+                    self.act(Action::Editor(call));
+                }
+            }
+            Action::Listen(ask) => {
+                if let Some(clip) = self.listen.ask(ask) {
+                    self.server.request(Request::Clip {
+                        path: clip.path(),
+                        to: clip.file(),
+                    });
+                }
+            }
+            Action::Transport(transport) => {
+                let command = match transport {
+                    ribbon::Transport::Play => json!({ "type": "transport", "action": "play" }),
+                    ribbon::Transport::Stop => json!({ "type": "transport", "action": "stop" }),
+                    ribbon::Transport::Seek(pos) => json!({ "type": "transport", "action": "seek", "pos": pos }),
+                };
+                self.server.send(command);
             }
             Action::Seek(pos) => self.seek(pos),
             Action::TogglePlay => {
@@ -1263,6 +1318,8 @@ impl StudentApp {
             || self.media.dialog
             || self.tablet.dialog.is_some()
             || self.issue.is_some()
+            || self.desk.confirm_next
+            || self.pictures.zoomed.is_some()
     }
 
     /// Клавиши урока: пробел — старт и стоп, стрелки — на 5 секунд (с Shift на 30), PageUp и
@@ -1375,9 +1432,17 @@ impl StudentApp {
         tablet::dialog(self, &ctx, &mut actions);
         issue::dialog(self, &ctx, &mut actions);
         editor::dialogs(self, &ctx, &mut actions);
+        editor_lesson::dialogs(self, &ctx, &mut actions);
 
         for action in actions {
             self.act(action);
+        }
+        for path in std::mem::take(&mut self.pictures.wanted) {
+            self.server.request(Request::Image(path));
+        }
+        self.listen.tick();
+        if self.listen.playing() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.clock.playing() {
             ctx.request_repaint_after(PLAYING_FRAME);
@@ -1437,9 +1502,9 @@ impl StudentApp {
         }
     }
 
-    /// Курс «Звукоредактор»: стартовый экран курса и проверка стенда. Урок в MixPilot Studio идёт в
-    /// его окне; урок в REAPER пока ведёт страница ученика в браузере, как и весь курс, если ученик
-    /// попросил.
+    /// Курс «Звукоредактор»: стартовый экран курса, проверка стенда, урок в REAPER и его конец. Урок
+    /// в MixPilot Studio идёт в окне MixPilot Studio; весь курс ведёт страница ученика в браузере,
+    /// если ученик попросил.
     fn editor_screen(
         &mut self,
         ui: &mut Ui,
@@ -1447,13 +1512,22 @@ impl StudentApp {
         session: Option<&Session>,
         actions: &mut Vec<Action>,
     ) {
-        let reaper_lesson = session.is_some_and(|s| s.for_editor() && (s.running() || s.finished()));
-        if self.editor.to_browser || reaper_lesson {
+        if self.editor.to_browser {
             self.hand_off(status);
             screens::elsewhere(self, ui, status, actions);
             return;
         }
         self.handoff = Handoff::default();
+        if let Some(lesson) = session.and_then(|s| s.editor.as_deref()) {
+            match lesson.status.as_str() {
+                "running" => return editor_lesson::screen(self, ui, status, lesson, actions),
+                "finished" => return editor_lesson::finished(self, ui, status, lesson, actions),
+                _ => {}
+            }
+        }
+        if self.listen.active() {
+            self.listen.reset();
+        }
         if self.check.open {
             selfcheck::screen(self, ui, actions);
             return;

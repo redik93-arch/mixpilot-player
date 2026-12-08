@@ -247,8 +247,11 @@ fn lights(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
         account::badge(ui, status, app.session.is_some());
     }
-    if let Some(session) = app.session.as_ref().filter(|s| !s.for_editor()) {
+    if let Some(session) = &app.session {
         ui.label(format!("{} · {}", session.student, session.lesson_title));
+        if let Some(editor) = &session.editor {
+            crate::editor_lesson::status_line(ui, editor, actions);
+        }
     }
     if let Some(error) = &app.error {
         let response = ui
@@ -665,11 +668,9 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.label(RichText::new(mode_title(mode)).font(theme::strong(14.0)));
         });
         ui.add_space(10.0);
-        let why = if status.editor && app.editor.to_browser {
+        let why = if status.editor {
             "По твоей просьбе курс «Звукоредактор» на этот раз ведёт страница ученика в браузере: там всё как \
              раньше. В следующий запуск MixPilot снова откроет курс в своём окне."
-        } else if status.editor {
-            "Урок курса «Звукоредактор» в REAPER пока ведёт страница ученика в браузере: там всё как раньше."
         } else {
             "По твоей просьбе стенд на этот раз ведёт страница ученика в браузере: там всё как раньше. В \
              следующий запуск MixPilot снова откроет урок стенда в своём окне."

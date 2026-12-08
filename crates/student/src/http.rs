@@ -66,13 +66,19 @@ impl Response {
 }
 
 pub fn get(address: &Address, path: &str) -> io::Result<Response> {
-    exchange(
+    get_within(address, path, TIMEOUT)
+}
+
+/// `GET`, который ждёт ответа дольше обычного: большой файл.
+pub fn get_within(address: &Address, path: &str, timeout: Duration) -> io::Result<Response> {
+    exchange_within(
         address,
         &format!(
             "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             address.host, address.port
         ),
         &[],
+        timeout,
     )
 }
 

@@ -8,20 +8,25 @@
 
 mod account;
 pub mod app;
+pub mod course;
 mod courses;
 mod editor;
+mod editor_lesson;
 pub mod http;
 pub mod icon;
 mod issue;
 mod journal;
+mod listen;
 pub mod link;
 mod media;
 pub mod mirror;
 pub mod model;
 pub mod prefs;
 pub mod qr;
+mod ribbon;
 mod screens;
 mod selfcheck;
+mod slides;
 mod stand;
 mod steps;
 mod tablet;

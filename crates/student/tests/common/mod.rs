@@ -2,6 +2,8 @@
 //! сообщения, какие она присылает. Урок в них пробный, придуманный для тестов.
 #![allow(dead_code)]
 
+pub mod reaper_lesson;
+
 use egui::{Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;

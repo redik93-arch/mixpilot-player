@@ -2025,13 +2025,15 @@ dependencies = [
 
 [[package]]
 name = "mixpilot-student"
-version = "0.1.0-beta.3"
+version = "0.1.0-beta.4"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
  "egui_kittest",
  "image",
+ "mixpilot-editor-audio",
+ "mixpilot-editor-core",
  "mixpilot-ui",
  "mixpilot-video",
  "qrcodegen",

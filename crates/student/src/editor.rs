@@ -4,7 +4,7 @@
 //! преподавателя и пробы стенда. В MixPilot Studio «Начать урок» открывает урок в его окне, а
 //! здесь остаётся строка об открытом уроке.
 
-use crate::app::{Action, LessonList, StudentApp};
+use crate::app::{Action, LessonList, StudentApp, Theory};
 use crate::courses::hhmm;
 use crate::link::EditorCall;
 use crate::model::{LessonListItem, Setting, Status};
@@ -931,6 +931,28 @@ pub(crate) fn done(app: &mut StudentApp, call: EditorCall, result: Result<Value,
             }
             EditorCall::Render => {
                 app.editor.probe = serde_json::from_value(answer).ok();
+            }
+            // подсказки кончились: теория шага или слова, что подсказать нечего
+            EditorCall::Hint => {
+                let result = answer.get("result").unwrap_or(&Value::Null);
+                let text = result.get("text").and_then(Value::as_str).unwrap_or_default();
+                match result.get("kind").and_then(Value::as_str) {
+                    Some("theory") => {
+                        let name = result.get("theory").and_then(Value::as_str).unwrap_or_default();
+                        app.theory = Some(Theory {
+                            file: name.trim_end_matches(".md").to_string(),
+                            text: Some(text.to_string()),
+                        });
+                    }
+                    Some("none") => app.desk.note = Some(text.to_string()),
+                    _ => {}
+                }
+            }
+            // что программа сделала: эталон открыт во вкладке рядом или почему нет
+            EditorCall::Solution { .. } => {
+                if let Some(text) = answer.get("result").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                    app.desk.note = Some(text.to_string());
+                }
             }
             _ => {}
         },
