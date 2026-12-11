@@ -8,7 +8,7 @@ use crate::lesson::{Awaiting, LessonRun, Queued, Stage, REFERENCE_BUSY};
 use crate::prefs::{self, LESSON_TEXT};
 use crate::{markdown, theme};
 use egui::{
-    vec2, Align, Button, ColorImage, Layout, Response, RichText, Role, Sense, Stroke, TextureHandle,
+    pos2, vec2, Align, Button, ColorImage, Layout, Response, RichText, Role, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, WidgetInfo,
 };
 use mixpilot_editor_core::{format_clock, Time};
@@ -99,6 +99,11 @@ pub struct Pane {
     tour_shown: Option<TourShown>,
     /// Урок подсказками: «Задать вопрос ИИ» внизу подсказок, у каждой свой разговор.
     chats: chats::Chats,
+    /// Высота панели под верхом шага на последнем кадре: от неё считаются схема и задание.
+    room: f32,
+    /// Высота низа панели без задания на последнем кадре: кнопки шага, ответ на «Проверить»,
+    /// строка ученика.
+    buttons_height: f32,
 }
 
 /// Где на кадре стояла подсказка шага в уроке подсказками.
@@ -376,6 +381,9 @@ impl Pane {
     pub fn show(&mut self, ui: &mut Ui, run: &LessonRun, editor: &Editor) -> Vec<PaneAction> {
         let mut actions = Vec::new();
         theme::enlarge(ui.style_mut(), self.text.0);
+        // ползунок прокрутки виден и без указателя над ним: объяснение и задание прокручиваются
+        // отдельно, и это должно быть заметно
+        ui.spacing_mut().scroll.dormant_handle_opacity = 0.45;
         egui::Panel::top("lesson-head").show(ui, |ui| self.head(ui, run));
         match run.stage() {
             Stage::Ready => {
@@ -387,7 +395,8 @@ impl Pane {
                 let Some(session) = run.session() else {
                     return actions;
                 };
-                if self.step != Some(session.active()) {
+                let fresh = self.step != Some(session.active());
+                if fresh {
                     // новый шаг: слайды с начала, мини-тест закрыт
                     self.step = Some(session.active());
                     self.slide = 0;
@@ -396,11 +405,25 @@ impl Pane {
                     self.hints_seen = session.step().hints_shown.len();
                     self.step_answers = vec![None; session.step().quiz.as_ref().map_or(0, QuizState::total)];
                 }
+                // вверху шаг и его объяснение, внизу закреплены задание, проверки и кнопки: что
+                // делать и чем это проверить, видно при любой длине объяснения
+                egui::Panel::top("lesson-step")
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.step_head(ui, run, session, &mut actions));
+                let room = ui.available_height();
+                self.room = room;
                 egui::Panel::bottom("lesson-footer")
-                    .show(ui, |ui| self.footer(ui, run, session, editor, &mut actions));
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.running(ui, run, session, &mut actions));
+                    .frame(egui::Frame::side_top_panel(ui.style()).fill(theme::master_panel()))
+                    .show(ui, |ui| {
+                        self.footer(ui, run, session, editor, room, fresh, &mut actions)
+                    });
+                let mut explain = egui::ScrollArea::vertical()
+                    .id_salt("lesson-explain")
+                    .auto_shrink([false, false]);
+                if fresh {
+                    explain = explain.vertical_scroll_offset(0.0);
+                }
+                explain.show(ui, |ui| self.running(ui, run, session, &mut actions));
             }
             Stage::Finished => {
                 let Some(session) = run.session() else {
@@ -614,6 +637,50 @@ impl Pane {
 
     // ---- занятие идёт ----
 
+    /// Верх шага, который не прокручивается: точки хода урока, номер шага, режим, теория и
+    /// название шага.
+    fn step_head(
+        &mut self,
+        ui: &mut Ui,
+        run: &LessonRun,
+        session: &LessonSession,
+        actions: &mut Vec<PaneAction>,
+    ) {
+        let step = session.step();
+        let exam = session.regime() == Regime::Exam;
+        ui.add_space(4.0);
+        let number = format!("Шаг {} из {}", session.active() + 1, session.steps().len());
+        let theory = step.theory.as_ref().filter(|_| !exam);
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            // точки — только когда вся строка помещается с ними: без них она не переносится
+            let mut words = vec![number.as_str(), "·", session.regime().title()];
+            words.extend(theory.map(|_| "Теория шага"));
+            let spacing = ui.spacing().item_spacing.x;
+            let line: f32 = words
+                .iter()
+                .map(|word| text_width(ui, word, egui::TextStyle::Body) + spacing)
+                .sum();
+            progress_dots(ui, session, ui.available_width() - line);
+            ui.label(dim(number.as_str()));
+            ui.label(dim("·"));
+            ui.label(dim(session.regime().title()))
+                .on_hover_text(session.regime().about());
+            if let Some(file) = theory {
+                let text = "Теория шага";
+                push_right(ui, text_width(ui, text, egui::TextStyle::Body));
+                if ui.link(text).clicked() {
+                    self.open_theory(run, file);
+                }
+            }
+        });
+        ui.heading(&step.title);
+        project_note(ui, session, actions);
+        ui.add_space(2.0);
+    }
+
+    /// Середина панели, которая прокручивается: объяснение шага, решение преподавателя и
+    /// мини-тест. У шага без объяснения здесь же его задание.
     fn running(
         &mut self,
         ui: &mut Ui,
@@ -621,62 +688,56 @@ impl Pane {
         session: &LessonSession,
         actions: &mut Vec<PaneAction>,
     ) {
-        let lesson = run.lesson();
-        let step = session.step();
-        let exam = session.regime() == Regime::Exam;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(dim(format!(
-                "Шаг {} из {}",
-                session.active() + 1,
-                session.steps().len()
-            )));
-            ui.label(dim("·"));
-            ui.label(dim(session.regime().title()))
-                .on_hover_text(session.regime().about());
-            if let (Some(file), false) = (&step.theory, exam) {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.link("Теория шага").clicked() {
-                        self.open_theory(run, file);
-                    }
-                });
-            }
-        });
-        ui.heading(&step.title);
-        project_note(ui, session, actions);
-
-        if !step.slides.is_empty() {
-            caption(ui, "Объяснение");
-            self.slide = self.slide.min(step.slides.len() - 1);
-            let slide = &step.slides[self.slide];
-            if let Some(image) = &slide.image {
-                // схема во всю ширину, но не выше двух пятых панели: под ней должно быть видно и
-                // объяснение, и задание; крупно она открывается щелчком
-                let tallest = ui.clip_rect().height() * 0.4;
-                self.slide_picture(ui, lesson, image, tallest);
-            }
-            markdown::show(ui, &slide.text);
-            if step.slides.len() > 1 {
-                ui.horizontal(|ui| {
-                    if ui.add_enabled(self.slide > 0, Button::new("Назад")).clicked() {
-                        self.slide -= 1;
-                    }
-                    ui.label(dim(format!("{} из {}", self.slide + 1, step.slides.len())));
-                    if ui
-                        .add_enabled(self.slide + 1 < step.slides.len(), Button::new("Ещё"))
-                        .clicked()
-                    {
-                        self.slide += 1;
-                    }
-                });
-            }
+        if pinned(session) {
+            self.slides(ui, run.lesson(), session);
+        } else {
+            self.task(ui, run, session);
         }
+        self.more_blocks(ui, session, actions);
+        ui.add_space(8.0);
+    }
 
+    /// Объяснение шага: схема, текст и «Назад» / «Ещё», когда слайдов несколько.
+    fn slides(&mut self, ui: &mut Ui, lesson: &Lesson, session: &LessonSession) {
+        let step = session.step();
+        if step.slides.is_empty() {
+            return;
+        }
+        caption(ui, "Объяснение");
+        self.slide = self.slide.min(step.slides.len() - 1);
+        let slide = &step.slides[self.slide];
+        if let Some(image) = &slide.image {
+            // схема во всю ширину, но не выше половины видимой части объяснения (и не мельче
+            // пятой части панели): под ней должно быть видно и объяснение; крупно она
+            // открывается щелчком
+            let tallest = (ui.clip_rect().height() * 0.55).max(self.room * 0.2);
+            self.slide_picture(ui, lesson, image, tallest);
+        }
+        markdown::show(ui, &slide.text);
+        if step.slides.len() > 1 {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.slide > 0, Button::new("Назад")).clicked() {
+                    self.slide -= 1;
+                }
+                ui.label(dim(format!("{} из {}", self.slide + 1, step.slides.len())));
+                if ui
+                    .add_enabled(self.slide + 1 < step.slides.len(), Button::new("Ещё"))
+                    .clicked()
+                {
+                    self.slide += 1;
+                }
+            });
+        }
+    }
+
+    /// Задание шага, его проверки, готовый файл и подсказки.
+    fn task(&mut self, ui: &mut Ui, run: &LessonRun, session: &LessonSession) {
+        let step = session.step();
         if !step.text.trim().is_empty() {
             caption(ui, "Задание");
             markdown::show(ui, &step.text);
         }
-        self.task_blocks(ui, run, session, actions);
+        self.check_blocks(ui, run, session);
     }
 
     /// Схема к объяснению: во всю ширину, но не выше `tallest`. Щелчок открывает её крупно.
@@ -703,7 +764,7 @@ impl Pane {
     }
 
     /// Проверки шага, итог готового файла, подсказки, решение преподавателя и мини-тест: всё,
-    /// что под заданием, и на панели, и в подсказке урока.
+    /// что под заданием, одним столбцом, как в подсказке урока.
     fn task_blocks(
         &mut self,
         ui: &mut Ui,
@@ -711,6 +772,14 @@ impl Pane {
         session: &LessonSession,
         actions: &mut Vec<PaneAction>,
     ) {
+        self.check_blocks(ui, run, session);
+        self.more_blocks(ui, session, actions);
+        problems(ui, run);
+        ui.add_space(8.0);
+    }
+
+    /// Проверки шага, итог готового файла и подсказки: то, что сразу под заданием.
+    fn check_blocks(&mut self, ui: &mut Ui, run: &LessonRun, session: &LessonSession) {
         let step = session.step();
         let exam = session.regime() == Regime::Exam;
         if session.checks_of(&step.id).next().is_some() {
@@ -759,27 +828,39 @@ impl Pane {
             result_block(ui, result);
         }
 
+        let mut newest = None;
         if !step.hints_shown.is_empty() {
             caption(ui, "Подсказки");
             for (number, hint) in step.hints_shown.iter().enumerate() {
-                ui.horizontal_top(|ui| {
+                let row = ui.horizontal_top(|ui| {
                     ui.label(dim(format!("{}.", number + 1)));
                     ui.vertical(|ui| ui.label(markdown::job(hint, body(ui), theme::text())));
                 });
+                newest = Some(row.response.rect);
             }
         }
         if step.hints_shown.len() != self.hints_seen {
-            // новая подсказка: её должно быть видно без прокрутки руками
+            // новая подсказка: её должно быть видно без прокрутки руками, а длинную — с начала
             self.hints_seen = step.hints_shown.len();
-            ui.scroll_to_cursor(Some(Align::BOTTOM));
+            if let Some(rect) = newest {
+                ui.scroll_to_rect(rect, None);
+            }
         }
+    }
+
+    /// Решение преподавателя, когда оно показано, и мини-тест шага, когда он открыт.
+    fn more_blocks(&mut self, ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneAction>) {
+        let step = session.step();
         let solution = session.solution_shown();
         if solution {
+            let top = ui.cursor().top();
             solution_block(ui, session);
-        }
-        if solution && !self.solution_seen {
-            // решение только что показали: его описание должно быть видно без прокрутки руками
-            ui.scroll_to_cursor(Some(Align::BOTTOM));
+            if !self.solution_seen {
+                // решение только что показали: его описание должно быть видно без прокрутки
+                // руками, а длинное — с начала
+                let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+                ui.scroll_to_rect(rect, None);
+            }
         }
         self.solution_seen = solution;
 
@@ -795,20 +876,44 @@ impl Pane {
                 }
             }
         }
-
-        problems(ui, run);
-        ui.add_space(8.0);
     }
 
-    /// Низ панели: ответ на последнее нажатие и кнопки шага. Он не прокручивается: кнопки видны всегда.
+    /// Низ панели, который не прокручивается вместе с объяснением: задание с проверками (когда у
+    /// шага есть объяснение), ответ на последнее нажатие и кнопки шага. `room` — высота панели
+    /// под верхом шага: задание занимает не больше её половины, а длинное прокручивается само.
+    #[allow(clippy::too_many_arguments)]
     fn footer(
         &mut self,
         ui: &mut Ui,
         run: &LessonRun,
         session: &LessonSession,
         editor: &Editor,
+        room: f32,
+        fresh: bool,
         actions: &mut Vec<PaneAction>,
     ) {
+        let top = ui.cursor().top();
+        let mut task_height = 0.0;
+        if pinned(session) {
+            // задание — не больше 45 % панели, а объяснению над ним остаётся хотя бы 30 %:
+            // кнопки под заданием (их высота — с прошлого кадра) тоже занимают место
+            let most = (room * 0.45).min(room * 0.7 - self.buttons_height);
+            let mut task = egui::ScrollArea::vertical()
+                .id_salt("lesson-task")
+                .max_height(most.round().max(90.0))
+                .auto_shrink([false, true]);
+            if fresh {
+                task = task.vertical_scroll_offset(0.0);
+            }
+            task_height = task
+                .show(ui, |ui| {
+                    self.task(ui, run, session);
+                    ui.add_space(2.0);
+                })
+                .inner_rect
+                .height();
+        }
+        problems(ui, run);
         ui.add_space(6.0);
         self.step_buttons(ui, run, session, editor, actions, true);
         ui.horizontal(|ui| {
@@ -821,6 +926,7 @@ impl Pane {
             });
         });
         ui.add_space(2.0);
+        self.buttons_height = (ui.cursor().top() - top - task_height).max(0.0);
     }
 
     /// Ответ на последнее нажатие и кнопки шага: «Проверить» (если `check` — у шага есть что
@@ -862,11 +968,28 @@ impl Pane {
                     .text(format!("{what}: {:.0}%", progress * 100.0)),
             );
         }
-        ui.horizontal(|ui| {
+        let quiz_pending = step.quiz.as_ref().is_some_and(|quiz| !quiz.answered);
+        // пока открыт мини-тест, главная кнопка — его «Ответить»
+        let quiz_waits = quiz_pending && self.quiz_open;
+        let can_go = session.can_advance() && waiting.is_none() && !quiz_waits;
+        // главная кнопка одна: «Проверить», пока обязательные проверки шага не выполнены, потом
+        // «Дальше»
+        let done = session
+            .checks_of(&step.id)
+            .filter(|check| check.severity == Severity::Hard)
+            .all(|check| check.status == Status::Ok);
+        let ready = can_go && done;
+        ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             let busy = waiting.is_some() || editor.export_progress().is_some();
             if check {
+                let button = if ready || quiz_waits {
+                    Button::new("Проверить")
+                } else {
+                    primary("Проверить")
+                };
                 let check = ui
-                    .add_enabled(!busy, primary("Проверить"))
+                    .add_enabled(!busy, button)
                     .on_hover_text(
                         "Посчитать проверки шага. Если шагу нужен готовый файл, редактор сначала соберёт его.",
                     )
@@ -890,15 +1013,16 @@ impl Pane {
                     actions.push(PaneAction::Hint);
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            {
                 let last = session.active() + 1 == session.steps().len();
                 let label = if last {
                     "Закончить урок"
                 } else {
                     "Дальше"
                 };
-                let quiz_pending = step.quiz.as_ref().is_some_and(|quiz| !quiz.answered);
-                let enabled = session.can_advance() && waiting.is_none() && !(quiz_pending && self.quiz_open);
+                // «Дальше» — у правого края; в узкой панели она переносится на свою строку
+                let width = text_width(ui, label, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+                push_right(ui, width);
                 let why = if waiting.is_some() {
                     "Идёт проверка: дождись её конца."
                 } else if !session.can_advance() {
@@ -906,19 +1030,22 @@ impl Pane {
                 } else {
                     "Сначала ответь на мини-тест шага."
                 };
-                let next = ui
-                    .add_enabled(enabled, Button::new(label))
-                    .on_disabled_hover_text(why);
+                let button = if ready {
+                    primary(label)
+                } else {
+                    Button::new(label)
+                };
+                let next = ui.add_enabled(can_go, button).on_disabled_hover_text(why);
                 if next.clicked() {
                     if quiz_pending {
-                        // сначала мини-тест: он открывается над кнопками
+                        // сначала мини-тест: он открывается под объяснением
                         self.quiz_open = true;
                         self.quiz_fresh = true;
                     } else {
                         actions.push(PaneAction::Next);
                     }
                 }
-            });
+            }
         });
         solution_button(ui, session, actions);
     }
@@ -1008,6 +1135,56 @@ impl Pane {
         problems(ui, run);
         ui.add_space(8.0);
     }
+}
+
+/// Задание шага закреплено внизу панели, под объяснением. У шага без объяснения оно стоит
+/// вверху, сразу под названием шага: иначе над ним осталась бы пустота.
+fn pinned(session: &LessonSession) -> bool {
+    !session.step().slides.is_empty()
+}
+
+/// Отступ перед тем, что должно стоять у правого края строки с переносом: если ширина `width`
+/// помещается в остаток строки, оно встанет справа, иначе строка перенесётся и оно встанет слева.
+fn push_right(ui: &mut Ui, width: f32) {
+    let gap = ui.available_size_before_wrap().x - width;
+    if gap > 0.0 {
+        ui.add_space(gap);
+    }
+}
+
+/// Ширина надписи `text` шрифтом стиля `style` в одну строку.
+fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_string(), style.resolve(ui.style()), theme::text())
+        .size()
+        .x
+}
+
+/// Точки хода урока перед «Шаг N из M»: пройденные бледнее, текущая ярче, впереди серые. Их нет,
+/// когда они не помещаются в `room` или заняли бы больше трети строки.
+fn progress_dots(ui: &mut Ui, session: &LessonSession, room: f32) {
+    let total = session.steps().len();
+    let k = scale(ui);
+    let (side, gap) = ((8.0 * k).round(), (5.0 * k).round());
+    let width = total as f32 * (side + gap) - gap;
+    if total < 2 || width + ui.spacing().item_spacing.x > room || width > ui.available_width() / 3.0 {
+        return;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, side + 4.0), Sense::hover());
+    let painter = ui.painter();
+    for number in 0..total {
+        let center = pos2(
+            rect.left() + side / 2.0 + number as f32 * (side + gap),
+            rect.center().y,
+        );
+        let color = match number.cmp(&session.active()) {
+            std::cmp::Ordering::Less => theme::accent().gamma_multiply(0.5),
+            std::cmp::Ordering::Equal => theme::accent(),
+            std::cmp::Ordering::Greater => theme::field_edge(),
+        };
+        painter.circle_filled(center, side / 2.0, color);
+    }
+    response.on_hover_text(format!("Пройдено шагов: {} из {total}", session.active()));
 }
 
 /// Открыт не тот проект: пока ученик в нём, проверки не считаются. Кнопка возвращает в проект
@@ -1191,7 +1368,7 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
         false
     } else {
         let all = answers.iter().all(Option::is_some);
-        ui.add_enabled(all, Button::new("Ответить"))
+        ui.add_enabled(all, primary("Ответить"))
             .on_disabled_hover_text("Выбери ответ на каждый вопрос.")
             .clicked()
     }

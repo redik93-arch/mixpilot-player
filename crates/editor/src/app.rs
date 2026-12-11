@@ -461,6 +461,9 @@ impl EditorApp {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             self.zoom_buttons(&mut zoom);
+            if let Some(empty) = self.timeline.empty_place() {
+                self.empty_project(ui, empty.intersect(places.body));
+            }
         }
         // урок-знакомство с окном: подсказки у мест окна, после того как все они нарисованы
         if self.lesson_view() == Some(View::Tour) {
@@ -1682,20 +1685,39 @@ impl EditorApp {
 
     /// Панель инструментов в углу над панелями дорожек: две строки значков, как в привычных
     /// звуковых редакторах. Вверху проект, отмена, импорт и экспорт, внизу правка на ленте.
-    /// Название и клавиши каждой кнопки — в подсказке под указателем.
+    /// Значки стоят группами, между группами промежуток шире. Название и клавиши каждой кнопки —
+    /// в подсказке под указателем.
     fn toolbar(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
         anchor::mark(ui.ctx(), Anchor::Toolbar, area);
         ui.painter().rect_filled(area, 0.0, theme::bar());
-        let step = TOOL_SIZE + TOOL_GAP;
-        let grid = vec2(8.0 * step - TOOL_GAP, 2.0 * step - TOOL_GAP);
-        let origin = (area.center() - grid / 2.0).round();
-        let place = |column: usize, row: usize| {
-            Rect::from_min_size(
-                origin + vec2(column as f32 * step, row as f32 * step),
-                vec2(TOOL_SIZE, TOOL_SIZE),
-            )
+        // вверху: проект (новый, открыть, сохранить, параметры), отмена и возврат, импорт и
+        // экспорт; внизу: привязка и кроссфейд, резка и удаление, маркер, регион и огибающая
+        const GROUPS: [&[usize]; 2] = [&[4, 2, 2], &[2, 3, 3]];
+        let width = |groups: &[usize]| {
+            let buttons: usize = groups.iter().sum();
+            buttons as f32 * TOOL_SIZE
+                + (buttons - groups.len()) as f32 * TOOL_GAP
+                + (groups.len() - 1) as f32 * GROUP_GAP
         };
+        let grid = vec2(width(GROUPS[0]).max(width(GROUPS[1])), 2.0 * TOOL_SIZE + ROW_GAP);
+        let origin = (area.center() - grid / 2.0).round();
+        let places = |row: usize| {
+            let top = origin.y + row as f32 * (TOOL_SIZE + ROW_GAP);
+            let mut left = origin.x;
+            let mut places = Vec::new();
+            for (group, &buttons) in GROUPS[row].iter().enumerate() {
+                if group > 0 {
+                    left += GROUP_GAP - TOOL_GAP;
+                }
+                for _ in 0..buttons {
+                    places.push(Rect::from_min_size(pos2(left, top), vec2(TOOL_SIZE, TOOL_SIZE)));
+                    left += TOOL_SIZE + TOOL_GAP;
+                }
+            }
+            places
+        };
+        let (upper, lower) = (places(0), places(1));
         let top = [
             (Command::New, "Новый проект", Icon::New),
             (Command::Open, "Открыть проект", Icon::Open),
@@ -1710,11 +1732,11 @@ impl EditorApp {
             (Command::Import, "Импорт", Icon::Import),
             (Command::Export, "Экспорт", Icon::Export),
         ];
-        for (column, (command, name, icon)) in top.into_iter().enumerate() {
-            self.tool(ui, place(column, 0), command, name, icon);
+        for ((command, name, icon), place) in top.into_iter().zip(upper) {
+            self.tool(ui, place, command, name, icon);
         }
-        self.snap_switch(ui, Some(place(0, 1)));
-        self.crossfade_switch(ui, Some(place(1, 1)));
+        self.snap_switch(ui, Some(lower[0]));
+        self.crossfade_switch(ui, Some(lower[1]));
         let bottom = [
             (Command::Split, "Разрезать", Icon::Split),
             (Command::Delete, "Удалить", Icon::Delete),
@@ -1723,8 +1745,91 @@ impl EditorApp {
             (Command::Region, "Регион", Icon::Region),
             (Command::VolumeEnvelope, "Огибающая", Icon::Envelope),
         ];
-        for (column, (command, name, icon)) in bottom.into_iter().enumerate() {
-            self.tool(ui, place(column + 2, 1), command, name, icon);
+        for ((command, name, icon), place) in bottom.into_iter().zip(lower.into_iter().skip(2)) {
+            self.tool(ui, place, command, name, icon);
+        }
+    }
+
+    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись WAV и
+    /// кнопками «Импорт записи…» и «Открыть проект…». Пока над окном несут файл, рамка горит.
+    fn empty_project(&mut self, ui: &mut Ui, place: Rect) {
+        let zone = Rect::from_min_max(
+            place.min + vec2(30.0, 40.0),
+            pos2(
+                place.right() - 30.0,
+                (place.top() + 40.0 + EMPTY_HEIGHT).min(place.bottom() - 24.0),
+            ),
+        );
+        if zone.width() < 380.0 || zone.height() < 150.0 {
+            return;
+        }
+        let carried = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let (edge, width) = if carried {
+            (theme::accent(), 2.0)
+        } else {
+            (theme::knob_edge(), 1.5)
+        };
+        let painter = ui.painter_at(zone.expand(2.0));
+        painter.rect_filled(zone, 16.0, theme::panel().gamma_multiply(0.55));
+        painter.extend(egui::Shape::dashed_line(
+            &rounded_outline(zone, 16.0),
+            Stroke::new(width, edge),
+            6.0,
+            5.0,
+        ));
+        // три строки посреди рамки: приглашение, кнопки, мелкая приписка
+        let content = 20.0 + 14.0 + EMPTY_BUTTON.y + 14.0 + 16.0;
+        let mut inner = ui.new_child(
+            UiBuilder::new()
+                .id_salt("empty-project")
+                .max_rect(zone.shrink(16.0))
+                .layout(Layout::top_down(Align::Center)),
+        );
+        inner.add_space(((zone.height() - 32.0 - content) / 2.0).floor().max(0.0));
+        inner.label(
+            RichText::new("Перетащите сюда запись WAV")
+                .size(17.0)
+                .color(theme::text_dim()),
+        );
+        inner.add_space(14.0 - inner.spacing().item_spacing.y);
+        let row = vec2(2.0 * EMPTY_BUTTON.x + 12.0, EMPTY_BUTTON.y);
+        let ctx = ui.ctx().clone();
+        let mut command = None;
+        inner.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let import = ui
+                .add_enabled(
+                    self.enabled(Command::Import),
+                    theme::primary_button(RichText::new("Импорт записи…").size(16.0)).min_size(EMPTY_BUTTON),
+                )
+                .on_hover_text(match Command::Import.shortcut_text() {
+                    Some(keys) => format!("Выбрать запись WAV ({keys})"),
+                    None => "Выбрать запись WAV".to_string(),
+                });
+            if import.clicked() {
+                command = Some(Command::Import);
+            }
+            let open = ui
+                .add_enabled(
+                    self.enabled(Command::Open),
+                    Button::new(RichText::new("Открыть проект…").size(16.0)).min_size(EMPTY_BUTTON),
+                )
+                .on_hover_text(match Command::Open.shortcut_text() {
+                    Some(keys) => format!("Открыть сохранённый проект ({keys})"),
+                    None => "Открыть сохранённый проект".to_string(),
+                });
+            if open.clicked() {
+                command = Some(Command::Open);
+            }
+        });
+        inner.add_space(14.0 - inner.spacing().item_spacing.y);
+        inner.label(
+            RichText::new("или Файл → Новый проект, когда нужен чистый лист")
+                .size(12.5)
+                .color(theme::text_faint()),
+        );
+        if let Some(command) = command {
+            self.run(command, &ctx);
         }
     }
 
@@ -1965,9 +2070,15 @@ fn tool_anchor(command: Command) -> Option<Anchor> {
 
 /// Кнопка панели инструментов и её значок.
 const TOOL_SIZE: f32 = 26.0;
-const TOOL_GAP: f32 = 4.0;
+/// Промежуток между кнопками одной группы, между группами и между двумя строками.
+const TOOL_GAP: f32 = 3.0;
+const GROUP_GAP: f32 = 10.0;
+const ROW_GAP: f32 = 4.0;
 /// Кнопка масштаба у полосы прокрутки.
 const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
+/// Рамка пустого проекта: высота не больше этой, кнопки в ней такого размера.
+const EMPTY_HEIGHT: f32 = 380.0;
+const EMPTY_BUTTON: egui::Vec2 = egui::Vec2::new(170.0, 40.0);
 /// Кнопка транспорта.
 const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(36.0, 30.0);
 /// Ширина табло часов.
@@ -2257,6 +2368,27 @@ fn tint(icon: Icon) -> Color32 {
     }
 }
 
+/// Точки контура прямоугольника `rect` со скруглёнными углами радиуса `radius`, по часовой
+/// стрелке и замкнуто: по ним рисуется пунктир.
+fn rounded_outline(rect: Rect, radius: f32) -> Vec<egui::Pos2> {
+    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let corners = [
+        (rect.right_top() + vec2(-radius, radius), -90.0_f32),
+        (rect.right_bottom() + vec2(-radius, -radius), 0.0),
+        (rect.left_bottom() + vec2(radius, -radius), 90.0),
+        (rect.left_top() + vec2(radius, radius), 180.0),
+    ];
+    let mut points = Vec::new();
+    for (center, from) in corners {
+        for step in 0..=6 {
+            let angle = (from + step as f32 * 15.0).to_radians();
+            points.push(center + radius * vec2(angle.cos(), angle.sin()));
+        }
+    }
+    points.push(points[0]);
+    points
+}
+
 /// Квадратная кнопка со значком на месте `rect`. `name` — имя для экранного диктора и тестов,
 /// `hint` — подсказка под указателем. `on` — у переключателя: включён ли он (тогда кнопка синяя).
 fn tool_button(
@@ -2286,7 +2418,7 @@ fn tool_button(
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, fill);
-    let side = (rect.width().min(rect.height()) - 8.0).clamp(10.0, 16.0);
+    let side = (rect.width().min(rect.height()) - 8.0).clamp(10.0, 18.0);
     let color = if !enabled {
         theme::text_faint()
     } else if lit {

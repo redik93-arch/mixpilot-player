@@ -361,6 +361,72 @@ fn a_step_shows_the_task_and_answers_hints_checks_and_the_quiz() {
     assert_eq!(status(harness, "played"), Status::Warn);
 }
 
+/// Задание, проверки и кнопки шага закреплены внизу панели: длинное объяснение прокручивается
+/// над ними, а задание и «Проверить» видны при любой высоте окна. Подсказка встаёт под
+/// проверками и тоже видна.
+#[test]
+fn the_task_and_the_buttons_stay_under_a_long_explanation() {
+    for (size, scale) in [
+        (Vec2::new(1280.0, 800.0), 1.0),
+        (Vec2::new(1280.0, 720.0), 1.0),
+        (Vec2::new(853.0, 533.0), 1.5),
+    ] {
+        let dir = scratch(&format!("pane-pinned-{}", size.y));
+        let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+        let file = lesson_dir.join("lesson.yaml");
+        let long = "Длинное объяснение. ".repeat(300);
+        let text = std::fs::read_to_string(&file)
+            .unwrap()
+            .replace("Так запись выглядит на **ленте**.", long.trim());
+        std::fs::write(&file, text).unwrap();
+        let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, scale);
+        let harness = &mut window.harness;
+        start(harness);
+        let rect = |harness: &Window, label: &str| harness.get_by_label(label).rect();
+        let inside = |harness: &Window, label: &str| {
+            let rect = rect(harness, label);
+            assert!(
+                rect.top() >= 0.0 && rect.bottom() <= size.y,
+                "«{label}» за краем окна {size:?}: {rect:?}"
+            );
+            rect
+        };
+        let heading = inside(harness, "Поставь маркер");
+        let task = inside(harness, "Задание");
+        assert!(task.top() > heading.bottom());
+        for label in [
+            "Есть маркер «начало»",
+            "Проверить",
+            "Подсказка (2)",
+            "Дальше",
+            "Ученик: Иван Петров",
+            "Закончить раньше…",
+        ] {
+            let button = inside(harness, label);
+            assert!(button.top() > task.top(), "«{label}» выше задания при {size:?}");
+        }
+        // объяснение начинается над заданием, не влезает и уходит под него: его прокручивают, а
+        // задание стоит на месте
+        let caption = inside(harness, "Объяснение");
+        assert!(
+            caption.bottom() <= task.top(),
+            "{caption:?} и задание {task:?} при {size:?}"
+        );
+        let explanation = harness.get_by_label_contains("Длинное объяснение.").rect();
+        assert!(explanation.bottom() > task.top(), "{explanation:?} при {size:?}");
+
+        click(harness, "Подсказка (2)");
+        // задание прокручивается к новой подсказке: до места она доходит за пару кадров
+        harness.run_steps(3);
+        let hint = inside(harness, "Маркер ставится клавишей M.");
+        let check = inside(harness, "Проверить");
+        assert!(
+            hint.bottom() <= check.top(),
+            "подсказка {hint:?} спряталась под кнопки {check:?} при {size:?}"
+        );
+    }
+}
+
 #[test]
 fn the_last_step_builds_the_file_and_the_result_screen_opens_the_report() {
     let mut window = open("pane-result", Some(Regime::Learn));

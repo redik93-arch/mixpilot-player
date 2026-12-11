@@ -171,6 +171,9 @@ pub struct Timeline {
     wheel_gain: Option<WheelGain>,
     /// Картинки спектрограмм записей: снимаются, когда спектрограмму впервые показали.
     spectra: HashMap<String, SpectrumTiles>,
+    /// В проекте нет дорожек: место ленты под мастером, где окно рисует приглашение перетащить
+    /// запись. Ставится заново на каждом кадре.
+    empty: Option<Rect>,
 }
 
 /// Громкость элементов, которую крутят колесом с Alt: элемента под указателем, а если он
@@ -1170,7 +1173,14 @@ fn truncated(painter: &Painter, text: &str, font: FontId, color: Color32, width:
 impl Timeline {
     /// Нарисовать ленту на всё свободное место. `solution` — проект с решением преподавателя,
     /// когда урок его показывает: оно рисуется пунктиром поверх ленты ученика.
+    /// Пустой проект без дорожек: где на последнем кадре было свободное место ленты. Окно
+    /// рисует там приглашение импортировать запись или открыть проект.
+    pub fn empty_place(&self) -> Option<Rect> {
+        self.empty
+    }
+
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, solution: Option<&Project>) {
+        self.empty = None;
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         let Places {
@@ -2235,13 +2245,7 @@ impl Timeline {
                     let painter = ui.painter_at(rest);
                     self.lines(&painter, editor, project, rest);
                     if project.tracks.is_empty() {
-                        painter.text(
-                            rest.center_top() + vec2(0.0, 64.0),
-                            Align2::CENTER_CENTER,
-                            "Перетащите сюда запись WAV или нажмите «Импорт»",
-                            FontId::proportional(15.0),
-                            theme::text_dim(),
-                        );
+                        self.empty = Some(rest);
                     }
                 }
             });
