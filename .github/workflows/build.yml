@@ -12,8 +12,9 @@
 #   exe — с именем «MixPilot» и значком в файле — артефактом mixpilot-student-windows: его кладёт
 #   в комплект MixPilot. В выпуск плеера окно не идёт.
 # - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
-#   не лежит: сборка скачивает его с steinberg.net во временную папку и называет её библиотеке cpal
-#   переменной CPAL_ASIO_DIR.
+#   не лежит: сборка скачивает с download.steinberg.net закреплённую версию 2.3.4 (GPLv3), сверяет
+#   SHA-256 архива, распаковывает во временную папку и называет её библиотеке cpal переменной
+#   CPAL_ASIO_DIR. Версия 2.3.5 (10.12.2026) переложила исходники, и asio-sys 0.4 её не собирает.
 # - Тег вида v1.2.3 создаёт выпуск с готовыми exe и контрольными суммами. Тег с дефисом
 #   (v0.1.0-beta.1) помечается как предварительный.
 name: Сборка
@@ -199,8 +200,13 @@ jobs:
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
           $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
-          Invoke-WebRequest -Uri https://www.steinberg.net/asiosdk -OutFile $zip
-          "архив SDK: $((Get-Item $zip).Length) байт, SHA-256 $((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower())"
+          # закреплённая версия, а не «последняя»: 2.3.5 переложила исходники, и asio-sys 0.4 её не собирает
+          $url = 'https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip'
+          $want = 'd5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "архив SDK: $((Get-Item $zip).Length) байт, SHA-256 $got"
+          if ($got -ne $want) { throw "архив SDK не тот: ждали SHA-256 $want" }
           Expand-Archive -Path $zip -DestinationPath $dir -Force
           $header = Get-ChildItem $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
           if (-not $header) { throw "в архиве SDK нет common\asio.h" }
