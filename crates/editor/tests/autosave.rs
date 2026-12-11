@@ -362,7 +362,7 @@ fn after_a_crash_the_copy_of_an_unsaved_project_comes_back() {
         "правок из копии нет ни в каком файле"
     );
     assert_eq!(editor.session().file(), None);
-    assert_eq!(editor.title(), "Новый проект* — Редактор MixPilot");
+    assert_eq!(editor.title(), "Новый проект* — MixPilot Studio");
     let (kind, text) = notice(&editor);
     assert_eq!(kind, NoticeKind::Info);
     assert!(
@@ -476,7 +476,7 @@ fn a_copy_newer_than_its_project_is_offered_instead_of_the_file() {
     assert_eq!(*editor.project(), was);
     assert!(editor.session().is_dirty());
     assert_eq!(editor.session().file(), Some(project.as_path()));
-    assert_eq!(editor.title(), "песня* — Редактор MixPilot");
+    assert_eq!(editor.title(), "песня* — MixPilot Studio");
     let text = notice(&editor).1;
     assert!(
         text.starts_with("Открыто автосохранение от ")
@@ -574,7 +574,7 @@ fn opening_a_project_with_a_newer_copy_asks_which_to_open() {
     settle(&mut harness);
     assert_eq!(*harness.state().editor.project(), was);
     assert!(harness.state().editor.session().is_dirty());
-    assert_eq!(harness.state().editor.title(), "песня* — Редактор MixPilot");
+    assert_eq!(harness.state().editor.title(), "песня* — MixPilot Studio");
 }
 
 #[test]

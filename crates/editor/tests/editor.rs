@@ -20,7 +20,7 @@ fn a_new_editor_holds_an_empty_unsaved_project() {
     let (editor, _card) = editor();
     assert!(editor.project().is_empty());
     assert_eq!(editor.project().sample_rate, DEFAULT_RATE);
-    assert_eq!(editor.title(), "Новый проект — Редактор MixPilot");
+    assert_eq!(editor.title(), "Новый проект — MixPilot Studio");
     assert_eq!(editor.summary(), "48 кГц · 0:00.000");
     assert!(!editor.session().is_dirty());
     assert!(!editor.playing() && !editor.busy());
@@ -51,7 +51,7 @@ fn the_first_recording_lands_on_a_new_track_and_brings_its_rate() {
             "Импортировано: голос.wav (44,1 кГц, моно, 0:01.500)".into()
         )
     );
-    assert_eq!(editor.title(), "Новый проект* — Редактор MixPilot");
+    assert_eq!(editor.title(), "Новый проект* — MixPilot Studio");
 
     // запись и частота пришли одним шагом истории
     assert_eq!(editor.session().undo_label(), Some("Импорт записи"));
@@ -1065,7 +1065,7 @@ fn the_project_is_saved_and_opened_again() {
     assert!(editor.save_as(&dir.join("мой проект")));
     let path = dir.join(format!("мой проект.{}", file::EXTENSION));
     assert!(path.is_file());
-    assert_eq!(editor.title(), "мой проект — Редактор MixPilot");
+    assert_eq!(editor.title(), "мой проект — MixPilot Studio");
     assert!(!editor.session().is_dirty());
     assert_eq!(
         notice_of(&editor).1,
@@ -1073,7 +1073,7 @@ fn the_project_is_saved_and_opened_again() {
     );
 
     editor.set_track_solo(track, true);
-    assert_eq!(editor.title(), "мой проект* — Редактор MixPilot");
+    assert_eq!(editor.title(), "мой проект* — MixPilot Studio");
     assert_eq!(editor.save(), Saved::Done);
     assert!(!editor.session().is_dirty());
     let resaved = editor.project().clone();
@@ -1095,7 +1095,7 @@ fn the_project_is_saved_and_opened_again() {
     // новый проект начинается с чистого листа
     other.new_project();
     assert!(other.project().is_empty() && !other.session().is_dirty());
-    assert_eq!(other.title(), "Новый проект — Редактор MixPilot");
+    assert_eq!(other.title(), "Новый проект — MixPilot Studio");
 }
 
 #[test]

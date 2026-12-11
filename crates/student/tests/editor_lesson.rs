@@ -6,7 +6,8 @@
 mod common;
 
 use common::reaper_lesson::{lesson, project, quiz, reaper, session, step};
-use common::{scratch, window, Test};
+use common::{scratch, window, window_sized, Test};
+use egui::Vec2;
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_student::link::{EditorCall, Event, Picture, Request};
 use serde_json::{json, Value};
@@ -15,6 +16,14 @@ use std::path::PathBuf;
 /// Окно с идущим уроком; что окно попросило сразу (картинки экскурсии), забыто.
 fn in_lesson(status: Value, lesson: Value, session: Value) -> Test {
     let mut test = window(None);
+    test.hello(status, lesson, session);
+    test.requests();
+    test
+}
+
+/// То же в окне своего размера и масштаба.
+fn in_lesson_sized(status: Value, lesson: Value, session: Value, size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
     test.hello(status, lesson, session);
     test.requests();
     test
@@ -36,6 +45,26 @@ fn count(test: &Test, label: &str) -> usize {
 
 fn disabled(test: &Test, label: &str) -> bool {
     test.window.get_by_label(label).accesskit_node().is_disabled()
+}
+
+/// Щёлкнуть по первой (`last` — по последней) из одинаково подписанных кнопок: сначала
+/// прокрутить к ней — результат под карточкой шага бывает ниже края прокрутки.
+fn click_one(test: &mut Test, label: &str, last: bool) {
+    let index = if last {
+        test.window.get_all_by_label(label).count() - 1
+    } else {
+        0
+    };
+    test.window
+        .get_all_by_label(label)
+        .nth(index)
+        .unwrap()
+        .scroll_to_me();
+    test.window.run_steps(2);
+    test.window.get_all_by_label(label).nth(index).unwrap().hover();
+    test.window.run_steps(2);
+    test.window.get_all_by_label(label).nth(index).unwrap().click();
+    test.window.run_steps(3);
 }
 
 /// Ответ программы на кнопку урока.
@@ -68,7 +97,10 @@ fn a_reaper_lesson_runs_in_the_window() {
         "шаг в строке шагов и заголовок шага"
     );
     assert!(test.shows("Шаг 1 из 3 · Обучение · 1. Монтаж"));
-    assert!(test.shows("Аня · Монтаж: склейка"), "в строке состояния");
+    assert!(
+        test.shows_some("Аня") && test.shows_some("Монтаж: склейка"),
+        "путь в верхней строке"
+    );
     assert!(test.shows("обучение · шаг 1 из 3"));
     assert!(test.shows("Начало у маркера «начало»"));
     assert!(test.shows("Без тишины в конце · мягкая"));
@@ -216,10 +248,10 @@ fn practice_asks_before_red_checks_and_the_step_quiz_comes_first() {
     assert!(test.shows("Мини-тест: 1 из 1"));
     assert!(test.shows("ответ: Чтобы не щёлкало"));
     assert!(test.shows("Резкий край щёлкает."));
-    // «Дальше» в карточке теста: тест уже позади, окно не спрашивает
+    // тест уже позади: «Дальше» одна — в закреплённой строке кнопок, окно не спрашивает
     let next = test.window.get_all_by_label("Дальше →").count();
-    assert_eq!(next, 2, "кнопка под шагом и в карточке теста");
-    test.window.get_all_by_label("Дальше →").last().unwrap().click();
+    assert_eq!(next, 1, "только строка кнопок под шагом");
+    test.click("Дальше →");
     test.window.run_steps(3);
     assert_eq!(
         test.requests(),
@@ -324,8 +356,7 @@ fn the_result_sits_next_to_the_reference_and_plays_in_the_window() {
     assert!(test.shows("Твой файл") && test.shows("Эталон преподавателя"));
 
     // послушать свой файл: окно скачивает его и играет
-    test.window.get_all_by_label("▶ слушать").next().unwrap().click();
-    test.window.run_steps(3);
+    click_one(&mut test, "▶ слушать", false);
     let requests = test.requests();
     let [Request::Clip { path, to }] = requests.as_slice() else {
         panic!("окно не попросило файл: {requests:?}");
@@ -341,8 +372,7 @@ fn the_result_sits_next_to_the_reference_and_plays_in_the_window() {
     assert_eq!(test.window.get_all_by_label("▶ слушать").count(), 2);
 
     // эталон по своему адресу
-    test.window.get_all_by_label("▶ слушать").last().unwrap().click();
-    test.window.run_steps(3);
+    click_one(&mut test, "▶ слушать", true);
     let requests = test.requests();
     assert!(
         matches!(requests.as_slice(), [Request::Clip { path, .. }] if path == "/media/edit-1/reference"),
@@ -444,6 +474,7 @@ fn the_teacher_skips_a_step_and_records_the_reference() {
     )]);
     assert!(test.shows("• рендер измерен"));
     test.click("Закончить урок");
+    test.click("Закончить");
     assert_eq!(test.sent(), [json!({ "type": "finish" })]);
 }
 
@@ -518,14 +549,47 @@ fn the_finished_lesson_asks_the_quiz_before_the_report() {
 }
 
 #[test]
-fn the_status_bar_finishes_the_lesson_early() {
+fn the_lesson_finishes_early_after_asking() {
     let mut test = in_lesson(
         reaper(json!({})),
         lesson(json!({})),
         session("learn", 1, json!({})),
     );
-    test.click("закончить урок");
+    assert!(
+        !test.shows("закончить урок"),
+        "в строке состояния кнопки больше нет"
+    );
+    // «Закончить урок» — в строке кнопок под шагом, рядом с «Дальше»: окно переспрашивает
+    test.click("Закончить урок");
+    assert!(test.shows("Закончить урок сейчас?"));
+    assert!(test.shows_part("Сейчас шаг 2 из 3"));
+    test.click("Продолжить урок");
+    assert!(!test.shows("Закончить урок сейчас?"));
+    assert!(test.sent().is_empty());
+    test.click("Закончить урок");
+    test.click("Закончить");
     assert_eq!(test.sent(), [json!({ "type": "finish" })]);
+}
+
+#[test]
+fn the_step_buttons_stay_in_view_under_a_long_step() {
+    // длинный шаг: карточка с проверками прокручивается, а кнопки шага всегда внизу на виду
+    let mut long = session("learn", 0, json!({}));
+    long["steps"][0]["text"] = json!("Длинное задание. ".repeat(400));
+    for size in [Vec2::new(1280.0, 800.0), Vec2::new(853.0, 533.0)] {
+        let scale = if size.x < 1000.0 { 1.5 } else { 1.0 };
+        let test = in_lesson_sized(reaper(json!({})), lesson(json!({})), long.clone(), size, scale);
+        // прямоугольники у теста — в точках экрана, с масштабом
+        for label in ["Проверить", "Подсказка (2)", "Дальше →", "Закончить урок"]
+        {
+            let rect = test.window.get_by_label(label).rect();
+            assert!(
+                rect.bottom() <= size.y && rect.top() > size.y - 140.0 * scale,
+                "{label} внизу окна {size:?}: {rect:?}"
+            );
+        }
+        assert_eq!(test.window.get_all_by_label("Закончить урок").count(), 1);
+    }
 }
 
 #[test]

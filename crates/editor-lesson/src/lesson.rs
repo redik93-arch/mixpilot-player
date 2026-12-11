@@ -71,6 +71,139 @@ named!(
 );
 
 named!(
+    /// Как урок идёт в окне редактора: панелью справа (`pane`) или подсказками, которые
+    /// всплывают у нужного места окна (`tour`): так знакомят с самим окном.
+    View { Pane = "pane", Tour = "tour" }
+);
+
+named!(
+    /// Место окна редактора, у которого всплывает подсказка урока: поле `anchor` у шага и у
+    /// картинки с подписью. Части дорожки — у первой дорожки проекта.
+    Anchor {
+        Menu = "menu",
+        MenuFile = "menu-file",
+        MenuEdit = "menu-edit",
+        MenuView = "menu-view",
+        MenuInsert = "menu-insert",
+        MenuItem = "menu-item",
+        MenuTrack = "menu-track",
+        MenuTransport = "menu-transport",
+        MenuLesson = "menu-lesson",
+        ProjectInfo = "project-info",
+        Toolbar = "toolbar",
+        ToolNew = "tool-new",
+        ToolOpen = "tool-open",
+        ToolSave = "tool-save",
+        ToolSettings = "tool-settings",
+        ToolUndo = "tool-undo",
+        ToolRedo = "tool-redo",
+        ToolImport = "tool-import",
+        ToolExport = "tool-export",
+        ToolSnap = "tool-snap",
+        ToolCrossfade = "tool-crossfade",
+        ToolSplit = "tool-split",
+        ToolDelete = "tool-delete",
+        ToolDeleteArea = "tool-delete-area",
+        ToolMarker = "tool-marker",
+        ToolRegion = "tool-region",
+        ToolEnvelope = "tool-envelope",
+        Ruler = "ruler",
+        Master = "master",
+        MasterMute = "master-mute",
+        MasterVolume = "master-volume",
+        MasterMeter = "master-meter",
+        Tracks = "tracks",
+        NewTrack = "new-track",
+        Track = "track",
+        TrackName = "track-name",
+        Mute = "mute",
+        Solo = "solo",
+        Fx = "fx",
+        Volume = "volume",
+        Pan = "pan",
+        Envelope = "envelope",
+        Meter = "meter",
+        Lane = "lane",
+        Scrollbar = "scrollbar",
+        Zoom = "zoom",
+        Transport = "transport",
+        Home = "home",
+        Stop = "stop",
+        Play = "play",
+        Pause = "pause",
+        Repeat = "repeat",
+        End = "end",
+        Clock = "clock",
+        Selection = "selection",
+        MixerButton = "mixer-button",
+        Mixer = "mixer",
+    }
+);
+
+impl Anchor {
+    /// Все места окна, по порядку.
+    pub const ALL: [Anchor; 57] = [
+        Anchor::Menu,
+        Anchor::MenuFile,
+        Anchor::MenuEdit,
+        Anchor::MenuView,
+        Anchor::MenuInsert,
+        Anchor::MenuItem,
+        Anchor::MenuTrack,
+        Anchor::MenuTransport,
+        Anchor::MenuLesson,
+        Anchor::ProjectInfo,
+        Anchor::Toolbar,
+        Anchor::ToolNew,
+        Anchor::ToolOpen,
+        Anchor::ToolSave,
+        Anchor::ToolSettings,
+        Anchor::ToolUndo,
+        Anchor::ToolRedo,
+        Anchor::ToolImport,
+        Anchor::ToolExport,
+        Anchor::ToolSnap,
+        Anchor::ToolCrossfade,
+        Anchor::ToolSplit,
+        Anchor::ToolDelete,
+        Anchor::ToolDeleteArea,
+        Anchor::ToolMarker,
+        Anchor::ToolRegion,
+        Anchor::ToolEnvelope,
+        Anchor::Ruler,
+        Anchor::Master,
+        Anchor::MasterMute,
+        Anchor::MasterVolume,
+        Anchor::MasterMeter,
+        Anchor::Tracks,
+        Anchor::NewTrack,
+        Anchor::Track,
+        Anchor::TrackName,
+        Anchor::Mute,
+        Anchor::Solo,
+        Anchor::Fx,
+        Anchor::Volume,
+        Anchor::Pan,
+        Anchor::Envelope,
+        Anchor::Meter,
+        Anchor::Lane,
+        Anchor::Scrollbar,
+        Anchor::Zoom,
+        Anchor::Transport,
+        Anchor::Home,
+        Anchor::Stop,
+        Anchor::Play,
+        Anchor::Pause,
+        Anchor::Repeat,
+        Anchor::End,
+        Anchor::Clock,
+        Anchor::Selection,
+        Anchor::MixerButton,
+        Anchor::Mixer,
+    ];
+}
+
+named!(
     /// Что проверка читает у элемента.
     ItemProp {
         Count = "count",
@@ -622,6 +755,8 @@ pub struct Slide {
     /// Файл картинки относительно папки `theory`.
     pub image: Option<String>,
     pub text: String,
+    /// У какого места окна подпись всплывает, когда урок идёт подсказками.
+    pub anchor: Option<Anchor>,
 }
 
 /// Вопрос теста.
@@ -651,6 +786,8 @@ pub struct Step {
     pub slides: Vec<Slide>,
     /// Мини-тест после задания.
     pub quiz: Vec<Question>,
+    /// У какого места окна всплывает задание, когда урок идёт подсказками.
+    pub anchor: Option<Anchor>,
 }
 
 /// К каким числам ведёт урок в готовом файле.
@@ -738,15 +875,34 @@ pub struct Lesson {
     pub solution_after: u32,
     /// Показывать ли ленту проекта рядом с заданием (в редакторе лента видна всегда).
     pub ribbon: bool,
+    /// Панелью справа или подсказками поверх окна.
+    pub view: View,
     pub steps: Vec<Step>,
     /// Тест после последнего шага.
     pub quiz: Vec<Question>,
 }
 
+/// Файл урока в его папке.
+pub const FILE: &str = "lesson.yaml";
+/// Файл того же урока для этого редактора. Пока курс идёт и в REAPER, и в редакторе, у урока
+/// бывают два текста: `lesson.yaml` рассказывает про REAPER, этот — про окно редактора. Папка,
+/// id и зачёт в курсе у них общие, а редактор, если этот файл есть, берёт его.
+pub const NATIVE_FILE: &str = "lesson.native.yaml";
+
 impl Lesson {
+    /// Какой файл урока в папке `dir` читает редактор: свой, если он есть, иначе общий.
+    pub fn file_in(dir: &Path) -> PathBuf {
+        let native = dir.join(NATIVE_FILE);
+        if native.is_file() {
+            native
+        } else {
+            dir.join(FILE)
+        }
+    }
+
     /// Прочитать урок из папки.
     pub fn load(dir: &Path) -> Result<Lesson, LessonError> {
-        let file = dir.join("lesson.yaml");
+        let file = Lesson::file_in(dir);
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
             Err(e) => return fail(format!("файл урока {} не читается: {e}", file.display())),
@@ -758,7 +914,15 @@ impl Lesson {
             ));
         };
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut lesson = Lesson::parse(&dir, &text, &RealDisk)?;
+        let native = file.file_name().is_some_and(|name| name == NATIVE_FILE);
+        let mut lesson = Lesson::parse(&dir, &text, &RealDisk).map_err(|e| {
+            if !native {
+                return e;
+            }
+            // ошибка своего файла урока: автор должен знать, что править надо его, а не lesson.yaml
+            let why = e.0.strip_prefix("lesson.yaml ").unwrap_or(&e.0);
+            LessonError(format!("{NATIVE_FILE}: {why}"))
+        })?;
         lesson.rev = crate::stamp::revision(&bytes);
         Ok(lesson)
     }
@@ -1292,6 +1456,9 @@ impl Reader<'_> {
         }
         let solution_after = f.whole("solutionAfter", 0)?.unwrap_or(2) as u32;
         let ribbon = f.flag("ribbon")?.unwrap_or(true);
+        let view = f
+            .choice("view", View::parse, View::choices)?
+            .unwrap_or(View::Pane);
         let render = match f.get("render")? {
             Some(block) => Some(self.render(block)?),
             None => None,
@@ -1343,6 +1510,7 @@ impl Reader<'_> {
             render,
             solution_after,
             ribbon,
+            view,
             steps,
             quiz,
         })
@@ -1515,8 +1683,9 @@ impl Reader<'_> {
                     }
                 }
                 let text = self.fill(shared, s.need_words("text")?)?;
+                let anchor = s.choice("anchor", Anchor::parse, Anchor::choices)?;
                 s.finish()?;
-                slides.push(Slide { image, text });
+                slides.push(Slide { image, text, anchor });
             }
         }
         // картинки в тексте задания: ![подпись](img/x.png)
@@ -1545,6 +1714,7 @@ impl Reader<'_> {
             Some(list) => self.questions(shared, list, &format!("{place}, мини-тест"), 5)?,
             None => Vec::new(),
         };
+        let anchor = f.choice("anchor", Anchor::parse, Anchor::choices)?;
         f.finish()?;
         Ok(Step {
             id,
@@ -1556,6 +1726,7 @@ impl Reader<'_> {
             checks,
             slides,
             quiz,
+            anchor,
         })
     }
 

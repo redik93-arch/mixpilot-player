@@ -12,9 +12,11 @@ use crate::listen::Clip;
 use crate::model::{CheckStatus, Status};
 use crate::ribbon::{self, mmss};
 use crate::screens::{muted, primary, small, tinted};
-use crate::{account, slides, steps};
+use crate::{account, report, screens, slides, steps};
 use egui::text::LayoutJob;
-use egui::{vec2, Color32, FontId, Id, Margin, Rect, RichText, Sense, Stroke, TextFormat, Ui};
+use egui::{
+    pos2, vec2, Color32, FontId, Label, Margin, Rect, RichText, Sense, Stroke, TextFormat, Ui, UiBuilder,
+};
 use mixpilot_ui::{markdown, theme};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +44,17 @@ pub(crate) struct Desk {
     pub(crate) ribbon_closed: bool,
     /// «Дальше» с невыполненными проверками: окно спрашивает, идти ли.
     pub(crate) confirm_next: bool,
+    /// «Закончить урок» раньше последнего шага: окно переспрашивает.
+    pub(crate) confirm_finish: bool,
+    /// Мини-тест шага только что открыли кнопкой внизу: прокрутить к нему.
+    pub(crate) quiz_fresh: bool,
+    /// Проверки шага в карточке ниже или выше края прокрутки: строка кнопок говорит, сколько
+    /// выполнено.
+    checks_hidden: bool,
+    /// Щёлкнули по счёту проверок в строке кнопок: прокрутить к ним.
+    to_checks: bool,
+    /// Шаг сменился: прокрутка колонки шага — к началу.
+    scroll_top: bool,
 }
 
 impl Desk {
@@ -62,6 +75,7 @@ impl Desk {
             self.slide = 0;
             self.quiz_open = false;
             self.note = None;
+            self.scroll_top = true;
         }
         new_lesson
     }
@@ -88,6 +102,7 @@ pub(crate) fn advance(app: &mut StudentApp, confirmed: bool) -> Option<EditorCal
         return None;
     }
     if quiz {
+        app.desk.quiz_fresh = !app.desk.quiz_open;
         app.desk.quiz_open = true;
         return None;
     }
@@ -273,7 +288,9 @@ const ROWS: [Row; 10] = [
 
 // --- экран урока
 
-/// Урок идёт: шаг слева, лента проекта справа (в узком окне — под шагом).
+/// Урок идёт: слева карточка шага с его проверками, под ней закреплённая строка кнопок шага, как
+/// внизу панели урока в MixPilot Studio; справа лента проекта и пути. В узком окне лента — под
+/// шагом, а строка кнопок — внизу окна.
 pub(crate) fn screen(
     app: &mut StudentApp,
     ui: &mut Ui,
@@ -288,47 +305,105 @@ pub(crate) fn screen(
     let lesson = lesson_of(app, session);
     let ribbon = lesson.as_ref().is_none_or(EditorLesson::ribbon);
     let project = app.project.clone();
-    egui::ScrollArea::vertical()
-        .id_salt("editor-lesson")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let room = ui.available_width();
-            let width = (room - 32.0).min(if ribbon { 1400.0 } else { 1560.0 }).max(300.0);
-            let margin = ((room - width) / 2.0).max(16.0);
-            let side_by_side = ribbon && room >= 1100.0;
-            ui.add_space(14.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(margin);
-                if side_by_side {
-                    let left = (width * 0.5).clamp(420.0, 620.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(left);
-                        column(app, ui, status, session, lesson.as_ref(), false, actions);
-                    });
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(width - left - 16.0);
-                        side(app, ui, session, lesson.as_ref(), project.as_ref(), actions);
-                    });
-                } else {
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        column(app, ui, status, session, lesson.as_ref(), !ribbon, actions);
-                        ui.add_space(12.0);
-                        if ribbon {
-                            side(app, ui, session, lesson.as_ref(), project.as_ref(), actions);
-                        } else {
-                            paths(app, ui, session, lesson.as_ref());
-                        }
-                    });
-                }
-            });
-            ui.add_space(24.0);
+    let room = ui.available_rect_before_wrap();
+    let width = (room.width() - 32.0)
+        .min(if ribbon { 1400.0 } else { 1560.0 })
+        .max(300.0);
+    let margin = ((room.width() - width) / 2.0).max(16.0);
+    let area = Rect::from_min_max(
+        pos2(room.left() + margin, room.top() + 14.0),
+        pos2(room.right() - margin, room.bottom() - 14.0),
+    );
+    let side_by_side = ribbon && room.width() >= 1100.0;
+    let (column_rect, side_rect) = if side_by_side {
+        let left = (area.width() * 0.52).clamp(460.0, 660.0).floor();
+        (
+            Rect::from_min_size(area.min, vec2(left, area.height())),
+            Some(Rect::from_min_max(
+                pos2(area.left() + left + screens::GAP, area.top()),
+                area.max,
+            )),
+        )
+    } else {
+        (area, None)
+    };
+    // строка кнопок — своей плиткой внизу колонки шага; её высота известна с прошлого кадра
+    let foot_id = egui::Id::unique("editor-lesson-foot");
+    let foot_height = ui.data(|d| d.get_temp::<f32>(foot_id)).unwrap_or(64.0);
+    let body = Rect::from_min_max(
+        column_rect.min,
+        pos2(column_rect.right(), column_rect.bottom() - foot_height - 12.0),
+    );
+    let top = std::mem::take(&mut app.desk.scroll_top);
+    scrolled(ui, body, "editor-lesson", top, |ui| {
+        column(app, ui, status, session, lesson.as_ref(), !ribbon, actions);
+        if side_rect.is_none() {
+            ui.add_space(12.0);
+            if ribbon {
+                side(app, ui, session, lesson.as_ref(), project.as_ref(), actions);
+            } else {
+                paths(app, ui, session, lesson.as_ref());
+            }
+        }
+    });
+    let below = Rect::from_min_max(
+        pos2(column_rect.left(), column_rect.bottom() - foot_height),
+        pos2(
+            column_rect.right(),
+            room.bottom().max(column_rect.bottom()) + 400.0,
+        ),
+    );
+    let mut foot_ui = ui.new_child(UiBuilder::new().max_rect(below));
+    let height = theme::tile_frame()
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(&mut foot_ui, |ui| {
+            ui.set_width(ui.available_width());
+            foot(app, ui, session, lesson.as_ref(), actions);
+        })
+        .response
+        .rect
+        .height();
+    if (height - foot_height).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(foot_id, height));
+        ui.ctx().request_repaint();
+    }
+    if let Some(side_rect) = side_rect {
+        scrolled(ui, side_rect, "editor-lesson-side", false, |ui| {
+            side(app, ui, session, lesson.as_ref(), project.as_ref(), actions);
         });
+    }
+    ui.advance_cursor_after_rect(room);
 }
 
-/// Колонка задания: шаги, плашки, карточка шага, проверки, кнопки, подсказки, тест, результат,
-/// преподаватель.
+/// Прокрутка своим куском окна; `top` — прокрутить к началу. Прокрутка шире куска на тень плиток:
+/// иначе край прокрутки срезает тень у карточек.
+fn scrolled(ui: &mut Ui, rect: Rect, id: &str, top: bool, add: impl FnOnce(&mut Ui)) {
+    const SHADOW: f32 = 10.0;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(rect.expand2(vec2(SHADOW, 0.0))));
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false]);
+    if top {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(&mut child, |ui| {
+        egui::Frame::NONE
+            .inner_margin(Margin::symmetric(SHADOW as i8, 0))
+            .show(ui, |ui| {
+                ui.set_width(rect.width());
+                add(ui);
+                ui.add_space(12.0);
+            });
+    });
+}
+
+/// Ответ программы — «Открой проект сам…»: он идёт плашкой над шагом, а не строкой над кнопками.
+fn open_yourself(session: &EditorSession) -> bool {
+    !session.last_message.is_empty() && session.last_message.contains("Открой проект сам")
+}
+
+/// Колонка задания: шаги, плашки, карточка шага с проверками, заметка, подсказки, тест, результат,
+/// преподаватель. Кнопки шага — в закреплённой строке под колонкой (`foot`).
 fn column(
     app: &mut StudentApp,
     ui: &mut Ui,
@@ -346,15 +421,11 @@ fn column(
     };
     let idx = session.active_step;
     let checks: Vec<&EditorCheck> = session.checks_of(&step.id).collect();
-    let needs_render = checks.iter().any(|c| c.on_result());
     let last = session.last_step();
     let alive = session.project.alive;
     let foreign = session.foreign();
     let exam = session.exam();
-    let hard_red = session.hard_red(&step.id);
-    let working = app.editor.working.clone();
-    let busy = working.is_some();
-    let checking = session.checking || working == Some(EditorCall::Check);
+    let busy = app.editor.working.is_some();
 
     step_pills(ui, session);
     ui.add_space(12.0);
@@ -381,16 +452,14 @@ fn column(
         });
         ui.add_space(12.0);
     }
-    let open_yourself =
-        !session.last_message.is_empty() && session.last_message.contains("Открой проект сам");
-    if open_yourself && !session.checking {
+    if open_yourself(session) && !session.checking {
         banner(ui, theme::warn_fill(), theme::warn_edge(), |ui| {
             ui.label(&session.last_message);
         });
         ui.add_space(12.0);
     }
 
-    // шаг: задание, экскурсия, теория, скринкаст
+    // шаг: задание, экскурсия, теория, скринкаст — и его проверки в той же карточке
     card(ui, theme::panel(), theme::border(), |ui| {
         let mut head = format!(
             "Шаг {} из {} · {}",
@@ -461,31 +530,30 @@ fn column(
                 actions.push(Action::Open(address));
             }
         }
-    });
-    ui.add_space(12.0);
-
-    // проверки шага
-    checks_list(ui, &checks, exam, actions);
-    ui.add_space(12.0);
-
-    if !session.last_message.is_empty() && !open_yourself {
-        let text = &session.last_message;
-        let (fill, edge) = if ["Всё выполнено", "Шаг выполнен", "На этом шаге нечего"]
-            .iter()
-            .any(|p| text.starts_with(p))
-        {
-            (theme::ok_fill(), theme::ok())
-        } else if text.starts_with("Пока не всё") {
-            (theme::bad_fill(), theme::error())
-        } else {
-            (theme::warn_fill(), theme::warning())
-        };
-        callout(ui, fill, edge, |ui| {
-            ui.label(text);
-        });
         ui.add_space(12.0);
-    }
+        let line = ui.available_rect_before_wrap();
+        ui.painter()
+            .hline(line.x_range(), line.top(), Stroke::new(1.0, theme::border()));
+        ui.add_space(12.0);
+        let top = ui.cursor().top();
+        ui.label(RichText::new("Проверки шага").font(theme::strong(15.0)));
+        ui.add_space(6.0);
+        checks_list(ui, &checks, exam, actions);
+        let rect = Rect::from_min_max(
+            pos2(ui.min_rect().left(), top),
+            pos2(ui.max_rect().right(), ui.cursor().top()),
+        );
+        if std::mem::take(&mut app.desk.to_checks) {
+            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+        }
+        // видна ли хоть половина проверок — сравнить с краями прокрутки
+        let seen = rect.intersect(ui.clip_rect());
+        app.desk.checks_hidden =
+            !checks.is_empty() && (!seen.is_positive() || seen.height() < rect.height().min(120.0) * 0.5);
+    });
+
     if let Some(note) = app.desk.note.clone() {
+        ui.add_space(12.0);
         callout(ui, theme::warn_fill(), theme::warning(), |ui| {
             ui.horizontal_top(|ui| {
                 let width = ui.available_width() - 70.0;
@@ -498,10 +566,156 @@ fn column(
                 }
             });
         });
-        ui.add_space(12.0);
     }
 
-    // кнопки шага
+    if !step.hints_shown.is_empty() {
+        ui.add_space(12.0);
+        egui::Frame::NONE
+            .fill(theme::info_fill())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(8.0)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Подсказки").strong());
+                for (k, hint) in step.hints_shown.iter().enumerate() {
+                    ui.horizontal_top(|ui| {
+                        ui.label(RichText::new(format!("{}.", k + 1)).color(theme::text_dim()));
+                        ui.vertical(|ui| {
+                            markdown::show(ui, hint);
+                        });
+                    });
+                }
+            });
+    }
+
+    // мини-тест шага: его открывает «Дальше»; после ответа — разбор, а «Дальше» — в строке кнопок
+    if let Some(quiz) = step.quiz.as_ref().filter(|q| app.desk.quiz_open || q.answered) {
+        ui.add_space(12.0);
+        let top = ui.cursor().top();
+        let title = if quiz.answered {
+            format!("Мини-тест: {} из {}", quiz.correct, quiz.total)
+        } else {
+            "Мини-тест по шагу".into()
+        };
+        let intro = (!quiz.answered).then_some(if last {
+            "Ответь — потом «Закончить урок ✓» внизу. Разбор после ответа."
+        } else {
+            "Ответь — потом «Дальше →» внизу. Разбор после ответа."
+        });
+        let picks = app.desk.picks.entry(step.id.clone()).or_default();
+        let answered = quiz_form(
+            ui,
+            picks,
+            quiz,
+            &title,
+            intro,
+            theme::info_fill(),
+            theme::info_edge(),
+            |_| {},
+        );
+        if let Some(answers) = answered {
+            actions.push(Action::Editor(EditorCall::Quiz {
+                step: Some(step.id.clone()),
+                answers,
+            }));
+        }
+        // тест только что открыли кнопкой внизу: прокрутить к нему
+        if app.desk.quiz_fresh {
+            app.desk.quiz_fresh = false;
+            let rect = Rect::from_min_max(
+                pos2(ui.min_rect().left(), top),
+                pos2(ui.max_rect().right(), ui.cursor().top()),
+            );
+            ui.scroll_to_rect(rect, Some(egui::Align::Min));
+        }
+    }
+
+    if let Some(block) = result_block(app, ui, session, lesson, false) {
+        actions.extend(block);
+    }
+
+    ui.add_space(12.0);
+    teacher(app, ui, status, session, lesson, last, actions);
+}
+
+/// Закреплённая строка под шагом, как внизу панели урока в MixPilot Studio: ответ программы на
+/// последнее нажатие, «Проверить», «Подсказка», решение, «Дальше» и — справа, в стороне —
+/// «Закончить урок» раньше последнего шага.
+fn foot(
+    app: &mut StudentApp,
+    ui: &mut Ui,
+    session: &EditorSession,
+    lesson: Option<&EditorLesson>,
+    actions: &mut Vec<Action>,
+) {
+    let Some(step) = session.step() else {
+        return;
+    };
+    let needs_render = session.checks_of(&step.id).any(|c| c.on_result());
+    let last = session.last_step();
+    let alive = session.project.alive;
+    let foreign = session.foreign();
+    let exam = session.exam();
+    let hard_red = session.hard_red(&step.id);
+    let working = app.editor.working.clone();
+    let busy = working.is_some();
+    let checking = session.checking || working == Some(EditorCall::Check);
+    let quiz_waits = app.desk.quiz_open && step.quiz.as_ref().is_some_and(|q| !q.answered);
+
+    // проверки шага прокручены за край: сколько из них выполнено — здесь, щелчок — к ним
+    let tally = app.desk.checks_hidden.then(|| {
+        let checks: Vec<&EditorCheck> = session.checks_of(&step.id).collect();
+        let done = checks.iter().filter(|c| c.status == CheckStatus::Ok).count();
+        let color = if checks.iter().any(|c| c.status == CheckStatus::Fail) {
+            theme::error()
+        } else if done == checks.len() {
+            theme::ok()
+        } else {
+            theme::text_dim()
+        };
+        (format!("Проверки шага: {done} из {} ↕", checks.len()), color)
+    });
+    let message = (!session.last_message.is_empty() && !open_yourself(session)).then(|| {
+        let text = &session.last_message;
+        let color = if ["Всё выполнено", "Шаг выполнен", "На этом шаге нечего"]
+            .iter()
+            .any(|p| text.starts_with(p))
+        {
+            theme::ok()
+        } else if text.starts_with("Пока не всё") {
+            theme::error()
+        } else {
+            theme::warning()
+        };
+        (text.clone(), color)
+    });
+    if tally.is_some() || message.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if let Some((text, color)) = tally {
+                let size = theme::body_size(ui.style()) - 1.0;
+                if ui
+                    .add(
+                        Label::new(RichText::new(text).color(color).font(theme::strong(size)))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text("показать проверки шага")
+                    .clicked()
+                {
+                    app.desk.to_checks = true;
+                }
+            }
+            if let Some((text, color)) = message {
+                ui.add(Label::new(RichText::new(text).color(color)).wrap());
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    // залита одна кнопка: «Дальше», когда шаг можно сдать, иначе «Проверить»
+    let ready = session.can_advance && !hard_red && !quiz_waits;
+    let mut finish = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         let text = if checking {
@@ -518,10 +732,15 @@ fn column(
         } else {
             "свежий снимок проекта и вердикты по всем проверкам шага"
         };
+        let button = if ready {
+            egui::Button::new(text)
+        } else {
+            primary(text)
+        };
         if ui
             .add_enabled(
                 !busy && !session.checking && alive && !foreign,
-                primary(text).min_size(vec2(120.0, 32.0)),
+                button.min_size(vec2(104.0, 32.0)),
             )
             .on_hover_text(hint)
             .clicked()
@@ -585,12 +804,14 @@ fn column(
         } else {
             "Дальше →"
         };
-        let button = if session.can_advance && !hard_red {
+        let button = if ready {
             primary(text)
         } else {
             egui::Button::new(text)
         };
-        let hint = if !session.can_advance {
+        let hint = if quiz_waits {
+            "сначала ответь на мини-тест шага"
+        } else if !session.can_advance {
             "в режиме «Обучение» сначала жёсткие проверки шага должны стать зелёными"
         } else if hard_red {
             "есть невыполненные проверки — в этом режиме можно идти дальше, они пойдут в разбор"
@@ -599,7 +820,7 @@ fn column(
         };
         if ui
             .add_enabled(
-                !busy && !session.checking && session.can_advance,
+                !busy && !session.checking && session.can_advance && !quiz_waits,
                 button.min_size(vec2(0.0, 32.0)),
             )
             .on_hover_text(hint)
@@ -608,7 +829,40 @@ fn column(
         {
             actions.push(Action::Advance(false));
         }
+        // «Закончить урок» — в той же строке, но в стороне, у правого края
+        if !last {
+            let text = "Закончить урок";
+            let width = ui
+                .painter()
+                .layout_no_wrap(
+                    text.to_string(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    theme::text(),
+                )
+                .size()
+                .x
+                + 2.0 * ui.spacing().button_padding.x;
+            let gap = ui.available_size_before_wrap().x - width;
+            if gap > 0.0 {
+                ui.add_space(gap);
+            }
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(text)
+                        .frame_when_inactive(false)
+                        .min_size(vec2(0.0, 32.0)),
+                )
+                .on_hover_text("урок закончится досрочно, отчёт — по пройденному")
+                .clicked()
+            {
+                finish = true;
+            }
+        }
     });
+    if finish {
+        app.desk.confirm_finish = true;
+    }
     if let Some(error) = app.editor.error.clone() {
         ui.add_space(6.0);
         if tinted(ui, format!("{error} (закрыть)"), theme::error())
@@ -619,77 +873,6 @@ fn column(
             app.editor.error = None;
         }
     }
-
-    if !step.hints_shown.is_empty() {
-        ui.add_space(12.0);
-        egui::Frame::NONE
-            .fill(theme::info_fill())
-            .stroke(Stroke::new(1.0, theme::border()))
-            .corner_radius(8.0)
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Подсказки").strong());
-                for (k, hint) in step.hints_shown.iter().enumerate() {
-                    ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(format!("{}.", k + 1)).color(theme::text_dim()));
-                        ui.vertical(|ui| {
-                            markdown::show(ui, hint);
-                        });
-                    });
-                }
-            });
-    }
-
-    // мини-тест шага: по «Дальше»; после ответа — разбор и «Дальше» в его карточке
-    if let Some(quiz) = step.quiz.as_ref().filter(|q| app.desk.quiz_open || q.answered) {
-        ui.add_space(12.0);
-        let title = if quiz.answered {
-            format!("Мини-тест: {} из {}", quiz.correct, quiz.total)
-        } else {
-            "Мини-тест по шагу".into()
-        };
-        let intro = (!quiz.answered).then_some("Ответь — потом «Дальше». Разбор после ответа.");
-        let picks = app.desk.picks.entry(step.id.clone()).or_default();
-        let answered = quiz_form(
-            ui,
-            picks,
-            quiz,
-            &title,
-            intro,
-            theme::info_fill(),
-            theme::info_edge(),
-            |ui| {
-                let text = if last {
-                    "Закончить урок ✓"
-                } else {
-                    "Дальше →"
-                };
-                if ui
-                    .add_enabled(!busy && !session.checking && session.can_advance, primary(text))
-                    .clicked()
-                {
-                    actions.push(Action::Editor(EditorCall::Next {
-                        force: false,
-                        pin: None,
-                    }));
-                }
-            },
-        );
-        if let Some(answers) = answered {
-            actions.push(Action::Editor(EditorCall::Quiz {
-                step: Some(step.id.clone()),
-                answers,
-            }));
-        }
-    }
-
-    if let Some(block) = result_block(app, ui, session, lesson, false) {
-        actions.extend(block);
-    }
-
-    ui.add_space(12.0);
-    teacher(app, ui, status, session, lesson, last, actions);
 }
 
 /// Шаги урока строкой: где мы, что зачтено.
@@ -1029,107 +1212,86 @@ fn teacher(
     } else {
         "Преподаватель"
     };
-    if toggle(ui, title, app.editor.teacher) {
+    let open = app.editor.teacher;
+    let busy = app.editor.working.is_some();
+    let clicked = screens::fold_tile(ui, title, open, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let skip = if last { "Закончить урок силой" } else { "Пропустить шаг" };
+            if ui
+                .add_enabled(!busy, egui::Button::new(skip))
+                .on_hover_text("шаг помечается как пропущенный преподавателем")
+                .clicked()
+            {
+                actions.push(Action::Teacher(Teacher::Skip));
+            }
+            if lesson.is_some_and(|l| l.reference.rpp)
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Показать решение сейчас"))
+                    .clicked()
+            {
+                actions.push(Action::Teacher(Teacher::SolutionNow));
+            }
+            if session.exam() {
+                muted(ui, "экзамен: у ученика нет подсказок, теории и решения");
+            }
+            if let Some(lesson) = lesson {
+                let recording = app
+                    .editor
+                    .working
+                    .as_ref()
+                    .is_some_and(|w| matches!(w, EditorCall::Reference { .. }));
+                let text = if recording {
+                    "Записываем эталон…"
+                } else if lesson.reference.available {
+                    "Перезаписать эталон"
+                } else {
+                    "Сохранить как эталон"
+                };
+                if ui
+                    .add_enabled(!busy && session.project.alive, egui::Button::new(text))
+                    .on_hover_text(
+                        "текущий проект в REAPER → reference.rpp, снимок, рендер и его измерение в папке урока",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::Teacher(Teacher::Reference(Reference {
+                        lesson: lesson.id.clone(),
+                        title: lesson.title.clone(),
+                        replaces: lesson.reference.available,
+                    })));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let reference = lesson.map(|l| &l.reference);
+        let state = match reference {
+            Some(r) if r.available && r.wav.is_some() => "записан, с рендером".to_string(),
+            Some(r) if r.available => "записан, без рендера".to_string(),
+            _ => {
+                "не записан — проверки «±… от эталона» не считаются, «Показать решение» выключено".to_string()
+            }
+        };
+        small(
+            ui,
+            format!(
+                "Эталон: {state}. Чтобы записать: сделай задание сам в REAPER (в проекте ученика \
+                 или в шаблоне), сохрани и нажми «Сохранить как эталон»."
+            ),
+        );
+        if let Some(notes) = &app.editor.notes {
+            for note in notes {
+                small(ui, format!("• {note}"));
+            }
+        }
+    });
+    if clicked {
         if app.editor.teacher {
             app.editor.teacher = false;
         } else {
             actions.push(Action::Teacher(Teacher::Panel));
         }
     }
-    if !app.editor.teacher {
-        return;
-    }
-    let busy = app.editor.working.is_some();
-    ui.add_space(8.0);
-    let response = egui::Frame::NONE
-        .inner_margin(Margin::symmetric(14, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                let skip = if last { "Закончить урок силой" } else { "Пропустить шаг" };
-                if ui
-                    .add_enabled(!busy, egui::Button::new(skip))
-                    .on_hover_text("шаг помечается как пропущенный преподавателем")
-                    .clicked()
-                {
-                    actions.push(Action::Teacher(Teacher::Skip));
-                }
-                if lesson.is_some_and(|l| l.reference.rpp)
-                    && ui
-                        .add_enabled(!busy, egui::Button::new("Показать решение сейчас"))
-                        .clicked()
-                {
-                    actions.push(Action::Teacher(Teacher::SolutionNow));
-                }
-                if session.exam() {
-                    muted(ui, "экзамен: у ученика нет подсказок, теории и решения");
-                }
-                if let Some(lesson) = lesson {
-                    let recording = app
-                        .editor
-                        .working
-                        .as_ref()
-                        .is_some_and(|w| matches!(w, EditorCall::Reference { .. }));
-                    let text = if recording {
-                        "Записываем эталон…"
-                    } else if lesson.reference.available {
-                        "Перезаписать эталон"
-                    } else {
-                        "Сохранить как эталон"
-                    };
-                    if ui
-                        .add_enabled(!busy && session.project.alive, egui::Button::new(text))
-                        .on_hover_text(
-                            "текущий проект в REAPER → reference.rpp, снимок, рендер и его измерение в папке урока",
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::Teacher(Teacher::Reference(Reference {
-                            lesson: lesson.id.clone(),
-                            title: lesson.title.clone(),
-                            replaces: lesson.reference.available,
-                        })));
-                    }
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Закончить урок")).clicked() {
-                    actions.push(Action::Finish);
-                }
-            });
-            ui.add_space(6.0);
-            let reference = lesson.map(|l| &l.reference);
-            let state = match reference {
-                Some(r) if r.available && r.wav.is_some() => "записан, с рендером".to_string(),
-                Some(r) if r.available => "записан, без рендера".to_string(),
-                _ => "не записан — проверки «±… от эталона» не считаются, «Показать решение» выключено".to_string(),
-            };
-            small(
-                ui,
-                format!(
-                    "Эталон: {state}. Чтобы записать: сделай задание сам в REAPER (в проекте ученика \
-                     или в шаблоне), сохрани и нажми «Сохранить как эталон»."
-                ),
-            );
-            if let Some(notes) = &app.editor.notes {
-                for note in notes {
-                    small(ui, format!("• {note}"));
-                }
-            }
-        })
-        .response;
-    let rect = response.rect;
-    ui.painter().extend(egui::Shape::dashed_line(
-        &[
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-            rect.left_top(),
-        ],
-        Stroke::new(1.0, theme::border()),
-        6.0,
-        4.0,
-    ));
 }
 
 /// Колонка рядом с заданием: лента проекта и пути.
@@ -1287,7 +1449,9 @@ fn wrap_before(ui: &mut Ui, width: f32) {
 
 // --- конец урока
 
-/// Урок закончен: шаги, проверки, тест после урока, результат рядом с эталоном, отчёт.
+/// Урок закончен — на той же рамке, что конец урока звукооператора: слева итоги (счёт проверок,
+/// шаги) и кнопки внизу плитки, справа тест после урока и результат рядом с эталоном. В узком или
+/// низком окне — одной колонкой.
 pub(crate) fn finished(
     app: &mut StudentApp,
     ui: &mut Ui,
@@ -1300,121 +1464,207 @@ pub(crate) fn finished(
         app.listen.reset();
     }
     let lesson = lesson_of(app, session);
-    crate::screens::centered(ui, 680.0, |ui| {
-        {
-            ui.label(RichText::new("Урок закончен").font(theme::strong(26.0)));
-            ui.add_space(4.0);
-            let passed = session.steps.iter().filter(|s| s.passed).count();
-            ui.label(
-                RichText::new(format!("шагов зачтено {passed} из {}", session.steps.len()))
-                    .font(theme::strong(20.0)),
-            );
-            let mut line = format!("{} · {}", session.student, session.regime_title());
-            if let Some(module) = lesson.as_ref().map(|l| &l.module).filter(|m| !m.is_empty()) {
-                line.push_str(&format!(" · {module}"));
-            }
-            muted(ui, line);
-            ui.add_space(6.0);
-            tally(ui, session);
-        }
-        ui.add_space(10.0);
-        for s in &session.steps {
-            ui.horizontal_top(|ui| {
-                let (mark, color) = if s.passed {
-                    (CheckStatus::Ok, theme::ok())
-                } else if s.forced {
-                    (CheckStatus::Skipped, theme::warning())
-                } else {
-                    (CheckStatus::Fail, theme::error())
-                };
-                steps::mark(ui, mark);
-                let mut more = Vec::new();
-                if s.attempts > 0 {
-                    more.push(format!("проверок {}", s.attempts));
-                }
-                if !s.hints_shown.is_empty() {
-                    more.push(format!("подсказок {}", s.hints_shown.len()));
-                }
-                if s.forced {
-                    more.push("пропущен преподавателем".into());
-                } else if !s.passed {
-                    more.push("не зачтён".into());
-                }
-                let size = theme::body_size(ui.style());
-                let mut job = LayoutJob::default();
-                job.append(
-                    &s.title,
-                    0.0,
-                    TextFormat::simple(FontId::proportional(size), color),
-                );
-                if !more.is_empty() {
-                    job.append(
-                        &format!(" · {}", more.join(" · ")),
-                        0.0,
-                        TextFormat::simple(FontId::proportional(size - 1.0), theme::text_dim()),
-                    );
-                }
-                ui.add(egui::Label::new(job).wrap());
+    let room = ui.available_rect_before_wrap();
+    if room.width() < report::TWO_COLUMNS || room.height() < report::TWO_COLUMNS_HEIGHT {
+        screens::page(ui, |ui| {
+            screens::tile(ui, "", |ui| {
+                summary(ui, session, lesson.as_ref());
+                ui.add_space(16.0);
+                ending_foot(ui, status, session, actions);
             });
-        }
-        if let Some(quiz) = &session.quiz {
-            ui.add_space(14.0);
-            let title = if quiz.answered {
-                format!("Тест: {} из {}", quiz.correct, quiz.total)
+            details(app, ui, session, lesson.as_ref(), actions);
+        });
+        return;
+    }
+    let margin = if room.width() >= screens::TWO_COLUMNS + 48.0 {
+        24.0
+    } else {
+        16.0
+    };
+    let area = Rect::from_min_max(room.min + vec2(margin, 14.0), room.max - vec2(margin, 16.0));
+    let left = ((area.width() - screens::GAP) * 0.42).clamp(360.0, 540.0).floor();
+    let left = Rect::from_min_size(area.min, vec2(left, area.height()));
+    let right = Rect::from_min_max(pos2(left.right() + screens::GAP, area.top()), area.max);
+    // плитка итогов — своим куском окна: её тень не обрезается краем панели
+    let mut column = ui.new_child(UiBuilder::new().max_rect(left));
+    theme::tile_frame()
+        .inner_margin(Margin::symmetric(24, 20))
+        .show(&mut column, |ui| {
+            ui.set_min_size(ui.available_size());
+            // кнопки и итог в MChat — внизу плитки, всегда на виду
+            egui::Panel::bottom("editor-end-foot")
+                .resizable(false)
+                .show_separator_line(false)
+                .default_size(80.0)
+                .frame(egui::Frame::NONE.inner_margin(Margin {
+                    top: 12,
+                    ..Margin::ZERO
+                }))
+                .show(ui, |ui| ending_foot(ui, status, session, actions));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("editor-end-summary")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| summary(ui, session, lesson.as_ref()));
+                });
+        });
+    scrolled(ui, right, "editor-end-details", false, |ui| {
+        details(app, ui, session, lesson.as_ref(), actions);
+    });
+    ui.advance_cursor_after_rect(area);
+}
+
+/// Итоги урока: заголовок, счёт проверок плашками, сколько шагов зачтено, шаги.
+fn summary(ui: &mut Ui, session: &EditorSession, lesson: Option<&EditorLesson>) {
+    ui.add(
+        Label::new(RichText::new("Урок закончен").font(theme::heavy(screens::SCREEN_TITLE)))
+            .selectable(false),
+    );
+    ui.add_space(2.0);
+    let mut line = format!("{} · {}", session.student, session.regime_title());
+    if let Some(module) = lesson.map(|l| &l.module).filter(|m| !m.is_empty()) {
+        line.push_str(&format!(" · {module}"));
+    }
+    ui.add(Label::new(RichText::new(line).color(theme::text_dim())).wrap());
+    ui.add_space(14.0);
+    report::tally_cards(
+        ui,
+        [
+            session.count(CheckStatus::Ok),
+            session.count(CheckStatus::Fail),
+            session.count(CheckStatus::Warn),
+        ],
+    );
+    ui.add_space(6.0);
+    small(ui, tally_rest(session));
+    ui.add_space(18.0);
+    let passed = session.steps.iter().filter(|s| s.passed).count();
+    ui.label(
+        RichText::new(format!("шагов зачтено {passed} из {}", session.steps.len())).font(theme::strong(17.0)),
+    );
+    ui.add_space(6.0);
+    for s in &session.steps {
+        ui.horizontal_top(|ui| {
+            let (mark, color) = if s.passed {
+                (CheckStatus::Ok, theme::ok())
+            } else if s.forced {
+                (CheckStatus::Skipped, theme::warning())
             } else {
-                "Небольшой тест по уроку".into()
+                (CheckStatus::Fail, theme::error())
             };
-            let intro = format!(
-                "{} {} · по одному верному ответу · разбор после ответа",
-                quiz.total,
-                crate::screens::plural(quiz.total, "вопрос", "вопроса", "вопросов")
-            );
-            let picks = app.desk.picks.entry(String::new()).or_default();
-            let intro = (!quiz.answered).then_some(intro.as_str());
-            if let Some(answers) = quiz_form(
-                ui,
-                picks,
-                quiz,
-                &title,
-                intro,
-                theme::panel(),
-                theme::border(),
-                |_| {},
-            ) {
-                actions.push(Action::Editor(EditorCall::Quiz { step: None, answers }));
+            steps::mark(ui, mark);
+            let mut more = Vec::new();
+            if s.attempts > 0 {
+                more.push(format!("проверок {}", s.attempts));
             }
-        }
-        if let Some(block) = result_block(app, ui, session, lesson.as_ref(), true) {
-            actions.extend(block);
-        }
-        ui.add_space(14.0);
-        let quiz_first = session.quiz.as_ref().is_some_and(|q| !q.answered);
-        ui.horizontal(|ui| {
-            if quiz_first {
-                muted(ui, "Сначала тест — потом отчёт.");
+            if !s.hints_shown.is_empty() {
+                more.push(format!("подсказок {}", s.hints_shown.len()));
+            }
+            if s.forced {
+                more.push("пропущен преподавателем".into());
+            } else if !s.passed {
+                more.push("не зачтён".into());
+            }
+            let size = theme::body_size(ui.style());
+            let mut job = LayoutJob::default();
+            job.append(
+                &s.title,
+                0.0,
+                TextFormat::simple(FontId::proportional(size), color),
+            );
+            if !more.is_empty() {
+                job.append(
+                    &format!(" · {}", more.join(" · ")),
+                    0.0,
+                    TextFormat::simple(FontId::proportional(size - 1.0), theme::text_dim()),
+                );
+            }
+            ui.add(egui::Label::new(job).wrap());
+        });
+        ui.add_space(2.0);
+    }
+}
+
+/// Кнопки под итогами: итог в MChat, «Открыть отчёт» (после теста) и «Новый урок».
+fn ending_foot(ui: &mut Ui, status: &Status, session: &EditorSession, actions: &mut Vec<Action>) {
+    account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
+    if status.result.is_some() {
+        ui.add_space(10.0);
+    }
+    let quiz_first = session.quiz.as_ref().is_some_and(|q| !q.answered);
+    if quiz_first {
+        muted(ui, "Сначала тест — потом отчёт.");
+        ui.add_space(6.0);
+    }
+    egui::containers::Sides::new().height(34.0).show(
+        ui,
+        |_| {},
+        |ui| {
+            // правая часть строки идёт справа налево: главная кнопка — с краю
+            if ui.add(primary("Новый урок").min_size(vec2(0.0, 34.0))).clicked() {
+                actions.push(Action::Reset);
             }
             if ui
-                .add_enabled(!quiz_first, primary("Открыть отчёт"))
-                .on_hover_text("отчёт откроется в браузере")
+                .add_enabled(
+                    !quiz_first,
+                    egui::Button::new("Открыть отчёт").min_size(vec2(0.0, 34.0)),
+                )
+                .on_hover_text("отчёт откроется в браузере: распечатать или переслать")
                 .clicked()
             {
                 actions.push(Action::Open("/api/report/latest".into()));
             }
-            if ui.button("Новый урок").clicked() {
-                actions.push(Action::Reset);
-            }
-        });
-        ui.add_space(8.0);
-        account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
-        if let Some(file) = &session.report_file {
-            ui.add_space(8.0);
-            small(ui, format!("Отчёт и лог сохранены: {file}"));
-        }
-    });
+        },
+    );
 }
 
-/// Итог проверок: значок и число по каждому итогу.
-fn tally(ui: &mut Ui, session: &EditorSession) {
+/// Справа от итогов: тест после урока, результат рядом с эталоном, где лежит отчёт.
+fn details(
+    app: &mut StudentApp,
+    ui: &mut Ui,
+    session: &EditorSession,
+    lesson: Option<&EditorLesson>,
+    actions: &mut Vec<Action>,
+) {
+    if let Some(quiz) = &session.quiz {
+        let title = if quiz.answered {
+            format!("Тест: {} из {}", quiz.correct, quiz.total)
+        } else {
+            "Небольшой тест по уроку".into()
+        };
+        let intro = format!(
+            "{} {} · по одному верному ответу · разбор после ответа",
+            quiz.total,
+            screens::plural(quiz.total, "вопрос", "вопроса", "вопросов")
+        );
+        let picks = app.desk.picks.entry(String::new()).or_default();
+        let intro = (!quiz.answered).then_some(intro.as_str());
+        if let Some(answers) = quiz_form(
+            ui,
+            picks,
+            quiz,
+            &title,
+            intro,
+            theme::panel(),
+            theme::border(),
+            |_| {},
+        ) {
+            actions.push(Action::Editor(EditorCall::Quiz { step: None, answers }));
+        }
+    }
+    if let Some(block) = result_block(app, ui, session, lesson, true) {
+        actions.extend(block);
+    }
+    if let Some(file) = &session.report_file {
+        ui.add_space(10.0);
+        small(ui, format!("Отчёт и лог сохранены: {file}"));
+    }
+}
+
+/// Строка под плашками счёта: пропущенные, всего проверок, сколько шёл урок.
+fn tally_rest(session: &EditorSession) -> String {
     let seconds: f64 = session.steps.iter().map(|s| s.seconds).sum();
     let skipped = session.count(CheckStatus::Skipped);
     let mut rest = String::new();
@@ -1425,30 +1675,15 @@ fn tally(ui: &mut Ui, session: &EditorSession) {
     if seconds > 0.0 {
         rest.push_str(&format!(" · {}", minutes(seconds)));
     }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (status, word) in [
-            (CheckStatus::Ok, "выполнено"),
-            (CheckStatus::Fail, "не выполнено"),
-            (CheckStatus::Warn, "с замечанием"),
-        ] {
-            let n = session.count(status);
-            steps::mark(ui, status);
-            ui.label(
-                RichText::new(n.to_string())
-                    .strong()
-                    .color(steps::tally_color(status)),
-            )
-            .on_hover_text(format!("{word}: {n}"));
-            ui.add_space(8.0);
-        }
-        muted(ui, rest);
-    });
+    rest
 }
 
 /// Окна поверх урока: идти ли дальше с невыполненными проверками, картинка крупно.
 pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     slides::zoom(ctx, &mut app.pictures);
+    if app.desk.confirm_finish {
+        finish_early(app, ctx, actions);
+    }
     if !app.desk.confirm_next {
         return;
     }
@@ -1458,32 +1693,40 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
         .and_then(|s| s.editor.as_deref())
         .is_some_and(EditorSession::last_step);
     let mut answer = None;
-    let modal = egui::Modal::new(Id::unique("editor-next-confirm")).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.label(RichText::new("Есть невыполненные проверки").font(theme::strong(18.0)));
-        ui.add_space(6.0);
-        ui.label(if last {
-            "Закончить урок? Невыполненные проверки пойдут в разбор как провалы."
-        } else {
-            "Идти дальше? Невыполненные проверки пойдут в разбор как провалы."
-        });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(primary(if last {
-                    "Закончить урок"
-                } else {
-                    "Идти дальше"
-                }))
-                .clicked()
-            {
-                answer = Some(true);
+    let modal = screens::dialog(
+        ctx,
+        "editor-next-confirm",
+        440.0,
+        "Есть невыполненные проверки",
+        "",
+        |ui, part| match part {
+            screens::Part::Body => {
+                ui.add(
+                    Label::new(if last {
+                        "Закончить урок? Невыполненные проверки пойдут в разбор как провалы."
+                    } else {
+                        "Идти дальше? Невыполненные проверки пойдут в разбор как провалы."
+                    })
+                    .wrap(),
+                );
             }
-            if ui.button("Остаться").clicked() {
-                answer = Some(false);
+            screens::Part::Foot => {
+                if ui
+                    .add(primary(if last {
+                        "Закончить урок"
+                    } else {
+                        "Идти дальше"
+                    }))
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui.button("Остаться").clicked() {
+                    answer = Some(false);
+                }
             }
-        });
-    });
+        },
+    );
     if answer.is_none() && modal.should_close() {
         answer = Some(false);
     }
@@ -1494,8 +1737,53 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
     }
 }
 
-/// Строка урока в строке состояния: режим, шаг, «закончить урок».
-pub(crate) fn status_line(ui: &mut Ui, session: &EditorSession, actions: &mut Vec<Action>) {
+/// «Закончить урок» раньше последнего шага: окно переспрашивает — кнопка стоит в одной строке с
+/// «Дальше».
+fn finish_early(app: &mut StudentApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
+    let (step, total) = app
+        .session
+        .as_ref()
+        .and_then(|s| s.editor.as_deref())
+        .map_or((0, 0), |s| (s.active_step + 1, s.steps.len()));
+    let mut answer = None;
+    let modal = screens::dialog(
+        ctx,
+        "editor-finish-confirm",
+        440.0,
+        "Закончить урок сейчас?",
+        "",
+        |ui, part| match part {
+            screens::Part::Body => {
+                ui.add(
+                    Label::new(format!(
+                        "Сейчас шаг {step} из {total}. Урок закончится досрочно, отчёт — по пройденному."
+                    ))
+                    .wrap(),
+                );
+            }
+            screens::Part::Foot => {
+                if ui.add(primary("Закончить")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Продолжить урок").clicked() {
+                    answer = Some(false);
+                }
+            }
+        },
+    );
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    if let Some(finish) = answer {
+        app.desk.confirm_finish = false;
+        if finish {
+            actions.push(Action::Finish);
+        }
+    }
+}
+
+/// Строка урока в строке состояния: режим и шаг. «Закончить урок» — в строке кнопок под шагом.
+pub(crate) fn status_line(ui: &mut Ui, session: &EditorSession) {
     if session.status != "running" {
         return;
     }
@@ -1508,13 +1796,6 @@ pub(crate) fn status_line(ui: &mut Ui, session: &EditorSession, actions: &mut Ve
             session.steps.len()
         ),
     );
-    if ui
-        .small_button("закончить урок")
-        .on_hover_text("урок закончится досрочно, отчёт — по пройденному")
-        .clicked()
-    {
-        actions.push(Action::Finish);
-    }
 }
 
 #[cfg(test)]

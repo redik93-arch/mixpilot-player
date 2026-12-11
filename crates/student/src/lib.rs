@@ -8,6 +8,7 @@
 
 mod account;
 pub mod app;
+mod bar;
 pub mod channel;
 pub mod course;
 mod courses;
@@ -17,6 +18,7 @@ pub mod http;
 pub mod icon;
 mod issue;
 mod journal;
+mod lesson;
 pub mod link;
 mod listen;
 mod media;

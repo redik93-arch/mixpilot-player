@@ -1448,6 +1448,8 @@ fn the_lesson_pane() {
     click(harness, "Начать урок");
     settle(harness);
     click(harness, "Подсказка (2)");
+    // задание прокручивается к новой подсказке за пару кадров
+    harness.run_steps(3);
     let image = shoot(harness, "19-урок-шаг-со-схемой-и-подсказкой.png");
     // панель урока ленту не закрывает: запись урока и её волна на месте
     looks_right(&image).unwrap();
@@ -1508,6 +1510,28 @@ fn the_lesson_pane() {
     harness.run_steps(2);
     shoot(harness, "25-урок-итог-с-тестом.png");
     assert!(window.opened.borrow().is_empty());
+}
+
+/// Шаг урока на трёх размерах окна из плана компоновки: 1280×800, 1280×720 и 853×533 (это
+/// 1280×800 при масштабе 150 %). Задание, проверки и кнопки внизу панели видны на всех.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_lesson_step_at_the_test_sizes() {
+    for (size, scale, name) in [
+        (Vec2::new(1280.0, 800.0), 1.0, "56-урок-шаг-1280x800.png"),
+        (Vec2::new(1280.0, 720.0), 1.0, "57-урок-шаг-1280x720.png"),
+        (Vec2::new(853.0, 533.0), 1.5, "58-урок-шаг-853x533-150.png"),
+    ] {
+        let mut window = lesson_window(&format!("render-sizes-{}", size.y), None, size, scale);
+        let harness = &mut window.harness;
+        click(harness, "Начать урок");
+        settle(harness);
+        click(harness, "Подсказка (2)");
+        harness.run_steps(3);
+        let image = shoot(harness, name);
+        let pixels = (size * scale).round();
+        assert_eq!(image.size, [pixels.x as usize, pixels.y as usize]);
+    }
 }
 
 /// Запись со звоном: тихое шипение, тон с гармониками, как у голоса, а с первой по вторую
@@ -1823,4 +1847,48 @@ fn alarm_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
     ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
         .filter(|(x, y)| alarm(image.pixels[y * image.size[0] + x]))
         .count()
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_tour_lesson_hints_at_the_places_of_the_window() {
+    let dir = scratch("render-tour");
+    let lesson_dir = probe::write_tour(&dir.join("lessons")).unwrap();
+    let size = Vec2::new(1280.0, 760.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    harness.run_steps(3);
+    shoot(harness, "60-знакомство-начало.png");
+    click(harness, "Начать урок");
+    settle(harness);
+    shoot(harness, "61-знакомство-меню.png");
+    click(harness, "Дальше");
+    shoot(harness, "62-знакомство-кнопки-со-схемой.png");
+    click(harness, "Дальше");
+    shoot(harness, "63-знакомство-дорожки.png");
+    click(harness, "Дальше");
+    shoot(harness, "64-знакомство-панель-дорожки.png");
+    click(harness, "Дальше");
+    click(harness, "Подсказка (1)");
+    // у задания окно не притемнено: оно выглядит как обычно
+    let image = shoot(harness, "65-знакомство-задание.png");
+    looks_right(&image).unwrap();
+    click(harness, "Скрыть подсказку");
+    shoot(harness, "66-знакомство-подсказка-убрана.png");
+    click(harness, "Показать подсказку");
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Button, "M")
+        .click();
+    harness.run_steps(3);
+    click(harness, "Дальше");
+    shoot(harness, "67-знакомство-мини-тест.png");
+    click(harness, "Выключает звук дорожки");
+    click(harness, "Ответить");
+    click(harness, "Дальше");
+    shoot(harness, "68-знакомство-транспорт.png");
+    click(harness, "Дальше");
+    shoot(harness, "69-знакомство-часы.png");
+    click(harness, "Закончить урок");
+    settle(harness);
+    shoot(harness, "70-знакомство-итог.png");
 }

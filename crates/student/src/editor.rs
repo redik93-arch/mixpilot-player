@@ -9,15 +9,12 @@ use crate::courses::hhmm;
 use crate::link::EditorCall;
 use crate::model::{LessonListItem, Setting, Status};
 use crate::prefs::Regime;
-use crate::screens::{centered, fieldset, muted, notice, primary, small, tinted};
-use crate::{account, courses, journal, rf};
-use egui::{pos2, vec2, Button, Color32, Id, Key, Label, RichText, Sense, Ui};
+use crate::screens::{muted, notice, primary, small, tinted};
+use crate::{account, courses, journal, rf, screens};
+use egui::{pos2, vec2, Button, Color32, Key, Label, RichText, Sense, Ui};
 use mixpilot_ui::theme;
 use serde::Deserialize;
 use serde_json::Value;
-
-/// Ширина стартового экрана курса: шире, чем у звукооператора, — у REAPER под ним лента проекта.
-const WIDTH: f32 = 820.0;
 
 /// Что окно знает о курсе «Звукоредактор» сверх того, что говорит программа.
 #[derive(Debug, Default)]
@@ -159,11 +156,17 @@ fn bold(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text.into()).font(theme::strong(size)));
 }
 
-/// Ссылка цвета ссылок: у `Link` с `RichText` без цвета текст выходит белым.
+/// Ссылка цвета ссылок: у `Link` с `RichText` без цвета текст выходит белым. Ссылка не
+/// переносится посреди себя, а целиком уходит на следующую строку: у перенесённой ссылки
+/// прямоугольник накрывает обе строки, и щелчок по его середине может прийтись мимо текста.
 fn link(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let size = theme::body_size(ui.style()) - 1.5;
     let text = RichText::new(text).size(size).color(theme::accent());
-    ui.add_enabled(enabled, egui::Link::new(text)).clicked()
+    let wrap = ui.style().wrap_mode;
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    let clicked = ui.add_enabled(enabled, egui::Link::new(text)).clicked();
+    ui.style_mut().wrap_mode = wrap;
+    clicked
 }
 
 /// Ссылка обычного размера, которая открывает или закрывает раздел, с треугольником перед ней:
@@ -335,7 +338,6 @@ fn state_line(ui: &mut Ui, status: &Status) {
 
 /// Список «Урок»: уроки курса с модулем; урок с ошибкой выбрать нельзя.
 fn lesson_list(app: &mut StudentApp, ui: &mut Ui) {
-    ui.label("Урок");
     let list: Vec<LessonListItem> = app
         .lessons
         .all()
@@ -387,88 +389,40 @@ fn lesson_list(app: &mut StudentApp, ui: &mut Ui) {
     }
 }
 
-/// Режим урока: обучение, практика, экзамен, как `<fieldset>` страницы. Выбор запоминается.
+/// Режим урока: обучение, практика, экзамен — переключателем, как «Пульт при старте» у
+/// звукооператора, и что это за режим строкой под ним. Выбор запоминается.
 fn regime_choice(app: &mut StudentApp, ui: &mut Ui) {
-    fieldset(ui, "Режим", |ui| {
-        let indent = (ui.spacing().icon_width + ui.spacing().icon_spacing).round() as i8;
-        let size = theme::body_size(ui.style()) - 1.5;
-        for (k, regime) in Regime::ALL.into_iter().enumerate() {
-            if k > 0 {
-                ui.add_space(4.0);
-            }
-            let spacing = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let radio = ui.radio(app.form.regime == regime, regime.title());
-            ui.spacing_mut().item_spacing.y = spacing;
-            let note = egui::Frame::NONE
-                .inner_margin(egui::Margin {
-                    left: indent,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                })
-                .show(ui, |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(regime.about())
-                                .color(theme::text_faint())
-                                .size(size),
-                        )
-                        .wrap()
-                        .selectable(false)
-                        .sense(Sense::click()),
-                    )
-                })
-                .inner;
-            if radio.clicked() || note.clicked() {
-                app.form.regime = regime;
-            }
-        }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        // строка высотой с переключатель: подписи стоят по его середине
+        ui.spacing_mut().interact_size.y = 32.0;
+        ui.label(RichText::new("Режим").font(theme::strong(theme::body_size(ui.style()))));
+        let options: Vec<(Regime, &str)> = Regime::ALL.iter().map(|r| (*r, r.title())).collect();
+        screens::segmented(ui, &mut app.form.regime, &options, true);
     });
+    // что это за режим — строкой под переключателем: рядом длинная строка переносится посреди
+    small(ui, app.form.regime.about());
 }
 
-/// Стартовый экран курса «Звукоредактор».
+/// Стартовый экран курса «Звукоредактор» — на том же каркасе, что у звукооператора: слева «Урок» и
+/// задания из курсов, справа ученик, где работаем, проверка, «Преподаватель» и пробы стенда.
 pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
-    let connected = app.connected;
-    let busy = app.busy;
-    let saving = app.saving;
     let own = status.own_editor();
-    let open = own && status.editor_open();
-    let exe_found = status.editor_exe.as_ref().is_some_and(|e| e.found);
     let ready = status.inspector.as_ref().is_some_and(|i| i.alive);
     let gate = status.sign_in().cloned();
-    let working = app.editor.working.is_some();
-    centered(ui, WIDTH, |ui| {
+    screens::page(ui, |ui| {
         journal::notice_box(app, ui, actions);
-        ui.label(RichText::new("MixPilot · Звукоредактор").font(theme::strong(30.0)));
-        ui.add_space(4.0);
-        ui.add(
-            Label::new(RichText::new(if own {
+        screens::screen_head(
+            ui,
+            "MixPilot · Звукоредактор",
+            if own {
                 "Монтаж, запись и сведение в MixPilot Studio, своём редакторе MixPilot. Задание, проверки и \
                  подсказки — прямо в его окне."
             } else {
                 "Монтаж, запись и сведение в REAPER. Работаешь в самом REAPER, приложение видит проект, \
                  проверяет результат и подсказывает."
-            })
-            .color(theme::text_dim()))
-            .wrap(),
+            },
         );
-        ui.add_space(8.0);
-        if status.modes.len() > 1 {
-            flow(ui, |ui| {
-                part(ui, "Сегодня: ");
-                bold(ui, "звукоредактор");
-                part(ui, " · ");
-                if link(ui, "сменить режим", connected && !saving && !busy && !open) {
-                    actions.push(Action::PickMode(None));
-                }
-            });
-            ui.add_space(2.0);
-        }
-        app_line(app, ui, open, actions);
-        ui.add_space(2.0);
-        state_line(ui, status);
-        ui.add_space(8.0);
         if own && status.editor_exe.as_ref().is_some_and(|e| !e.found) {
             let path = status
                 .editor_exe
@@ -479,12 +433,12 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 ui.add(
                     Label::new(format!(
                         "Программы MixPilot Studio нет: {path}. Она ставится вместе с MixPilot 0.7.0 и новее. \
-                         Пока её нет, курс идёт в REAPER: «вернуть REAPER» строкой выше."
+                         Пока её нет, курс идёт в REAPER: «вернуть REAPER» в плитке «Где работаем»."
                     ))
                     .wrap(),
                 );
             });
-            ui.add_space(8.0);
+            ui.add_space(screens::GAP);
         }
         if !own && !ready {
             notice(ui, theme::warning(), |ui| {
@@ -492,35 +446,65 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 ui.add(
                     Label::new(
                         "Инспектор стартует вместе с REAPER (Scripts\\__startup.lua). Если REAPER уже открыт — \
-                         перезапусти его или запусти действие «MixPilot_Inspector» в Actions; «Проверить стенд» \
-                         покажет, что именно не так.",
+                         перезапусти его или запусти действие «MixPilot_Inspector» в Actions; «Проверить \
+                         компьютер» покажет, что именно не так.",
                     )
                     .wrap(),
                 );
             });
-            ui.add_space(8.0);
+            ui.add_space(screens::GAP);
         }
-
-        // вход через MChat обязателен: ученик — тот, кто вошёл; вход не нужен только в пробном
-        // режиме без адреса MChat
-        match &gate {
-            Some(account) => {
-                account::panel(app, ui, account, actions);
-                ui.add_space(10.0);
-                courses::card(app, ui, Some("editor"), actions);
+        screens::columns(ui, 0.6, |ui, column| {
+            if column == 0 {
+                lesson_tile(app, ui, status, gate.is_some(), actions);
+                if gate.is_some() {
+                    let before = ui.cursor().top();
+                    courses::card(app, ui, Some("editor"), actions);
+                    if ui.cursor().top() > before + 1.0 {
+                        ui.add_space(screens::GAP - ui.spacing().item_spacing.y);
+                    }
+                }
+                return;
             }
-            None => {
-                ui.label("Ученик");
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.form.student)
-                        .hint_text("Имя")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(8.0);
+            // вход через MChat обязателен: ученик — тот, кто вошёл; вход не нужен только в пробном
+            // режиме без адреса MChat
+            match &gate {
+                Some(account) => {
+                    account::panel(app, ui, account, actions);
+                    ui.add_space(screens::GAP - ui.spacing().item_spacing.y);
+                }
+                None => screens::tile(ui, "Ученик", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.form.student)
+                            .hint_text("Имя")
+                            .desired_width(f32::INFINITY),
+                    );
+                }),
             }
-        }
+            let open = own && status.editor_open();
+            screens::tile(ui, "Где работаем", |ui| {
+                app_line(app, ui, open, actions);
+                ui.add_space(2.0);
+                state_line(ui, status);
+            });
+            tools(app, ui, status, ready, actions);
+        });
+    });
+}
 
-        lesson_list(app, ui);
+/// Плитка «Урок»: урок курса, решение преподавателя, режим и крупная «Начать урок».
+fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool, actions: &mut Vec<Action>) {
+    let own = status.own_editor();
+    let open = own && status.editor_open();
+    let exe_found = status.editor_exe.as_ref().is_some_and(|e| e.found);
+    let ready = status.inspector.as_ref().is_some_and(|i| i.alive);
+    screens::tile(ui, "Урок", |ui| {
+        // поле выбора урока — крупное, во всю ширину плитки, как у звукооператора
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 34.0;
+            ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+            lesson_list(app, ui);
+        });
         let lesson = chosen(app);
         if let Some(error) = lesson.as_ref().and_then(|l| l.error.as_deref()) {
             ui.add(Label::new(RichText::new(error).color(theme::error()).monospace()).wrap());
@@ -536,7 +520,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 (true, false, _) => (
                     "Решения преподавателя для своего редактора нет: проверки «как у преподавателя» не \
                      посчитаются, и «Обучение» на них остановится. Преподаватель записывает его в самом \
-                     редакторе (как — ниже, «Преподаватель»).",
+                     редакторе (как — в разделе «Преподаватель» справа).",
                     theme::warning(),
                 ),
                 (false, _, true) => (
@@ -546,18 +530,18 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 ),
                 (false, _, false) => (
                     "Эталон этого урока не записан: проверки «±… от эталона» не будут считаться, «Показать \
-                     решение» выключено. Преподаватель записывает его ниже.",
+                     решение» выключено. Преподаватель записывает его в разделе «Преподаватель» справа.",
                     theme::warning(),
                 ),
             };
             tinted(ui, text, color);
         }
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         regime_choice(app, ui);
         ui.add_space(10.0);
-
         let name = app.student_name();
         let usable = lesson.as_ref().is_some_and(|l| l.error.is_none());
+        let (connected, busy, saving) = (app.connected, app.busy, app.saving);
         let can_start =
             connected && !busy && !saving && !name.is_empty() && usable && (!own || (exe_found && !open));
         let text = if busy {
@@ -566,18 +550,11 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             } else {
                 "Открываем проект…"
             }
-        } else if gate.is_some() && name.is_empty() {
+        } else if signed && name.is_empty() {
             "Сначала войди через MChat"
         } else {
             "Начать урок"
         };
-        if ui
-            .add_enabled(can_start, primary(text).min_size(vec2(160.0, 32.0)))
-            .clicked()
-        {
-            actions.push(Action::Start);
-        }
-        ui.add_space(4.0);
         let under = if own {
             if open {
                 let title = status
@@ -590,9 +567,8 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                      начинай новый."
                 )
             } else {
-                "Урок откроется в окне MixPilot Studio: задание, галочки и «Проверить» — там. Когда урок \
-                 кончится, MixPilot Studio сам сохранит проект ученика и отчёт (кнопка «Открыть отчёт» в его \
-                 окне)."
+                "Урок откроется в окне MixPilot Studio: задание, галочки и «Проверить» — там. Проект \
+                 ученика и отчёт MixPilot Studio сохранит сам."
                     .to_string()
             }
         } else {
@@ -604,90 +580,100 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             }
             text
         };
-        small(ui, under);
-        ui.add_space(12.0);
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let checks = if own {
-                "свой редактор, папка учеников, уроки"
-            } else {
-                "REAPER, инспектор, настройки, уроки"
-            };
-            if ui
-                .add_enabled(connected && !busy && !working, Button::new("Проверить стенд"))
-                .on_hover_text(checks)
-                .clicked()
-            {
-                actions.push(Action::OpenCheck);
+        // кнопка и пояснение к ней рядом, как у звукооператора
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let button = theme::primary_button(RichText::new(text).font(theme::strong(15.0)))
+                .min_size(vec2(170.0, 40.0));
+            if ui.add_enabled(can_start, button).clicked() {
+                actions.push(Action::Start);
             }
-            let pin = if status.teacher_pin { " (PIN)" } else { "" };
-            if toggle(ui, &format!("Преподаватель{pin}"), app.editor.teacher) {
-                if app.editor.teacher {
-                    app.editor.teacher = false;
-                } else if own {
-                    // в своём редакторе раздел только объясняет, как записать решение: PIN спросит
-                    // сам редактор
-                    app.editor.teacher = true;
-                } else {
-                    actions.push(Action::Teacher(Teacher::Panel));
-                }
-            }
-            if !own && toggle(ui, "Пробы стенда", app.editor.probes) {
-                app.editor.probes = !app.editor.probes;
-            }
+            small(ui, under);
         });
-        if let Some(error) = &app.editor.error {
-            ui.add_space(4.0);
-            tinted(ui, error.clone(), theme::error());
-        }
-        ui.add_space(8.0);
-        flow(ui, |ui| {
-            part(ui, "Ещё: ");
-            if link(
-                ui,
-                "Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3",
-                connected,
-            ) {
-                actions.push(Action::Rf(rf::Call::Open));
-            }
-        });
-
-        if app.editor.teacher {
-            ui.add_space(10.0);
-            teacher_panel(app, ui, status, lesson.as_ref(), ready, actions);
-        }
-        if app.editor.probes && !own {
-            ui.add_space(10.0);
-            probes_panel(app, ui, ready, actions);
-        }
-        ui.add_space(10.0);
-        flow(ui, |ui| {
-            part(
-                ui,
-                "Курс «Звукоредактор» теперь в окне MixPilot. Если что-то не так, ",
-            );
-            if link(ui, "открой его на странице в браузере", connected && !busy) {
-                actions.push(Action::ToBrowser);
-            }
-            part(
-                ui,
-                ": это окно закроется, а в следующий запуск MixPilot откроет его снова.",
-            );
-        });
-        ui.add_space(6.0);
-        journal::line(app, ui, actions, false);
     });
 }
 
-/// Рамка раздела под кнопками: преподаватель, пробы стенда.
-fn panel(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(16, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
+/// Правая колонка под «Где работаем»: свёрнутые «Преподаватель» и «Пробы стенда», проверка
+/// компьютера и радиосистемы, страница в браузере и журнал.
+fn tools(app: &mut StudentApp, ui: &mut Ui, status: &Status, ready: bool, actions: &mut Vec<Action>) {
+    let own = status.own_editor();
+    let connected = app.connected;
+    let busy = app.busy;
+    let working = app.editor.working.is_some();
+    // разделы для преподавателя и проб — свёрнутые плитки, пока их не открыли
+    let pin = if status.teacher_pin { " (PIN)" } else { "" };
+    let lesson = chosen(app);
+    let teacher = app.editor.teacher;
+    let clicked = screens::fold_tile(ui, &format!("Преподаватель{pin}"), teacher, |ui| {
+        teacher_panel(app, ui, status, lesson.as_ref(), ready, actions);
+    });
+    if clicked {
+        if app.editor.teacher {
+            app.editor.teacher = false;
+        } else if own {
+            // в своём редакторе раздел только объясняет, как записать решение: PIN спросит
+            // сам редактор
+            app.editor.teacher = true;
+        } else {
+            actions.push(Action::Teacher(Teacher::Panel));
+        }
+    }
+    if !own {
+        let probes = app.editor.probes;
+        if screens::fold_tile(ui, "Пробы стенда", probes, |ui| {
+            probes_panel(app, ui, ready, actions);
+        }) {
+            app.editor.probes = !app.editor.probes;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        let checks = if own {
+            "свой редактор, папка учеников, уроки"
+        } else {
+            "REAPER, инспектор, настройки, уроки"
+        };
+        if ui
+            .add_enabled(
+                connected && !busy && !working,
+                Button::new("Проверить компьютер").min_size(vec2(0.0, 30.0)),
+            )
+            .on_hover_text(checks)
+            .clicked()
+        {
+            actions.push(Action::OpenCheck);
+        }
+        if ui
+            .add_enabled(
+                connected,
+                egui::Link::new("Радиосистемы — тренажёр радиомикрофонов"),
+            )
+            .on_hover_text("тренажёр настройки радиомикрофонов Sennheiser ew 500 G3")
+            .clicked()
+        {
+            actions.push(Action::Rf(rf::Call::Open));
+        }
+    });
+    if let Some(error) = &app.editor.error {
+        ui.add_space(4.0);
+        tinted(ui, error.clone(), theme::error());
+    }
+    ui.add_space(12.0);
+    flow(ui, |ui| {
+        part(
+            ui,
+            "Курс «Звукоредактор» теперь в окне MixPilot. Если что-то не так, ",
+        );
+        if link(ui, "открой его на странице в браузере", connected && !busy) {
+            actions.push(Action::ToBrowser);
+        }
+        part(
+            ui,
+            ": это окно закроется, а в следующий запуск MixPilot откроет его снова.",
+        );
+    });
+    ui.add_space(6.0);
+    journal::line(app, ui, actions, false);
 }
 
 /// Раздел «Преподаватель»: в MixPilot Studio — как записать решение в самом редакторе, в REAPER —
@@ -701,7 +687,7 @@ fn teacher_panel(
     actions: &mut Vec<Action>,
 ) {
     let own = status.own_editor();
-    panel(ui, |ui| {
+    ui.vertical(|ui| {
         if own {
             ui.label(RichText::new("Решение преподавателя").font(theme::strong(14.0)));
             let mut text = "В своём редакторе решение записывают в самом редакторе. Начни урок в режиме \
@@ -763,8 +749,7 @@ pub(crate) fn notes(app: &StudentApp, ui: &mut Ui) {
 
 /// «Пробы стенда» из первой части курса: снимок сейчас и рендер с измерением двумя способами.
 fn probes_panel(app: &StudentApp, ui: &mut Ui, ready: bool, actions: &mut Vec<Action>) {
-    panel(ui, |ui| {
-        ui.label(RichText::new("Пробы стенда").font(theme::strong(14.0)));
+    ui.vertical(|ui| {
         small(
             ui,
             "Снимок — попросить инспектор записать состояние прямо сейчас. Рендер-проба — отрендерить \
@@ -857,8 +842,10 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
         .spacing(vec2(16.0, 4.0))
         .show(ui, |ui| {
             ui.label("");
-            ui.label(RichText::new("REAPER (CalculateNormalization)").color(theme::text_dim()));
-            ui.label(RichText::new("MixPilot (анализатор WAV)").color(theme::text_dim()));
+            ui.label(RichText::new("REAPER").color(theme::text_dim()))
+                .on_hover_text("CalculateNormalization");
+            ui.label(RichText::new("MixPilot").color(theme::text_dim()))
+                .on_hover_text("анализатор WAV MixPilot");
             ui.end_row();
             let rows: [(&str, String, String); 5] = [
                 (
@@ -872,12 +859,12 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
                     ours_db(|o| o.true_peak_db),
                 ),
                 (
-                    "Пик по отсчётам, дБFS",
+                    "Пик отсчётов, дБFS",
                     fmt_db(measure.peak, ""),
                     ours_db(|o| o.sample_peak_db),
                 ),
                 (
-                    "Макс. кратковременная, LUFS-S",
+                    "Макс. LUFS-S",
                     fmt_db(measure.lufs_smax, ""),
                     ours_db(|o| o.lufs_short_term_max),
                 ),
@@ -894,6 +881,10 @@ fn probe_result(ui: &mut Ui, probe: &RenderProbe) {
                 ui.end_row();
             }
         });
+    small(
+        ui,
+        "REAPER меряет своим CalculateNormalization, MixPilot — своим анализатором WAV.",
+    );
     // остальное меряет только анализатор MixPilot: строкой под таблицей, чтобы таблица не
     // вылезала за колонку
     if let Some(o) = ours {
@@ -979,38 +970,44 @@ pub(crate) fn done(app: &mut StudentApp, call: EditorCall, result: Result<Value,
 pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if app.editor.asking.is_some() {
         let mut answer: Option<Option<String>> = None;
-        let modal = egui::Modal::new(Id::unique("teacher-pin")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(RichText::new("PIN преподавателя").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            small(
-                ui,
-                "Действия преподавателя закрыты PIN-кодом. Окно запомнит его до закрытия.",
-            );
-            ui.add_space(6.0);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut app.editor.typed)
-                    .password(true)
-                    .hint_text("PIN")
-                    .desired_width(f32::INFINITY),
-            );
-            if std::mem::take(&mut app.editor.pin_focus) {
-                field.request_focus();
-            }
-            let typed = app.editor.typed.trim().to_string();
-            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !typed.is_empty() {
-                answer = Some(Some(typed.clone()));
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!typed.is_empty(), primary("Ок")).clicked() {
-                    answer = Some(Some(typed.clone()));
+        let modal = screens::dialog(
+            ctx,
+            "teacher-pin",
+            380.0,
+            "PIN преподавателя",
+            "",
+            |ui, part| match part {
+                screens::Part::Body => {
+                    small(
+                        ui,
+                        "Действия преподавателя закрыты PIN-кодом. Окно запомнит его до закрытия.",
+                    );
+                    ui.add_space(8.0);
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut app.editor.typed)
+                            .password(true)
+                            .hint_text("PIN")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if std::mem::take(&mut app.editor.pin_focus) {
+                        field.request_focus();
+                    }
+                    let typed = app.editor.typed.trim().to_string();
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !typed.is_empty() {
+                        answer = Some(Some(typed));
+                    }
                 }
-                if ui.button("Отмена").clicked() {
-                    answer = Some(None);
+                screens::Part::Foot => {
+                    let typed = app.editor.typed.trim().to_string();
+                    if ui.add_enabled(!typed.is_empty(), primary("Ок")).clicked() {
+                        answer = Some(Some(typed));
+                    }
+                    if ui.button("Отмена").clicked() {
+                        answer = Some(None);
+                    }
                 }
-            });
-        });
+            },
+        );
         if answer.is_none() && modal.should_close() {
             answer = Some(None);
         }
@@ -1020,32 +1017,37 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
     }
     if let Some(reference) = app.editor.confirm.clone() {
         let mut answer = None;
-        let modal = egui::Modal::new(Id::unique("reference-confirm")).show(ctx, |ui| {
-            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
-            ui.label(RichText::new("Записать эталон?").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            let replaces = if reference.replaces {
-                " Прежний эталон будет заменён."
-            } else {
-                ""
-            };
-            ui.add(
-                Label::new(format!(
-                    "Записать проект, открытый сейчас в REAPER, как эталон урока «{}»?{replaces}",
-                    reference.title
-                ))
-                .wrap(),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.add(primary("Записать эталон")).clicked() {
-                    answer = Some(true);
+        let replaces = if reference.replaces {
+            " Прежний эталон будет заменён."
+        } else {
+            ""
+        };
+        let modal = screens::dialog(
+            ctx,
+            "reference-confirm",
+            460.0,
+            "Записать эталон?",
+            "",
+            |ui, part| match part {
+                screens::Part::Body => {
+                    ui.add(
+                        Label::new(format!(
+                            "Записать проект, открытый сейчас в REAPER, как эталон урока «{}»?{replaces}",
+                            reference.title
+                        ))
+                        .wrap(),
+                    );
                 }
-                if ui.button("Отмена").clicked() {
-                    answer = Some(false);
+                screens::Part::Foot => {
+                    if ui.add(primary("Записать эталон")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        answer = Some(false);
+                    }
                 }
-            });
-        });
+            },
+        );
         if answer.is_none() && modal.should_close() {
             answer = Some(false);
         }

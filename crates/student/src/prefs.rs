@@ -89,6 +89,8 @@ pub struct Prefs {
     pub calib_ms: i32,
     /// Режим урока курса «Звукоредактор».
     pub regime: Regime,
+    /// В каком режиме занимались в прошлый раз: его карточка на первом экране подписана.
+    pub last_mode: String,
 }
 
 impl Prefs {
@@ -117,6 +119,11 @@ impl Prefs {
                 .map(|ms| ms.clamp(-5000, 5000) as i32)
                 .unwrap_or(0),
             regime: Regime::from_word(value.get("regime").and_then(Value::as_str).unwrap_or("")),
+            last_mode: value
+                .get("lastMode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         }
     }
 
@@ -129,6 +136,7 @@ impl Prefs {
             "startState": self.start_state.word(),
             "calibMs": self.calib_ms,
             "regime": self.regime.word(),
+            "lastMode": self.last_mode,
         });
         fs::write(file, format!("{text:#}\n"))
     }
@@ -168,6 +176,7 @@ mod tests {
             start_state: StartState::Keep,
             calib_ms: -40,
             regime: Regime::Exam,
+            last_mode: "home".into(),
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);

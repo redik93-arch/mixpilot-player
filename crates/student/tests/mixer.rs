@@ -151,17 +151,17 @@ fn before_the_first_start_channels_open_right_here() {
     fresh["everPlayed"] = json!(false);
     let status = status_with(json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true }));
     test.message(json!({ "type": "state", "status": status, "session": fresh, "mirror": mixer() }));
-    assert!(test.shows_part("Открывай каналы прямо здесь внизу (сними MUTE, подними фейдер)"));
-    assert!(
-        !test.shows_part("EQ, компрессор и эффекты"),
-        "до старта путь к пульту — в подсказке"
-    );
+    assert!(test.shows("Пульт в стартовом состоянии."));
+    assert!(test.shows("Каналы закрыты: сними MUTE, подними фейдер и нажми ▶ или пробел."));
+    // EQ и эффекты у этой программы — на странице /mixer: строка под пультом
+    assert!(test.shows_part("EQ, компрессор и эффекты — на странице /mixer"));
     // старая программа: фейдеры в окне не двигаются, подсказка ведёт на планшет
     let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
     let mut fresh = session("running", 0, 0.0);
     fresh["everPlayed"] = json!(false);
     test.message(json!({ "type": "state", "status": status, "session": fresh, "mirror": mixer() }));
-    assert!(test.shows_part("Открывай каналы на пульте — страница /mixer"));
+    assert!(test.shows_part("открой их на пульте — страница /mixer"));
+    assert!(test.shows_part("Фейдеры, EQ и эффекты — на странице /mixer"));
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn without_the_link_the_mixer_steps_aside() {
         test.window.query_by_label("Голос: фейдер").is_none(),
         "замершие метры не показываем"
     );
-    assert!(test.shows_part("Пульт — страница /mixer на планшете или во втором окне"));
+    assert!(test.shows("Пульт урока — на странице /mixer"));
     // связь вернулась — программа присылает пульт снова
     test.arrive(vec![Event::Link(true)]);
     let status = status_with(json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true }));

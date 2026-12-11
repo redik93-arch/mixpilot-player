@@ -1,5 +1,6 @@
-//! Пробный урок: выдуманный, короткий, со своим звуком. По нему редактор проверяет, что урок
-//! проходится от первого экрана до отчёта: в тестах и в `mixpilot-editor --smoke`.
+//! Пробные уроки: выдуманные, короткие, со своим звуком. По ним редактор проверяет, что урок
+//! проходится от первого экрана до отчёта: в тестах и в `mixpilot-editor --smoke`. Второй урок —
+//! подсказками у мест окна, как знакомство с редактором.
 //!
 //! Уроки курса сюда не попадают: они лежат отдельно от кода редактора.
 
@@ -114,9 +115,93 @@ const THEORY: &str = "# Маркеры и края\n\n\
 - потянул край внутрь — элемент стал короче;\n\
 - потянул обратно — звук вернулся.\n";
 
+/// Имя пробного урока подсказками.
+pub const TOUR_ID: &str = "probe-tour-01";
+
+/// Пробный урок подсказками: свой текст урока для редактора (`lesson.native.yaml`). Первый шаг
+/// только объясняет, второй объясняет и даёт задание с проверкой, подсказкой и мини-тестом,
+/// третий объясняет и закрывает урок.
+const TOUR: &str = r#"version: 2
+kind: editor
+id: probe-tour-01
+title: Пробное знакомство
+description: Выдуманный урок подсказками, по которому редактор проверяет сам себя.
+module: Проба
+order: 9.1
+view: tour
+material: media/talk.wav
+template: template.rpp
+steps:
+  - id: window
+    title: Окно редактора
+    slides:
+      - anchor: menu
+        text: Вверху — **меню**, в нём все команды.
+      - anchor: toolbar
+        image: img/wave.png
+        text: Под меню — кнопки частых команд.
+      - anchor: tracks
+        text: Посередине — дорожки с записями.
+  - id: mute
+    title: Выключи звук дорожки
+    anchor: mute
+    theory: basics.md
+    slides:
+      - anchor: track
+        text: Слева у дорожки — её панель.
+    text: Нажми **M** на панели первой дорожки.
+    hints:
+      - Кнопка M — на панели дорожки.
+    checks:
+      - id: muted
+        type: track
+        track: 1
+        prop: mute
+        equals: true
+        message: Звук дорожки выключен
+    quiz:
+      - q: Что делает кнопка M?
+        options: [Выключает звук дорожки, Ставит маркер]
+        answer: 0
+  - id: transport
+    title: Транспорт
+    slides:
+      - anchor: play
+        text: Эта кнопка запускает запись.
+      - anchor: clock
+        text: Здесь видно, где курсор.
+"#;
+
+/// Тот же урок для другой программы (`lesson.yaml`): редактор его не берёт, пока рядом лежит свой.
+const TOUR_ELSEWHERE: &str = r#"version: 2
+kind: editor
+id: probe-tour-01
+title: Пробное знакомство с другой программой
+steps:
+  - id: window
+    title: Окно другой программы
+"#;
+
 /// Записать пробный урок в папку `dir`: файл урока, запись, теорию и схему. Возвращает папку урока.
 pub fn write(dir: &Path) -> std::io::Result<PathBuf> {
-    let lesson = dir.join(ID);
+    let lesson = write_files(dir, ID)?;
+    // файл урока пишется последним: пока его нет, урока нет
+    std::fs::write(lesson.join("lesson.yaml"), LESSON)?;
+    Ok(lesson)
+}
+
+/// Записать пробный урок подсказками в папку `dir`: оба текста урока, запись, теорию и схему.
+/// Возвращает папку урока.
+pub fn write_tour(dir: &Path) -> std::io::Result<PathBuf> {
+    let lesson = write_files(dir, TOUR_ID)?;
+    std::fs::write(lesson.join("lesson.yaml"), TOUR_ELSEWHERE)?;
+    std::fs::write(lesson.join("lesson.native.yaml"), TOUR)?;
+    Ok(lesson)
+}
+
+/// Папка пробного урока `id` в `dir` со всем, кроме файла урока: запись, теория и схема.
+fn write_files(dir: &Path, id: &str) -> std::io::Result<PathBuf> {
+    let lesson = dir.join(id);
     std::fs::create_dir_all(lesson.join("media"))?;
     std::fs::create_dir_all(lesson.join("theory").join("img"))?;
     write_tone(&lesson.join("media").join("talk.wav"), SECONDS)?;
@@ -125,8 +210,6 @@ pub fn write(dir: &Path) -> std::io::Result<PathBuf> {
     wave_picture()
         .save_with_format(&picture, image::ImageFormat::Png)
         .map_err(std::io::Error::other)?;
-    // файл урока пишется последним: пока его нет, урока нет
-    std::fs::write(lesson.join("lesson.yaml"), LESSON)?;
     Ok(lesson)
 }
 

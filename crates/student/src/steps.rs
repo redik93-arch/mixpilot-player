@@ -1,6 +1,6 @@
 //! Шаг урока, который идёт сейчас, и его проверки: что нужно, что есть сейчас, что уже решено.
 
-use crate::model::{Check, CheckStatus, Session};
+use crate::model::{Check, CheckStatus, Session, SessionStep};
 use crate::timeline::mmss;
 use egui::{pos2, vec2, Color32, Painter, Rect, RichText, Sense, Shape, Stroke, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -112,6 +112,50 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         .iter()
         .position(|s| s.id == shown.id)
         .map_or(0, |i| i + 1);
+    let next = match (active, step) {
+        (Some(i), Some(_)) => session.steps.get(i + 1),
+        _ => None,
+    };
+    if ui.available_width() < crate::lesson::STEP_TWO_COLUMNS {
+        head(ui, session, shown, number);
+        let theory = checks(ui, session, shown);
+        next_line(ui, next);
+        return theory;
+    }
+    // широкая плитка: что сделать — слева, проверки — справа
+    let gap = 24.0;
+    let left = ((ui.available_width() - gap) * 0.46).floor();
+    let spacing = ui.spacing().item_spacing.x;
+    let mut theory = None;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            vec2(left, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(left);
+                ui.spacing_mut().item_spacing.x = spacing;
+                head(ui, session, shown, number);
+                next_line(ui, next);
+            },
+        );
+        let right = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(right, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right);
+                ui.spacing_mut().item_spacing.x = spacing;
+                theory = checks(ui, session, shown);
+            },
+        );
+    });
+    theory
+}
+
+/// Начало шага: номер и время, название, что сделать.
+fn head(ui: &mut Ui, session: &Session, shown: &SessionStep, number: usize) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(
@@ -134,6 +178,10 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         markdown::show(ui, &shown.text);
         ui.add_space(10.0);
     }
+}
+
+/// Проверки шага. Возвращает файл теории, который попросили открыть.
+fn checks(ui: &mut Ui, session: &Session, shown: &SessionStep) -> Option<String> {
     let mut theory = None;
     for check in session.checks_of(&shown.id) {
         if let Some(file) = check_row(ui, check) {
@@ -141,16 +189,17 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         }
         ui.add_space(4.0);
     }
-    if let (Some(i), Some(_)) = (active, step) {
-        if let Some(next) = session.steps.get(i + 1) {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
-                    .color(theme::text_faint()),
-            );
-        }
-    }
     theory
+}
+
+/// «Дальше: …» — следующий шаг, если он есть.
+fn next_line(ui: &mut Ui, next: Option<&SessionStep>) {
+    if let Some(next) = next {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from))).color(theme::text_faint()),
+        );
+    }
 }
 
 /// Шаг, который идёт сейчас, одной строкой — «Шаг 3 из 7 · Срежь низ» — и итоги его проверок:
@@ -165,16 +214,85 @@ pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
     ))
 }
 
-/// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
-pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
-    let mut theory = None;
-    // строка проверки — мягкая плашка цвета её итога: зелёная, красная, жёлтая или серая
-    let (fill, edge) = match check.status {
+/// Плашка строки проверки — мягкая, цвета её итога: зелёная, красная, жёлтая или серая.
+fn row_colors(status: CheckStatus) -> (Color32, Color32) {
+    match status {
         CheckStatus::Ok => (theme::ok_fill(), theme::ok_edge()),
         CheckStatus::Fail => (theme::bad_fill(), theme::bad_edge()),
         CheckStatus::Warn => (theme::warn_fill(), theme::warn_edge()),
         _ => (theme::window(), theme::border()),
+    }
+}
+
+/// Что нужно и что есть одной строкой: «−10…−4 дБ · −6,5 дБ», у реакции — за сколько.
+fn detail_text(check: &Check) -> String {
+    let reaction = match (check.kind.as_str(), check.reaction) {
+        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
+        _ => String::new(),
     };
+    [&check.target, &reaction, &check.value, &check.detail]
+        .into_iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Строка проверки в отчёте конца урока: значок и что проверялось слева, что нужно и что было —
+/// справа, одной строкой; у невыполненной — «Теория».
+pub(crate) fn report_row(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    let (fill, edge) = row_colors(check.status);
+    let detail = detail_text(check);
+    theme::notice_frame(fill, edge)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::containers::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    mark(ui, check.status);
+                    let message = ui.label(&check.message);
+                    message.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Label,
+                            true,
+                            format!("{}: {}", check.message, status_word(check.status)),
+                        )
+                    });
+                    if check.soft() {
+                        ui.label(RichText::new("мягкая").color(theme::text_faint()));
+                    }
+                    let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
+                    if let (Some(file), true) = (&check.theory, failed) {
+                        if ui
+                            .link(RichText::new("Теория").color(theme::accent()))
+                            .on_hover_text("Что это и как сделать — откроется здесь же")
+                            .clicked()
+                        {
+                            theory = Some(file.clone());
+                        }
+                    }
+                },
+                |ui| {
+                    if !detail.is_empty() {
+                        ui.label(
+                            RichText::new(&detail)
+                                .color(theme::text_dim())
+                                .size(theme::body_size(ui.style()) - 1.5),
+                        );
+                    }
+                },
+            );
+        });
+    theory
+}
+
+/// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
+pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    let (fill, edge) = row_colors(check.status);
     theme::notice_frame(fill, edge)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -197,19 +315,11 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
                             ui.label(RichText::new(" · мягкая").color(theme::text_faint()));
                         }
                     });
-                    // у проверки реакции — за сколько среагировали
-                    let reaction = match (check.kind.as_str(), check.reaction) {
-                        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
-                        _ => String::new(),
-                    };
-                    let detail: Vec<&str> = [&check.target, &reaction, &check.value, &check.detail]
-                        .into_iter()
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    // что нужно, что есть; у проверки реакции — за сколько среагировали
+                    let detail = detail_text(check);
                     if !detail.is_empty() {
                         ui.label(
-                            RichText::new(detail.join(" · "))
+                            RichText::new(detail)
                                 .color(theme::text_dim())
                                 .size(theme::body_size(ui.style()) - 1.0),
                         );
@@ -228,14 +338,4 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
             });
         });
     theory
-}
-
-/// Цвет числа итогов на экране конца урока.
-pub fn tally_color(status: CheckStatus) -> Color32 {
-    match status {
-        CheckStatus::Ok => theme::ok(),
-        CheckStatus::Fail => theme::error(),
-        CheckStatus::Warn => theme::warning(),
-        _ => theme::text_dim(),
-    }
 }

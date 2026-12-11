@@ -24,14 +24,37 @@ pub fn modules(text: &str) -> Option<(usize, Vec<bool>)> {
 pub fn show(ui: &mut Ui, text: &str, side: f32, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, label));
+    paint(ui, rect, text);
+    response
+}
+
+/// QR-код, который нажимается: маленький код на плитке открывает крупный.
+pub fn button(ui: &mut Ui, text: &str, side: f32, label: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    paint(ui, rect, text);
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            4.0,
+            egui::Stroke::new(1.5, mixpilot_ui::theme::accent()),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response
+}
+
+/// Нарисовать клетки кода в квадрате `rect` на белом поле.
+fn paint(ui: &Ui, rect: Rect, text: &str) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::WHITE);
     let Some((n, cells)) = modules(text) else {
-        return response;
+        return;
     };
     let total = n as f32 + 2.0 * BORDER as f32;
     // клетка — целое число пикселей, иначе края клеток расплываются и камера читает хуже
     let pixels = ui.ctx().pixels_per_point();
+    let side = rect.width();
     let cell = ((side * pixels / total).floor() / pixels).max(1.0 / pixels);
     let origin = rect.center() - vec2(cell * n as f32, cell * n as f32) / 2.0;
     let origin = egui::pos2(
@@ -59,7 +82,6 @@ pub fn show(ui: &mut Ui, text: &str, side: f32, label: &str) -> Response {
             x += run;
         }
     }
-    response
 }
 
 #[cfg(test)]

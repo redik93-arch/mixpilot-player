@@ -35,7 +35,7 @@ fn the_editor_course_stays_in_the_window() {
         [Request::Lessons],
         "окно ведёт курс само и спрашивает его уроки, страница не нужна"
     );
-    assert!(test.shows("MixPilot · Звукоредактор"));
+    assert_eq!(test.mode(), "Звукоредактор");
     test.state(editor(2), Value::Null);
     assert!(
         !test.window.state().quitting(),
@@ -89,7 +89,7 @@ fn choosing_the_editor_course_again_brings_it_back_to_the_window() {
         !test.requests().contains(&Request::Call(Call::OpenPage)),
         "«Звукоредактор» выбрали снова — курс снова в окне"
     );
-    assert!(test.shows("MixPilot · Звукоредактор"));
+    assert_eq!(test.mode(), "Звукоредактор");
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn the_stand_stays_in_the_window() {
         [Request::Lessons],
         "окно на стартовом экране стенда, страница не нужна"
     );
-    assert!(test.shows("со стендом Ui24R"));
+    assert_eq!(test.mode(), "Со стендом");
     test.state(stand(2), Value::Null);
     assert!(
         !test.window.state().quitting(),
@@ -146,7 +146,7 @@ fn after_changing_the_mode_the_stand_is_in_the_window_again() {
     test.state(status_with(json!({ "mode": null, "windows": 1 })), Value::Null);
     test.requests();
     test.state(stand(1), Value::Null);
-    assert!(test.shows("со стендом Ui24R"), "стенд снова в окне");
+    assert_eq!(test.mode(), "Со стендом", "стенд снова в окне");
     assert!(
         !test.requests().contains(&Request::Call(Call::OpenPage)),
         "страницу больше не просят"

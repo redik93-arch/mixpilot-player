@@ -1,5 +1,5 @@
 //! Что окно ученика умеет дома кроме урока, как страница ученика: обновление программы, записи
-//! уроков по сети, пульт на планшете (QR-код адреса и прямое подключение), «Проверить стенд» и
+//! уроков по сети, пульт на планшете (QR-код адреса и прямое подключение), «Проверить компьютер» и
 //! «Сообщить о проблеме». Программу играет сам тест.
 
 mod common;
@@ -159,7 +159,13 @@ fn missing_records_are_offered_and_downloaded() {
         "само второй раз не открывается"
     );
     test.click("Записи уроков: ошибка");
-    assert!(test.shows_part("сервер записей не отвечает"));
+    // ошибка — в плитке «Записи уроков» на стартовом экране и в открывшемся окне
+    assert!(
+        test.window
+            .query_all_by_label_contains("сервер записей не отвечает")
+            .count()
+            >= 2
+    );
     test.click("Проверить ещё раз");
     assert_eq!(test.requests(), [Request::Call(Call::CheckMedia)]);
 }
@@ -316,10 +322,14 @@ fn line(id: &str, group: &str, title: &str, status: &str, detail: &str) -> Check
 #[test]
 fn the_self_check_runs_in_the_window() {
     let mut test = at_start(None);
-    test.click("Проверить стенд");
+    test.click("Проверить компьютер");
     assert_eq!(test.requests(), [Request::SelfCheck, Request::Latency]);
-    assert!(test.shows("Проверка стенда"));
-    assert!(disabled(&test, "повторить"), "пока проверка идёт");
+    // дома проверяется компьютер
+    assert!(
+        test.shows_some("Проверка компьютера"),
+        "в верхней строке и на экране"
+    );
+    assert!(disabled(&test, "Проверить ещё раз"), "пока проверка идёт");
     test.arrive(vec![
         Event::Check(CheckEvent::Total(10)),
         Event::Check(CheckEvent::Stage("пульт".into())),
@@ -362,7 +372,7 @@ fn the_self_check_runs_in_the_window() {
     assert!(test.shows("ошибок нет, 1 замечание"));
     assert!(test.shows("→ Подними громкость в Windows"));
     assert!(test.shows_part("проверено за 6,4 с"));
-    assert!(!disabled(&test, "повторить"));
+    assert!(!disabled(&test, "Проверить ещё раз"));
 
     // что-то не так — обращение с итогом этой проверки
     test.click("Сообщить о проблеме с итогом проверки");
@@ -378,16 +388,62 @@ fn the_self_check_runs_in_the_window() {
     assert!(test.shows("Итог проверки стенда"));
     test.click("Отмена");
 
-    // повторить: строки прошлой проверки уходят
-    test.click("повторить");
+    // проверить ещё раз: строки прошлой проверки уходят
+    test.click("Проверить ещё раз");
     assert_eq!(test.requests(), [Request::SelfCheck, Request::Latency]);
     assert!(!test.shows("Пульт на связи"));
     test.arrive(vec![Event::Check(CheckEvent::Failed(
         "нет связи с программой MixPilot — она остановилась".into(),
     ))]);
     assert!(test.shows("нет связи с программой MixPilot — она остановилась"));
-    test.click("закрыть");
+    test.click("← Назад");
     assert!(test.shows("Начать урок"));
+}
+
+#[test]
+fn a_failed_check_comes_first_with_its_fix() {
+    let mut test = at_start(None);
+    test.click("Проверить компьютер");
+    test.requests();
+    let mut media_line = line(
+        "media",
+        "Уроки",
+        "Записи уроков",
+        "fail",
+        "нет 14 файлов (1,5 ГБ)",
+    );
+    media_line.advice = Some("Скачай записи уроков".into());
+    test.arrive(vec![Event::Check(CheckEvent::Done(CheckResult {
+        at: "2026-12-07T10:00:00Z".into(),
+        ms: 1000.0,
+        items: vec![
+            line("mixer", "Пульт", "Пульт на связи", "ok", "виртуальный пульт"),
+            line(
+                "device",
+                "Звук",
+                "Устройство вывода",
+                "warn",
+                "громкость Windows 20 %",
+            ),
+            media_line,
+        ],
+    }))]);
+    assert!(test.shows_part("1 ошибка — урок начинать рано"));
+    // «Исправить»: ошибка, потом замечание; что в порядке — ниже
+    let top = |label: &str| test.window.get_by_label(label).rect().top();
+    let fail = top("Записи уроков: ошибка — нет 14 файлов (1,5 ГБ)");
+    let warn = top("Устройство вывода: внимание — громкость Windows 20 %");
+    let ok = top("Пульт на связи: ок — виртуальный пульт");
+    assert!(fail < warn && warn < ok, "{fail} {warn} {ok}");
+    // записи уроков можно скачать прямо отсюда: окно о записях закрыли «Позже» — кнопка
+    // открывает его снова
+    test.state(status_with(json!({ "media": media("idle") })), Value::Null);
+    if test.shows("Не хватает записей для уроков") {
+        test.click("Позже");
+    }
+    assert!(!test.shows("Не хватает записей для уроков"));
+    test.click("Скачать записи уроков");
+    assert!(test.shows("Не хватает записей для уроков"));
 }
 
 #[test]

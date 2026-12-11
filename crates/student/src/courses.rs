@@ -120,11 +120,13 @@ pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &
     }
     let lessons = app.lessons.all();
     theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        .inner_margin(egui::Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Задания из курсов MChat").font(theme::strong(15.0)));
+                ui.label(
+                    RichText::new("Задания из курсов MChat").font(theme::strong(crate::screens::TILE_TITLE)),
+                );
                 let at = if state.checking {
                     "обновляю…".to_string()
                 } else {

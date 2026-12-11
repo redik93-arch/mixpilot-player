@@ -600,7 +600,7 @@ fn the_tools_at_home() {
     shoot(&mut test, "19-записи-уроков.png");
     test.click("Позже");
     test.state(tools_status(hotspot_state("on", json!({}))), Value::Null);
-    test.window.get_by_label("Проверить стенд").scroll_to_me();
+    test.window.get_by_label("Проверить компьютер").scroll_to_me();
     test.window.run_steps(3);
     shoot(&mut test, "20-старт-пульт-на-планшете.png");
 
@@ -615,7 +615,7 @@ fn the_tools_at_home() {
     shoot(&mut test, "22-прямое-подключение-без-адресов.png");
     test.click("Готово");
 
-    test.click("Проверить стенд");
+    test.click("Проверить компьютер");
     let line =
         |id: &str, group: &str, title: &str, status: &str, detail: &str, advice: Option<&str>| CheckItem {
             id: id.into(),
@@ -733,7 +733,7 @@ fn radio_trainer(size: Vec2) -> Test {
     test.hello(home_status(), Value::Null, Value::Null);
     test.requests();
     test.arrive(vec![lessons_event()]);
-    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    test.click("Радиосистемы — тренажёр радиомикрофонов");
     assert_eq!(test.requests(), [Request::RfPack]);
     test.arrive(vec![Event::RfPack(Ok(mixpilot_rf::pack::example()))]);
     test
@@ -797,7 +797,7 @@ fn the_radio_trainer() {
     let mut test = window_sized(None, Vec2::new(1280.0, 800.0), 1.0);
     test.hello(home_status(), Value::Null, Value::Null);
     test.arrive(vec![lessons_event()]);
-    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    test.click("Радиосистемы — тренажёр радиомикрофонов");
     test.arrive(vec![Event::RfPack(Err("ответ 404".into()))]);
     shoot(&mut test, "48-радиосистемы-не-открылся.png");
 }
@@ -825,9 +825,12 @@ fn channel_panel(size: Vec2, scale: f32) -> Test {
 fn the_channel_panel() {
     let mut test = channel_panel(Vec2::new(1280.0, 800.0), 1.0);
     shoot(&mut test, "49-панель-канала-ноутбук.png");
-    test.window.get_by_label("Канал: панорама").scroll_to_me();
-    test.window.run_steps(4);
+    test.click("Посылы");
     shoot(&mut test, "50-панель-канала-посылы.png");
+    test.click("Компрессор");
+    shoot(&mut test, "50б-панель-канала-компрессор.png");
+    test.click("Гейт");
+    shoot(&mut test, "50в-панель-канала-гейт.png");
 
     let mut test = channel_panel(Vec2::new(1700.0, 1000.0), 1.0);
     shoot(&mut test, "51-панель-канала-широкое.png");
@@ -852,12 +855,103 @@ fn the_lesson_report() {
     done["checks"][4]["status"] = json!("skipped");
     test.state(
         status_with(json!({ "lesson": "probe-1", "session": "finished" })),
-        done,
+        done.clone(),
     );
     let summary = serde_json::from_value(common::report_summary()).unwrap();
     test.arrive(vec![Event::Summary(Ok(summary))]);
     shoot(&mut test, "53-отчёт-урока.png");
-    test.window.get_by_label("Пульт в конце урока").scroll_to_me();
-    test.window.run_steps(4);
-    shoot(&mut test, "54-отчёт-уровни-и-пульт.png");
+    test.click("Уровни по метрам");
+    shoot(&mut test, "54-отчёт-уровни.png");
+    test.click("Пульт в конце урока");
+    shoot(&mut test, "54б-отчёт-пульт.png");
+    // 1280×800 при 150 %: итоги над отчётом, одной прокруткой
+    let mut test = window_sized(None, Vec2::new(853.0, 533.0), 1.5);
+    let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
+    test.hello(status, lesson(), session("running", 1, 52.0));
+    test.state(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        done,
+    );
+    let summary = serde_json::from_value(common::report_summary()).unwrap();
+    test.arrive(vec![Event::Summary(Ok(summary))]);
+    shoot(&mut test, "54в-отчёт-150-процентов.png");
+}
+
+/// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):
+/// оркестр, ритм-группа, четыре вокала, хор, рояль, реверберация и мастер.
+fn thirteen_channels() -> Value {
+    let names = [
+        "Оркестр L",
+        "Оркестр R",
+        "Барабаны",
+        "Бас",
+        "Гитара",
+        "Вокал 1",
+        "Вокал 2",
+        "Вокал 3",
+        "Вокал 4",
+        "Хор L",
+        "Хор R",
+        "Рояль L",
+        "Рояль R",
+    ];
+    let channels: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let quiet = matches!(k, 9 | 10);
+            json!({
+                "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
+                "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
+                "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
+                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
+                "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
+                "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
+                "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
+            })
+        })
+        .collect();
+    json!({
+        "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
+        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 }],
+        "channels": channels,
+    })
+}
+
+/// Урок на 13 каналах размером `size` при масштабе `scale`: идёт второй шаг.
+fn on_thirteen_channels(size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    test.message(json!({
+        "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": thirteen_channels(),
+    }));
+    test.message(json!({ "type": "pos", "pos": 52.0, "play": true }));
+    test
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_lesson_on_thirteen_channels() {
+    let mut test = on_thirteen_channels(Vec2::new(1280.0, 800.0), 1.0);
+    shoot(&mut test, "55-урок-13-каналов-1280x800.png");
+    test.click("Вокал 2: панель канала");
+    test.message(common::channel_detail(7));
+    shoot(&mut test, "56-урок-13-каналов-панель-EQ.png");
+
+    // ноутбук 1920×1080 при 150 %
+    let mut test = on_thirteen_channels(Vec2::new(1280.0, 720.0), 1.5);
+    shoot(&mut test, "57-урок-13-каналов-1280x720.png");
+    test.click("Вокал 2: панель канала");
+    test.message(common::channel_detail(7));
+    test.click("Компрессор");
+    shoot(&mut test, "58-урок-13-каналов-1280x720-компрессор.png");
+
+    // ноутбук 1280×800 при 150 %: видео свёрнуто, шаг и пульт на местах
+    let mut test = on_thirteen_channels(Vec2::new(853.0, 533.0), 1.5);
+    shoot(&mut test, "59-урок-13-каналов-853x533.png");
+    test.click("Показать видео");
+    shoot(&mut test, "60-урок-13-каналов-853x533-видео.png");
 }

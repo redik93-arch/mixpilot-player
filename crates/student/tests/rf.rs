@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Ссылка на тренажёр на стартовом экране.
-const LINK: &str = "Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3";
+const LINK: &str = "Радиосистемы — тренажёр радиомикрофонов";
 const WAITING: &str = "Жду площадки тренажёра от программы MixPilot…";
 
 /// Окно дома на стартовом экране, размером `size`.
@@ -70,7 +70,7 @@ fn value(test: &Test, label: &str) -> f64 {
 #[test]
 fn opens_in_the_window_with_the_pack_from_the_program() {
     let mut test = trainer(None);
-    assert!(test.shows("Радиосистемы"));
+    assert!(test.shows_some("Радиосистемы"));
     assert!(test.shows("Sennheiser ew 500 G3 · диапазон B (626–668 МГц) · Учебный зал"));
     assert!(test.shows_part("Рэк: четыре базы EM 500 G3"));
     assert!(test.shows("В руках"));

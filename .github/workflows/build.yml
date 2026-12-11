@@ -6,7 +6,8 @@
 #   отрисовка и выкладывает артефактом mixpilot-editor-screens: на них можно посмотреть, не
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
 #   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
-#   окна) и выкладывается артефактом mixpilot-editor-windows. В выпуск плеера редактор не идёт.
+#   окна) и выкладывается артефактом mixpilot-editor-windows — с именем «MixPilot Studio» и значком
+#   в файле. В выпуск плеера редактор не идёт.
 # - Окно ученика: снимки его экранов выкладываются артефактом mixpilot-student-screens, готовый
 #   exe — с именем «MixPilot» и значком в файле — артефактом mixpilot-student-windows: его кладёт
 #   в комплект MixPilot. В выпуск плеера окно не идёт.
@@ -146,6 +147,13 @@ jobs:
           }
           Invoke-Editor '--version' 60
           Invoke-Editor '--smoke' 240
+          # Имя в файле программы: по нему диспетчер задач называет редактор «MixPilot Studio»,
+          # а проводник показывает его значок (build.rs редактора).
+          $info = (Get-Item $exe).VersionInfo
+          "описание: $($info.FileDescription) · продукт: $($info.ProductName) · версия: $($info.ProductVersion) · файл: $($info.OriginalFilename)"
+          if ($info.FileDescription -ne 'MixPilot Studio' -or $info.ProductName -ne 'MixPilot Studio') {
+            throw "в mixpilot-editor.exe нет имени «MixPilot Studio»: диспетчер задач назовёт редактор по имени файла"
+          }
 
       # Окно ученика без программы MixPilot только ждёт связи, поэтому здесь проверяется, что exe
       # собрался и запускается. Окна консоли у него тоже нет: вывод берём из файла.
