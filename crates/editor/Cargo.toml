@@ -1,6 +1,6 @@
 [package]
 name = "mixpilot-editor"
-description = "Редактор звука MixPilot: лента с дорожками, монтаж, уроки"
+description = "MixPilot Studio — редактор звука MixPilot: лента с дорожками, монтаж, уроки"
 version = "0.1.0-alpha.1"
 edition.workspace = true
 license.workspace = true
@@ -40,6 +40,11 @@ serde_json = { workspace = true }
 # Окна выбора файла. Только Windows: на других системах редактор открывает файлы из командной строки.
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }
+
+[build-dependencies]
+# Имя «MixPilot Studio» и значок в файле программы для Windows (build.rs): ресурсы собирает rc.exe
+# из Windows SDK, а при сборке из Linux — windres из MinGW.
+winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }

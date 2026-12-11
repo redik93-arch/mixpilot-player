@@ -1,5 +1,6 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
 
+use crate::anchor;
 use crate::drag::{length_text, Grip, Held};
 use crate::editor::{db_text, Editor};
 use crate::media::{Spectrum, Wave};
@@ -25,6 +26,7 @@ use mixpilot_editor_core::{
     MarkerId, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
+use mixpilot_editor_lesson::Anchor;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -353,6 +355,16 @@ fn flag_text(marker: &Marker, number: usize) -> String {
     } else {
         short_name(&marker.name)
     }
+}
+
+/// Флажок региона правее флажков маркеров, на которые он лёг бы: `taken` — они, слева направо.
+fn clear_of(mut flag: Rect, taken: &[Rect]) -> Rect {
+    for other in taken {
+        if other.left() < flag.right() && other.right() > flag.left() {
+            flag = flag.translate(vec2(other.right() + 1.0 - flag.left(), 0.0));
+        }
+    }
+    flag
 }
 
 /// Над чем открыто меню правой кнопки.
@@ -727,7 +739,7 @@ pub(crate) fn mute_button(
     track: &Track,
     size: egui::Vec2,
     name: Option<String>,
-) {
+) -> Response {
     let mut mute = Button::new(toggle_text("M", track.mute, theme::text())).min_size(size);
     if track.mute {
         mute = mute.fill(theme::mute_on());
@@ -744,6 +756,7 @@ pub(crate) fn mute_button(
     if response.clicked() {
         editor.set_track_mute(track.id, !track.mute);
     }
+    response
 }
 
 /// Кнопка S дорожки: соло. `name` — как у кнопки M.
@@ -753,7 +766,7 @@ pub(crate) fn solo_button(
     track: &Track,
     size: egui::Vec2,
     name: Option<String>,
-) {
+) -> Response {
     let mut solo = Button::new(toggle_text("S", track.solo, theme::ink())).min_size(size);
     if track.solo {
         solo = solo.fill(theme::solo_on());
@@ -770,6 +783,7 @@ pub(crate) fn solo_button(
     if response.clicked() {
         editor.set_track_solo(track.id, !track.solo);
     }
+    response
 }
 
 /// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
@@ -780,7 +794,7 @@ pub(crate) fn effects_button(
     track: &Track,
     size: egui::Vec2,
     name: String,
-) {
+) -> Response {
     let open = editor.effects_track() == Some(track.id);
     let active = track.has_active_effects();
     let mut button = Button::new(toggle_text("FX", active && !open, theme::text())).min_size(size);
@@ -816,6 +830,7 @@ pub(crate) fn effects_button(
     if response.clicked() {
         editor.toggle_effects(track.id);
     }
+    response
 }
 
 /// Цвет каждого уровня спектрограммы: от тёмного фона через фиолетовый и красный к светло-жёлтому.
@@ -1169,6 +1184,12 @@ impl Timeline {
         } = places(full);
 
         editor.lane_width = ruler.width().max(1.0) as f64;
+        // места ленты для подсказок урока
+        let ctx = ui.ctx().clone();
+        anchor::mark(&ctx, Anchor::Ruler, ruler);
+        anchor::mark(&ctx, Anchor::Master, master);
+        anchor::mark(&ctx, Anchor::Tracks, body);
+        anchor::mark(&ctx, Anchor::Scrollbar, bar);
         // дорожку, громкость или панораму которой тянут или набирают, удалили посреди жеста
         // (например, отменой): число бросается, иначе оно записалось бы, когда дорожка вернётся
         let project = editor.project();
@@ -1779,7 +1800,34 @@ impl Timeline {
             Held::Item(..) => None,
         });
         let mut wish = None;
-        for (number, marker) in project.markers.iter().enumerate() {
+        let flag_of = |x: f32, text: &Galley| {
+            Rect::from_min_size(
+                pos2(x, band.top() + 2.0),
+                vec2(text.size().x + 8.0, MARKER_BAND - 3.0),
+            )
+        };
+        // сначала регионы, потом маркеры: флажок маркера лежит поверх полосы региона, и щелчок
+        // по нему достаётся маркеру, даже когда регион начинается там же, где маркер
+        let (regions, plain): (Vec<_>, Vec<_>) = project
+            .markers
+            .iter()
+            .enumerate()
+            .partition(|(_, marker)| marker.is_region());
+        // флажки маркеров, слева направо. Флажок региона, который лёг бы на них, стоит правее:
+        // иначе подписи наползают друг на друга, а регион от маркера к маркеру — обычное дело
+        let mut taken: Vec<Rect> = plain
+            .iter()
+            .map(|&(number, marker)| {
+                let text = painter.layout_no_wrap(
+                    flag_text(marker, number),
+                    FontId::proportional(10.5),
+                    theme::window(),
+                );
+                flag_of(screen_x(rect, &view, marker.pos), &text)
+            })
+            .collect();
+        taken.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        for (number, marker) in regions.into_iter().chain(plain) {
             let x = screen_x(rect, &view, marker.pos);
             if let Some(end) = marker.end {
                 // регион: полоса во всю свою длину
@@ -1801,12 +1849,12 @@ impl Timeline {
                 FontId::proportional(10.5),
                 theme::window(),
             );
-            let flag = Rect::from_min_size(
-                pos2(x, band.top() + 2.0),
-                vec2(galley.size().x + 8.0, MARKER_BAND - 3.0),
-            );
-            // у региона ручка — вся его полоса вместе с флажком
             let region = marker.is_region();
+            let mut flag = flag_of(x, &galley);
+            if region {
+                flag = clear_of(flag, &taken);
+            }
+            // у региона ручка — вся его полоса вместе с флажком
             let grip = match marker.end {
                 Some(end) => flag.union(Rect::from_min_max(
                     pos2(x, flag.top()),
@@ -2143,6 +2191,10 @@ impl Timeline {
                         ui.allocate_exact_size(vec2(ui.available_width(), LANE_HEIGHT), Sense::hover());
                     let header = Rect::from_min_max(row.min, pos2(row.left() + HEADER_WIDTH, row.bottom()));
                     let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
+                    if index == 0 {
+                        anchor::mark_in(ui, Anchor::Track, header);
+                        anchor::mark_in(ui, Anchor::Lane, lane);
+                    }
                     self.lane(ui, editor, project, index, track, lane);
                     self.header(ui, editor, index, track, header);
                     let mut bottom = row.bottom();
@@ -2214,11 +2266,9 @@ impl Timeline {
                 .layout(Layout::top_down(Align::Min)),
         );
         let hint = "Новая пустая дорожка (Ctrl+T). Двойной щелчок по пустому месту под дорожками — тоже";
-        if child
-            .add(Button::new("+ Новая дорожка"))
-            .on_hover_text(hint)
-            .clicked()
-        {
+        let button = child.add(Button::new("+ Новая дорожка")).on_hover_text(hint);
+        anchor::mark_in(&child, Anchor::NewTrack, button.rect);
+        if button.clicked() {
             editor.add_track(true);
         }
     }
@@ -2385,16 +2435,25 @@ impl Timeline {
         let mut first = child(ui, row(0.0), "header-name");
         let size = vec2(ROW, ROW);
         let buttons = 2.0 * ROW + 26.0 + 3.0 * 4.0;
+        // подсказки урока показывают на части панели первой дорожки
+        let marked = index == 0;
+        let name = Rect::from_min_size(first.cursor().min, vec2(inner.width() - buttons, ROW));
         self.track_name(&mut first, editor, index, track, inner.width() - buttons);
-        mute_button(&mut first, editor, track, size, None);
-        solo_button(&mut first, editor, track, size, None);
-        effects_button(
+        let mute = mute_button(&mut first, editor, track, size, None);
+        let solo = solo_button(&mut first, editor, track, size, None);
+        let fx = effects_button(
             &mut first,
             editor,
             track,
             vec2(26.0, ROW),
             format!("Эффекты дорожки {}", index + 1),
         );
+        if marked {
+            anchor::mark_in(&first, Anchor::TrackName, name);
+            anchor::mark_in(&first, Anchor::Mute, mute.rect);
+            anchor::mark_in(&first, Anchor::Solo, solo.rect);
+            anchor::mark_in(&first, Anchor::Fx, fx.rect);
+        }
 
         // ползунок громкости, громкость числом и ручка панорамы
         let mut second = child(ui, row(1.0), "header-gain");
@@ -2404,6 +2463,7 @@ impl Timeline {
             _ => track.gain_db,
         };
         let width = inner.width() - GAIN_FIELD - KNOB - 2.0 * 6.0;
+        let volume = Rect::from_min_size(second.cursor().min, vec2(width + 6.0 + GAIN_FIELD, ROW));
         let gain = self.gain_slider(
             &mut second,
             editor,
@@ -2413,7 +2473,12 @@ impl Timeline {
             format!("Ползунок громкости дорожки {}", index + 1),
         );
         self.gain_field(&mut second, editor, index, track, gain);
+        let knob = Rect::from_min_size(second.cursor().min, vec2(KNOB, KNOB));
         let pan = self.pan_knob(&mut second, editor, index, track);
+        if marked {
+            anchor::mark_in(&second, Anchor::Volume, volume);
+            anchor::mark_in(&second, Anchor::Pan, knob);
+        }
 
         // огибающая, панорама числом, цифра пика
         let mut third = child(ui, row(2.0), "header-envelope");
@@ -2450,11 +2515,17 @@ impl Timeline {
             info.current_text_value = Some(text.clone());
             info
         });
+        if marked {
+            anchor::mark_in(&third, Anchor::Envelope, response.rect);
+        }
         if response.clicked() {
             editor.toggle_envelope(track.id);
         }
         self.track_pan(&mut third, editor, index, track, pan);
-        self.track_meter(ui, editor, index, track, rect, row(2.0));
+        let meter = self.track_meter(ui, editor, index, track, rect, row(2.0));
+        if marked {
+            anchor::mark_in(ui, Anchor::Meter, meter);
+        }
     }
 
     /// Громкость дорожки числом рядом с её ползунком. Его тянут в сторону или щёлкают и набирают
@@ -2625,7 +2696,7 @@ impl Timeline {
         track: &Track,
         rect: Rect,
         row: Rect,
-    ) {
+    ) -> Rect {
         let channels = editor.meters().track(track.id);
         let column = Rect::from_min_max(
             pos2(rect.right() - METER_STRIP + 3.0, rect.top() + 8.0),
@@ -2643,6 +2714,8 @@ impl Timeline {
             format!("Пик дорожки {}", index + 1),
             Align2::RIGHT_CENTER,
         );
+        // столбики и цифра пика: так индикатор и показывает подсказка урока
+        column.union(number)
     }
 
     /// Панорама дорожки числом рядом с кнопкой огибающей: куда в стерео уходит её звук. Её
@@ -3206,6 +3279,8 @@ impl Timeline {
             "Заглушить мастер: весь звук проекта"
         };
         let response = child.add(mute).on_hover_text(hint);
+        anchor::mark(ui.ctx(), Anchor::MasterMute, response.rect);
+        anchor::mark(ui.ctx(), Anchor::MasterMeter, meter.union(numbers));
         // у каждой дорожки своя кнопка M: эту экранный диктор и тесты зовут по имени мастера
         response.widget_info(|| WidgetInfo::selected(Role::Button, true, master.mute, "M мастера"));
         if response.clicked() {
@@ -3214,6 +3289,11 @@ impl Timeline {
 
         let typed = self.master_drag.unwrap_or(master.gain_db);
         let width = child.available_width() - GAIN_FIELD - 6.0;
+        anchor::mark(
+            ui.ctx(),
+            Anchor::MasterVolume,
+            Rect::from_min_size(child.cursor().min, vec2(width.max(24.0) + 6.0 + GAIN_FIELD, ROW)),
+        );
         let gain = self.gain_slider(
             &mut child,
             editor,
@@ -3622,7 +3702,7 @@ impl Timeline {
             .button("Нормализовать")
             .on_hover_text(
                 "Громкость элемента станет такой, что его пик встанет на −1 дБFS. Несколько \
-                 элементов сразу: выделите их, «Правка» → «Нормализовать»",
+                 элементов сразу: выделите их, «Элемент» → «Нормализовать»",
             )
             .clicked()
         {
@@ -4523,6 +4603,27 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_region_flag_stands_after_the_marker_flags_it_would_cover() {
+        let flag = |left: f32, width: f32| Rect::from_min_size(pos2(left, 2.0), vec2(width, 17.0));
+        // регион начинается на маркере: его флажок сразу за флажком маркера
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(100.0, 90.0)]),
+            flag(191.0, 60.0)
+        );
+        // за ним вплотную другой маркер: флажок региона уходит и за него
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(100.0, 90.0), flag(200.0, 40.0)]),
+            flag(241.0, 60.0)
+        );
+        // маркеры в стороне флажок региона не двигают
+        assert_eq!(
+            clear_of(flag(100.0, 60.0), &[flag(20.0, 70.0), flag(170.0, 40.0)]),
+            flag(100.0, 60.0)
+        );
+        assert_eq!(clear_of(flag(100.0, 60.0), &[]), flag(100.0, 60.0));
+    }
 
     /// Полоса огибающей в 84 точки высотой: шкала от +12 до −24 дБ занимает 68 точек между
     /// отступами, 100 точек экрана на секунду.

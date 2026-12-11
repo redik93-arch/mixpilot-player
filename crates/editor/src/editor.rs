@@ -560,7 +560,7 @@ impl Editor {
     /// Заголовок окна. Звёздочка — есть несохранённые правки.
     pub fn title(&self) -> String {
         let mark = if self.session.is_dirty() { "*" } else { "" };
-        format!("{}{mark} — Редактор MixPilot", self.project_name())
+        format!("{}{mark} — MixPilot Studio", self.project_name())
     }
 
     /// Частота проекта и его длина: строка для угла окна.

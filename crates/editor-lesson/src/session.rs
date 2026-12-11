@@ -15,7 +15,7 @@
 //! - проект поменяли после готового файла — его проверки ждут новой кнопки «Проверить».
 
 use crate::checks::{describe_target, evaluate, ActionDone, Context, RenderOutcome, Seen, Verdict};
-use crate::lesson::{Lesson, Question, Severity, Slide, When};
+use crate::lesson::{Anchor, Lesson, Question, Severity, Slide, When};
 use crate::report::measure_summary;
 use crate::stamp;
 use mixpilot_editor_audio::Measure;
@@ -221,6 +221,8 @@ pub struct StepState {
     pub text: String,
     pub theory: Option<String>,
     pub slides: Vec<Slide>,
+    /// У какого места окна всплывает задание, когда урок идёт подсказками.
+    pub anchor: Option<Anchor>,
     /// Мини-тест после задания.
     pub quiz: Option<QuizState>,
     pub status: StepStatus,
@@ -444,8 +446,10 @@ impl LessonSession {
                     .map(|slide| Slide {
                         image: slide.image.clone(),
                         text: fill(&slide.text),
+                        anchor: slide.anchor,
                     })
                     .collect(),
+                anchor: step.anchor,
                 quiz: QuizState::new(&step.quiz),
                 status: if index == 0 {
                     StepStatus::Active

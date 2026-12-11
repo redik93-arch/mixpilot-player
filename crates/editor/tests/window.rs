@@ -502,7 +502,7 @@ fn a_dropped_project_or_recording_opens() {
     settle(&mut harness);
     assert!(!harness.state().asking());
     assert_eq!(items(&harness), 1);
-    assert_eq!(harness.state().editor.title(), "проект — Редактор MixPilot");
+    assert_eq!(harness.state().editor.title(), "проект — MixPilot Studio");
 
     // а с несохранёнными правками сначала вопрос
     harness.state_mut().editor.add_marker();

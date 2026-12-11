@@ -6,9 +6,12 @@
 //! сам проект с отменой и сохранением живёт в `mixpilot-editor-core`.
 //!
 //! Урок: [`lesson::LessonRun`] связывает ход занятия из `mixpilot-editor-lesson` с открытым
-//! проектом, экспортом и папкой ученика, тоже без окна. Его показывает панель [`pane::Pane`].
+//! проектом, экспортом и папкой ученика, тоже без окна. Его показывает панель [`pane::Pane`],
+//! а урок-знакомство с окном — подсказки у мест окна, которые отмечает [`anchor`].
 
+pub mod anchor;
 pub mod app;
+pub mod ask;
 pub mod autosave;
 pub mod collect;
 pub mod commands;
@@ -16,6 +19,7 @@ pub mod dialogs;
 pub mod drag;
 pub mod editor;
 pub mod effects;
+pub mod icon;
 pub mod lesson;
 pub mod media;
 pub mod meters;
