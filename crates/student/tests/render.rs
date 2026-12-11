@@ -600,7 +600,7 @@ fn the_tools_at_home() {
     shoot(&mut test, "19-записи-уроков.png");
     test.click("Позже");
     test.state(tools_status(hotspot_state("on", json!({}))), Value::Null);
-    test.window.get_by_label("Проверить стенд").scroll_to_me();
+    test.window.get_by_label("Проверить компьютер").scroll_to_me();
     test.window.run_steps(3);
     shoot(&mut test, "20-старт-пульт-на-планшете.png");
 
@@ -615,7 +615,7 @@ fn the_tools_at_home() {
     shoot(&mut test, "22-прямое-подключение-без-адресов.png");
     test.click("Готово");
 
-    test.click("Проверить стенд");
+    test.click("Проверить компьютер");
     let line =
         |id: &str, group: &str, title: &str, status: &str, detail: &str, advice: Option<&str>| CheckItem {
             id: id.into(),
@@ -733,7 +733,7 @@ fn radio_trainer(size: Vec2) -> Test {
     test.hello(home_status(), Value::Null, Value::Null);
     test.requests();
     test.arrive(vec![lessons_event()]);
-    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    test.click("Радиосистемы — тренажёр радиомикрофонов");
     assert_eq!(test.requests(), [Request::RfPack]);
     test.arrive(vec![Event::RfPack(Ok(mixpilot_rf::pack::example()))]);
     test
@@ -797,7 +797,7 @@ fn the_radio_trainer() {
     let mut test = window_sized(None, Vec2::new(1280.0, 800.0), 1.0);
     test.hello(home_status(), Value::Null, Value::Null);
     test.arrive(vec![lessons_event()]);
-    test.click("Радиосистемы — тренажёр настройки радиомикрофонов ew 500 G3");
+    test.click("Радиосистемы — тренажёр радиомикрофонов");
     test.arrive(vec![Event::RfPack(Err("ответ 404".into()))]);
     shoot(&mut test, "48-радиосистемы-не-открылся.png");
 }

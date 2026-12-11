@@ -68,7 +68,10 @@ fn a_reaper_lesson_runs_in_the_window() {
         "шаг в строке шагов и заголовок шага"
     );
     assert!(test.shows("Шаг 1 из 3 · Обучение · 1. Монтаж"));
-    assert!(test.shows("Аня · Монтаж: склейка"), "в строке состояния");
+    assert!(
+        test.shows_some("Аня") && test.shows_some("Монтаж: склейка"),
+        "путь в верхней строке"
+    );
     assert!(test.shows("обучение · шаг 1 из 3"));
     assert!(test.shows("Начало у маркера «начало»"));
     assert!(test.shows("Без тишины в конце · мягкая"));

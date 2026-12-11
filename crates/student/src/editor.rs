@@ -454,17 +454,6 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
             .wrap(),
         );
         ui.add_space(8.0);
-        if status.modes.len() > 1 {
-            flow(ui, |ui| {
-                part(ui, "Сегодня: ");
-                bold(ui, "звукоредактор");
-                part(ui, " · ");
-                if link(ui, "сменить режим", connected && !saving && !busy && !open) {
-                    actions.push(Action::PickMode(None));
-                }
-            });
-            ui.add_space(2.0);
-        }
         app_line(app, ui, open, actions);
         ui.add_space(2.0);
         state_line(ui, status);

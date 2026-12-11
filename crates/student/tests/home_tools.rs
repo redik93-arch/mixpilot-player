@@ -1,5 +1,5 @@
 //! Что окно ученика умеет дома кроме урока, как страница ученика: обновление программы, записи
-//! уроков по сети, пульт на планшете (QR-код адреса и прямое подключение), «Проверить стенд» и
+//! уроков по сети, пульт на планшете (QR-код адреса и прямое подключение), «Проверить компьютер» и
 //! «Сообщить о проблеме». Программу играет сам тест.
 
 mod common;
@@ -159,7 +159,13 @@ fn missing_records_are_offered_and_downloaded() {
         "само второй раз не открывается"
     );
     test.click("Записи уроков: ошибка");
-    assert!(test.shows_part("сервер записей не отвечает"));
+    // ошибка — в плитке «Записи уроков» на стартовом экране и в открывшемся окне
+    assert!(
+        test.window
+            .query_all_by_label_contains("сервер записей не отвечает")
+            .count()
+            >= 2
+    );
     test.click("Проверить ещё раз");
     assert_eq!(test.requests(), [Request::Call(Call::CheckMedia)]);
 }
@@ -316,7 +322,7 @@ fn line(id: &str, group: &str, title: &str, status: &str, detail: &str) -> Check
 #[test]
 fn the_self_check_runs_in_the_window() {
     let mut test = at_start(None);
-    test.click("Проверить стенд");
+    test.click("Проверить компьютер");
     assert_eq!(test.requests(), [Request::SelfCheck, Request::Latency]);
     assert!(test.shows("Проверка стенда"));
     assert!(disabled(&test, "повторить"), "пока проверка идёт");

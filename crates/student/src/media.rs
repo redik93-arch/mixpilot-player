@@ -69,6 +69,31 @@ pub(crate) fn wanted(app: &StudentApp) -> Option<&Media> {
         .filter(|m| m.enabled && (m.phase == "downloading" || m.missing_files > 0 || m.phase == "error"))
 }
 
+/// Записи уроков одной строкой для плитки стартового экрана и надпись её кнопки.
+pub(crate) fn summary(media: &Media) -> (String, &'static str) {
+    if media.phase == "downloading" {
+        (format!("скачиваю: {}%", percent(media)), "Подробнее")
+    } else if media.phase == "error" {
+        (
+            media
+                .error
+                .clone()
+                .unwrap_or_else(|| "записи не скачались".into()),
+            "Подробнее",
+        )
+    } else {
+        let n = media.missing_files;
+        (
+            format!(
+                "не хватает {n} {} · {}",
+                crate::screens::plural(n, "файла", "файлов", "файлов"),
+                size(media.missing_bytes)
+            ),
+            "Скачать",
+        )
+    }
+}
+
 /// Кнопка в строке состояния.
 pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let Some(media) = wanted(app) else {

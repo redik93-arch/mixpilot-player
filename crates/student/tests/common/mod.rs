@@ -5,7 +5,7 @@
 pub mod reaper_lesson;
 
 use egui::{Pos2, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mixpilot_student::app::StudentApp;
 use mixpilot_student::link::{Event, Request, Server, VideoOpener};
@@ -342,6 +342,22 @@ impl Test {
     /// Есть ли в окне надпись, в которой встречается `part`.
     pub fn shows_part(&self, part: &str) -> bool {
         self.window.query_by_label_contains(part).is_some()
+    }
+
+    /// Есть ли в окне хотя бы одна надпись с таким текстом (их может быть несколько: путь в
+    /// верхней строке и заголовок экрана).
+    pub fn shows_some(&self, label: &str) -> bool {
+        self.window.query_all_by_label(label).next().is_some()
+    }
+
+    /// Режим в верхней строке: «Со стендом», «Дома, без пульта», «Звукоредактор». Пусто — режим
+    /// не выбран.
+    pub fn mode(&self) -> String {
+        ["сменить режим", "режим"]
+            .into_iter()
+            .find_map(|label| self.window.query_by_label(label))
+            .and_then(|node| node.accesskit_node().value())
+            .unwrap_or_default()
     }
 }
 

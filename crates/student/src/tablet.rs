@@ -83,69 +83,76 @@ fn part(ui: &mut Ui, text: impl Into<String>, color: Color32) {
     ui.label(RichText::new(text.into()).color(color).size(size));
 }
 
-/// Стартовый экран дома: где открыть пульт, «QR-код адреса» и «Прямое подключение».
+/// Плитка «Планшет» стартового экрана дома: QR-код адреса пульта (щелчок — крупно), адрес и
+/// «Прямое подключение» без роутера.
 pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     let hotspot = status.hotspot.as_ref();
     let on = hotspot.is_some_and(|h| h.phase == "on");
     let ui24 = status.ui24.filter(|u| u.ready);
-    flow(ui, |ui| {
-        let lead = if on {
-            "Пульт — на планшете, подключённом к Wi-Fi этого компьютера: "
-        } else if ui24.is_some() {
-            "Пульт — на планшете в этой же Wi-Fi-сети: "
-        } else {
-            "Пульт: "
-        };
-        part(ui, lead, theme::text_faint());
-        if status.hosts.is_empty() {
-            part(
-                ui,
-                "компьютер пока не подключён ни к одной сети, планшету не к чему подключиться",
-                theme::text_faint(),
-            );
-        }
-        for (k, host) in status.hosts.iter().enumerate() {
-            if k > 0 {
-                part(ui, " или ", theme::text_faint());
-            }
-            code(ui, &mixer_url(status, host), theme::body_size(ui.style()) - 1.5);
-        }
-        match ui24 {
-            Some(ui24) if ui24.clients > 0 => part(
-                ui,
-                format!(" · подключено: {}", ui24.clients),
-                theme::text_faint(),
-            ),
-            Some(_) => {}
-            None => part(
-                ui,
-                " (интерфейс Ui24R появится после node tools\\ui-assets.mjs, см. «Проверить стенд»)",
-                theme::text_faint(),
-            ),
-        }
-        part(ui, ".", theme::text_faint());
-    });
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        let enabled = app.connected;
-        if ui
-            .add_enabled(enabled, Button::new("QR-код адреса").small())
-            .clicked()
-        {
-            actions.push(Action::Tablet(Some(Dialog::Address { host: 0 })));
-        }
-        if let Some(hotspot) = hotspot.filter(|h| h.supported) {
-            let (text, color) = direct_button(hotspot);
-            if ui
-                .add_enabled(enabled, Button::new(RichText::new(text).color(color)).small())
-                .on_hover_text(
-                    "компьютер сам включит точку доступа Wi-Fi, планшет подключится к нему без роутера",
-                )
-                .clicked()
-            {
-                actions.push(Action::DirectConnect);
+    let enabled = app.connected;
+    let first = status.hosts.first().map(|host| mixer_url(status, host));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        if let Some(url) = &first {
+            let response = qr::button(ui, url, 76.0, "QR-код адреса")
+                .on_hover_text("показать QR-код крупно: наведи на него камеру планшета");
+            if response.clicked() && enabled {
+                actions.push(Action::Tablet(Some(Dialog::Address { host: 0 })));
             }
         }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let lead = if on {
+                "Пульт — на планшете, подключённом к Wi-Fi этого компьютера:"
+            } else if ui24.is_some() {
+                "Пульт — на планшете в этой же Wi-Fi-сети:"
+            } else {
+                "Пульт:"
+            };
+            small(ui, lead);
+            if status.hosts.is_empty() {
+                small(
+                    ui,
+                    "компьютер пока не подключён ни к одной сети, планшету не к чему подключиться",
+                );
+            }
+            for host in &status.hosts {
+                code(ui, &mixer_url(status, host), theme::body_size(ui.style()));
+            }
+            if ui24.is_none() {
+                small(
+                    ui,
+                    "интерфейс Ui24R появится после node tools\\ui-assets.mjs, см. «Проверить компьютер»",
+                );
+            }
+            let direct = hotspot.filter(|h| h.supported);
+            let tablets = ui24.filter(|u| u.clients > 0);
+            if direct.is_none() && tablets.is_none() {
+                return;
+            }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(hotspot) = direct {
+                    let (text, color) = direct_button(hotspot);
+                    if ui
+                        .add_enabled(enabled, Button::new(RichText::new(text).color(color)).small())
+                        .on_hover_text(
+                            "компьютер сам включит точку доступа Wi-Fi, планшет подключится к нему без роутера",
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::DirectConnect);
+                    }
+                }
+                if let Some(ui24) = tablets {
+                    ui.label(
+                        RichText::new(format!("подключено: {}", ui24.clients))
+                            .color(theme::ok())
+                            .size(theme::body_size(ui.style()) - 1.5),
+                    );
+                }
+            });
+        });
     });
 }
 
@@ -190,8 +197,10 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let vpn = !hotspot.vpn.is_empty();
-    let (text, color) = match hotspot.phase.as_str() {
+    // на виду — значок и число планшетов, полные слова — для экранного диктора и по наведению
+    let (short, name, color) = match hotspot.phase.as_str() {
         "on" if hotspot.dhcp.as_deref() == Some("broken") => (
+            "нет адресов".to_string(),
             if vpn {
                 "Wi-Fi для планшета: нет адресов, выключи VPN".to_string()
             } else {
@@ -199,14 +208,30 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             },
             theme::warning(),
         ),
-        "on" if hotspot.clients == 0 && vpn => ("Wi-Fi для планшета · 0 · VPN".to_string(), theme::warning()),
-        "on" => (format!("Wi-Fi для планшета · {}", hotspot.clients), theme::ok()),
-        "starting" => ("Wi-Fi для планшета…".to_string(), theme::text_dim()),
-        _ => ("Wi-Fi для планшета: ошибка".to_string(), theme::error()),
+        "on" if hotspot.clients == 0 && vpn => (
+            "0 · VPN".to_string(),
+            "Wi-Fi для планшета · 0 · VPN".to_string(),
+            theme::warning(),
+        ),
+        "on" => (
+            hotspot.clients.to_string(),
+            format!("Wi-Fi для планшета · {}", hotspot.clients),
+            theme::ok(),
+        ),
+        "starting" => (
+            "…".to_string(),
+            "Wi-Fi для планшета…".to_string(),
+            theme::text_dim(),
+        ),
+        _ => (
+            "ошибка".to_string(),
+            "Wi-Fi для планшета: ошибка".to_string(),
+            theme::error(),
+        ),
     };
-    if ui
-        .add(Button::new(RichText::new(text).color(color)).small())
-        .on_hover_text("прямое подключение: точка доступа Wi-Fi этого компьютера для планшета")
+    let hint = format!("{name}\nпрямое подключение: точка доступа Wi-Fi этого компьютера для планшета");
+    if crate::bar::icon_button(ui, crate::bar::wifi, &short, color, &name)
+        .on_hover_text(hint)
         .clicked()
     {
         actions.push(Action::Tablet(Some(Dialog::Direct)));

@@ -10,8 +10,8 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    channel, courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides, stand,
-    steps, tablet, timeline, update,
+    bar, channel, courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides,
+    stand, steps, tablet, timeline, update,
 };
 use egui::{Id, Key, Modifiers, RichText, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -303,6 +303,8 @@ pub struct StudentApp {
     pub(crate) issue: Option<issue::Dialog>,
     /// Тренажёр «Радиосистемы», пока он открыт.
     pub(crate) rf: Option<rf::Trainer>,
+    /// В каком режиме занимались в прошлый раз: его карточка на первом экране подписана.
+    pub(crate) last_mode: Option<String>,
     /// Панель канала виртуального пульта (дома), пока она открыта.
     pub(crate) channel_panel: Option<channel::Panel>,
     /// Сводка закончившегося урока для экрана «Урок закончен».
@@ -383,6 +385,7 @@ impl StudentApp {
                 regime: prefs.regime,
             },
             prefs_file,
+            last_mode: Some(prefs.last_mode.clone()).filter(|m| !m.is_empty()),
             look,
             sign_in: SignIn::default(),
             courses: courses::Board::default(),
@@ -979,6 +982,18 @@ impl StudentApp {
         match action {
             Action::Start => self.start(),
             Action::PickMode(mode) => {
+                // режим, в котором занимались, запоминается: на первом экране он подписан
+                let last = mode
+                    .clone()
+                    .or_else(|| self.status.as_ref().and_then(|s| s.mode.clone()));
+                if let Some(last) = last.filter(|m| !m.is_empty()) {
+                    if let Some(file) = &self.prefs_file {
+                        let mut prefs = Prefs::load(file);
+                        prefs.last_mode = last.clone();
+                        let _ = prefs.save(file);
+                    }
+                    self.last_mode = Some(last);
+                }
                 self.saving = true;
                 self.server.request(Request::Mode(mode));
             }
@@ -1387,6 +1402,7 @@ impl StudentApp {
                 start_state: self.form.start_state,
                 calib_ms: self.calib_ms,
                 regime: self.form.regime,
+                last_mode: self.last_mode.clone().unwrap_or_default(),
             };
             // не запомнилось — не беда: в следующий раз имя наберут ещё раз
             let _ = prefs.save(file);
@@ -1549,7 +1565,19 @@ impl StudentApp {
                         bottom: 2,
                     }),
             )
-            .show(ui, |ui| screens::status_bar(self, ui, &mut actions));
+            .show(ui, |ui| bar::show(self, ui, &mut actions));
+        // ошибка от программы — полосой под верхней строкой, пока её не закроют
+        if let Some(error) = self.error.clone() {
+            egui::Panel::top("error")
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.outer_margin(egui::Margin {
+                    left: 10,
+                    right: 10,
+                    top: 4,
+                    bottom: 0,
+                }))
+                .show(ui, |ui| bar::error_strip(ui, &error, &mut actions));
+        }
         // стенд: Ui24R перестал получать звук с компьютера по USB
         let alarm = self
             .status

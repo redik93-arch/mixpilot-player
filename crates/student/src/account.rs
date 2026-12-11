@@ -92,7 +92,7 @@ pub(crate) fn screen(app: &mut StudentApp, ui: &mut Ui, account: &Account, actio
 /// «Войти через MChat».
 pub(crate) fn panel(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Vec<Action>) {
     theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        .inner_margin(egui::Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(who) = &account.active {
@@ -114,7 +114,8 @@ fn signed_in(
     actions: &mut Vec<Action>,
 ) {
     let enabled = app.connected && app.sign_in.busy.is_none();
-    small(ui, "Ученик");
+    ui.label(RichText::new("Ученик").font(theme::strong(crate::screens::TILE_TITLE)));
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(&who.display_name).font(theme::strong(18.0)));
         if let Some(username) = &who.username {
@@ -500,18 +501,9 @@ pub(crate) fn forget_dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut
     }
 }
 
-/// Строка состояния: кто вошёл (пока урока нет — в уроке имя и так на виду) и что застряло по
-/// дороге в MChat. Пока очередь просто отправляет, молчим.
-pub(crate) fn badge(ui: &mut Ui, status: &Status, in_lesson: bool) {
-    if let Some(who) = status.signed_in() {
-        if !in_lesson {
-            let hint = match &who.username {
-                Some(username) => format!("ученик вошёл через MChat · @{username}"),
-                None => "ученик вошёл через MChat".into(),
-            };
-            ui.label(&who.display_name).on_hover_text(hint);
-        }
-    }
+/// Итоги уроков ждут отправки в MChat: слово в верхней строке. Имя вошедшего ученика стоит в
+/// пути слева.
+pub(crate) fn waiting(ui: &mut Ui, status: &Status) {
     let Some(outbox) = status.outbox.as_ref().filter(|o| o.enabled && o.pending > 0) else {
         return;
     };

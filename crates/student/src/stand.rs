@@ -175,19 +175,21 @@ fn mixer_address(
 /// Внизу стартового экрана стенда, пока окно ведёт стенд проверочный срок: открыть урок на
 /// странице в браузере, как раньше.
 pub(crate) fn browser_line(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // ссылка — целиком в одной строке: перенесённую ссылку трудно попасть мышью
+    part(ui, "Стенд теперь в окне MixPilot.");
     flow(ui, |ui| {
-        part(ui, "Стенд теперь в окне MixPilot. Если что-то не так, ");
-        if link(
-            ui,
-            "открой урок на странице в браузере",
-            app.connected && !app.busy,
-        ) {
+        part(ui, "Если что-то не так, ");
+        let size = theme::body_size(ui.style()) - 1.5;
+        let text = RichText::new("открой урок на странице в браузере")
+            .size(size)
+            .color(theme::accent());
+        if ui
+            .add_enabled(app.connected && !app.busy, egui::Link::new(text))
+            .on_hover_text("Это окно закроется, а в следующий запуск MixPilot откроет его снова.")
+            .clicked()
+        {
             actions.push(Action::ToBrowser);
         }
-        part(
-            ui,
-            ": это окно закроется, а в следующий запуск MixPilot откроет его снова.",
-        );
     });
 }
 
