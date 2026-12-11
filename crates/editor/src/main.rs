@@ -10,6 +10,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use mixpilot_editor::app::EditorApp;
+use mixpilot_editor::ask;
 use mixpilot_editor::autosave::{self, Autosave};
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
@@ -21,12 +22,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const TITLE: &str = "Редактор MixPilot";
+const TITLE: &str = "MixPilot Studio";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Сколько может идти проверка сборки целиком. Обычно она занимает пару секунд.
 const SMOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 const HELP: &str = "\
-Редактор звука MixPilot
+MixPilot Studio — редактор звука MixPilot
 
   mixpilot-editor [файлы]     открыть проект (.mixproj) или положить записи WAV на ленту
   mixpilot-editor --version   показать версию
@@ -125,14 +126,19 @@ const LESSON_SIZE: [f32; 2] = [1500.0, 820.0];
 /// `maximized` — открыть окно во весь экран: так открывается урок, чтобы панель урока не ушла за
 /// край небольшого экрана.
 fn options(size: [f32; 2], maximized: bool) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_app_id("mixpilot-editor")
+        .with_inner_size(size)
+        .with_min_inner_size([820.0, 420.0])
+        .with_maximized(maximized)
+        .with_drag_and_drop(true);
+    // значок окна, панели задач и Alt+Tab — тот же, что у файла программы
+    if let Some(icon) = mixpilot_editor::icon::window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_app_id("mixpilot-editor")
-            .with_inner_size(size)
-            .with_min_inner_size([820.0, 420.0])
-            .with_maximized(maximized)
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     }
 }
@@ -160,6 +166,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
                 .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
             // масштаб окна и размер текста урока — как в прошлый раз
             app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
+            // тема — та же, что у окна MixPilot
+            app.use_theme_file(mixpilot_editor::theme::choice_file(&env), &cc.egui_ctx);
             if let Some(setup) = lesson {
                 let wake = cc.egui_ctx.clone();
                 app.set_lesson(LessonRun::new(
@@ -167,6 +175,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
                     Clock::system(),
                     Arc::new(move || wake.request_repaint()),
                 ));
+                // «Задать вопрос ИИ» в подсказках: вопросы уходят MixPilot на этом компьютере
+                app.set_ask(ask::from_env(&env));
             }
             app.open_paths(&paths, &cc.egui_ctx);
             // запустили просто так: может быть, после сбоя остался несохранённый проект

@@ -10,10 +10,10 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    channel, courses, editor_lesson, issue, listen, media, rf, ribbon, screens, selfcheck, slides, stand,
-    steps, tablet, timeline, update,
+    bar, channel, courses, editor_lesson, issue, lesson, listen, media, report, rf, ribbon, screens,
+    selfcheck, slides, stand, steps, tablet, update,
 };
-use egui::{Id, Key, Modifiers, RichText, Ui};
+use egui::{Key, Modifiers, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,10 +26,6 @@ const PLAYING_FRAME: Duration = Duration::from_millis(33);
 /// Ручку пульта, которую тянут, окно шлёт программе не чаще раза в 40 мс, как страница;
 /// последнее значение доходит обязательно.
 const KNOB_EVERY: Duration = Duration::from_millis(40);
-/// Видео урока под полосой урока не ниже этого, точек; меньше места — видео встаёт над шагом.
-const VIDEO_LEAST: f32 = 140.0;
-/// Столбики пульта, которые видео оставляет, пока ему самому хватает места, точек.
-const BARS_COMFORT: f32 = 110.0;
 /// Сколько окно ждёт, пока страница ученика, которую оно попросило открыть, подключится к
 /// программе; дольше — остаётся кнопка «Открыть страницу в браузере».
 const HANDOFF_WAIT: Duration = Duration::from_secs(25);
@@ -189,6 +185,10 @@ pub(crate) enum Action {
     Knob(Knob),
     /// Сдвинуть видео относительно звука, мс.
     Calibrate(i32),
+    /// Развернуть видео урока или свернуть его в полоску.
+    VideoShown(bool),
+    /// Тема окна: «Как в системе», «Светлая» или «Тёмная».
+    Theme(theme::Choice),
     /// Кнопка входа через MChat.
     Account(AccountCall),
     /// Спросить, убрать ли ученика с этого компьютера.
@@ -258,11 +258,12 @@ pub struct StudentApp {
     video: Option<LessonVideo>,
     /// Видео было на экране в этом кадре: нет — видео закрывается.
     video_shown: bool,
-    /// Высота левой колонки урока без видео и без столбиков пульта, как её намерили в прошлом
-    /// кадре: по ней видно, сколько места остаётся видео.
-    lesson_rest: Option<f32>,
-    /// Высота подсказки под пультом в прошлом кадре: в узком окне она в две строки.
-    hint_height: f32,
+    /// Видео урока развёрнуто (`true`) или свёрнуто в полоску (`false`), как решил ученик; `None` —
+    /// само: в низком окне видео свёрнуто.
+    video_open: Option<bool>,
+    /// Высота плашки над пультом, строки под ним (или плитки «Пульт урока — на странице /mixer»),
+    /// как её намерили в прошлом кадре: в узком окне они переносятся.
+    lesson_below: f32,
     /// Калибровка видео, мс: на столько видео сдвинуто относительно звука.
     pub(crate) calib_ms: i32,
     pub(crate) clock: Clock,
@@ -301,6 +302,8 @@ pub struct StudentApp {
     pub(crate) issue: Option<issue::Dialog>,
     /// Тренажёр «Радиосистемы», пока он открыт.
     pub(crate) rf: Option<rf::Trainer>,
+    /// В каком режиме занимались в прошлый раз: его карточка на первом экране подписана.
+    pub(crate) last_mode: Option<String>,
     /// Панель канала виртуального пульта (дома), пока она открыта.
     pub(crate) channel_panel: Option<channel::Panel>,
     /// Сводка закончившегося урока для экрана «Урок закончен».
@@ -320,6 +323,8 @@ pub struct StudentApp {
     focus_again: bool,
     ctx: egui::Context,
     prefs_file: Option<PathBuf>,
+    /// Тема окна: что выбрал человек и где это записано.
+    pub(crate) look: theme::Look,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
     /// Программа сохраняет режим или настройку с первого экрана.
@@ -353,6 +358,10 @@ impl StudentApp {
     /// Окно, которое говорит с программой `server`. `prefs_file` — где окно помнит имя ученика.
     pub fn new(ctx: &egui::Context, server: Box<dyn Server>, prefs_file: Option<PathBuf>) -> StudentApp {
         theme::apply(ctx);
+        // у прокрутки тонкая полоска видна и без наведения: сразу понятно, что в шаге урока или
+        // в пульте есть ещё — дальше вниз или вбок
+        ctx.all_styles_mut(|style| style.spacing.scroll.dormant_handle_opacity = 0.45);
+        let look = theme::Look::new(ctx, None);
         let prefs = prefs_file.as_deref().map(Prefs::load).unwrap_or_default();
         StudentApp {
             server,
@@ -365,8 +374,8 @@ impl StudentApp {
             mirror: None,
             video: None,
             video_shown: false,
-            lesson_rest: None,
-            hint_height: 34.0,
+            video_open: None,
+            lesson_below: 0.0,
             calib_ms: prefs.calib_ms,
             clock: Clock::default(),
             lessons: LessonList::Unknown,
@@ -378,6 +387,8 @@ impl StudentApp {
                 regime: prefs.regime,
             },
             prefs_file,
+            last_mode: Some(prefs.last_mode.clone()).filter(|m| !m.is_empty()),
+            look,
             sign_in: SignIn::default(),
             courses: courses::Board::default(),
             journal_busy: false,
@@ -412,6 +423,17 @@ impl StudentApp {
             knob_waiting: HashMap::new(),
             opener: Box::new(open_in_browser),
         }
+    }
+
+    /// Где окно помнит тему (один файл на все окна MixPilot, [`theme::choice_file`]): тема
+    /// читается оттуда сразу.
+    pub fn use_theme_file(&mut self, file: Option<PathBuf>) {
+        self.look = theme::Look::new(&self.ctx, file);
+    }
+
+    /// Поставить тему, как если бы её выбрал человек. Тесты снимают так окно в светлой теме.
+    pub fn set_theme(&mut self, choice: theme::Choice) {
+        self.look.choose(&self.ctx, choice);
     }
 
     /// Чем открывать отчёт и страницы в браузере. Тесты подставляют сюда своё.
@@ -962,6 +984,18 @@ impl StudentApp {
         match action {
             Action::Start => self.start(),
             Action::PickMode(mode) => {
+                // режим, в котором занимались, запоминается: на первом экране он подписан
+                let last = mode
+                    .clone()
+                    .or_else(|| self.status.as_ref().and_then(|s| s.mode.clone()));
+                if let Some(last) = last.filter(|m| !m.is_empty()) {
+                    if let Some(file) = &self.prefs_file {
+                        let mut prefs = Prefs::load(file);
+                        prefs.last_mode = last.clone();
+                        let _ = prefs.save(file);
+                    }
+                    self.last_mode = Some(last);
+                }
                 self.saving = true;
                 self.server.request(Request::Mode(mode));
             }
@@ -1075,6 +1109,7 @@ impl StudentApp {
             }
             Action::Rf(call) => self.rf_call(call),
             Action::DismissError => self.error = None,
+            Action::Theme(choice) => self.look.choose(&self.ctx, choice),
             Action::Knob(knob) => self.knob(knob),
             Action::Account(call) => {
                 self.sign_in.busy = Some(call.clone());
@@ -1181,6 +1216,7 @@ impl StudentApp {
                     }
                 }
             }
+            Action::VideoShown(open) => self.video_open = Some(open),
             Action::Calibrate(by) => {
                 self.calib_ms = (self.calib_ms + by).clamp(-2000, 2000);
                 if let Some(file) = &self.prefs_file {
@@ -1369,6 +1405,7 @@ impl StudentApp {
                 start_state: self.form.start_state,
                 calib_ms: self.calib_ms,
                 regime: self.form.regime,
+                last_mode: self.last_mode.clone().unwrap_or_default(),
             };
             // не запомнилось — не беда: в следующий раз имя наберут ещё раз
             let _ = prefs.save(file);
@@ -1512,18 +1549,38 @@ impl StudentApp {
         if std::mem::take(&mut self.focus_again) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        self.look.follow(&ctx);
         self.take_events();
         self.start_program_if_alone(&ctx);
         self.send_waiting_knobs(&ctx);
         let mut actions = self.keys(&ctx);
 
+        // строка состояния — стеклянная полоса над экраном, как шапка сайта Malitta
         egui::Panel::top("status")
+            .show_separator_line(false)
             .frame(
-                egui::Frame::NONE
-                    .fill(theme::BAR)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                theme::glass_frame()
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .outer_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 8,
+                        bottom: 2,
+                    }),
             )
-            .show(ui, |ui| screens::status_bar(self, ui, &mut actions));
+            .show(ui, |ui| bar::show(self, ui, &mut actions));
+        // ошибка от программы — полосой под верхней строкой, пока её не закроют
+        if let Some(error) = self.error.clone() {
+            egui::Panel::top("error")
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.outer_margin(egui::Margin {
+                    left: 10,
+                    right: 10,
+                    top: 4,
+                    bottom: 0,
+                }))
+                .show(ui, |ui| bar::error_strip(ui, &error, &mut actions));
+        }
         // стенд: Ui24R перестал получать звук с компьютера по USB
         let alarm = self
             .status
@@ -1531,13 +1588,14 @@ impl StudentApp {
             .and_then(|s| s.usb_silent.map(|silent| (silent, s.own_player())));
         if let Some((silent, own_player)) = alarm {
             egui::Panel::top("usb-alarm")
+                .show_separator_line(false)
                 .frame(stand::alarm_frame())
                 .show(ui, |ui| stand::usb_alarm(ui, &silent, own_player));
         }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::WINDOW)
+                    .fill(theme::window())
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ui, |ui| {
@@ -1672,7 +1730,7 @@ impl StudentApp {
         match session {
             Some(session) if session.finished() => {
                 self.want_summary(&session);
-                screens::finished(self, ui, &session, actions);
+                report::screen(self, ui, &session, actions);
             }
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
             _ if self.check.open => selfcheck::screen(self, ui, actions),
@@ -1717,95 +1775,108 @@ impl StudentApp {
         editor::start(self, ui, status, actions);
     }
 
-    /// Урок идёт: слева видео, подсказки, полоса урока, транспорт и пульт, справа шаг и его
-    /// проверки. Если окно невысокое и видео под полосой не помещается, оно встаёт над шагом.
+    /// Экран урока ([`lesson`]): видео и шаг сверху, транспорт с полосой урока одной строкой, пульт
+    /// урока во всю ширину внизу.
     fn lesson_screen(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-        let width = ui.available_width();
         self.open_video(ui.ctx());
-        // у левой колонки поля по 14 точек сверху и снизу
-        let column = ui.available_height() - 28.0;
-        let below = self.video_below_strip(column);
-        let beside = self.video.is_some() && below.is_none();
-        egui::Panel::right("step")
-            .resizable(true)
-            .default_size((width * 0.36).clamp(320.0, 520.0))
-            .size_range(280.0..=(width * 0.6).max(320.0))
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::PANEL)
-                    .inner_margin(egui::Margin::symmetric(16, 14)),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if beside {
-                            // панель канала длинная: пока она открыта, видео над ней пониже
-                            let share = if self.channel_panel.is_some() { 0.3 } else { 0.5 };
-                            let height = (ui.available_width() / self.video_aspect()).min(column * share);
-                            self.draw_video(ui, height, actions);
-                            ui.add_space(12.0);
-                        }
-                        // панель канала на время встаёт на место шагов, шаг остаётся строкой
-                        if let Some(panel) = &self.channel_panel {
-                            let gr = self
-                                .mirror
-                                .as_ref()
-                                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel))
-                                .map_or(0.0, |c| c.gr);
-                            let step = steps::brief(session);
-                            let knobs = channel::show(ui, panel, gr, step.as_ref());
-                            actions.extend(knobs.into_iter().map(Action::Knob));
-                        } else if let Some(file) = steps::show(ui, session) {
-                            actions.push(Action::Theory(file));
-                        }
-                    });
-            });
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::WINDOW)
-                    .inner_margin(egui::Margin::symmetric(16, 14)),
+                    .fill(theme::window())
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
+                let width = ui.available_width();
+                // под рядом видео и шага: транспорт, плашка, пульт и строка под ним
+                let below = lesson::TRANSPORT_ROW + 2.0 * lesson::GAP + self.lesson_below;
+                let frame = self.mirror.as_ref().map(|_| mirror::frame_height());
+                let (row, bars) = lesson::split(ui.available_height() - below, frame);
+                self.lesson_row(ui, session, width, row, actions);
+                ui.add_space(lesson::GAP);
+                lesson::transport(self, ui, session, actions);
+                ui.add_space(lesson::GAP);
                 let top = ui.cursor().top();
-                let mut video = 0.0;
-                if let Some(height) = below {
-                    let height = height.min(ui.available_width() / self.video_aspect());
-                    self.draw_video(ui, height, actions);
-                    ui.add_space(10.0);
-                    video = ui.cursor().top() - top;
-                }
-                screens::lesson_hints(self, ui, session, actions);
-                let now = self.clock.now();
-                if let Some(pos) = timeline::show(ui, self.lesson.as_ref(), session, now) {
-                    actions.push(Action::Seek(pos));
-                }
-                ui.add_space(10.0);
-                screens::transport(self, ui, session, actions);
-                let started = session.ever_played || self.playing();
-                let mut bars = 0.0;
+                lesson::notice(self, ui, session);
+                let mut mixer = 0.0;
                 if let Some(mirror) = &self.mirror {
-                    ui.add_space(12.0);
-                    let room = ui.available_height() - if started { self.hint_height } else { 0.0 };
-                    bars = mirror::bars(room);
-                    let knobs = mirror::show(ui, mirror, self.mixer_setup(), room);
-                    actions.extend(knobs.into_iter().map(Action::Knob));
-                }
-                // до первого старта путь к пульту — в подсказке над полосой
-                if started {
                     let above = ui.cursor().top();
-                    screens::mixer_hint(
-                        ui,
-                        self.mirror.is_some(),
-                        self.home(),
-                        self.mixer_setup().panel,
-                        actions,
-                    );
-                    self.hint_height = ui.cursor().top() - above;
+                    let knobs = mirror::show(ui, mirror, self.mixer_setup(), bars);
+                    actions.extend(knobs.into_iter().map(Action::Knob));
+                    mixer = ui.cursor().top() - above;
+                } else {
+                    lesson::no_mixer(self, ui, actions);
                 }
-                self.lesson_rest = Some(ui.cursor().top() - top - video - bars);
+                lesson::foot(self, ui, actions);
+                self.lesson_below = (ui.cursor().top() - top - mixer).max(0.0);
             });
+    }
+
+    /// Ряд видео и шага высотой `row`: видео слева (или полоска «Видео», если оно свёрнуто), шаг
+    /// урока справа — или панель канала на его месте.
+    fn lesson_row(
+        &mut self,
+        ui: &mut Ui,
+        session: &Session,
+        width: f32,
+        row: f32,
+        actions: &mut Vec<Action>,
+    ) {
+        let fits = lesson::video_size(width, row, self.video_aspect());
+        let video = match (&self.video, self.video_open) {
+            (None, _) => None,
+            (Some(_), Some(false)) => Some(None),
+            (Some(_), Some(true)) => Some(Some(fits.unwrap_or_else(|| {
+                // развернули сами в низком окне: видео рядом с шагом, сколько поместится
+                let w = (row * self.video_aspect()).min(width * 0.5);
+                egui::vec2(w, row)
+            }))),
+            (Some(_), None) => Some(fits),
+        };
+        let spacing = ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = lesson::GAP;
+            match video {
+                Some(Some(size)) => self.draw_video(ui, size, actions),
+                Some(None) => {
+                    // свёрнутое видео остаётся открытым: развернётся сразу, с тем же кадром
+                    self.video_shown = true;
+                    if lesson::video_tab(ui, row) {
+                        actions.push(Action::VideoShown(true));
+                    }
+                }
+                None => {}
+            }
+            let size = egui::vec2(ui.available_width(), row);
+            ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                // внутри плитки промежутки обычные, не как между видео и шагом
+                ui.spacing_mut().item_spacing.x = spacing;
+                theme::tile_frame()
+                    .inner_margin(egui::Margin::symmetric(20, 14))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        egui::ScrollArea::vertical()
+                            .id_salt("lesson-step")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.step_or_panel(ui, session, actions));
+                    });
+            });
+        });
+    }
+
+    /// Шаг урока, а пока открыта панель канала — она на его месте (шаг остаётся строкой).
+    fn step_or_panel(&self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+        if let Some(panel) = &self.channel_panel {
+            let gr = self
+                .mirror
+                .as_ref()
+                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel))
+                .map_or(0.0, |c| c.gr);
+            let step = steps::brief(session);
+            let knobs = channel::show(ui, panel, gr, step.as_ref());
+            actions.extend(knobs.into_iter().map(Action::Knob));
+        } else if let Some(file) = steps::show(ui, session) {
+            actions.push(Action::Theory(file));
+        }
     }
 
     /// Видео урока, если оно у урока есть.
@@ -1831,26 +1902,8 @@ impl StudentApp {
         self.video.as_ref().map_or(16.0 / 9.0, LessonVideo::aspect)
     }
 
-    /// Высота видео над подсказками и полосой урока, как на странице, если в левой колонке
-    /// высотой `column` ему хватит места: не меньше 140 точек, а пульту — самые короткие
-    /// столбики. Пока места много, видео растёт, а пульту остаются удобные столбики.
-    fn video_below_strip(&self, column: f32) -> Option<f32> {
-        self.video.as_ref()?;
-        let (comfort, least) = if self.mirror.is_some() {
-            (BARS_COMFORT, mirror::BARS_LEAST)
-        } else {
-            (0.0, 0.0)
-        };
-        // первый кадр урока: колонку ещё не мерили
-        let rest = self
-            .lesson_rest
-            .unwrap_or(if self.mirror.is_some() { 330.0 } else { 140.0 });
-        let free = column - rest - 10.0;
-        (free - least >= VIDEO_LEAST).then(|| (free - comfort).max(VIDEO_LEAST))
-    }
-
-    /// Нарисовать видео урока высотой `height` во всю ширину: кадр по часам плеера.
-    fn draw_video(&mut self, ui: &mut Ui, height: f32, actions: &mut Vec<Action>) {
+    /// Нарисовать видео урока размером `size`: кадр по часам плеера.
+    fn draw_video(&mut self, ui: &mut Ui, size: egui::Vec2, actions: &mut Vec<Action>) {
         let Some(spec) = self.video_spec() else {
             return;
         };
@@ -1859,7 +1912,7 @@ impl StudentApp {
             return;
         };
         let t = video::video_time(&spec, pos, calib_ms);
-        video::show(ui, lesson_video, t, playing, height, calib_ms, actions);
+        video::show(ui, lesson_video, t, playing, size, calib_ms, actions);
         self.video_shown = true;
     }
 
@@ -1869,11 +1922,8 @@ impl StudentApp {
             return;
         };
         let mut close = false;
-        let modal = egui::Modal::new(Id::unique("theory")).show(ctx, |ui| {
-            ui.set_width(600.0_f32.min(ctx.content_rect().width() - 80.0));
-            ui.label(RichText::new("Теория").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            screens::dialog_scroll(ctx, 200.0).show(ui, |ui| match &theory.text {
+        let modal = screens::dialog(ctx, "theory", 640.0, "Теория", "", |ui, part| match part {
+            screens::Part::Body => match &theory.text {
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1881,10 +1931,11 @@ impl StudentApp {
                     });
                 }
                 Some(text) => markdown::show(ui, text),
-            });
-            ui.add_space(10.0);
-            if ui.button("Закрыть").clicked() {
-                close = true;
+            },
+            screens::Part::Foot => {
+                if ui.add(screens::primary("Закрыть")).clicked() {
+                    close = true;
+                }
             }
         });
         if close || modal.should_close() {

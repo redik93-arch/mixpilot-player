@@ -74,20 +74,64 @@ fn levels_and_the_mixer_at_the_end() {
     test.arrive(vec![Event::Summary(Ok(summary()))]);
     assert!(!test.shows("Загружаю уровни и пульт в конце урока…"));
     assert!(test.shows_part("движений на пульте 14"));
-    assert!(test.shows("Уровни по метрам"));
+    // отчёт — вкладками: проверки по шагам, уровни, пульт; сначала — проверки
+    assert!(test.shows("Пространство"));
+    assert!(!test.shows("1 Голос: пик −9.0 дБFS, в среднем −18.0 дБFS, клипов 0"));
+    test.click("Уровни по метрам");
     assert!(test.shows("Перегруз: 3 Бас — 2 раза, пик +0.4 дБFS."));
     assert!(test.shows("1 Голос: пик −9.0 дБFS, в среднем −18.0 дБFS, клипов 0"));
     assert!(test.shows("2 Музыка: пик —, в среднем сигнала не было, клипов 0"));
     assert!(test.shows("3 Бас: пик +0.4 дБFS, в среднем −12.0 дБFS, клипов 2, перегруз — убавить гейн"));
     assert!(test.shows("мастер: пик −4.0 дБFS, в среднем −34.0 дБFS, клипов 0, тихо — прибавить гейн"));
-    assert!(test.shows("Пульт в конце урока"));
+    assert!(!test.shows("Пространство"), "шаги — на своей вкладке");
+    test.click("Пульт в конце урока");
     assert!(test.shows("1 Голос: фейдер −6.0 дБ, HPF 80 Гц, гейн +3.0 дБ, движений 4"));
     assert!(test.shows("2 Музыка: фейдер −∞ дБ, MUTE, HPF —, гейн 0.0 дБ, движений 2"));
     assert!(test.shows("3 Бас: фейдер 0.0 дБ, HPF 40 Гц, гейн —, движений 0"));
     assert!(test.shows("FX 1 · Plate"));
-    // уровни идут после шагов, пульт — после уровней
-    assert!(top(&test, "Пространство") < top(&test, "Уровни по метрам"));
-    assert!(top(&test, "Уровни по метрам") < top(&test, "Пульт в конце урока"));
+    // итоги и кнопки — слева, отчёт — справа
+    let tabs = test.window.get_by_label("Проверки по шагам").rect();
+    let new = test.window.get_by_label("Новый урок").rect();
+    assert!(new.right() < tabs.left(), "кнопки {new:?} левее вкладок {tabs:?}");
+    test.click("Проверки по шагам");
+    assert!(test.shows("Пространство"));
+}
+
+#[test]
+fn the_buttons_stay_in_view_and_a_narrow_window_has_one_column() {
+    // 1280×720: кнопки «Новый урок» и «Отчёт в браузере» — внизу итогов, на экране
+    let size = egui::Vec2::new(1280.0, 720.0);
+    let mut test = common::window_sized(None, size, 1.0);
+    test.hello(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        common::lesson(),
+        finished_session(),
+    );
+    test.arrive(vec![Event::Summary(Ok(summary()))]);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+    for label in [
+        "Новый урок",
+        "Отчёт в браузере",
+        "Проверки по шагам",
+        "Что разобрать",
+    ] {
+        let rect = test.window.get_by_label(label).rect();
+        assert!(screen.contains_rect(rect), "{label} {rect:?}");
+    }
+    let new = test.window.get_by_label("Новый урок").rect();
+    assert!(new.bottom() > size.y - 80.0, "«Новый урок» внизу: {new:?}");
+    // узкое окно: итоги над отчётом
+    let size = egui::Vec2::new(853.0, 533.0);
+    let mut test = common::window_sized(None, size, 1.5);
+    test.hello(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        common::lesson(),
+        finished_session(),
+    );
+    test.arrive(vec![Event::Summary(Ok(summary()))]);
+    let what = top(&test, "Что разобрать");
+    let tabs = top(&test, "Проверки по шагам");
+    assert!(what < tabs, "итоги {what} над отчётом {tabs}");
 }
 
 #[test]

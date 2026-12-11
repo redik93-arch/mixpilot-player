@@ -29,12 +29,14 @@ const MARKS: f32 = 15.0;
 /// Ширина колонки с именами дорожек.
 const NAMES: f32 = 180.0;
 
-/// Фон ленты, дорожки и подсветка дорожек, которые проверяет шаг.
-const BACK: Color32 = Color32::from_rgb(13, 17, 23);
-const LANE_BACK: Color32 = Color32::from_rgb(22, 26, 31);
-const LANE_LIT: Color32 = Color32::from_rgb(29, 42, 31);
-const ITEM_BACK: Color32 = Color32::from_rgb(31, 42, 58);
-const REGION: Color32 = Color32::from_rgb(110, 64, 201);
+/// Регион на линейке: фиолетовый, в светлой теме чуть темнее.
+fn region() -> Color32 {
+    if theme::is_light() {
+        Color32::from_rgb(0x7b, 0x57, 0xe0)
+    } else {
+        Color32::from_rgb(110, 64, 201)
+    }
+}
 
 /// Что попросили на ленте.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -307,14 +309,14 @@ pub(crate) fn show(
                 plural(pieces, "элемент", "элемента", "элементов"),
                 mmss(project.project.length)
             ))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         let (state, color) = if project.transport.recording {
-            ("● запись", theme::ERROR)
+            ("● запись", theme::error())
         } else if playing {
-            ("▶ играет", theme::OK)
+            ("▶ играет", theme::ok())
         } else {
-            ("■ стоп", theme::TEXT_DIM)
+            ("■ стоп", theme::text_dim())
         };
         ui.label(RichText::new(format!("{state} {}", mmssd(head))).color(color));
         let button = if playing {
@@ -333,7 +335,7 @@ pub(crate) fn show(
             ui.label(
                 RichText::new(format!("последнее действие: {}", project.project.last_action))
                     .italics()
-                    .color(theme::TEXT_DIM),
+                    .color(theme::text_dim()),
             );
         }
     });
@@ -357,24 +359,24 @@ pub(crate) fn show(
 
     let response = ui.interact(canvas, ui.scope_id().with("ribbon"), Sense::click());
     let x_of = |t: f64| canvas.left() + (t / length) as f32 * canvas.width();
-    painter.rect_filled(canvas, 4.0, BACK);
+    painter.rect_filled(canvas, 4.0, theme::well());
     if let Some((a, b)) = project.transport.selection() {
         let rect = Rect::from_x_y_ranges(x_of(a)..=x_of(b), canvas.y_range());
-        painter.rect_filled(rect, 0.0, theme::TIME_SEL.gamma_multiply(0.12));
+        painter.rect_filled(rect, 0.0, theme::time_sel().gamma_multiply(0.12));
     }
     let small_font = FontId::proportional(10.0);
     for t in ticks(length) {
         let x = x_of(t);
         painter.line_segment(
             [pos2(x, canvas.top()), pos2(x, canvas.bottom())],
-            Stroke::new(1.0, Color32::from_white_alpha(14)),
+            Stroke::new(1.0, theme::lane_line()),
         );
         painter.text(
             pos2(x + 3.0, canvas.top() + 2.0),
             Align2::LEFT_TOP,
             mmss(t),
             small_font.clone(),
-            theme::TEXT_FAINT,
+            theme::text_faint(),
         );
     }
     // маркеры эталона — пунктиром, под маркерами ученика
@@ -382,7 +384,7 @@ pub(crate) fn show(
         let x = x_of(m.pos);
         painter.extend(Shape::dashed_line(
             &[pos2(x, canvas.top() + MARKS), pos2(x, canvas.bottom())],
-            Stroke::new(1.0, theme::GHOST.gamma_multiply(0.8)),
+            Stroke::new(1.0, theme::ghost().gamma_multiply(0.8)),
             4.0,
             3.0,
         ));
@@ -391,7 +393,7 @@ pub(crate) fn show(
             Align2::LEFT_BOTTOM,
             &m.name,
             small_font.clone(),
-            theme::GHOST,
+            theme::ghost(),
         );
     }
     for m in &project.markers {
@@ -401,12 +403,12 @@ pub(crate) fn show(
                 pos2(x, canvas.top() + RULER - 6.0),
                 pos2(x_of(end).max(x + 1.0), canvas.top() + RULER - 2.0),
             );
-            painter.rect_filled(rect, 0.0, REGION);
+            painter.rect_filled(rect, 0.0, region());
         }
         let color = if m.region {
-            REGION
+            region()
         } else {
-            theme::MARKER.gamma_multiply(0.8)
+            theme::marker().gamma_multiply(0.8)
         };
         painter.line_segment(
             [pos2(x, canvas.top() + MARKS), pos2(x, canvas.bottom())],
@@ -417,7 +419,7 @@ pub(crate) fn show(
             Align2::LEFT_TOP,
             &m.name,
             small_font.clone(),
-            theme::TEXT,
+            theme::text(),
         );
     }
     let mut hover_text: Option<String> = None;
@@ -425,7 +427,11 @@ pub(crate) fn show(
     for (k, t) in tracks.iter().enumerate() {
         let top = lane_top(k);
         let lane = Rect::from_min_size(pos2(canvas.left(), top), vec2(canvas.width(), LANE));
-        let back = if lit(t.index) { LANE_LIT } else { LANE_BACK };
+        let back = if lit(t.index) {
+            theme::ok_fill()
+        } else {
+            theme::tracks()
+        };
         painter.rect_filled(
             lane,
             0.0,
@@ -441,13 +447,13 @@ pub(crate) fn show(
             let fi = x_of(it.pos + it.fade_in) - x;
             let fo = x_of(it.pos + it.len) - x_of(it.pos + it.len - it.fade_out);
             let rect = Rect::from_min_size(pos2(x, top), vec2(w, LANE));
-            painter.rect_filled(rect, 2.0, ITEM_BACK);
+            painter.rect_filled(rect, 2.0, theme::item());
             let body = if it.mute {
-                theme::ITEM_MUTED
+                theme::item_muted()
             } else if it.selected {
-                theme::ITEM_SELECTED
+                theme::item_selected()
             } else {
-                theme::ITEM
+                theme::item()
             };
             painter.add(Shape::convex_polygon(
                 item_shape(x, w, top, LANE, fi, fo),
@@ -458,7 +464,7 @@ pub(crate) fn show(
                 painter.rect_stroke(
                     rect,
                     2.0,
-                    Stroke::new(1.0, theme::ITEM_EDGE_SELECTED),
+                    Stroke::new(1.0, theme::item_edge_selected()),
                     StrokeKind::Inside,
                 );
             }
@@ -469,7 +475,7 @@ pub(crate) fn show(
                         Align2::LEFT_BOTTOM,
                         &take.name,
                         small_font.clone(),
-                        theme::TEXT,
+                        theme::text(),
                     );
                 }
             }
@@ -485,16 +491,16 @@ pub(crate) fn show(
             let mut outline = item_shape(x, w, top, LANE, fi, fo);
             painter.add(Shape::convex_polygon(
                 outline.clone(),
-                theme::GHOST.gamma_multiply(0.14),
+                theme::ghost().gamma_multiply(0.14),
                 Stroke::NONE,
             ));
             outline.push(outline[0]);
-            let stroke = Stroke::new(1.5, theme::GHOST);
+            let stroke = Stroke::new(1.5, theme::ghost());
             painter.extend(Shape::dashed_line(&outline, stroke, 6.0, 4.0));
             for edge in [x, x + w] {
                 painter.extend(Shape::dashed_line(
                     &[pos2(edge, top), pos2(edge, top + LANE)],
-                    Stroke::new(1.5, theme::GHOST.gamma_multiply(0.9)),
+                    Stroke::new(1.5, theme::ghost().gamma_multiply(0.9)),
                     3.0,
                     3.0,
                 ));
@@ -520,7 +526,7 @@ pub(crate) fn show(
     let x = x_of(head);
     painter.line_segment(
         [pos2(x, canvas.top()), pos2(x, canvas.bottom())],
-        Stroke::new(1.5, theme::CURSOR),
+        Stroke::new(1.5, theme::cursor()),
     );
     response.widget_info(|| {
         let mut info = WidgetInfo::labeled(Role::Slider, true, "Лента проекта");
@@ -653,14 +659,14 @@ fn track_name(t: &TrackInfo) -> &str {
 fn name_cell(ui: &mut Ui, rect: Rect, t: &TrackInfo, lit: bool, dim: bool) {
     let painter = ui.painter_at(rect);
     let color = if lit {
-        theme::TEXT
+        theme::text()
     } else if dim {
-        theme::TEXT_FAINT
+        theme::text_faint()
     } else {
-        theme::TEXT_DIM
+        theme::text_dim()
     };
     if lit {
-        painter.rect_filled(rect, 4.0, LANE_LIT);
+        painter.rect_filled(rect, 4.0, theme::ok_fill());
     }
     let font = if lit {
         theme::strong(13.0)
@@ -676,20 +682,20 @@ fn name_cell(ui: &mut Ui, rect: Rect, t: &TrackInfo, lit: bool, dim: bool) {
     );
     let mut badges: Vec<(String, Color32)> = Vec::new();
     if t.mute {
-        badges.push(("M".into(), theme::MUTE_ON));
+        badges.push(("M".into(), theme::mute_on()));
     }
     if t.solo > 0.0 {
-        badges.push(("S".into(), theme::SOLO_ON));
+        badges.push(("S".into(), theme::solo_on()));
     }
     if t.armed {
-        badges.push(("REC".into(), theme::ERROR));
+        badges.push(("REC".into(), theme::error()));
     }
     if t.folder_depth == 1 {
-        badges.push(("папка".into(), theme::TEXT_DIM));
+        badges.push(("папка".into(), theme::text_dim()));
     }
     let fx = t.fx.iter().filter(|f| !f.offline).count();
     if fx > 0 {
-        badges.push((format!("{fx} FX"), theme::FX_ON));
+        badges.push((format!("{fx} FX"), theme::fx_on()));
     }
     let mut x = rect.right() - 4.0;
     for (text, color) in badges.iter().rev() {

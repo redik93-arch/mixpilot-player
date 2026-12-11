@@ -290,6 +290,34 @@ fn a_double_click_on_a_region_names_it() {
     assert!(harness.query_by_label("Регион 1").is_some());
 }
 
+/// Регион от маркера к маркеру: флажок маркера в его начале остаётся маркеру, он поверх полосы
+/// региона, а флажок региона стоит правее.
+#[test]
+fn a_marker_at_the_start_of_a_region_keeps_its_flag() {
+    let mut harness = tape("regions-marker-first");
+    let editor = &mut harness.state_mut().editor;
+    editor.set_cursor(secs(1.0));
+    let marker = editor.add_marker().expect("маркер встал");
+    editor.select_time(secs(1.0), secs(2.0));
+    let region = editor.add_region().expect("регион встал");
+    editor.clear_time_selection();
+    harness.run_steps(2);
+
+    // маркер поставлен раньше, но под ним полоса региона: двойной щелчок по флажку — его имя
+    let flag = harness.get_by_label("Маркер 1").rect();
+    assert!((flag.left() - x_of(&harness, 1.0)).abs() < 0.5);
+    double_click(&mut harness, flag.center());
+    assert_eq!(harness.state().naming_marker(), Some(marker));
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    assert_eq!(harness.state().naming_marker(), None);
+
+    // сразу правее флажка маркера — регион
+    double_click(&mut harness, pos2(flag.right() + 6.0, flag.center().y));
+    assert_eq!(harness.state().naming_marker(), Some(region));
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    assert!(harness.query_by_label("Регион 2").is_some());
+}
+
 #[test]
 fn the_menu_of_a_region_moves_the_cursor_selects_and_removes() {
     let (mut harness, region) = tape_with_region("regions-menu");

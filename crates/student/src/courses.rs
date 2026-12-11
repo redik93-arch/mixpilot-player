@@ -119,15 +119,14 @@ pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &
         return;
     }
     let lessons = app.lessons.all();
-    egui::Frame::NONE
-        .fill(theme::TRACK_PANEL)
-        .stroke(egui::Stroke::new(1.0, theme::PANEL_EDGE))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+    theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Задания из курсов MChat").font(theme::strong(15.0)));
+                ui.label(
+                    RichText::new("Задания из курсов MChat").font(theme::strong(crate::screens::TILE_TITLE)),
+                );
                 let at = if state.checking {
                     "обновляю…".to_string()
                 } else {
@@ -157,7 +156,7 @@ pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &
                  там есть.",
             );
             if let Some(error) = &app.courses.error {
-                tinted(ui, error, theme::ERROR);
+                tinted(ui, error, theme::error());
             }
         });
     ui.add_space(10.0);
@@ -167,7 +166,7 @@ pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &
 fn site_link(ui: &mut Ui, text: RichText, url: Option<&str>, actions: &mut Vec<Action>) {
     match url {
         Some(url) => {
-            if ui.link(text.color(theme::ACCENT)).on_hover_text(url).clicked() {
+            if ui.link(text.color(theme::accent())).on_hover_text(url).clicked() {
                 actions.push(Action::OpenSite(url.to_string()));
             }
         }
@@ -195,7 +194,7 @@ fn course_block(
         );
         if course.completed {
             steps::mark(ui, CheckStatus::Ok);
-            tinted(ui, "курс пройден", theme::OK);
+            tinted(ui, "курс пройден", theme::ok());
         } else {
             small(
                 ui,
@@ -217,16 +216,16 @@ fn course_block(
             format!("Курс «{}»: пройдено {} %", course.title, percent.round()),
         )
     });
-    ui.painter().rect_filled(rect, 3.0, theme::WELL);
+    ui.painter().rect_filled(rect, 3.0, theme::well());
     let mut done = rect;
     done.set_width(rect.width() * (percent / 100.0) as f32);
     ui.painter().rect_filled(
         done,
         3.0,
         if course.completed {
-            theme::OK
+            theme::ok()
         } else {
-            theme::ACCENT
+            theme::accent()
         },
     );
     for task in &course.practice {
@@ -260,7 +259,11 @@ fn task_row(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let size = theme::body_size(ui.style()) - 1.5;
-                ui.label(RichText::new("урок курса: ").color(theme::TEXT_FAINT).size(size));
+                ui.label(
+                    RichText::new("урок курса: ")
+                        .color(theme::text_faint())
+                        .size(size),
+                );
                 site_link(
                     ui,
                     RichText::new(&task.course_lesson.title).size(size),
@@ -270,7 +273,7 @@ fn task_row(
                 if task.state == "locked" {
                     ui.label(
                         RichText::new(" · он ещё закрыт, но практику можно сдать заранее")
-                            .color(theme::TEXT_FAINT)
+                            .color(theme::text_faint())
                             .size(size),
                     );
                 }
@@ -284,19 +287,19 @@ fn task_row(
                     .as_deref()
                     .map(|at| format!(" {}", day_month(at)))
                     .unwrap_or_default();
-                tinted(ui, format!("сдано{at}"), theme::OK);
+                tinted(ui, format!("сдано{at}"), theme::ok());
                 return;
             }
             let Some(local) = local else {
                 tinted(
                     ui,
                     "этого урока нет в этой версии MixPilot — обнови программу",
-                    theme::WARNING,
+                    theme::warning(),
                 );
                 return;
             };
             if local.error.is_some() {
-                tinted(ui, "урок с ошибкой на этом компьютере", theme::WARNING);
+                tinted(ui, "урок с ошибкой на этом компьютере", theme::warning());
             } else if kind.is_none() || local.kind.as_deref().unwrap_or("operator") != kind.unwrap_or("") {
                 if let Some(course) = course_name(local.kind.as_deref().or(Some("operator"))) {
                     small(ui, format!("курс «{course}»"));

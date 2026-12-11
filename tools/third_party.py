@@ -42,10 +42,11 @@ SETS = {
         "own": "Сама программа",
         "listed": "шрифты и библиотеки, которые вошли в программу",
         "notes": [
-            "В программу вшиты шрифты: Inter (надписи окна) и шрифты библиотеки egui (Ubuntu Light,",
+            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
             "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
         ],
         "extra": [
+            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
             ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
         ],
     },
@@ -56,10 +57,11 @@ SETS = {
         "own": "Сама программа",
         "listed": "шрифты и библиотеки, которые вошли в программу",
         "notes": [
-            "В программу вшиты шрифты: Inter (надписи окна) и шрифты библиотеки egui (Ubuntu Light,",
+            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
             "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
         ],
         "extra": [
+            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
             ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
         ],
     },

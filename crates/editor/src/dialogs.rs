@@ -6,11 +6,24 @@ use std::path::PathBuf;
 /// Расширение файла проекта.
 pub use mixpilot_editor_core::file::EXTENSION as PROJECT_EXTENSION;
 
+/// В каких папках открываются окна выбора файла. Без папки окно открывается там, где решит
+/// система (обычно там, где его закрыли в прошлый раз).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Folders {
+    /// Где открывать и сохранять проект и куда записывать готовый файл. Пока идёт урок — папка
+    /// ученика для этого урока.
+    pub project: Option<PathBuf>,
+    /// Откуда брать записи. Пока идёт урок — папка, где лежит его запись.
+    pub audio: Option<PathBuf>,
+}
+
 pub trait Dialogs {
     /// Есть ли на этой системе окна выбора файла.
     fn available(&self) -> bool {
         true
     }
+    /// В каких папках открывать окна выбора файла с этого момента.
+    fn set_folders(&mut self, _folders: Folders) {}
     /// Какой проект открыть.
     fn open_project(&mut self) -> Option<PathBuf>;
     /// Куда сохранить проект. `name` — имя файла, которое стоит предложить.
@@ -28,6 +41,8 @@ pub struct SystemDialogs {
     /// Делает окно редактора хозяином окна выбора файла.
     #[cfg(windows)]
     owner: Option<Box<dyn Fn(rfd::FileDialog) -> rfd::FileDialog>>,
+    #[cfg(windows)]
+    folders: Folders,
 }
 
 impl SystemDialogs {
@@ -45,7 +60,10 @@ impl SystemDialogs {
                     None => dialog,
                 }) as Box<dyn Fn(rfd::FileDialog) -> rfd::FileDialog>
             });
-            SystemDialogs { owner }
+            SystemDialogs {
+                owner,
+                folders: Folders::default(),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -57,8 +75,12 @@ impl SystemDialogs {
 
 #[cfg(windows)]
 impl SystemDialogs {
-    fn dialog(&self, title: &str) -> rfd::FileDialog {
-        let dialog = rfd::FileDialog::new().set_title(title);
+    /// Окно выбора файла с заголовком `title`, открытое в папке `folder`, если она есть.
+    fn dialog(&self, title: &str, folder: Option<&PathBuf>) -> rfd::FileDialog {
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if let Some(folder) = folder.filter(|folder| folder.is_dir()) {
+            dialog = dialog.set_directory(folder);
+        }
         match &self.owner {
             Some(attach) => attach(dialog),
             None => dialog,
@@ -68,28 +90,32 @@ impl SystemDialogs {
 
 #[cfg(windows)]
 impl Dialogs for SystemDialogs {
+    fn set_folders(&mut self, folders: Folders) {
+        self.folders = folders;
+    }
+
     fn open_project(&mut self) -> Option<PathBuf> {
-        self.dialog("Открыть проект")
-            .add_filter("Проект редактора MixPilot", &[PROJECT_EXTENSION])
+        self.dialog("Открыть проект", self.folders.project.as_ref())
+            .add_filter("Проект MixPilot Studio", &[PROJECT_EXTENSION])
             .pick_file()
     }
 
     fn save_project(&mut self, name: &str) -> Option<PathBuf> {
-        self.dialog("Сохранить проект")
-            .add_filter("Проект редактора MixPilot", &[PROJECT_EXTENSION])
+        self.dialog("Сохранить проект", self.folders.project.as_ref())
+            .add_filter("Проект MixPilot Studio", &[PROJECT_EXTENSION])
             .set_file_name(name)
             .save_file()
     }
 
     fn import_audio(&mut self) -> Vec<PathBuf> {
-        self.dialog("Импорт записи")
+        self.dialog("Импорт записи", self.folders.audio.as_ref())
             .add_filter("Записи WAV", &["wav", "wave"])
             .pick_files()
             .unwrap_or_default()
     }
 
     fn export_audio(&mut self, name: &str) -> Option<PathBuf> {
-        self.dialog("Экспорт в WAV")
+        self.dialog("Экспорт в WAV", self.folders.project.as_ref())
             .add_filter("Файл WAV", &["wav"])
             .set_file_name(name)
             .save_file()
@@ -126,6 +152,8 @@ pub struct Scripted {
     pub answers: VecDeque<PathBuf>,
     /// Что спрашивали, по порядку.
     pub asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    /// В каких папках открылись бы окна.
+    pub folders: std::rc::Rc<std::cell::RefCell<Folders>>,
 }
 
 impl Scripted {
@@ -133,6 +161,7 @@ impl Scripted {
         Scripted {
             answers: answers.into_iter().collect(),
             asked: Default::default(),
+            folders: Default::default(),
         }
     }
 
@@ -143,6 +172,10 @@ impl Scripted {
 }
 
 impl Dialogs for Scripted {
+    fn set_folders(&mut self, folders: Folders) {
+        *self.folders.borrow_mut() = folders;
+    }
+
     fn open_project(&mut self) -> Option<PathBuf> {
         self.ask("open".into())
     }

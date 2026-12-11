@@ -42,7 +42,10 @@ fn waits_for_the_program_then_offers_the_modes() {
     assert!(test.shows("Жду площадки тренажёра от программы MixPilot…"));
     assert!(test.opened.borrow().is_empty());
     test.click("← MixPilot");
-    // выбор звука для дома: окну нужна своя программа
+    // выбор звука для дома: окну нужна своя программа. Выборы проверочного срока — в свёрнутом
+    // «Дополнительно» под карточками
+    assert!(!test.shows("Своя программа MixPilot"));
+    test.click("Дополнительно: проверочный срок");
     test.click("Своя программа MixPilot");
     assert_eq!(
         test.requests(),
@@ -66,7 +69,10 @@ fn the_first_screen_has_the_choices_of_the_page() {
         Value::Null,
         Value::Null,
     );
-    // как на первом экране страницы ученика: плеер стенда, звук дома, редактор курса
+    // как на первом экране страницы ученика: плеер стенда, звук дома, редактор курса — в свёрнутом
+    // «Дополнительно» под карточками режимов
+    assert!(!test.shows("На стенде записи играет"));
+    test.click("Дополнительно: проверочный срок");
     assert!(test.shows("На стенде записи играет"));
     assert!(test.shows("Дома звук считает"));
     assert!(test.shows("В курсе «Звукоредактор» работаем"));
@@ -74,9 +80,7 @@ fn the_first_screen_has_the_choices_of_the_page() {
     assert!(checked(&test, "Своя программа MixPilot"));
     assert!(checked(&test, "В MixPilot Studio"));
     assert!(test.shows("Звукоредактор: Монтаж, запись и сведение"));
-    assert!(test.shows(
-        "в MixPilot Studio, своём редакторе MixPilot: задание, проверки и подсказки прямо в его окне"
-    ));
+    assert!(test.shows("В MixPilot Studio: задание, проверки и подсказки прямо в окне редактора."));
 
     // выбор виден сразу, пока программа его сохраняет; второй выбор ждёт, пока она не ответит
     test.click("Свой плеер MixPilot, без REAPER");
@@ -121,6 +125,7 @@ fn the_first_screen_shows_choices_only_for_installed_modes() {
         Value::Null,
         Value::Null,
     );
+    test.click("Дополнительно: проверочный срок");
     assert!(test.shows("Дома звук считает"));
     assert!(!test.shows("На стенде записи играет"));
     assert!(!test.shows("В курсе «Звукоредактор» работаем"));
@@ -131,10 +136,14 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
     let dir = scratch("start");
     let file = dir.join("student.json");
     let mut test = at_start(Some(file.clone()));
-    assert!(test.shows_part("Звук считает своя программа MixPilot · Динамики (Realtek)"));
+    assert!(test.shows_part("Своя программа MixPilot · Динамики (Realtek)"));
     assert!(test.shows("звук: в порядке"));
     assert!(test.shows("пульт (виртуальный): в порядке"));
-    assert!(test.shows("MixPilot 0.9.0"));
+    // версия программы — во всплывающем окошке над точками состояния
+    assert!(!test.shows_part("MixPilot 0.9.0"));
+    test.window.get_by_label("связь: в порядке").hover();
+    test.window.run_steps(4);
+    assert!(test.shows_part("MixPilot 0.9.0 · окно "));
     // урок выбран сам: первый, в котором нет ошибки
     assert_eq!(test.window.state().form().lesson, "probe-1");
     assert!(
@@ -145,7 +154,7 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
         "без имени не начать"
     );
     test.type_in("Аня Смирнова");
-    test.click("Оставить как есть");
+    test.click("Как есть");
     test.click("Начать урок");
     assert_eq!(
         test.sent(),
@@ -159,6 +168,7 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
             start_state: StartState::Keep,
             calib_ms: 0,
             regime: Regime::Learn,
+            last_mode: String::new(),
         }
     );
     // программа открыла урок: экран урока
@@ -167,7 +177,8 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
         status_with(json!({ "lesson": "probe-1", "session": "running" })),
         session("running", 0, 0.0),
     );
-    assert!(test.shows("Аня · Пробный урок: громкость и баланс"));
+    // путь в верхней строке: ученик › урок
+    assert!(test.shows_some("Аня") && test.shows_some("Пробный урок: громкость и баланс"));
     assert!(test.shows("Голос над музыкой"));
     assert!(test.shows("Полоса урока"));
 
@@ -282,8 +293,10 @@ fn the_step_and_its_checks() {
 
 #[test]
 fn the_mixer_is_one_click_away() {
+    // пульта урока от программы нет: пульт — страница /mixer
     let mut test = in_lesson(1, 52.0);
-    test.click("открыть пульт в браузере");
+    assert!(test.shows("Пульт урока — на странице /mixer"));
+    test.click("Открыть пульт в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/mixer"]);
 }
 
@@ -460,4 +473,39 @@ fn losing_the_link_and_getting_it_back() {
     test.arrive(vec![Event::Link(true)]);
     test.window.run_steps(2);
     assert_eq!(test.requests(), [Request::Lessons], "уроки спрошены заново");
+}
+
+/// «Оформление» в строке состояния: светлая или тёмная тема. Выбор лежит в файле, общем с
+/// MixPilot Studio, и окно подхватывает тему, которую выбрали в другом окне.
+#[test]
+fn the_look_is_chosen_in_the_status_bar_and_shared() {
+    use mixpilot_ui::theme::{load_choice, save_choice, Choice};
+    let file = scratch("look").join("theme.json");
+    let mut test = window(None);
+    test.window.state_mut().use_theme_file(Some(file.clone()));
+    test.window.run_steps(2);
+    assert_eq!(
+        test.window.ctx.theme(),
+        egui::Theme::Light,
+        "пока тему не выбирали, окно светлое"
+    );
+    test.click("Оформление");
+    assert!(test.shows("Как в системе"));
+    test.click("Тёмная");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+    test.click("Оформление");
+    test.click("Светлая");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Light);
+    assert_eq!(load_choice(&file), Choice::Light);
+    test.click("Оформление");
+    test.click("Тёмная");
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+    // тему сменили в MixPilot Studio: окно перечитывает файл раз в секунду
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_choice(&file, Choice::Light).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    test.window.run_steps(3);
+    assert_eq!(test.window.ctx.theme(), egui::Theme::Light);
 }

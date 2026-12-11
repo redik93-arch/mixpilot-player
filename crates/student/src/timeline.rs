@@ -3,16 +3,12 @@
 
 use crate::model::{CheckStatus, Lesson, Session};
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo,
+    pos2, vec2, Align2, Color32, FontId, Rect, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use mixpilot_ui::theme;
 
-/// Высота полосы.
-pub const HEIGHT: f32 = 46.0;
-/// Место под время слева и справа от полосы.
-const TIME_WIDTH: f32 = 52.0;
 /// Полоска маркеров и регионов внизу полосы.
-const MARKER_LANE: f32 = 8.0;
+const MARKER_LANE: f32 = 7.0;
 
 /// Минуты и секунды: «1:05».
 pub fn mmss(seconds: f64) -> String {
@@ -33,23 +29,21 @@ pub fn end_of(session: &Session) -> f64 {
 /// Цвет итога проверок шага.
 pub fn verdict_color(verdict: Option<CheckStatus>) -> Color32 {
     match verdict {
-        Some(CheckStatus::Ok) => theme::OK,
-        Some(CheckStatus::Fail) => theme::ERROR,
-        Some(CheckStatus::Warn) => theme::WARNING,
-        Some(CheckStatus::Skipped) => theme::TEXT_FAINT,
-        _ => theme::BUTTON,
+        Some(CheckStatus::Ok) => theme::ok(),
+        Some(CheckStatus::Fail) => theme::error(),
+        Some(CheckStatus::Warn) => theme::warning(),
+        Some(CheckStatus::Skipped) => theme::text_faint(),
+        _ => theme::button(),
     }
 }
 
-/// Нарисовать полосу во всю ширину. `now` — позиция плеера сейчас. Возвращает позицию, куда
-/// перемотать, если по полосе щёлкнули или отпустили бегунок.
-pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -> Option<f64> {
+/// Нарисовать полосу размером `size` (часы урока — рядом, в ряду транспорта). `now` — позиция
+/// плеера сейчас. Возвращает позицию, куда перемотать, если по полосе щёлкнули или отпустили
+/// бегунок.
+pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64, size: Vec2) -> Option<f64> {
     let end = end_of(session);
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-    let bar = Rect::from_min_max(
-        pos2(row.left() + TIME_WIDTH, row.top()),
-        pos2(row.right() - TIME_WIDTH, row.bottom()),
-    );
+    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let bar = row;
     let response = ui.interact(bar, ui.scope_id().with("lesson-bar"), Sense::click_and_drag());
     response.widget_info(|| {
         let mut info = WidgetInfo::labeled(Role::Slider, true, "Полоса урока");
@@ -60,29 +54,14 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
     let t_of = |x: f32| f64::from(((x - bar.left()) / bar.width()).clamp(0.0, 1.0)) * end;
     let painter = ui.painter_at(row);
 
-    let time_font = FontId::monospace(12.5);
-    painter.text(
-        pos2(bar.left() - 8.0, bar.center().y),
-        Align2::RIGHT_CENTER,
-        mmss(now),
-        time_font.clone(),
-        theme::TEXT,
-    );
-    painter.text(
-        pos2(bar.right() + 8.0, bar.center().y),
-        Align2::LEFT_CENTER,
-        mmss(end),
-        time_font,
-        theme::TEXT_FAINT,
-    );
-    painter.rect_filled(bar, 3.0, theme::WELL);
+    painter.rect_filled(bar, theme::RADIUS, theme::well());
 
     // шаги: цвет — итог проверок, рамка — шаг, который идёт сейчас
-    let steps_band = bar.top() + 4.0..=bar.bottom() - MARKER_LANE - 2.0;
+    let steps_band = bar.top() + 4.0..=bar.bottom() - MARKER_LANE - 1.0;
     let mut under_pointer = None;
     let pointer = response.hover_pos();
     for (k, step) in session.steps.iter().enumerate() {
-        let segment = Rect::from_x_y_ranges(x_of(step.from) + 1.0..=x_of(step.to) - 1.0, steps_band.clone());
+        let segment = Rect::from_x_y_ranges(x_of(step.from) + 1.5..=x_of(step.to) - 1.5, steps_band.clone());
         if segment.width() <= 0.0 {
             continue;
         }
@@ -91,17 +70,29 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
         let fill = if verdict.is_some() {
             color.gamma_multiply(0.35)
         } else {
-            theme::TRACK_PANEL
+            theme::tile()
         };
-        painter.rect_filled(segment, 2.0, fill);
-        painter.rect_filled(
-            Rect::from_min_size(segment.min, vec2(segment.width(), 3.0)),
-            2.0,
-            color,
-        );
+        painter.rect_filled(segment, 5.0, fill);
+        if verdict.is_some() {
+            painter.rect_filled(
+                Rect::from_min_size(segment.min, vec2(segment.width(), 3.0)),
+                egui::CornerRadius {
+                    nw: 5,
+                    ne: 5,
+                    sw: 0,
+                    se: 0,
+                },
+                color,
+            );
+        }
         let active = usize::try_from(session.active_step).is_ok_and(|a| a == k);
         if active {
-            painter.rect_stroke(segment, 2.0, Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
+            painter.rect_stroke(
+                segment,
+                5.0,
+                Stroke::new(1.5, theme::accent()),
+                StrokeKind::Inside,
+            );
         }
         let label = format!("{}. {}", k + 1, step.title);
         ui.painter_at(segment.shrink2(vec2(5.0, 0.0))).text(
@@ -109,7 +100,7 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.0),
-            if active { theme::TEXT } else { theme::TEXT_DIM },
+            if active { theme::text() } else { theme::text_dim() },
         );
         if pointer.is_some_and(|p| segment.x_range().contains(p.x)) {
             under_pointer = Some(format!(
@@ -130,10 +121,10 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
             match marker.end.filter(|_| marker.is_region) {
                 Some(end) => {
                     let span = Rect::from_x_y_ranges(x..=x_of(end).max(x + 2.0), lane.y_range());
-                    painter.rect_filled(span, 1.0, theme::MARKER.gamma_multiply(0.55));
+                    painter.rect_filled(span, 1.0, theme::marker().gamma_multiply(0.55));
                 }
                 None => {
-                    painter.vline(x, lane.y_range(), Stroke::new(2.0, theme::MARKER));
+                    painter.vline(x, lane.y_range(), Stroke::new(2.0, theme::marker()));
                 }
             }
         }
@@ -141,14 +132,14 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
 
     // бегунок: где играет сейчас
     let head = x_of(now);
-    painter.vline(head, bar.y_range(), Stroke::new(2.0, theme::PLAYHEAD));
+    painter.vline(head, bar.y_range(), Stroke::new(2.0, theme::playhead()));
     painter.add(Shape::convex_polygon(
         vec![
             pos2(head - 5.0, bar.top()),
             pos2(head + 5.0, bar.top()),
             pos2(head, bar.top() + 6.0),
         ],
-        theme::PLAYHEAD,
+        theme::playhead(),
         Stroke::NONE,
     ));
 
@@ -161,9 +152,9 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
     };
     if let Some(at) = ghost {
         let x = at.x.clamp(bar.left(), bar.right());
-        painter.vline(x, bar.y_range(), Stroke::new(1.0, theme::TEXT_DIM));
+        painter.vline(x, bar.y_range(), Stroke::new(1.0, theme::text_dim()));
         let text = mmss(t_of(x));
-        let galley = painter.layout_no_wrap(text, FontId::monospace(11.5), theme::TEXT);
+        let galley = painter.layout_no_wrap(text, FontId::monospace(11.5), theme::text());
         let label = Rect::from_min_size(
             pos2(
                 (x + 4.0).min(bar.right() - galley.size().x - 6.0),
@@ -171,8 +162,8 @@ pub fn show(ui: &mut Ui, lesson: Option<&Lesson>, session: &Session, now: f64) -
             ),
             galley.size() + vec2(4.0, 0.0),
         );
-        painter.rect_filled(label, 2.0, theme::WELL);
-        painter.galley(label.min + vec2(2.0, 0.0), galley, theme::TEXT);
+        painter.rect_filled(label, 2.0, theme::well());
+        painter.galley(label.min + vec2(2.0, 0.0), galley, theme::text());
     }
     if let Some(text) = under_pointer {
         response.clone().on_hover_text(text);

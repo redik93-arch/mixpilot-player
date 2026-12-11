@@ -6,9 +6,9 @@
 use crate::app::{Action, StudentApp};
 use crate::link::{CheckEvent, VideoOpener};
 use crate::model::{CheckItem, CheckResult, CheckStatus, LessonListItem};
-use crate::screens::{centered, plural, small, tinted};
+use crate::screens::{self, plural};
 use crate::steps;
-use egui::{Label, RichText, Ui};
+use egui::{vec2, Label, RichText, Ui};
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Mutex};
@@ -140,7 +140,7 @@ impl Board {
                     "{fail} {} — урок начинать рано",
                     plural(fail, "ошибка", "ошибки", "ошибок")
                 ),
-                theme::ERROR,
+                theme::error(),
             )
         } else if warn > 0 {
             (
@@ -148,10 +148,10 @@ impl Board {
                     "ошибок нет, {warn} {}",
                     plural(warn, "замечание", "замечания", "замечаний")
                 ),
-                theme::WARNING,
+                theme::warning(),
             )
         } else {
-            ("стенд готов".into(), theme::OK)
+            ("всё готово".into(), theme::ok())
         })
     }
 
@@ -311,100 +311,283 @@ fn clock(iso: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Экран проверки вместо стартового экрана.
+/// Экран проверки вместо стартового экрана: сверху «← Назад», название и кнопки, под ними итог
+/// плашкой, потом «Исправить» — ошибки и замечания с советами — и «В порядке» сеткой в три
+/// колонки.
 pub(crate) fn screen(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let check = &app.check;
-    centered(ui, 760.0, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Проверка стенда").font(theme::strong(22.0)));
-            if let Some((text, color)) = check.verdict() {
-                ui.add_space(8.0);
-                ui.label(RichText::new(text).color(color).font(theme::strong(15.0)));
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!check.running && app.connected, egui::Button::new("повторить"))
-                .clicked()
-            {
-                actions.push(Action::RepeatCheck);
-            }
-            // что-то не так — обращение сразу с итогом этой проверки
-            let report = ui.button("Сообщить о проблеме").on_hover_text(
-                "написать о сбое: текст, журнал работы, логи и итог этой проверки уйдут в MChat",
-            );
-            report.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, "Сообщить о проблеме с итогом проверки")
-            });
-            if report.clicked() {
-                actions.push(Action::OpenIssue(check.for_issue()));
-            }
-            if ui.button("закрыть").clicked() {
-                actions.push(Action::CloseCheck);
-            }
-        });
-        ui.add_space(8.0);
-        let items = check.items();
-        if check.running {
-            let total = check.total + WINDOW_CHECKS;
-            let done = items.len() as u32;
-            let percent = (done * 100 / total.max(1)).min(95);
-            ui.add(egui::ProgressBar::new(percent as f32 / 100.0).desired_height(8.0));
+    // дома проверяется компьютер, со стендом — весь стенд
+    let stand = app
+        .status
+        .as_ref()
+        .is_some_and(|s| s.mode.as_deref() == Some("stand"));
+    let title = if stand {
+        "Проверка стенда"
+    } else {
+        "Проверка компьютера"
+    };
+    let items = check.items();
+    let total = check.total + WINDOW_CHECKS;
+    let note = match &check.result {
+        _ if check.running => {
             let stage = if check.stage.is_empty() {
                 "проверяем…"
             } else {
                 check.stage.as_str()
             };
-            small(ui, format!("{stage} · {done} из {total}"));
-            ui.add_space(6.0);
+            format!("{stage} · {} из {total}", items.len())
+        }
+        Some(result) => {
+            format!("проверено за {:.1} с · {}", result.ms / 1000.0, clock(&result.at)).replace('.', ",")
+        }
+        None => String::new(),
+    };
+    screens::page(ui, |ui| {
+        let mut back = false;
+        egui::containers::Sides::new()
+            .height(36.0)
+            .shrink_left()
+            .truncate()
+            .show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    back = ui.button("← Назад").clicked();
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(RichText::new(title).font(theme::heavy(screens::SCREEN_TITLE)))
+                            .selectable(false),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(Label::new(RichText::new(&note).color(theme::text_dim())).truncate());
+                },
+                |ui| {
+                    // справа налево: главная кнопка — с края
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    ui.spacing_mut().button_padding = vec2(14.0, 5.0);
+                    if ui
+                        .add_enabled(
+                            !check.running && app.connected,
+                            screens::primary("Проверить ещё раз"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::RepeatCheck);
+                    }
+                    // что-то не так — обращение сразу с итогом этой проверки
+                    let report = ui.button("Сообщить о проблеме").on_hover_text(
+                        "написать о сбое: текст, журнал работы, логи и итог этой проверки уйдут в MChat",
+                    );
+                    report.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            "Сообщить о проблеме с итогом проверки",
+                        )
+                    });
+                    if report.clicked() {
+                        actions.push(Action::OpenIssue(check.for_issue()));
+                    }
+                },
+            );
+        if back {
+            actions.push(Action::CloseCheck);
+        }
+        ui.add_space(12.0);
+        if check.running {
+            let percent = (items.len() as u32 * 100 / total.max(1)).min(95);
+            ui.add(egui::ProgressBar::new(percent as f32 / 100.0).desired_height(8.0));
+            ui.add_space(12.0);
         }
         if let Some(error) = &check.error {
-            tinted(ui, error, theme::ERROR);
-            ui.add_space(6.0);
+            screens::notice(ui, theme::error(), |ui| {
+                ui.add(Label::new(RichText::new(error).color(theme::error())).wrap());
+            });
+            ui.add_space(12.0);
         }
-        let mut groups: Vec<&str> = Vec::new();
-        for item in &items {
-            if !groups.contains(&item.group.as_str()) {
-                groups.push(&item.group);
-            }
+        if let Some((text, color)) = check.verdict() {
+            let status = if color == theme::error() {
+                CheckStatus::Fail
+            } else if color == theme::warning() {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            };
+            let tail = match status {
+                CheckStatus::Fail => " — сначала исправь то, что ниже",
+                CheckStatus::Warn => " — посмотри, что ниже",
+                _ => " — можно начинать урок",
+            };
+            screens::notice(ui, color, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    steps::mark(ui, status);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&text).font(theme::strong(15.0)));
+                    ui.label(RichText::new(tail).color(theme::text_dim()));
+                });
+            });
+            ui.add_space(14.0);
         }
-        groups.sort_by_key(|g| ORDER.iter().position(|o| o == g).unwrap_or(ORDER.len()));
-        for group in groups {
-            ui.add_space(8.0);
-            ui.label(RichText::new(group).font(theme::strong(15.0)));
-            for item in items.iter().filter(|i| i.group == group) {
-                row(ui, item);
-            }
+        let ordered = ordered(&items);
+        // сначала ошибки, потом замечания
+        let mut fix: Vec<&CheckItem> = ordered
+            .iter()
+            .copied()
+            .filter(|i| matches!(i.status.as_str(), "fail" | "warn"))
+            .collect();
+        fix.sort_by_key(|i| i.status != "fail");
+        let fine: Vec<&CheckItem> = ordered
+            .iter()
+            .copied()
+            .filter(|i| !matches!(i.status.as_str(), "fail" | "warn"))
+            .collect();
+        if !fix.is_empty() {
+            screens::tile(ui, "Исправить", |ui| {
+                ui.add_space(6.0);
+                let name = (ui.available_width() * 0.22).clamp(150.0, 220.0);
+                for (n, item) in fix.iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(6.0);
+                        let y = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.max_rect().x_range(),
+                            y,
+                            egui::Stroke::new(1.0, theme::border()),
+                        );
+                        ui.add_space(7.0);
+                    }
+                    if fix_row(ui, item, name) {
+                        actions.push(Action::MediaDialog(true));
+                    }
+                }
+            });
         }
-        if let Some(result) = &check.result {
-            ui.add_space(10.0);
-            small(
-                ui,
-                format!("проверено за {:.1} с · {}", result.ms / 1000.0, clock(&result.at)).replace('.', ","),
-            );
+        if !fine.is_empty() {
+            let ok = fine.iter().filter(|i| i.status == "ok").count() as u32;
+            screens::tile(ui, "", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("В порядке").font(theme::strong(screens::TILE_TITLE)));
+                    screens::small(
+                        ui,
+                        format!("{ok} {}", plural(ok, "проверка", "проверки", "проверок")),
+                    );
+                });
+                ui.add_space(6.0);
+                grid(ui, &fine);
+            });
         }
     });
 }
 
-/// Строка проверки: значок, что проверили, итог, подробности, совет.
-fn row(ui: &mut Ui, item: &CheckItem) {
-    ui.add_space(4.0);
-    let response = ui
-        .horizontal_top(|ui| {
-            steps::mark(ui, mark(&item.status));
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.label(RichText::new(&item.title).font(theme::strong(13.5)));
-                    ui.label(RichText::new(format!(" · {}", label(&item.status))).color(theme::TEXT_FAINT));
+/// Строки по разделам, как на странице: пульт, плеер, звук, уроки, приложение, окно.
+fn ordered(items: &[CheckItem]) -> Vec<&CheckItem> {
+    let mut list: Vec<&CheckItem> = items.iter().collect();
+    // сортировка устойчивая: внутри раздела строки идут, как пришли
+    list.sort_by_key(|i| ORDER.iter().position(|o| *o == i.group).unwrap_or(ORDER.len()));
+    list
+}
+
+/// Строка «Исправить»: значок, что проверили, подробности и совет; у записей уроков справа —
+/// «Скачать записи уроков». `true` — эту кнопку нажали.
+fn fix_row(ui: &mut Ui, item: &CheckItem, name: f32) -> bool {
+    let mut download = false;
+    egui::containers::Sides::new().shrink_left().wrap().show(
+        ui,
+        |ui| {
+            let response = ui
+                .horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    steps::mark(ui, mark(&item.status));
+                    ui.allocate_ui_with_layout(
+                        vec2(name, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(name);
+                            ui.add(Label::new(RichText::new(&item.title).font(theme::strong(13.5))).wrap());
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if !item.detail.is_empty() {
+                            ui.add(Label::new(RichText::new(&item.detail).color(theme::text_dim())).wrap());
+                        }
+                        if let Some(advice) = &item.advice {
+                            let color = if item.status == "fail" {
+                                theme::error()
+                            } else {
+                                theme::warning()
+                            };
+                            ui.add(Label::new(RichText::new(format!("→ {advice}")).color(color)).wrap());
+                        }
+                    });
+                })
+                .response;
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Label,
+                    true,
+                    format!("{}: {} — {}", item.title, label(&item.status), item.detail),
+                )
+            });
+        },
+        |ui| {
+            if item.id == "media"
+                && ui
+                    .add(screens::primary("Скачать записи уроков").min_size(vec2(0.0, 30.0)))
+                    .clicked()
+            {
+                download = true;
+            }
+        },
+    );
+    download
+}
+
+/// «В порядке» сеткой: три колонки в широком окне, две или одна — в узком.
+fn grid(ui: &mut Ui, items: &[&CheckItem]) {
+    let gap = 10.0;
+    let width = ui.available_width();
+    let columns = if width >= 860.0 {
+        3
+    } else if width >= 520.0 {
+        2
+    } else {
+        1
+    };
+    let cell = ((width - gap * (columns - 1) as f32) / columns as f32).floor();
+    for row in items.chunks(columns) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in row {
+                cell_tile(ui, item, cell);
+            }
+        });
+        ui.add_space(gap - ui.spacing().item_spacing.y);
+    }
+}
+
+/// Клетка сетки «В порядке»: значок, название, подробности мелко.
+fn cell_tile(ui: &mut Ui, item: &CheckItem, width: f32) {
+    let response = egui::Frame::NONE
+        .fill(theme::window())
+        .corner_radius(theme::RADIUS)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                steps::mark(ui, mark(&item.status));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(Label::new(RichText::new(&item.title).font(theme::strong(13.5))).wrap());
+                    if !item.detail.is_empty() {
+                        screens::small(ui, item.detail.as_str());
+                    }
+                    if let Some(advice) = &item.advice {
+                        screens::small(ui, format!("→ {advice}"));
+                    }
                 });
-                if !item.detail.is_empty() {
-                    ui.add(Label::new(RichText::new(&item.detail).color(theme::TEXT_DIM)).wrap());
-                }
-                if let Some(advice) = &item.advice {
-                    ui.add(Label::new(RichText::new(format!("→ {advice}")).color(theme::WARNING)).wrap());
-                }
             });
         })
         .response;

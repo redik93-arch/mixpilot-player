@@ -8,16 +8,12 @@ use crate::courses::hhmm;
 use crate::link::StandCall;
 use crate::model::{Setting, Status, UsbSilent};
 use crate::screens::{small, tinted};
-use egui::{Button, Color32, Key, Label, RichText, Stroke, Ui};
+use egui::{Button, Key, Label, RichText, Ui};
 use mixpilot_ui::theme;
 
 /// Свой плеер выбран, а REAPER открыт: драйвер пульта пускает к себе одну программу.
 pub(crate) const REAPER_OPEN: &str = "REAPER сейчас открыт: закрой его, иначе свой плеер не получит \
      звуковую карту пульта (драйвер пускает к себе одну программу).";
-
-/// Фон полосы тревоги USB, как у страницы ученика (`.usb-alarm`).
-const ALARM_FILL: Color32 = Color32::from_rgb(42, 26, 26);
-const ALARM_EDGE: Color32 = Color32::from_rgb(90, 43, 43);
 
 /// Что окно знает о стенде сверх того, что говорит программа.
 #[derive(Debug, Default)]
@@ -47,7 +43,7 @@ fn flow(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 
 fn part(ui: &mut Ui, text: impl Into<String>) {
     let size = theme::body_size(ui.style()) - 1.5;
-    ui.label(RichText::new(text.into()).color(theme::TEXT_FAINT).size(size));
+    ui.label(RichText::new(text.into()).color(theme::text_faint()).size(size));
 }
 
 fn bold(ui: &mut Ui, text: impl Into<String>) {
@@ -58,7 +54,7 @@ fn bold(ui: &mut Ui, text: impl Into<String>) {
 /// Ссылка цвета ссылок: у `Link` с `RichText` без цвета текст выходит белым.
 fn link(ui: &mut Ui, text: &str, enabled: bool) -> bool {
     let size = theme::body_size(ui.style()) - 1.5;
-    let text = RichText::new(text).size(size).color(theme::ACCENT);
+    let text = RichText::new(text).size(size).color(theme::accent());
     ui.add_enabled(enabled, egui::Link::new(text)).clicked()
 }
 
@@ -95,7 +91,7 @@ pub(crate) fn lines(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         }
     });
     if let Some(note) = &app.stand.note {
-        tinted(ui, note.clone(), theme::WARNING);
+        tinted(ui, note.clone(), theme::warning());
     }
 }
 
@@ -116,9 +112,9 @@ fn mixer_address(
             bold(ui, host.as_deref().unwrap_or("не задан"));
             part(ui, " ");
             let (text, color) = if status.mixer {
-                ("на связи", theme::OK)
+                ("на связи", theme::ok())
             } else {
-                ("нет связи", theme::ERROR)
+                ("нет связи", theme::error())
             };
             let size = theme::body_size(ui.style()) - 1.5;
             ui.label(RichText::new(text).color(color).size(size));
@@ -167,7 +163,7 @@ fn mixer_address(
          быть в одной сети.",
     );
     if let Some(error) = &app.stand.host_error {
-        tinted(ui, error.clone(), theme::ERROR);
+        tinted(ui, error.clone(), theme::error());
     }
     if save && !busy && !value.trim().is_empty() {
         actions.push(Action::Stand(StandCall::MixerHost(value.trim().to_string())));
@@ -179,19 +175,21 @@ fn mixer_address(
 /// Внизу стартового экрана стенда, пока окно ведёт стенд проверочный срок: открыть урок на
 /// странице в браузере, как раньше.
 pub(crate) fn browser_line(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // ссылка — целиком в одной строке: перенесённую ссылку трудно попасть мышью
+    part(ui, "Стенд теперь в окне MixPilot.");
     flow(ui, |ui| {
-        part(ui, "Стенд теперь в окне MixPilot. Если что-то не так, ");
-        if link(
-            ui,
-            "открой урок на странице в браузере",
-            app.connected && !app.busy,
-        ) {
+        part(ui, "Если что-то не так, ");
+        let size = theme::body_size(ui.style()) - 1.5;
+        let text = RichText::new("открой урок на странице в браузере")
+            .size(size)
+            .color(theme::accent());
+        if ui
+            .add_enabled(app.connected && !app.busy, egui::Link::new(text))
+            .on_hover_text("Это окно закроется, а в следующий запуск MixPilot откроет его снова.")
+            .clicked()
+        {
             actions.push(Action::ToBrowser);
         }
-        part(
-            ui,
-            ": это окно закроется, а в следующий запуск MixPilot откроет его снова.",
-        );
     });
 }
 
@@ -217,7 +215,7 @@ pub(crate) fn usb_alarm(ui: &mut Ui, silent: &UsbSilent, own_player: bool) {
             ui.label(
                 RichText::new("Пульт не получает звук с компьютера: ")
                     .font(theme::strong(14.0))
-                    .color(theme::ERROR),
+                    .color(theme::error()),
             );
             ui.add(Label::new(format!("{when}, а входы пульта на USB молчат. {what}")).wrap());
         })
@@ -228,11 +226,17 @@ pub(crate) fn usb_alarm(ui: &mut Ui, silent: &UsbSilent, own_player: bool) {
 }
 
 /// Рамка полосы тревоги USB во всю ширину окна.
+/// Полоса тревоги USB, как у страницы ученика (`.usb-alarm`): красная плашка под строкой
+/// состояния.
 pub(crate) fn alarm_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(ALARM_FILL)
-        .stroke(Stroke::new(1.0, ALARM_EDGE))
+    theme::notice_frame(theme::bad_fill(), theme::bad_edge())
         .inner_margin(egui::Margin::symmetric(16, 8))
+        .outer_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 6,
+            bottom: 0,
+        })
 }
 
 #[cfg(test)]

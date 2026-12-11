@@ -89,7 +89,9 @@ fn an_older_program_keeps_eq_on_the_page() {
 #[test]
 fn the_channel_name_opens_its_panel() {
     let mut test = at_home(true);
-    assert!(test.shows_part("щелчок по имени канала"));
+    // имя канала — кнопка со стрелкой, подсказка под пультом не нужна
+    assert!(!test.shows_part("щелчок по имени канала"));
+    assert!(!test.shows_part("на странице /mixer"));
     open_voice(&mut test);
     assert!(test.shows("Канал 1 · Голос"));
     assert!(
@@ -103,21 +105,33 @@ fn the_channel_name_opens_its_panel() {
     assert_eq!(value(&test, "Полоса 2: частота"), "1.00 кГц");
     assert_eq!(value(&test, "Полоса 3: усиление"), "−6.0 дБ");
     assert_eq!(value(&test, "Полоса 4: Q"), "0.62");
-    assert_eq!(value(&test, "Гейт: порог"), "−42.0 дБ");
-    assert_eq!(value(&test, "Гейт: атака"), "2.6 мс");
-    assert_eq!(value(&test, "Компрессор: ratio"), "4.0:1");
-    assert_eq!(value(&test, "Компрессор: выход"), "+2.0 дБ");
-    assert_eq!(value(&test, "FX1: уровень"), "−∞");
-    assert_eq!(value(&test, "Канал: панорама"), "центр");
-    assert!(selected(&test, "EQ: вкл/выкл") && selected(&test, "Компрессор: вкл/выкл"));
-    assert!(!selected(&test, "Гейт: вкл/выкл"));
+    assert!(selected(&test, "EQ"), "сначала — вкладка EQ");
+    assert!(selected(&test, "EQ: вкл/выкл"));
     assert!(selected(&test, "срез HPF: 12 дБ/окт") && !selected(&test, "срез HPF: 24 дБ/окт"));
-    assert!(selected(&test, "колено: жёсткое"));
-    assert!(selected(&test, "FX1: вкл/выкл") && selected(&test, "FX1: после фейдера"));
-    assert!(!selected(&test, "Канал: фаза"));
     // ручки стоят там, где их положения на пульте
     assert!((position(&test, "Полоса 3: усиление") - 0.35).abs() < 1e-9);
     assert!((position(&test, "EQ: HPF") - 0.2).abs() < 1e-9);
+    // остальное — на вкладках, как на Ui24R
+    assert!(test.window.query_by_label("Гейт: порог").is_none());
+    test.click("Гейт");
+    assert_eq!(value(&test, "Гейт: порог"), "−42.0 дБ");
+    assert_eq!(value(&test, "Гейт: атака"), "2.6 мс");
+    assert!(!selected(&test, "Гейт: вкл/выкл"));
+    assert!(test.window.query_by_label("Кривая EQ").is_none());
+    test.click("Компрессор");
+    assert_eq!(value(&test, "Компрессор: ratio"), "4.0:1");
+    assert_eq!(value(&test, "Компрессор: выход"), "+2.0 дБ");
+    assert!(selected(&test, "Компрессор: вкл/выкл"));
+    assert!(selected(&test, "колено: жёсткое"));
+    test.click("Посылы");
+    assert_eq!(value(&test, "FX1: уровень"), "−∞");
+    assert_eq!(value(&test, "Канал: панорама"), "центр");
+    assert!(selected(&test, "FX1: вкл/выкл") && selected(&test, "FX1: после фейдера"));
+    assert!(!selected(&test, "Канал: фаза"));
+    // вкладка запоминается: панель другого канала открывается на ней же
+    test.click("Музыка: панель канала");
+    test.message(detail(2));
+    assert!(selected(&test, "Посылы"));
 }
 
 #[test]
@@ -156,17 +170,21 @@ fn switches_choices_and_sends() {
     let set = |key: &str, value: f64| json!({ "type": "mixer-set", "key": key, "value": value });
     test.click("EQ: вкл/выкл");
     assert_eq!(commands(&test), [set("i.0.eq.bypass", 1.0)]);
+    test.click("срез HPF: 24 дБ/окт");
+    assert_eq!(commands(&test), [set("i.0.eq.hpf.slope", 1.0)]);
+    test.click("срез HPF: 12 дБ/окт");
+    assert!(commands(&test).is_empty(), "уже стоит — ничего не шлём");
+    test.click("Гейт");
+    assert!(commands(&test).is_empty(), "вкладка — не ручка");
     test.click("Гейт: вкл/выкл");
     assert_eq!(
         commands(&test),
         [set("i.0.gate.bypass", 0.0), set("i.0.gate.enabled", 1.0)]
     );
-    test.click("срез HPF: 24 дБ/окт");
-    assert_eq!(commands(&test), [set("i.0.eq.hpf.slope", 1.0)]);
-    test.click("срез HPF: 12 дБ/окт");
-    assert!(commands(&test).is_empty(), "уже стоит — ничего не шлём");
+    test.click("Компрессор");
     test.click("колено: мягкое");
     assert_eq!(commands(&test), [set("i.0.dyn.softknee", 1.0)]);
+    test.click("Посылы");
     test.click("FX1: вкл/выкл");
     assert_eq!(commands(&test), [set("i.0.fx.0.mute", 1.0)]);
     test.click("FX1: до фейдера");
@@ -186,9 +204,12 @@ fn the_panel_follows_the_program() {
     moved["raw"]["i.0.eq.hpf.freq"] = json!(0.3);
     test.message(moved);
     assert_eq!(value(&test, "EQ: HPF"), "120 Гц");
-    assert_eq!(value(&test, "Компрессор: ratio"), "∞:1");
-    assert!(selected(&test, "Гейт: вкл/выкл"));
     assert!((position(&test, "EQ: HPF") - 0.3).abs() < 1e-9);
+    test.click("Компрессор");
+    assert_eq!(value(&test, "Компрессор: ratio"), "∞:1");
+    test.click("Гейт");
+    assert!(selected(&test, "Гейт: вкл/выкл"));
+    test.click("EQ");
     // панель другого канала — не наша
     let mut other = detail(2);
     other["units"]["eq"]["hpf"] = json!(300);
@@ -281,7 +302,11 @@ fn solo_next_to_mute_at_home() {
 
 #[test]
 fn the_panel_fits_a_laptop_and_a_narrow_window() {
-    for size in [Vec2::new(1280.0, 800.0), Vec2::new(900.0, 800.0)] {
+    for size in [
+        Vec2::new(1280.0, 800.0),
+        Vec2::new(1280.0, 720.0),
+        Vec2::new(900.0, 800.0),
+    ] {
         let mut test = window_sized(None, size, 1.0);
         let status = status_with(
             json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
@@ -290,26 +315,72 @@ fn the_panel_fits_a_laptop_and_a_narrow_window() {
         lesson_with(&mut test, true);
         open_voice(&mut test);
         let screen = egui::Rect::from_min_size(Pos2::ZERO, size);
-        for label in ["Кривая EQ", "EQ: HPF", "← К шагам урока", "Голос: панель канала"]
-        {
-            let rect = test.window.get_by_label(label).rect();
-            assert!(screen.contains_rect(rect), "{size:?}: {label} {rect:?}");
-        }
-        // панель стоит справа, на месте шагов, и пульт урока не закрывает
+        // панель — на месте шага, над пультом урока, и пульт не закрывает
         let strip = test.window.get_by_label("Голос: панель канала").rect();
         let curve = test.window.get_by_label("Кривая EQ").rect();
         assert!(
-            curve.left() > strip.right(),
+            curve.bottom() < strip.top(),
             "{size:?}: кривая {curve:?}, полоса {strip:?}"
         );
+        let wide = size.x >= 1280.0;
+        let labels: &[&str] = if wide {
+            // широкая панель: вкладка EQ целиком, без прокрутки
+            &[
+                "← К шагам урока",
+                "Кривая EQ",
+                "EQ: HPF",
+                "EQ: LPF",
+                "Полоса 4: Q",
+                "Голос: панель канала",
+            ]
+        } else {
+            &["← К шагам урока", "Кривая EQ", "EQ: HPF", "Голос: панель канала"]
+        };
+        for label in labels {
+            let rect = test.window.get_by_label(label).rect();
+            assert!(screen.contains_rect(rect), "{size:?}: {label} {rect:?}");
+            assert!(
+                *label == "Голос: панель канала" || rect.bottom() < strip.top(),
+                "{size:?}: {label} над пультом {rect:?}"
+            );
+        }
         let track = test.window.get_by_label("EQ: HPF").rect();
         assert!(track.width() >= 80.0, "{size:?}: дорожка ручки {track:?}");
-        // панель длинная: до панорамы внизу — прокруткой колонки
+        // панорама — на вкладке «Посылы»
+        test.click("Посылы");
         test.window.get_by_label("Канал: панорама").scroll_to_me();
         test.window.run_steps(4);
         let rect = test.window.get_by_label("Канал: панорама").rect();
         assert!(screen.contains_rect(rect), "{size:?}: панорама {rect:?}");
     }
+}
+
+#[test]
+fn in_a_low_window_the_panel_head_is_one_line() {
+    // 1280×800 при 150 %: шапка панели — одной строкой, кривая EQ видна целиком
+    let size = Vec2::new(853.0, 533.0);
+    let mut test = window_sized(None, size, 1.5);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status, common::lesson(), session("running", 1, 52.0));
+    lesson_with(&mut test, true);
+    open_voice(&mut test);
+    let back = test.window.get_by_label("← К шагам урока").rect();
+    let tab = test.window.query_all_by_label("EQ").next().unwrap().rect();
+    assert!(
+        (back.center().y - tab.center().y).abs() < 4.0,
+        "назад {back:?} и вкладки {tab:?} — в одной строке"
+    );
+    // шаг урока — в подсказке у кнопки, не отдельной строкой
+    assert!(!test.shows("Шаг 2 из 3 · Баланс"));
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, size);
+    let strip = test.window.get_by_label("Голос: панель канала").rect();
+    let curve = test.window.get_by_label("Кривая EQ").rect();
+    assert!(screen.contains_rect(curve), "{curve:?}");
+    assert!(curve.bottom() < strip.top(), "кривая {curve:?}, полоса {strip:?}");
+    test.click("← К шагам урока");
+    assert!(!test.shows("Кривая EQ"), "панель закрылась");
 }
 
 /// Символы строк в кавычках (без комментариев и тестов модуля) — то, что окно рисует.

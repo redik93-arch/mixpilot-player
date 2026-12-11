@@ -126,6 +126,40 @@ fn import_asks_for_a_file_and_puts_it_on_the_tape() {
     assert_eq!(harness.state().editor.notice().unwrap().kind, NoticeKind::Info);
 }
 
+/// Пустой проект зовёт перетащить запись или нажать кнопку посреди ленты; рамка пропадает, как
+/// только в проекте появилась дорожка.
+#[test]
+fn an_empty_project_invites_a_recording() {
+    let (mut harness, asked) = window(vec![]);
+    harness.get_by_label("Перетащите сюда запись WAV");
+    harness.get_by_label("или Файл → Новый проект, когда нужен чистый лист");
+    // рамка — на ленте: правее панелей дорожек и ниже линейки
+    let ruler = harness.get_by_label("Линейка времени").rect();
+    for label in ["Импорт записи…", "Открыть проект…"] {
+        let rect = harness.get_by_role_and_label(Role::Button, label).rect();
+        assert!(
+            rect.left() > ruler.left() && rect.top() > ruler.bottom(),
+            "{label}: {rect:?}"
+        );
+    }
+    harness.check_accessibility();
+    click(&mut harness, "Открыть проект…");
+    assert_eq!(*asked.borrow(), ["open"]);
+
+    let dir = scratch("window-empty");
+    let wav = dir.join("голос.wav");
+    tone(&wav, RATE, 2, 1.0);
+    let (mut harness, asked) = window(vec![wav]);
+    click(&mut harness, "Импорт записи…");
+    assert_eq!(*asked.borrow(), ["import"]);
+    assert_eq!(items(&harness), 1);
+    settle(&mut harness);
+    assert!(harness.query_by_label("Перетащите сюда запись WAV").is_none());
+    assert!(harness
+        .query_by_role_and_label(Role::Button, "Импорт записи…")
+        .is_none());
+}
+
 #[test]
 fn toolbar_buttons_edit_the_project() {
     let (mut harness, _) = window_with_recording("window-toolbar", 2.0, vec![]);
@@ -502,7 +536,7 @@ fn a_dropped_project_or_recording_opens() {
     settle(&mut harness);
     assert!(!harness.state().asking());
     assert_eq!(items(&harness), 1);
-    assert_eq!(harness.state().editor.title(), "проект — Редактор MixPilot");
+    assert_eq!(harness.state().editor.title(), "проект — MixPilot Studio");
 
     // а с несохранёнными правками сначала вопрос
     harness.state_mut().editor.add_marker();
@@ -612,6 +646,39 @@ fn export_shows_what_is_in_the_file() {
     key(&mut harness, CTRL, Key::N);
     click(&mut harness, "Не сохранять");
     assert!(!results(&harness) && !harness.state().enabled(Command::Results));
+}
+
+/// «Вид → Оформление»: светлая или тёмная тема, как в MChat. Выбор лежит в файле, общем с
+/// окном MixPilot, и окно подхватывает тему, которую выбрали в другом окне.
+#[test]
+fn the_look_is_chosen_in_the_view_menu_and_shared() {
+    use mixpilot_editor::theme::{load_choice, save_choice, Choice};
+    let (mut harness, _) = window(vec![]);
+    let file = scratch("window-look").join("theme.json");
+    let ctx = harness.ctx.clone();
+    harness.state_mut().use_theme_file(Some(file.clone()), &ctx);
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().theme_choice(),
+        Choice::Light,
+        "пока тему не выбирали — светлая"
+    );
+    assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+
+    click(&mut harness, "Вид");
+    click(&mut harness, "Оформление");
+    click(&mut harness, "Тёмная");
+    harness.run_steps(2);
+    assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
+    assert_eq!(load_choice(&file), Choice::Dark);
+
+    // тему сменили в окне MixPilot: редактор перечитывает файл раз в секунду
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_choice(&file, Choice::Light).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness.run_steps(3);
+    assert_eq!(harness.ctx.theme(), egui::Theme::Light);
+    assert_eq!(harness.state().theme_choice(), Choice::Light);
 }
 
 /// Масштаб всего окна: в меню «Вид» и клавишами Ctrl+плюс и Ctrl+минус, как в браузере. Окно

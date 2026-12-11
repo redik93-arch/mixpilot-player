@@ -7,7 +7,7 @@ use crate::app::{Action, StudentApp};
 use crate::link::Call;
 use crate::model::Media;
 use crate::screens::{muted, primary, small, tinted};
-use egui::{Button, Id, Label, RichText, Ui};
+use egui::{Button, Label, RichText, Ui};
 use mixpilot_ui::theme;
 
 /// Что окно знает о записях сверх того, что говорит программа.
@@ -69,6 +69,31 @@ pub(crate) fn wanted(app: &StudentApp) -> Option<&Media> {
         .filter(|m| m.enabled && (m.phase == "downloading" || m.missing_files > 0 || m.phase == "error"))
 }
 
+/// Записи уроков одной строкой для плитки стартового экрана и надпись её кнопки.
+pub(crate) fn summary(media: &Media) -> (String, &'static str) {
+    if media.phase == "downloading" {
+        (format!("скачиваю: {}%", percent(media)), "Подробнее")
+    } else if media.phase == "error" {
+        (
+            media
+                .error
+                .clone()
+                .unwrap_or_else(|| "записи не скачались".into()),
+            "Подробнее",
+        )
+    } else {
+        let n = media.missing_files;
+        (
+            format!(
+                "не хватает {n} {} · {}",
+                crate::screens::plural(n, "файла", "файлов", "файлов"),
+                size(media.missing_bytes)
+            ),
+            "Скачать",
+        )
+    }
+}
+
 /// Кнопка в строке состояния.
 pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let Some(media) = wanted(app) else {
@@ -82,7 +107,7 @@ pub(crate) fn badge(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         )
     } else if media.phase == "error" {
         (
-            Button::new(RichText::new("Записи уроков: ошибка").color(theme::WARNING)).small(),
+            Button::new(RichText::new("Записи уроков: ошибка").color(theme::warning())).small(),
             media.error.clone().unwrap_or_default(),
         )
     } else {
@@ -112,16 +137,14 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
     };
     let busy = media.phase == "downloading";
     let error = app.media.error.clone().or_else(|| media.error.clone());
-    let modal = egui::Modal::new(Id::unique("media")).show(ctx, |ui| {
-        ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
-        let title = if busy {
-            "Скачиваю записи уроков"
-        } else {
-            "Не хватает записей для уроков"
-        };
-        ui.label(RichText::new(title).font(theme::strong(18.0)));
-        ui.add_space(6.0);
-        if busy {
+    let title = if busy {
+        "Скачиваю записи уроков"
+    } else {
+        "Не хватает записей для уроков"
+    };
+    let modal = crate::screens::dialog(ctx, "media", 540.0, title, "", |ui, part| match (part, busy) {
+        (crate::screens::Part::Body, true) => {
+            ui.add_space(2.0);
             let pct = percent(media);
             ui.add(egui::ProgressBar::new((pct / 100.0) as f32).desired_height(8.0));
             let pace = media
@@ -134,7 +157,7 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                 format!("{} из {}{pace}", size(media.done_bytes), size(media.need_bytes)),
             );
             if let Some(retry) = &media.retry {
-                tinted(ui, retry, theme::WARNING);
+                tinted(ui, retry, theme::warning());
             }
             if media.speed.is_some_and(|s| s > 0.0 && s < 200.0 * 1024.0) {
                 small(
@@ -148,16 +171,16 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                 "Это сообщение можно закрыть и заниматься дальше: скачивание идёт само. Если прервётся, \
                  продолжится с того же места.",
             );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Остановить").clicked() {
-                    actions.push(Action::Call(Call::CancelMedia));
-                }
-                if ui.button("Закрыть").clicked() {
-                    actions.push(Action::MediaDialog(false));
-                }
-            });
-        } else {
+        }
+        (crate::screens::Part::Foot, true) => {
+            if ui.add(primary("Закрыть")).clicked() {
+                actions.push(Action::MediaDialog(false));
+            }
+            if ui.button("Остановить").clicked() {
+                actions.push(Action::Call(Call::CancelMedia));
+            }
+        }
+        (crate::screens::Part::Body, false) => {
             ui.add(
                 Label::new(
                     "Мультитреки и записи для уроков скачиваются из интернета один раз, потом лежат на этом \
@@ -171,30 +194,31 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.label(format!("•  {}", group.group.replace('/', " — ")));
-                        ui.label(RichText::new(format!(" · {}", size(group.bytes))).color(theme::TEXT_FAINT));
+                        ui.label(
+                            RichText::new(format!(" · {}", size(group.bytes))).color(theme::text_faint()),
+                        );
                     });
                 }
             }
             if let Some(error) = &error {
                 ui.add_space(4.0);
-                tinted(ui, error, theme::ERROR);
+                tinted(ui, error, theme::error());
             }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if media.missing_files > 0
-                    && ui
-                        .add(primary(format!("Скачать · {}", size(media.missing_bytes))))
-                        .clicked()
-                {
-                    actions.push(Action::Call(Call::DownloadMedia));
-                }
-                if media.phase == "error" && ui.button("Проверить ещё раз").clicked() {
-                    actions.push(Action::Call(Call::CheckMedia));
-                }
-                if ui.button("Позже").clicked() {
-                    actions.push(Action::MediaDialog(false));
-                }
-            });
+        }
+        (crate::screens::Part::Foot, false) => {
+            if media.missing_files > 0
+                && ui
+                    .add(primary(format!("Скачать · {}", size(media.missing_bytes))))
+                    .clicked()
+            {
+                actions.push(Action::Call(Call::DownloadMedia));
+            }
+            if media.phase == "error" && ui.button("Проверить ещё раз").clicked() {
+                actions.push(Action::Call(Call::CheckMedia));
+            }
+            if ui.button("Позже").clicked() {
+                actions.push(Action::MediaDialog(false));
+            }
         }
     });
     if modal.should_close() {

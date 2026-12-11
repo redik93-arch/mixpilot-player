@@ -12,7 +12,7 @@ use crate::link::AccountCall;
 use crate::model::{Account, LessonResult, Outbox, Profile, Status};
 use crate::screens::{centered, muted, primary, small, tinted, title};
 use crate::{journal, qr};
-use egui::{vec2, Align, Button, Id, Label, Layout, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
+use egui::{vec2, Align, Button, Label, Layout, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
 use mixpilot_ui::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,11 +91,8 @@ pub(crate) fn screen(app: &mut StudentApp, ui: &mut Ui, account: &Account, actio
 /// Блок «Ученик»: кто вошёл, а если никто — список тех, кто уже занимался на этом компьютере, и
 /// «Войти через MChat».
 pub(crate) fn panel(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Vec<Action>) {
-    egui::Frame::NONE
-        .fill(theme::TRACK_PANEL)
-        .stroke(Stroke::new(1.0, theme::PANEL_EDGE))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(14, 12))
+    theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(who) = &account.active {
@@ -117,7 +114,8 @@ fn signed_in(
     actions: &mut Vec<Action>,
 ) {
     let enabled = app.connected && app.sign_in.busy.is_none();
-    small(ui, "Ученик");
+    ui.label(RichText::new("Ученик").font(theme::strong(crate::screens::TILE_TITLE)));
+    ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(&who.display_name).font(theme::strong(18.0)));
         if let Some(username) = &who.username {
@@ -190,7 +188,7 @@ fn code(app: &StudentApp, ui: &mut Ui, account: &Account, actions: &mut Vec<Acti
                         let response = ui.label(
                             RichText::new(code)
                                 .font(egui::FontId::monospace(26.0))
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         response.widget_info(|| {
                             WidgetInfo::labeled(Role::Label, true, format!("Код входа {code}"))
@@ -205,7 +203,7 @@ fn code(app: &StudentApp, ui: &mut Ui, account: &Account, actions: &mut Vec<Acti
                         ui.ctx().request_repaint_after(Duration::from_millis(500));
                     }
                     if let Some(note) = &link.note {
-                        tinted(ui, note, theme::WARNING);
+                        tinted(ui, note, theme::warning());
                     }
                 });
             });
@@ -251,10 +249,10 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
     ui.label(RichText::new("Ученик: вход через MChat").font(theme::strong(15.0)));
     let failed = failure(account);
     if let Some(failed) = &failed {
-        tinted(ui, failed, theme::WARNING);
+        tinted(ui, failed, theme::warning());
     }
     if let Some(note) = &app.sign_in.note {
-        tinted(ui, note, theme::WARNING);
+        tinted(ui, note, theme::warning());
     }
     let some = !account.profiles.is_empty();
     if some {
@@ -334,7 +332,7 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
                 "Вход через MChat выключен в настройках этой установки (config.json: mchatUrl){rest}. Верни адрес \
                  MChat в настройки и перезапусти MixPilot."
             ),
-            theme::WARNING,
+            theme::warning(),
         );
     }
     // что программа сама сообщает в MChat о своей работе — те же слова, что у страницы ученика
@@ -361,11 +359,12 @@ fn profile_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actio
                     let hovered = ui.response().hovered();
                     egui::Frame::NONE
                         .fill(if hovered && !busy {
-                            theme::BUTTON_HOVER
+                            theme::button_hover()
                         } else {
-                            theme::TOOL
+                            theme::button()
                         })
-                        .corner_radius(4.0)
+                        .stroke(Stroke::new(1.0, theme::field_edge()))
+                        .corner_radius(theme::RADIUS)
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -378,7 +377,7 @@ fn profile_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actio
                                 if let Some(username) = &profile.username {
                                     ui.add(
                                         Label::new(
-                                            RichText::new(format!("@{username}")).color(theme::TEXT_DIM),
+                                            RichText::new(format!("@{username}")).color(theme::text_dim()),
                                         )
                                         .selectable(false),
                                     );
@@ -396,14 +395,15 @@ fn profile_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actio
         return;
     }
     egui::Frame::NONE
-        .fill(theme::STRIP)
-        .corner_radius(4.0)
+        .fill(theme::window())
+        .stroke(Stroke::new(1.0, theme::border()))
+        .corner_radius(theme::RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&name).font(theme::strong(14.0)).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(&name).font(theme::strong(14.0)).color(theme::text_dim()));
                     small(ui, "нужно войти заново");
                 })
                 .response
@@ -437,18 +437,25 @@ fn cross_button(ui: &mut Ui, enabled: bool, name: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 24.0), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     let fill = if !enabled {
-        theme::STRIP
+        theme::strip()
     } else if response.is_pointer_button_down_on() {
-        theme::BUTTON_DOWN
+        theme::button_down()
     } else if response.hovered() {
-        theme::BUTTON_HOVER
+        theme::button_hover()
     } else {
-        theme::TOOL
+        theme::tool()
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, fill);
     let (c, d) = (rect.center(), 4.0);
-    let stroke = Stroke::new(1.5, if enabled { theme::TEXT } else { theme::TEXT_FAINT });
+    let stroke = Stroke::new(
+        1.5,
+        if enabled {
+            theme::text()
+        } else {
+            theme::text_faint()
+        },
+    );
     painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
     painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
     response
@@ -456,7 +463,7 @@ fn cross_button(ui: &mut Ui, enabled: bool, name: &str) -> egui::Response {
 
 fn errors(app: &StudentApp, ui: &mut Ui) {
     if let Some(error) = &app.sign_in.error {
-        tinted(ui, error, theme::ERROR);
+        tinted(ui, error, theme::error());
     }
 }
 
@@ -465,21 +472,18 @@ pub(crate) fn forget_dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut
     let Some(forget) = &app.sign_in.forget else {
         return;
     };
-    let modal = egui::Modal::new(Id::unique("forget")).show(ctx, |ui| {
-        ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
-        ui.label(
-            RichText::new(format!("Убрать «{}» с этого компьютера?", forget.name)).font(theme::strong(16.0)),
-        );
-        ui.add_space(6.0);
-        ui.add(
-            Label::new(
-                "Компьютер отключится от аккаунта в MChat, имя исчезнет из списка. Отчёты на диске останутся. \
-                 Итоги, которые ещё не ушли в MChat, будут ждать следующего входа этого ученика.",
-            )
-            .wrap(),
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+    let title = format!("Убрать «{}» с этого компьютера?", forget.name);
+    let modal = crate::screens::dialog(ctx, "forget", 460.0, &title, "", |ui, part| match part {
+        crate::screens::Part::Body => {
+            ui.add(
+                Label::new(
+                    "Компьютер отключится от аккаунта в MChat, имя исчезнет из списка. Отчёты на диске останутся. \
+                     Итоги, которые ещё не ушли в MChat, будут ждать следующего входа этого ученика.",
+                )
+                .wrap(),
+            );
+        }
+        crate::screens::Part::Foot => {
             if ui.add(primary("Убрать")).clicked() {
                 actions.push(Action::Account(AccountCall::Forget(forget.user.clone())));
                 actions.push(Action::CloseForget);
@@ -487,25 +491,16 @@ pub(crate) fn forget_dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut
             if ui.button("Отмена").clicked() {
                 actions.push(Action::CloseForget);
             }
-        });
+        }
     });
     if modal.should_close() {
         actions.push(Action::CloseForget);
     }
 }
 
-/// Строка состояния: кто вошёл (пока урока нет — в уроке имя и так на виду) и что застряло по
-/// дороге в MChat. Пока очередь просто отправляет, молчим.
-pub(crate) fn badge(ui: &mut Ui, status: &Status, in_lesson: bool) {
-    if let Some(who) = status.signed_in() {
-        if !in_lesson {
-            let hint = match &who.username {
-                Some(username) => format!("ученик вошёл через MChat · @{username}"),
-                None => "ученик вошёл через MChat".into(),
-            };
-            ui.label(&who.display_name).on_hover_text(hint);
-        }
-    }
+/// Итоги уроков ждут отправки в MChat: слово в верхней строке. Имя вошедшего ученика стоит в
+/// пути слева.
+pub(crate) fn waiting(ui: &mut Ui, status: &Status) {
     let Some(outbox) = status.outbox.as_ref().filter(|o| o.enabled && o.pending > 0) else {
         return;
     };
@@ -516,7 +511,7 @@ pub(crate) fn badge(ui: &mut Ui, status: &Status, in_lesson: bool) {
     } else {
         return;
     };
-    ui.label(RichText::new(format!("MChat: ждёт отправки {}", outbox.pending)).color(theme::WARNING))
+    ui.label(RichText::new(format!("MChat: ждёт отправки {}", outbox.pending)).color(theme::warning()))
         .on_hover_text(why);
 }
 
@@ -544,7 +539,7 @@ pub(crate) fn result_line(ui: &mut Ui, result: Option<&LessonResult>, outbox: Op
             let text = format!("Итог урока отправлен в MChat — он в разделе «Практика в MixPilot».{credit}");
             ui.horizontal(|ui| {
                 crate::steps::mark(ui, crate::model::CheckStatus::Ok);
-                tinted(ui, text, theme::OK);
+                tinted(ui, text, theme::ok());
             });
             return;
         }
@@ -558,7 +553,7 @@ pub(crate) fn result_line(ui: &mut Ui, result: Option<&LessonResult>, outbox: Op
                 format!(
                     "MChat не принял итог урока{why}. Отчёт сохранён на этом компьютере — покажи его преподавателю."
                 ),
-                theme::ERROR,
+                theme::error(),
             )
         }
         _ => match outbox {
@@ -566,19 +561,19 @@ pub(crate) fn result_line(ui: &mut Ui, result: Option<&LessonResult>, outbox: Op
                 "Итог урока сохранён на этом компьютере. Отправка в MChat выключена в настройках (config.json: \
                  mchatUrl)."
                     .into(),
-                theme::WARNING,
+                theme::warning(),
             ),
             None => (
                 "Итог урока сохранён на этом компьютере. Отправка в MChat выключена в настройках (config.json: \
                  mchatUrl)."
                     .into(),
-                theme::WARNING,
+                theme::warning(),
             ),
             _ if result.needs_sign_in => (
                 "Итог урока ждёт: этот компьютер отключили от ученика в MChat. Войди через MChat заново — итог \
                  уйдёт сам."
                     .into(),
-                theme::WARNING,
+                theme::warning(),
             ),
             Some(Outbox {
                 error: Some(error), ..
@@ -587,9 +582,9 @@ pub(crate) fn result_line(ui: &mut Ui, result: Option<&LessonResult>, outbox: Op
                     "Итог урока сохранён и уйдёт в MChat сам, как только появится связь ({error}). Программу можно \
                      закрыть: отправка продолжится при следующем запуске."
                 ),
-                theme::WARNING,
+                theme::warning(),
             ),
-            Some(_) => ("Отправляю итог урока в MChat…".into(), theme::TEXT_DIM),
+            Some(_) => ("Отправляю итог урока в MChat…".into(), theme::text_dim()),
         },
     };
     tinted(ui, text, color);

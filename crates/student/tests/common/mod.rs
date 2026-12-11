@@ -5,7 +5,7 @@
 pub mod reaper_lesson;
 
 use egui::{Pos2, Vec2};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mixpilot_student::app::StudentApp;
 use mixpilot_student::link::{Event, Request, Server, VideoOpener};
@@ -147,6 +147,15 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// Тема, в которой тесты снимают окно: `MIXPILOT_THEME=light` или `dark`; без переменной —
+/// тёмная (у самого окна по умолчанию светлая, это проверяет тест выбора темы).
+pub fn test_theme() -> mixpilot_ui::theme::Choice {
+    std::env::var("MIXPILOT_THEME")
+        .ok()
+        .map(|word| mixpilot_ui::theme::Choice::from_word(word.trim()))
+        .unwrap_or(mixpilot_ui::theme::Choice::Dark)
+}
+
 /// Окно размером с экран ноутбука. `prefs` — где окно помнит имя ученика.
 pub fn window(prefs: Option<PathBuf>) -> Test {
     window_sized(prefs, Vec2::new(1280.0, 800.0), 1.0)
@@ -170,15 +179,24 @@ fn build(
     let wire: Rc<RefCell<Wire>> = Rc::default();
     let opened: Rc<RefCell<Vec<String>>> = Rc::default();
     let (to_app, seen) = (wire.clone(), opened.clone());
+    // окно создаётся раньше, чем помощник тестов ставит свою тему, поэтому тема — и здесь
+    let light = test_theme() == mixpilot_ui::theme::Choice::Light;
     let mut window = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(scale)
+        .with_theme(if light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        })
         .build_eframe(move |cc| {
             let mut app = StudentApp::new(&cc.egui_ctx, Box::new(Fake(to_app)), prefs);
             // прокрутка к кнопке сразу, без плавного хода: щелчок попадает туда, где кнопка видна
             cc.egui_ctx
                 .all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             app.set_opener(Box::new(move |url| seen.borrow_mut().push(url.to_string())));
+            // снимки в светлой теме: MIXPILOT_THEME=light
+            app.set_theme(test_theme());
             configure(&mut app);
             app
         });
@@ -324,6 +342,22 @@ impl Test {
     /// Есть ли в окне надпись, в которой встречается `part`.
     pub fn shows_part(&self, part: &str) -> bool {
         self.window.query_by_label_contains(part).is_some()
+    }
+
+    /// Есть ли в окне хотя бы одна надпись с таким текстом (их может быть несколько: путь в
+    /// верхней строке и заголовок экрана).
+    pub fn shows_some(&self, label: &str) -> bool {
+        self.window.query_all_by_label(label).next().is_some()
+    }
+
+    /// Режим в верхней строке: «Со стендом», «Дома, без пульта», «Звукоредактор». Пусто — режим
+    /// не выбран.
+    pub fn mode(&self) -> String {
+        ["сменить режим", "режим"]
+            .into_iter()
+            .find_map(|label| self.window.query_by_label(label))
+            .and_then(|node| node.accesskit_node().value())
+            .unwrap_or_default()
     }
 }
 

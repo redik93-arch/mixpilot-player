@@ -370,7 +370,7 @@ fn files_that_are_not_projects_are_refused_with_a_reason() {
         other => panic!("ожидался отказ, а получилось {other:?}"),
     };
     assert!(reason("это не json").contains("не читается"));
-    assert!(reason(r#"{"format":"other","version":1}"#).contains("не проект редактора"));
+    assert!(reason(r#"{"format":"other","version":1}"#).contains("не проект MixPilot Studio"));
     assert!(
         reason(r#"{"format":"mixpilot-project","version":7,"ticksPerSecond":705600000,"project":{}}"#)
             .contains("более новой версией")

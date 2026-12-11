@@ -214,7 +214,7 @@ impl Listen {
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     ui.set_min_width(165.0);
-                    ui.label(egui::RichText::new(title).color(theme::TEXT_DIM));
+                    ui.label(egui::RichText::new(title).color(theme::text_dim()));
                 },
             );
             let playing = now.is_some_and(|(_, _, _, p)| p);
@@ -261,16 +261,16 @@ impl Listen {
             let width = (ui.available_width() - 8.0).clamp(80.0, 320.0);
             let (rect, response) = ui.allocate_exact_size(vec2(width, 8.0), Sense::click());
             let painter = ui.painter_at(rect.expand(1.0));
-            painter.rect_filled(rect, 4.0, theme::WELL);
+            painter.rect_filled(rect, 4.0, theme::well());
             if length > 0.0 {
                 let share = (pos / length).clamp(0.0, 1.0) as f32;
                 let done = Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height()));
-                painter.rect_filled(done, 4.0, theme::ACCENT);
+                painter.rect_filled(done, 4.0, theme::accent());
             }
             painter.rect_stroke(
                 rect,
                 4.0,
-                Stroke::new(1.0, theme::FIELD_EDGE),
+                Stroke::new(1.0, theme::field_edge()),
                 egui::StrokeKind::Inside,
             );
             if response.clicked() && length > 0.0 {
@@ -281,7 +281,7 @@ impl Listen {
             }
         });
         if let Some((_, why)) = self.error.as_ref().filter(|(c, _)| c == clip) {
-            tinted(ui, format!("Не играет: {why}"), theme::ERROR);
+            tinted(ui, format!("Не играет: {why}"), theme::error());
         }
         ask
     }

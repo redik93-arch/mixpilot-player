@@ -36,7 +36,7 @@ pub(crate) fn notice_box(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action
         return;
     }
     let enabled = app.connected && !app.journal_busy;
-    notice(ui, theme::ACCENT, |ui| {
+    notice(ui, theme::accent(), |ui| {
         ui.label(RichText::new("MixPilot отправляет в MChat журнал работы").font(theme::strong(14.0)));
         ui.add(
             Label::new(format!(
@@ -46,7 +46,7 @@ pub(crate) fn notice_box(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action
         );
         small(ui, NOT);
         if let Some(error) = &app.journal_error {
-            tinted(ui, error, theme::ERROR);
+            tinted(ui, error, theme::error());
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -89,9 +89,9 @@ pub(crate) fn line(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>, alw
             Some(last) => format!("{what} Последний раз ушёл {}.", crate::courses::when(last)),
             None => what,
         };
-        ui.label(RichText::new(text).color(theme::TEXT_FAINT).size(size))
+        ui.label(RichText::new(text).color(theme::text_faint()).size(size))
             .on_hover_text(hint);
-        ui.label(RichText::new(" · ").color(theme::TEXT_FAINT).size(size));
+        ui.label(RichText::new(" · ").color(theme::text_faint()).size(size));
         let switch = if journal.on {
             "не отправлять"
         } else {
@@ -100,7 +100,7 @@ pub(crate) fn line(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>, alw
         if ui
             .add_enabled(
                 enabled,
-                egui::Link::new(RichText::new(switch).size(size).color(theme::ACCENT)),
+                egui::Link::new(RichText::new(switch).size(size).color(theme::accent())),
             )
             .clicked()
         {
@@ -109,7 +109,7 @@ pub(crate) fn line(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>, alw
     });
     if let Some(error) = &app.journal_error {
         if !journal.on || journal.notice_seen || always {
-            tinted(ui, error, theme::ERROR);
+            tinted(ui, error, theme::error());
         }
     }
 }

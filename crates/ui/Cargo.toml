@@ -12,3 +12,4 @@ path = "src/lib.rs"
 
 [dependencies]
 egui = "0.37"
+serde_json.workspace = true
