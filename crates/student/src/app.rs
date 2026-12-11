@@ -10,10 +10,10 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    bar, channel, courses, editor_lesson, issue, lesson, listen, media, rf, ribbon, screens, selfcheck,
-    slides, stand, steps, tablet, update,
+    bar, channel, courses, editor_lesson, issue, lesson, listen, media, report, rf, ribbon, screens,
+    selfcheck, slides, stand, steps, tablet, update,
 };
-use egui::{Id, Key, Modifiers, RichText, Ui};
+use egui::{Key, Modifiers, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1730,7 +1730,7 @@ impl StudentApp {
         match session {
             Some(session) if session.finished() => {
                 self.want_summary(&session);
-                screens::finished(self, ui, &session, actions);
+                report::screen(self, ui, &session, actions);
             }
             Some(session) if session.running() => self.lesson_screen(ui, &session, actions),
             _ if self.check.open => selfcheck::screen(self, ui, actions),
@@ -1775,8 +1775,6 @@ impl StudentApp {
         editor::start(self, ui, status, actions);
     }
 
-    /// Урок идёт: слева видео, подсказки, полоса урока, транспорт и пульт, справа шаг и его
-    /// проверки. Если окно невысокое и видео под полосой не помещается, оно встаёт над шагом.
     /// Экран урока ([`lesson`]): видео и шаг сверху, транспорт с полосой урока одной строкой, пульт
     /// урока во всю ширину внизу.
     fn lesson_screen(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
@@ -1924,11 +1922,8 @@ impl StudentApp {
             return;
         };
         let mut close = false;
-        let modal = egui::Modal::new(Id::unique("theory")).show(ctx, |ui| {
-            ui.set_width(600.0_f32.min(ctx.content_rect().width() - 80.0));
-            ui.label(RichText::new("Теория").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            screens::dialog_scroll(ctx, 200.0).show(ui, |ui| match &theory.text {
+        let modal = screens::dialog(ctx, "theory", 640.0, "Теория", "", |ui, part| match part {
+            screens::Part::Body => match &theory.text {
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1936,10 +1931,11 @@ impl StudentApp {
                     });
                 }
                 Some(text) => markdown::show(ui, text),
-            });
-            ui.add_space(10.0);
-            if ui.button("Закрыть").clicked() {
-                close = true;
+            },
+            screens::Part::Foot => {
+                if ui.add(screens::primary("Закрыть")).clicked() {
+                    close = true;
+                }
             }
         });
         if close || modal.should_close() {

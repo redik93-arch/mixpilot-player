@@ -855,14 +855,26 @@ fn the_lesson_report() {
     done["checks"][4]["status"] = json!("skipped");
     test.state(
         status_with(json!({ "lesson": "probe-1", "session": "finished" })),
-        done,
+        done.clone(),
     );
     let summary = serde_json::from_value(common::report_summary()).unwrap();
     test.arrive(vec![Event::Summary(Ok(summary))]);
     shoot(&mut test, "53-отчёт-урока.png");
-    test.window.get_by_label("Пульт в конце урока").scroll_to_me();
-    test.window.run_steps(4);
-    shoot(&mut test, "54-отчёт-уровни-и-пульт.png");
+    test.click("Уровни по метрам");
+    shoot(&mut test, "54-отчёт-уровни.png");
+    test.click("Пульт в конце урока");
+    shoot(&mut test, "54б-отчёт-пульт.png");
+    // 1280×800 при 150 %: итоги над отчётом, одной прокруткой
+    let mut test = window_sized(None, Vec2::new(853.0, 533.0), 1.5);
+    let status = status_with(json!({ "lesson": "probe-1", "session": "running" }));
+    test.hello(status, lesson(), session("running", 1, 52.0));
+    test.state(
+        status_with(json!({ "lesson": "probe-1", "session": "finished" })),
+        done,
+    );
+    let summary = serde_json::from_value(common::report_summary()).unwrap();
+    test.arrive(vec![Event::Summary(Ok(summary))]);
+    shoot(&mut test, "54в-отчёт-150-процентов.png");
 }
 
 /// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):

@@ -3,9 +3,9 @@
 //! они складывают в список действий, а выполняет его окно.
 
 use crate::app::{Action, LessonList, StudentApp};
-use crate::model::{CheckStatus, Session, Setting, Status};
+use crate::model::{Session, Setting, Status};
 use crate::prefs::StartState;
-use crate::{account, courses, journal, media, report, rf, stand, steps, tablet};
+use crate::{account, courses, journal, media, rf, stand, tablet};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
@@ -97,6 +97,69 @@ pub(crate) fn dialog_scroll(ctx: &egui::Context, margin: f32) -> egui::ScrollAre
     egui::ScrollArea::vertical()
         .max_height(height)
         .min_scrolled_height(height)
+}
+
+/// Часть окна поверх экрана: содержимое (прокручивается, если не помещается) или кнопки внизу
+/// (всегда на виду).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Body,
+    Foot,
+}
+
+/// Поля окна поверх экрана.
+pub(crate) const DIALOG_MARGIN: i8 = 24;
+
+/// Окно поверх экрана: поля 24 точки, заголовок, содержимое с прокруткой, внизу под чертой —
+/// мелкая заметка слева и кнопки справа. `add(ui, Part::Body)` рисует содержимое,
+/// `add(ui, Part::Foot)` — кнопки: ряд идёт справа налево, главную кнопку добавлять первой — она
+/// встаёт с края.
+pub(crate) fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    width: f32,
+    title: &str,
+    note: &str,
+    mut add: impl FnMut(&mut Ui, Part),
+) -> egui::ModalResponse<()> {
+    let frame = egui::Frame::popup(&ctx.global_style())
+        .inner_margin(egui::Margin::same(DIALOG_MARGIN))
+        .corner_radius(theme::RADIUS_CARD);
+    egui::Modal::new(egui::Id::unique(id))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(width.min(ctx.content_rect().width() - 80.0));
+            if !title.is_empty() {
+                ui.add(Label::new(RichText::new(title).font(theme::strong(18.0))).wrap());
+                ui.add_space(4.0);
+            }
+            // содержимое — не выше окна программы без заголовка, кнопок и полей
+            dialog_scroll(ctx, 230.0).show(ui, |ui| add(ui, Part::Body));
+            ui.add_space(14.0);
+            let y = ui.cursor().top();
+            ui.painter()
+                .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, theme::border()));
+            ui.add_space(14.0);
+            egui::containers::Sides::new()
+                .height(32.0)
+                .shrink_left()
+                .wrap()
+                .show(
+                    ui,
+                    |ui| {
+                        if !note.is_empty() {
+                            small(ui, note);
+                        }
+                    },
+                    |ui| {
+                        // кнопки окна — крупнее кнопок в строках: до них тянутся чаще всего
+                        ui.spacing_mut().interact_size.y = 30.0;
+                        ui.spacing_mut().button_padding = vec2(14.0, 5.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        add(ui, Part::Foot)
+                    },
+                );
+        })
 }
 
 /// Слово при числе: 1 устройство, 2 устройства, 5 устройств.
@@ -1188,79 +1251,4 @@ fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Actio
     }
     ui.add_space(6.0);
     journal::line(app, ui, actions, false);
-}
-
-/// Урок закончен: итоги проверок, новый урок, что с итогом для MChat и отчёт — что разобрать,
-/// проверки по шагам, уровни и пульт в конце урока ([`report`]).
-pub(crate) fn finished(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    let count = |status: CheckStatus| session.checks.iter().filter(|c| c.status == status).count();
-    // сводка — только этого отчёта: у прошлого урока она своя
-    let summary = app
-        .report
-        .as_ref()
-        .filter(|r| session.report_file.as_ref() == Some(&r.file));
-    centered(ui, 720.0, |ui| {
-        ui.label(RichText::new("Урок закончен").font(theme::strong(26.0)));
-        ui.add_space(4.0);
-        muted(ui, format!("{} · {}", session.student, session.lesson_title));
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (status, word) in [
-                (CheckStatus::Ok, "выполнено"),
-                (CheckStatus::Fail, "не выполнено"),
-                (CheckStatus::Warn, "с замечанием"),
-            ] {
-                let n = count(status);
-                let response = ui
-                    .horizontal(|ui| {
-                        steps::mark(ui, status);
-                        ui.label(
-                            RichText::new(n.to_string())
-                                .font(theme::strong(20.0))
-                                .color(steps::tally_color(status)),
-                        );
-                    })
-                    .response;
-                response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{word}: {n}")));
-                ui.add_space(10.0);
-            }
-            let skipped = count(CheckStatus::Skipped);
-            let mut rest = if skipped > 0 {
-                format!("{skipped} пропущено, всего проверок {}", session.checks.len())
-            } else {
-                format!("всего проверок {}", session.checks.len())
-            };
-            if let Some(changes) = report::changes(summary) {
-                rest.push_str(&format!(" · движений на пульте {changes}"));
-            }
-            muted(ui, rest);
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui.add(primary("Новый урок")).clicked() {
-                actions.push(Action::Reset);
-            }
-            if session.report_file.is_some()
-                && ui
-                    .button("Отчёт в браузере")
-                    .on_hover_text("Тот же отчёт страницей: распечатать или переслать")
-                    .clicked()
-            {
-                actions.push(Action::Open("/api/report/latest".into()));
-            }
-        });
-        if let Some(status) = &app.status {
-            ui.add_space(8.0);
-            account::result_line(ui, status.result.as_ref(), status.outbox.as_ref());
-        }
-        ui.add_space(20.0);
-        if let Some(file) = report::show(ui, session, summary) {
-            actions.push(Action::Theory(file));
-        }
-        if let Some(file) = &session.report_file {
-            ui.add_space(18.0);
-            small(ui, format!("Отчёт и лог сохранены: {file}"));
-        }
-    });
 }

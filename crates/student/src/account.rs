@@ -12,7 +12,7 @@ use crate::link::AccountCall;
 use crate::model::{Account, LessonResult, Outbox, Profile, Status};
 use crate::screens::{centered, muted, primary, small, tinted, title};
 use crate::{journal, qr};
-use egui::{vec2, Align, Button, Id, Label, Layout, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
+use egui::{vec2, Align, Button, Label, Layout, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
 use mixpilot_ui::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -472,21 +472,18 @@ pub(crate) fn forget_dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut
     let Some(forget) = &app.sign_in.forget else {
         return;
     };
-    let modal = egui::Modal::new(Id::unique("forget")).show(ctx, |ui| {
-        ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
-        ui.label(
-            RichText::new(format!("Убрать «{}» с этого компьютера?", forget.name)).font(theme::strong(16.0)),
-        );
-        ui.add_space(6.0);
-        ui.add(
-            Label::new(
-                "Компьютер отключится от аккаунта в MChat, имя исчезнет из списка. Отчёты на диске останутся. \
-                 Итоги, которые ещё не ушли в MChat, будут ждать следующего входа этого ученика.",
-            )
-            .wrap(),
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+    let title = format!("Убрать «{}» с этого компьютера?", forget.name);
+    let modal = crate::screens::dialog(ctx, "forget", 460.0, &title, "", |ui, part| match part {
+        crate::screens::Part::Body => {
+            ui.add(
+                Label::new(
+                    "Компьютер отключится от аккаунта в MChat, имя исчезнет из списка. Отчёты на диске останутся. \
+                     Итоги, которые ещё не ушли в MChat, будут ждать следующего входа этого ученика.",
+                )
+                .wrap(),
+            );
+        }
+        crate::screens::Part::Foot => {
             if ui.add(primary("Убрать")).clicked() {
                 actions.push(Action::Account(AccountCall::Forget(forget.user.clone())));
                 actions.push(Action::CloseForget);
@@ -494,7 +491,7 @@ pub(crate) fn forget_dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut
             if ui.button("Отмена").clicked() {
                 actions.push(Action::CloseForget);
             }
-        });
+        }
     });
     if modal.should_close() {
         actions.push(Action::CloseForget);

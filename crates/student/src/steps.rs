@@ -214,16 +214,85 @@ pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
     ))
 }
 
-/// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
-pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
-    let mut theory = None;
-    // строка проверки — мягкая плашка цвета её итога: зелёная, красная, жёлтая или серая
-    let (fill, edge) = match check.status {
+/// Плашка строки проверки — мягкая, цвета её итога: зелёная, красная, жёлтая или серая.
+fn row_colors(status: CheckStatus) -> (Color32, Color32) {
+    match status {
         CheckStatus::Ok => (theme::ok_fill(), theme::ok_edge()),
         CheckStatus::Fail => (theme::bad_fill(), theme::bad_edge()),
         CheckStatus::Warn => (theme::warn_fill(), theme::warn_edge()),
         _ => (theme::window(), theme::border()),
+    }
+}
+
+/// Что нужно и что есть одной строкой: «−10…−4 дБ · −6,5 дБ», у реакции — за сколько.
+fn detail_text(check: &Check) -> String {
+    let reaction = match (check.kind.as_str(), check.reaction) {
+        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
+        _ => String::new(),
     };
+    [&check.target, &reaction, &check.value, &check.detail]
+        .into_iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Строка проверки в отчёте конца урока: значок и что проверялось слева, что нужно и что было —
+/// справа, одной строкой; у невыполненной — «Теория».
+pub(crate) fn report_row(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    let (fill, edge) = row_colors(check.status);
+    let detail = detail_text(check);
+    theme::notice_frame(fill, edge)
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::containers::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    mark(ui, check.status);
+                    let message = ui.label(&check.message);
+                    message.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Label,
+                            true,
+                            format!("{}: {}", check.message, status_word(check.status)),
+                        )
+                    });
+                    if check.soft() {
+                        ui.label(RichText::new("мягкая").color(theme::text_faint()));
+                    }
+                    let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
+                    if let (Some(file), true) = (&check.theory, failed) {
+                        if ui
+                            .link(RichText::new("Теория").color(theme::accent()))
+                            .on_hover_text("Что это и как сделать — откроется здесь же")
+                            .clicked()
+                        {
+                            theory = Some(file.clone());
+                        }
+                    }
+                },
+                |ui| {
+                    if !detail.is_empty() {
+                        ui.label(
+                            RichText::new(&detail)
+                                .color(theme::text_dim())
+                                .size(theme::body_size(ui.style()) - 1.5),
+                        );
+                    }
+                },
+            );
+        });
+    theory
+}
+
+/// Строка проверки: значок, что нужно, что есть; у невыполненной — ссылка на теорию.
+pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    let (fill, edge) = row_colors(check.status);
     theme::notice_frame(fill, edge)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -246,19 +315,11 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
                             ui.label(RichText::new(" · мягкая").color(theme::text_faint()));
                         }
                     });
-                    // у проверки реакции — за сколько среагировали
-                    let reaction = match (check.kind.as_str(), check.reaction) {
-                        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
-                        _ => String::new(),
-                    };
-                    let detail: Vec<&str> = [&check.target, &reaction, &check.value, &check.detail]
-                        .into_iter()
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                    // что нужно, что есть; у проверки реакции — за сколько среагировали
+                    let detail = detail_text(check);
                     if !detail.is_empty() {
                         ui.label(
-                            RichText::new(detail.join(" · "))
+                            RichText::new(detail)
                                 .color(theme::text_dim())
                                 .size(theme::body_size(ui.style()) - 1.0),
                         );

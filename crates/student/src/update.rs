@@ -7,7 +7,7 @@ use crate::app::{Action, StudentApp};
 use crate::link::Call;
 use crate::model::Update;
 use crate::screens::{muted, primary, tinted};
-use egui::{Button, Id, Label, RichText, Ui};
+use egui::{Button, Label, RichText, Ui};
 use mixpilot_ui::theme;
 
 /// Что окно знает об обновлении сверх того, что говорит программа.
@@ -111,46 +111,40 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
     };
     let lesson = app.running();
     let busy = update.busy();
-    let modal = egui::Modal::new(Id::unique("update")).show(ctx, |ui| {
-        ui.set_width(520.0_f32.min(ctx.content_rect().width() - 80.0));
-        ui.label(
-            RichText::new(format!(
-                "Вышла новая версия MixPilot {}",
-                update.latest.as_deref().unwrap_or("")
-            ))
-            .font(theme::strong(18.0)),
-        );
-        muted(
-            ui,
-            format!("Сейчас стоит {}{}", update.current, megabytes(update.size)),
-        );
-        if let Some(notes) = update.notes.as_deref().filter(|n| !n.trim().is_empty()) {
-            ui.add_space(8.0);
-            ui.label(RichText::new("Что нового").font(theme::strong(14.0)));
-            egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 360.0).clamp(80.0, 260.0))
-                .show(ui, |ui| {
-                    ui.add(Label::new(notes).wrap());
-                });
-        }
-        ui.add_space(8.0);
-        muted(
-            ui,
-            "Обновление скачается и установится само, Windows один раз спросит разрешение. Настройки, отчёты \
-             учеников и записи останутся на месте. MixPilot закроется на минуту и откроется снова.",
-        );
-        if lesson {
-            tinted(
+    let title = format!(
+        "Вышла новая версия MixPilot {}",
+        update.latest.as_deref().unwrap_or("")
+    );
+    let modal = crate::screens::dialog(ctx, "update", 540.0, &title, "", |ui, part| match part {
+        crate::screens::Part::Body => {
+            muted(
                 ui,
-                "Сейчас идёт урок — обновить можно после него.",
-                theme::error(),
+                format!("Сейчас стоит {}{}", update.current, megabytes(update.size)),
             );
+            if let Some(notes) = update.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Что нового").font(theme::strong(14.0)));
+                ui.add(Label::new(notes).wrap());
+            }
+            ui.add_space(8.0);
+            muted(
+                ui,
+                "Обновление скачается и установится само, Windows один раз спросит разрешение. Настройки, отчёты \
+                 учеников и записи останутся на месте. MixPilot закроется на минуту и откроется снова.",
+            );
+            if lesson {
+                tinted(
+                    ui,
+                    "Сейчас идёт урок — обновить можно после него.",
+                    theme::error(),
+                );
+            }
+            if let Some(error) = error(app, update) {
+                tinted(ui, error, theme::error());
+            }
         }
-        if let Some(error) = error(app, update) {
-            tinted(ui, error, theme::error());
-        }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        crate::screens::Part::Foot => {
+            // справа налево: главная кнопка — с края
             let text = if busy {
                 label(update)
             } else {
@@ -171,7 +165,7 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                     actions.push(Action::OpenSite(page.clone()));
                 }
             }
-        });
+        }
     });
     if modal.should_close() {
         actions.push(Action::UpdateDialog(false));

@@ -12,9 +12,9 @@ use crate::listen::Clip;
 use crate::model::{CheckStatus, Status};
 use crate::ribbon::{self, mmss};
 use crate::screens::{muted, primary, small, tinted};
-use crate::{account, slides, steps};
+use crate::{account, screens, slides, steps};
 use egui::text::LayoutJob;
-use egui::{vec2, Color32, FontId, Id, Margin, Rect, RichText, Sense, Stroke, TextFormat, Ui};
+use egui::{vec2, Color32, FontId, Label, Margin, Rect, RichText, Sense, Stroke, TextFormat, Ui};
 use mixpilot_ui::{markdown, theme};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1458,32 +1458,40 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
         .and_then(|s| s.editor.as_deref())
         .is_some_and(EditorSession::last_step);
     let mut answer = None;
-    let modal = egui::Modal::new(Id::unique("editor-next-confirm")).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.label(RichText::new("Есть невыполненные проверки").font(theme::strong(18.0)));
-        ui.add_space(6.0);
-        ui.label(if last {
-            "Закончить урок? Невыполненные проверки пойдут в разбор как провалы."
-        } else {
-            "Идти дальше? Невыполненные проверки пойдут в разбор как провалы."
-        });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(primary(if last {
-                    "Закончить урок"
-                } else {
-                    "Идти дальше"
-                }))
-                .clicked()
-            {
-                answer = Some(true);
+    let modal = screens::dialog(
+        ctx,
+        "editor-next-confirm",
+        440.0,
+        "Есть невыполненные проверки",
+        "",
+        |ui, part| match part {
+            screens::Part::Body => {
+                ui.add(
+                    Label::new(if last {
+                        "Закончить урок? Невыполненные проверки пойдут в разбор как провалы."
+                    } else {
+                        "Идти дальше? Невыполненные проверки пойдут в разбор как провалы."
+                    })
+                    .wrap(),
+                );
             }
-            if ui.button("Остаться").clicked() {
-                answer = Some(false);
+            screens::Part::Foot => {
+                if ui
+                    .add(primary(if last {
+                        "Закончить урок"
+                    } else {
+                        "Идти дальше"
+                    }))
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+                if ui.button("Остаться").clicked() {
+                    answer = Some(false);
+                }
             }
-        });
-    });
+        },
+    );
     if answer.is_none() && modal.should_close() {
         answer = Some(false);
     }

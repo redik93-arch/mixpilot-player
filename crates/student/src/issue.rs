@@ -8,8 +8,8 @@ use crate::app::{Action, StudentApp};
 use crate::journal;
 use crate::link::Issue;
 use crate::model::{IssueDraft, IssueState, Outbox};
-use crate::screens::{muted, primary, small, tinted};
-use egui::{Id, Label, RichText, Ui};
+use crate::screens::{muted, primary, small, tinted, Part};
+use egui::{Label, RichText, Ui};
 use mixpilot_ui::theme;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -159,25 +159,35 @@ pub(crate) fn dialog(app: &mut StudentApp, ctx: &egui::Context, actions: &mut Ve
     let Some(dialog) = app.issue.as_mut() else {
         return;
     };
-    let modal = egui::Modal::new(Id::unique("issue")).show(ctx, |ui| {
-        ui.set_width(540.0_f32.min(ctx.content_rect().width() - 80.0));
-        ui.label(RichText::new("Сообщить о проблеме").font(theme::strong(18.0)));
-        ui.add_space(4.0);
-        crate::screens::dialog_scroll(ctx, 140.0).show(ui, |ui| {
-            if dialog.id.is_none() {
-                write(ui, dialog, connected, actions);
-            } else {
-                answer(ui, dialog, connected, actions);
+    let modal = crate::screens::dialog(
+        ctx,
+        "issue",
+        560.0,
+        "Сообщить о проблеме",
+        "",
+        |ui, part| match (part, dialog.id.is_none()) {
+            (Part::Body, true) => write(ui, dialog),
+            (Part::Foot, true) => send_buttons(ui, dialog, connected, actions),
+            (Part::Body, false) => answer(ui, dialog, connected, actions),
+            (Part::Foot, false) => {
+                let close = if dialog.state.as_ref().is_some_and(|s| s.state == "sent") {
+                    "Готово"
+                } else {
+                    "Закрыть"
+                };
+                if ui.add(primary(close)).clicked() {
+                    actions.push(Action::CloseIssue);
+                }
             }
-        });
-    });
+        },
+    );
     if modal.should_close() {
         actions.push(Action::CloseIssue);
     }
 }
 
 /// Обращение ещё пишут.
-fn write(ui: &mut Ui, dialog: &mut Dialog, connected: bool, actions: &mut Vec<Action>) {
+fn write(ui: &mut Ui, dialog: &mut Dialog) {
     muted(
         ui,
         "Напиши, что случилось: что делали, что ожидали и что получилось. Обращение уйдёт в MChat вместе с \
@@ -265,23 +275,26 @@ fn write(ui: &mut Ui, dialog: &mut Dialog, connected: bool, actions: &mut Vec<Ac
         ui.add_space(4.0);
         tinted(ui, error, theme::error());
     }
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let text = if dialog.busy {
-            "Собираю…"
-        } else if off {
-            "Подготовить"
-        } else {
-            "Отправить"
-        };
-        let ready = connected && !dialog.busy && !dialog.text.trim().is_empty();
-        if ui.add_enabled(ready, primary(text)).clicked() {
-            actions.push(Action::SendIssue);
-        }
-        if ui.button("Отмена").clicked() {
-            actions.push(Action::CloseIssue);
-        }
-    });
+}
+
+/// Кнопки обращения, которое ещё пишут: «Отправить» (или «Подготовить», если отправка
+/// выключена) и «Отмена».
+fn send_buttons(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Action>) {
+    let off = dialog.draft.as_ref().is_some_and(|d| !d.enabled);
+    let text = if dialog.busy {
+        "Собираю…"
+    } else if off {
+        "Подготовить"
+    } else {
+        "Отправить"
+    };
+    let ready = connected && !dialog.busy && !dialog.text.trim().is_empty();
+    if ui.add_enabled(ready, primary(text)).clicked() {
+        actions.push(Action::SendIssue);
+    }
+    if ui.button("Отмена").clicked() {
+        actions.push(Action::CloseIssue);
+    }
 }
 
 /// Обращение отправлено: номер, очередь, что не ушло, «Сохранить на рабочий стол».
@@ -391,15 +404,6 @@ fn answer(ui: &mut Ui, dialog: &Dialog, connected: bool, actions: &mut Vec<Actio
     if let Some(error) = &dialog.error {
         ui.add_space(4.0);
         tinted(ui, error, theme::error());
-    }
-    ui.add_space(10.0);
-    let close = if word == "sent" {
-        "Готово"
-    } else {
-        "Закрыть"
-    };
-    if ui.button(close).clicked() {
-        actions.push(Action::CloseIssue);
     }
 }
 

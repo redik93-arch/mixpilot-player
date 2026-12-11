@@ -10,8 +10,8 @@ use crate::link::EditorCall;
 use crate::model::{LessonListItem, Setting, Status};
 use crate::prefs::Regime;
 use crate::screens::{centered, fieldset, muted, notice, primary, small, tinted};
-use crate::{account, courses, journal, rf};
-use egui::{pos2, vec2, Button, Color32, Id, Key, Label, RichText, Sense, Ui};
+use crate::{account, courses, journal, rf, screens};
+use egui::{pos2, vec2, Button, Color32, Key, Label, RichText, Sense, Ui};
 use mixpilot_ui::theme;
 use serde::Deserialize;
 use serde_json::Value;
@@ -968,38 +968,44 @@ pub(crate) fn done(app: &mut StudentApp, call: EditorCall, result: Result<Value,
 pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     if app.editor.asking.is_some() {
         let mut answer: Option<Option<String>> = None;
-        let modal = egui::Modal::new(Id::unique("teacher-pin")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(RichText::new("PIN преподавателя").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            small(
-                ui,
-                "Действия преподавателя закрыты PIN-кодом. Окно запомнит его до закрытия.",
-            );
-            ui.add_space(6.0);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut app.editor.typed)
-                    .password(true)
-                    .hint_text("PIN")
-                    .desired_width(f32::INFINITY),
-            );
-            if std::mem::take(&mut app.editor.pin_focus) {
-                field.request_focus();
-            }
-            let typed = app.editor.typed.trim().to_string();
-            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !typed.is_empty() {
-                answer = Some(Some(typed.clone()));
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!typed.is_empty(), primary("Ок")).clicked() {
-                    answer = Some(Some(typed.clone()));
+        let modal = screens::dialog(
+            ctx,
+            "teacher-pin",
+            380.0,
+            "PIN преподавателя",
+            "",
+            |ui, part| match part {
+                screens::Part::Body => {
+                    small(
+                        ui,
+                        "Действия преподавателя закрыты PIN-кодом. Окно запомнит его до закрытия.",
+                    );
+                    ui.add_space(8.0);
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut app.editor.typed)
+                            .password(true)
+                            .hint_text("PIN")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if std::mem::take(&mut app.editor.pin_focus) {
+                        field.request_focus();
+                    }
+                    let typed = app.editor.typed.trim().to_string();
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !typed.is_empty() {
+                        answer = Some(Some(typed));
+                    }
                 }
-                if ui.button("Отмена").clicked() {
-                    answer = Some(None);
+                screens::Part::Foot => {
+                    let typed = app.editor.typed.trim().to_string();
+                    if ui.add_enabled(!typed.is_empty(), primary("Ок")).clicked() {
+                        answer = Some(Some(typed));
+                    }
+                    if ui.button("Отмена").clicked() {
+                        answer = Some(None);
+                    }
                 }
-            });
-        });
+            },
+        );
         if answer.is_none() && modal.should_close() {
             answer = Some(None);
         }
@@ -1009,32 +1015,37 @@ pub(crate) fn dialogs(app: &mut StudentApp, ctx: &egui::Context, actions: &mut V
     }
     if let Some(reference) = app.editor.confirm.clone() {
         let mut answer = None;
-        let modal = egui::Modal::new(Id::unique("reference-confirm")).show(ctx, |ui| {
-            ui.set_width(440.0_f32.min(ctx.content_rect().width() - 80.0));
-            ui.label(RichText::new("Записать эталон?").font(theme::strong(18.0)));
-            ui.add_space(6.0);
-            let replaces = if reference.replaces {
-                " Прежний эталон будет заменён."
-            } else {
-                ""
-            };
-            ui.add(
-                Label::new(format!(
-                    "Записать проект, открытый сейчас в REAPER, как эталон урока «{}»?{replaces}",
-                    reference.title
-                ))
-                .wrap(),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.add(primary("Записать эталон")).clicked() {
-                    answer = Some(true);
+        let replaces = if reference.replaces {
+            " Прежний эталон будет заменён."
+        } else {
+            ""
+        };
+        let modal = screens::dialog(
+            ctx,
+            "reference-confirm",
+            460.0,
+            "Записать эталон?",
+            "",
+            |ui, part| match part {
+                screens::Part::Body => {
+                    ui.add(
+                        Label::new(format!(
+                            "Записать проект, открытый сейчас в REAPER, как эталон урока «{}»?{replaces}",
+                            reference.title
+                        ))
+                        .wrap(),
+                    );
                 }
-                if ui.button("Отмена").clicked() {
-                    answer = Some(false);
+                screens::Part::Foot => {
+                    if ui.add(primary("Записать эталон")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        answer = Some(false);
+                    }
                 }
-            });
-        });
+            },
+        );
         if answer.is_none() && modal.should_close() {
             answer = Some(false);
         }
