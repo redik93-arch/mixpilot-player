@@ -339,13 +339,3 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
         });
     theory
 }
-
-/// Цвет числа итогов на экране конца урока.
-pub fn tally_color(status: CheckStatus) -> Color32 {
-    match status {
-        CheckStatus::Ok => theme::ok(),
-        CheckStatus::Fail => theme::error(),
-        CheckStatus::Warn => theme::warning(),
-        _ => theme::text_dim(),
-    }
-}

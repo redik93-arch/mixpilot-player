@@ -16,8 +16,8 @@ use mixpilot_ui::theme;
 
 /// Уже этого или ниже [`TWO_COLUMNS_HEIGHT`] — итоги над отчётом, одной прокруткой; шире — итоги
 /// слева, отчёт справа, у каждого своя прокрутка, кнопки всегда видны.
-const TWO_COLUMNS: f32 = 960.0;
-const TWO_COLUMNS_HEIGHT: f32 = 460.0;
+pub(crate) const TWO_COLUMNS: f32 = 960.0;
+pub(crate) const TWO_COLUMNS_HEIGHT: f32 = 460.0;
 /// Доля итогов в ширине (и её пределы).
 const RESULTS_SHARE: f32 = 0.38;
 const RESULTS_LEAST: f32 = 340.0;
@@ -174,19 +174,35 @@ fn results(ui: &mut Ui, session: &Session, summary: Option<&Report>, actions: &m
     }
 }
 
-/// Счёт проверок тремя плашками: выполнено, не выполнено, с замечанием. Пустая — серая.
+/// Счёт проверок тремя плашками: выполнено, не выполнено, с замечанием.
 fn tally(ui: &mut Ui, session: &Session) {
+    let count = |status: CheckStatus| session.checks.iter().filter(|c| c.status == status).count();
+    tally_cards(
+        ui,
+        [
+            count(CheckStatus::Ok),
+            count(CheckStatus::Fail),
+            count(CheckStatus::Warn),
+        ],
+    );
+}
+
+/// Три плашки счёта: выполнено, не выполнено, с замечанием (`counts` — в этом порядке). Пустая
+/// — серая. Тот же счёт в конце урока звукооператора и урока «Звукоредактора».
+pub(crate) fn tally_cards(ui: &mut Ui, counts: [usize; 3]) {
     let gap = 8.0;
     // в одной колонке узкого окна плашки не растягиваются на всю ширину
     let width = ((ui.available_width().min(480.0) - 2.0 * gap) / 3.0).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for (status, word) in [
+        for ((status, word), n) in [
             (CheckStatus::Ok, "выполнено"),
             (CheckStatus::Fail, "не выполнено"),
             (CheckStatus::Warn, "с замечанием"),
-        ] {
-            let n = session.checks.iter().filter(|c| c.status == status).count();
+        ]
+        .into_iter()
+        .zip(counts)
+        {
             let (fill, edge, color) = match status {
                 _ if n == 0 => (theme::window(), theme::border(), theme::text_faint()),
                 CheckStatus::Ok => (theme::ok_fill(), theme::ok_edge(), theme::ok()),

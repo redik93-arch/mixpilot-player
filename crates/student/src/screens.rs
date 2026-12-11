@@ -307,20 +307,6 @@ const EDITOR_APP: Choice = Choice {
     ],
 };
 
-/// Группа выборов с заголовком, как `<fieldset>` с `<legend>` на странице ученика: белая плитка,
-/// заголовок полужирным сверху, под ним выборы.
-pub(crate) fn fieldset(ui: &mut Ui, legend: &str, add: impl FnOnce(&mut Ui)) {
-    let size = theme::body_size(ui.style());
-    theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(18, 14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(legend).font(theme::strong(size)));
-            ui.add_space(4.0);
-            add(ui);
-        });
-}
-
 /// Выбор на первом экране: кружок с названием и пояснение под ним, как `<label class="radio">`
 /// страницы; щелчок по пояснению тоже выбирает. Выбранное видно сразу, пока программа его
 /// сохраняет.
@@ -463,6 +449,51 @@ pub(crate) fn tile<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) 
         .inner;
     ui.add_space(GAP - ui.spacing().item_spacing.y);
     inner
+}
+
+/// Свёрнутая плитка: заголовок с треугольником (вправо — закрыта, вниз — открыта), щелчок по
+/// заголовку открывает и закрывает её; пока открыта, под заголовком — `add`. Возвращает щелчок по
+/// заголовку: что открыто, помнит вызывающий.
+pub(crate) fn fold_tile(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) -> bool {
+    let clicked = theme::tile_frame()
+        .inner_margin(egui::Margin::symmetric(18, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // заголовок — во всю ширину плитки, название там же, где у остальных плиток, а
+            // треугольник у правого края, как у раскрывающегося списка
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(title.to_string(), theme::strong(TILE_TITLE), theme::text());
+            let size = vec2(ui.available_width(), galley.size().y + 8.0);
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), title));
+            if response.hovered() {
+                ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter()
+                    .rect_filled(rect.expand2(vec2(8.0, 2.0)), theme::RADIUS, theme::button_hover());
+            }
+            let color = if response.hovered() {
+                theme::accent()
+            } else {
+                theme::text()
+            };
+            ui.painter().galley_with_override_text_color(
+                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+                galley,
+                color,
+            );
+            let at = egui::pos2(rect.right() - 8.0, rect.center().y);
+            triangle(ui.painter(), at, open, theme::text_dim());
+            if open {
+                ui.add_space(6.0);
+                add(ui);
+                ui.add_space(4.0);
+            }
+            response.clicked()
+        })
+        .inner;
+    ui.add_space(GAP - ui.spacing().item_spacing.y);
+    clicked
 }
 
 /// Плитка своего цвета: жёлтая «Записи уроков», красная ошибка.

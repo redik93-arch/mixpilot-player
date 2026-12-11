@@ -166,7 +166,7 @@ fn path(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         ))
         .on_hover_text(&session.lesson_title);
         if let Some(editor) = &session.editor {
-            editor_lesson::status_line(ui, editor, actions);
+            editor_lesson::status_line(ui, editor);
         }
     } else if app.check.open {
         chevron(ui);

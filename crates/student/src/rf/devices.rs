@@ -136,8 +136,10 @@ fn menu_value(painter: &egui::Painter, pos: Pos2, m: &MenuText, size: f32, ink: 
     }
 }
 
-/// База в рэке номер `i`.
-pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
+/// База в рэке номер `i`. Строка над базой не ниже `caption`, чтобы базы одного ряда стояли
+/// вровень, когда над одной из них подсказка меню в две строки. Возвращает, сколько этой строке
+/// нужно самой.
+pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize, caption: f32) -> f32 {
     let rx = bench.scene.receivers[i].clone();
     let res: Option<RxResult> = bench.sim.as_ref().and_then(|s| s.receivers.get(i)).cloned();
     let nav = bench.nav_rx(&rx.id);
@@ -179,11 +181,69 @@ pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
             Stroke::new(2.0, Color32::TRANSPARENT)
         });
     let shown = frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            dot(ui, tx_color);
-            ui.label(RichText::new(&title).size(12.0).color(theme::text_dim()));
+        // строка над базой: куда она идёт и её squelch и выход, а пока открыто меню или Soundcheck
+        // — подсказка к ним, прямо над дисплеем. Подсказка про ручку — одна, в заголовке рэка
+        let squelch = res.as_ref().map(|_| {
+            format!(
+                "Squelch {} · AF Out {}",
+                rx.squelch_dbuv
+                    .map_or("Off".to_string(), |s| format!("{} dBµV", s as i64)),
+                fmt_db(rx.af_out_db)
+            )
         });
+        let natural = ui
+            .scope(|ui| match &menu {
+                Some(m) => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        dot(ui, tx_color);
+                        hint(
+                            ui,
+                            Some(m.label),
+                            m.hint,
+                            m.editing.then_some(" · SET — сохранить, ESC — отменить"),
+                        );
+                    });
+                }
+                None if nav.view == 2 => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        dot(ui, tx_color);
+                        hint(
+                            ui,
+                            None,
+                            "Soundcheck: певец ходит по сцене, база запоминает самый слабый и самый сильный \
+                                 сигнал на каждой антенне. Нужно не меньше 40 дБмкВ везде.",
+                            None,
+                        );
+                    });
+                }
+                None => {
+                    egui::containers::Sides::new()
+                        .height(18.0)
+                        .shrink_left()
+                        .truncate()
+                        .show(
+                            ui,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                dot(ui, tx_color);
+                                ui.label(RichText::new(&title).size(12.0).color(theme::text_dim()));
+                            },
+                            |ui| {
+                                if let Some(squelch) = &squelch {
+                                    ui.label(RichText::new(squelch).size(12.0).color(theme::text_dim()));
+                                }
+                            },
+                        );
+                }
+            })
+            .response
+            .rect
+            .height();
+        if natural < caption {
+            ui.add_space(caption - natural);
+        }
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 112.0), Sense::hover());
         let painter = ui.painter_at(rect.expand(2.0));
         paint::vgradient(&painter, rect, paint::CASE_TOP, paint::CASE_BOTTOM);
@@ -315,38 +375,7 @@ pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
         if let Some(key) = bench.turn(paint::wheel(ui, jog)) {
             keys.push(key);
         }
-        // подсказка
-        match &menu {
-            Some(m) => hint(
-                ui,
-                Some(m.label),
-                m.hint,
-                m.editing.then_some(" · SET — сохранить, ESC — отменить"),
-            ),
-            None if nav.view == 2 => hint(
-                ui,
-                None,
-                "Soundcheck: певец ходит по сцене, база запоминает самый слабый и самый сильный сигнал на \
-                 каждой антенне. Нужно не меньше 40 дБмкВ везде.",
-                None,
-            ),
-            None => {
-                let tail = res.as_ref().map(|_| {
-                    format!(
-                        " Squelch {} · AF Out {}",
-                        rx.squelch_dbuv
-                            .map_or("Off".to_string(), |s| format!("{} dBµV", s as i64)),
-                        fmt_db(rx.af_out_db)
-                    )
-                });
-                hint(
-                    ui,
-                    None,
-                    "Ручка: нажать — меню, крутить — экраны (параметры, группа и канал, Soundcheck).",
-                    tail.as_deref(),
-                );
-            }
-        }
+        natural
     });
     // щелчок по базе — с ней работают клавиатурой
     let pressed_here = ui.input(|i| i.pointer.primary_pressed())
@@ -360,6 +389,7 @@ pub(super) fn receiver(ui: &mut Ui, bench: &mut Bench, i: usize) {
     for key in keys {
         bench.rx_key(&rx.id, key);
     }
+    shown.inner
 }
 
 #[allow(clippy::too_many_arguments)]

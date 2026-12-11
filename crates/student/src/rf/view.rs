@@ -133,8 +133,8 @@ fn keys(ui: &mut Ui, bench: &mut Bench) {
     }
 }
 
-/// Шапка: назад в MixPilot, название и площадка, кто занимается и связь; второй строкой — начать
-/// заново и звук. Вторая строка переносится целыми кнопками, если окно узкое.
+/// Шапка: назад в MixPilot, название и площадка, кто занимается и связь — одной строкой; второй —
+/// начать заново и звук. Вторая строка переносится целыми кнопками, если окно узкое.
 fn top(
     ui: &mut Ui,
     trainer: &mut Trainer,
@@ -152,37 +152,43 @@ fn top(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                if ui
-                    .link(RichText::new("← MixPilot").size(14.0).color(theme::accent()))
-                    .on_hover_text("на первый экран MixPilot")
-                    .clicked()
-                {
-                    actions.push(Action::Rf(Call::Close));
-                }
-                let venue = trainer.bench.as_ref().map(|b| b.scene.venue.name.clone());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Радиосистемы").font(theme::strong(17.0)));
-                    let mut sub = "Sennheiser ew 500 G3 · диапазон B (626–668 МГц)".to_string();
-                    if let Some(venue) = venue {
-                        sub.push_str(&format!(" · {venue}"));
-                    }
-                    ui.label(RichText::new(sub).size(12.0).color(theme::text_dim()));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    link_dot(ui, connected);
-                    if let Some(name) = student {
-                        ui.add(
-                            egui::Label::new(RichText::new(name).size(12.0).color(theme::text_dim()))
-                                .truncate(),
-                        )
-                        .on_hover_text("ученик вошёл через MChat; сменить — на первом экране MixPilot");
-                    }
-                });
-            });
+            // название, приборы и площадка — одной строкой: рэку и пульту под шапкой нужна высота
+            let venue = trainer.bench.as_ref().map(|b| b.scene.venue.name.clone());
+            let mut sub = "Sennheiser ew 500 G3 · диапазон B (626–668 МГц)".to_string();
+            if let Some(venue) = venue {
+                sub.push_str(&format!(" · {venue}"));
+            }
+            let mut close = false;
+            egui::containers::Sides::new()
+                .height(24.0)
+                .shrink_left()
+                .truncate()
+                .show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        close = ui
+                            .link(RichText::new("← MixPilot").size(14.0).color(theme::accent()))
+                            .on_hover_text("на первый экран MixPilot")
+                            .clicked();
+                        ui.label(RichText::new("Радиосистемы").font(theme::strong(16.0)));
+                        ui.label(RichText::new(sub).size(12.0).color(theme::text_dim()));
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        link_dot(ui, connected);
+                        if let Some(name) = student {
+                            ui.add(
+                                egui::Label::new(RichText::new(name).size(12.0).color(theme::text_dim()))
+                                    .truncate(),
+                            )
+                            .on_hover_text("ученик вошёл через MChat; сменить — на первом экране MixPilot");
+                        }
+                    },
+                );
+            if close {
+                actions.push(Action::Rf(Call::Close));
+            }
             if trainer.bench.is_some() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -573,7 +579,10 @@ fn rack(ui: &mut Ui, bench: &mut Bench) {
     section(
         ui,
         &format!("Рэк: {} EM 500 G3", bases(n)),
-        Some("— нажмите на базу, чтобы работать с ней с клавиатуры (← → ручка, Enter — SET, Esc — ESC)"),
+        Some(
+            "— нажмите на базу, чтобы работать с ней с клавиатуры (← → ручка, Enter — SET, Esc — ESC). \
+             Ручка: нажать — меню, крутить — экраны (параметры, группа и канал, Soundcheck).",
+        ),
         |ui| {
             let w = ui.available_width();
             let per_row = (((w + 12.0) / (430.0 + 12.0)).floor() as usize).clamp(1, n.max(1));
@@ -583,15 +592,23 @@ fn rack(ui: &mut Ui, bench: &mut Bench) {
                 if r > 0 {
                     ui.add_space(12.0);
                 }
+                // строки над базами ряда — одной высоты: базы стоят вровень
+                let id = ui.scope_id().with(("rf-caption", r));
+                let tallest: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+                let mut needed = 0.0_f32;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     for &i in row {
                         ui.allocate_ui_with_layout(Vec2::new(cw, 0.0), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(cw);
-                            devices::receiver(ui, bench, i);
+                            needed = needed.max(devices::receiver(ui, bench, i, tallest));
                         });
                     }
                 });
+                if (needed - tallest).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(id, needed));
+                    ui.ctx().request_repaint();
+                }
             }
         },
     );
