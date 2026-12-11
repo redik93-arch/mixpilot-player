@@ -414,6 +414,42 @@ fn the_task_and_the_buttons_stay_under_a_long_explanation() {
         );
         let explanation = harness.get_by_label_contains("Длинное объяснение.").rect();
         assert!(explanation.bottom() > task.top(), "{explanation:?} при {size:?}");
+        // «Назад» и «Ещё» закреплены под объяснением: их не надо искать в конце длинного текста
+        for label in ["Назад", "1 из 2", "Ещё"] {
+            let button = inside(harness, label);
+            assert!(
+                button.top() > caption.bottom() && button.bottom() <= task.top(),
+                "«{label}» {button:?} не между объяснением {caption:?} и заданием {task:?} при {size:?}"
+            );
+        }
+        // «Дальше» в одной строке с «Проверить» и на ноутбуке: кнопки поджимаются
+        let (check, next) = (rect(harness, "Проверить"), rect(harness, "Дальше"));
+        assert!(
+            (check.center().y - next.center().y).abs() < 2.0,
+            "«Дальше» {next:?} ушла со строки «Проверить» {check:?} при {size:?}"
+        );
+        // строка транспорта: кнопка микшера не заезжает на часы, сообщение — ни на то ни на
+        // другое (в узкой строке оно стоит строкой ниже)
+        let mixer = inside(harness, "Микшер");
+        let clock = inside(harness, "0:00.000");
+        assert!(
+            mixer.left() >= clock.right(),
+            "микшер {mixer:?} на часах {clock:?} при {size:?}"
+        );
+        let notice = harness.get_by_label_contains("Открыт проект").rect();
+        assert!(
+            notice.bottom() <= size.y
+                && (notice.top() >= clock.bottom() - 0.5
+                    || (notice.left() >= clock.right() && notice.right() <= mixer.left())),
+            "сообщение {notice:?} заезжает на часы {clock:?} или микшер {mixer:?} при {size:?}"
+        );
+
+        click(harness, "Ещё");
+        harness.get_by_label("2 из 2");
+        // другой слайд — объяснение с начала
+        inside(harness, "Объяснение");
+        click(harness, "Назад");
+        harness.get_by_label("1 из 2");
 
         click(harness, "Подсказка (2)");
         // задание прокручивается к новой подсказке: до места она доходит за пару кадров

@@ -417,10 +417,20 @@ impl Pane {
                     .show(ui, |ui| {
                         self.footer(ui, run, session, editor, room, fresh, &mut actions)
                     });
+                // «Назад» и «Ещё» под объяснением тоже закреплены: листать можно, не прокручивая
+                // объяснение до конца, и край прокрутки их не срезает
+                let slides = session.step().slides.len();
+                let mut turned = false;
+                if pinned(session) && slides > 1 {
+                    egui::Panel::bottom("lesson-slides")
+                        .show_separator_line(false)
+                        .show(ui, |ui| turned = self.slide_buttons(ui, slides));
+                }
                 let mut explain = egui::ScrollArea::vertical()
                     .id_salt("lesson-explain")
                     .auto_shrink([false, false]);
-                if fresh {
+                if fresh || turned {
+                    // новый шаг или другой слайд: объяснение с начала
                     explain = explain.vertical_scroll_offset(0.0);
                 }
                 explain.show(ui, |ui| self.running(ui, run, session, &mut actions));
@@ -697,7 +707,29 @@ impl Pane {
         ui.add_space(8.0);
     }
 
-    /// Объяснение шага: схема, текст и «Назад» / «Ещё», когда слайдов несколько.
+    /// «Назад», «k из n» и «Ещё» под объяснением, когда слайдов несколько. Перелистнули — true.
+    fn slide_buttons(&mut self, ui: &mut Ui, total: usize) -> bool {
+        self.slide = self.slide.min(total.saturating_sub(1));
+        let mut turned = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.slide > 0, Button::new("Назад")).clicked() {
+                self.slide -= 1;
+                turned = true;
+            }
+            ui.label(dim(format!("{} из {}", self.slide + 1, total)));
+            if ui
+                .add_enabled(self.slide + 1 < total, Button::new("Ещё"))
+                .clicked()
+            {
+                self.slide += 1;
+                turned = true;
+            }
+        });
+        turned
+    }
+
+    /// Объяснение шага: схема и текст. Когда слайдов несколько, их листают кнопками под
+    /// объяснением (`slide_buttons`).
     fn slides(&mut self, ui: &mut Ui, lesson: &Lesson, session: &LessonSession) {
         let step = session.step();
         if step.slides.is_empty() {
@@ -714,20 +746,6 @@ impl Pane {
             self.slide_picture(ui, lesson, image, tallest);
         }
         markdown::show(ui, &slide.text);
-        if step.slides.len() > 1 {
-            ui.horizontal(|ui| {
-                if ui.add_enabled(self.slide > 0, Button::new("Назад")).clicked() {
-                    self.slide -= 1;
-                }
-                ui.label(dim(format!("{} из {}", self.slide + 1, step.slides.len())));
-                if ui
-                    .add_enabled(self.slide + 1 < step.slides.len(), Button::new("Ещё"))
-                    .clicked()
-                {
-                    self.slide += 1;
-                }
-            });
-        }
     }
 
     /// Задание шага, его проверки, готовый файл и подсказки.
@@ -979,8 +997,47 @@ impl Pane {
             .filter(|check| check.severity == Severity::Hard)
             .all(|check| check.status == Status::Ok);
         let ready = can_go && done;
+        let last = session.active() + 1 == session.steps().len();
+        let next_label = if last {
+            "Закончить урок"
+        } else {
+            "Дальше"
+        };
+        let left = step.hints_total.saturating_sub(step.hints_shown.len());
+        let hint_label = if left > 0 {
+            format!("Подсказка ({left})")
+        } else {
+            "Подсказка".to_string()
+        };
+        // в узкой панели (ноутбук, крупный шрифт) кнопки поджимаются, чтобы «Дальше» осталась в
+        // одной строке с «Проверить»: строка, перенесённая целиком, отнимает место у объяснения
+        let mut labels = vec![next_label.to_string()];
+        if check {
+            labels.push("Проверить".to_string());
+        }
+        if !exam {
+            labels.push(hint_label.clone());
+        }
+        let row_width = |padding: f32, gap: f32| {
+            labels
+                .iter()
+                .map(|label| text_width(ui, label, egui::TextStyle::Button) + 2.0 * padding)
+                .sum::<f32>()
+                + gap * (labels.len() - 1) as f32
+        };
+        let spacing = ui.spacing().clone();
+        let tight = (
+            (spacing.button_padding.x * 0.55).round().max(4.0),
+            (spacing.item_spacing.x * 0.6).round().max(4.0),
+        );
+        let squeeze = row_width(spacing.button_padding.x, spacing.item_spacing.x) > ui.available_width()
+            && row_width(tight.0, tight.1) <= ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            if squeeze {
+                ui.spacing_mut().button_padding.x = tight.0;
+                ui.spacing_mut().item_spacing.x = tight.1;
+            }
             let busy = waiting.is_some() || editor.export_progress().is_some();
             if check {
                 let button = if ready || quiz_waits {
@@ -998,28 +1055,16 @@ impl Pane {
                     actions.push(PaneAction::Check);
                 }
             }
-            if !exam {
-                let left = step.hints_total.saturating_sub(step.hints_shown.len());
-                let label = if left > 0 {
-                    format!("Подсказка ({left})")
-                } else {
-                    "Подсказка".to_string()
-                };
-                if ui
-                    .button(label)
+            if !exam
+                && ui
+                    .button(hint_label)
                     .on_hover_text("Сначала подсказки шага, потом теория.")
                     .clicked()
-                {
-                    actions.push(PaneAction::Hint);
-                }
+            {
+                actions.push(PaneAction::Hint);
             }
             {
-                let last = session.active() + 1 == session.steps().len();
-                let label = if last {
-                    "Закончить урок"
-                } else {
-                    "Дальше"
-                };
+                let label = next_label;
                 // «Дальше» — у правого края; в узкой панели она переносится на свою строку
                 let width = text_width(ui, label, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
                 push_right(ui, width);

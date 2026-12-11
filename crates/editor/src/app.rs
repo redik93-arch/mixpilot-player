@@ -130,6 +130,9 @@ pub struct EditorApp {
     opener: Box<dyn FnMut(&Path)>,
     /// Поле в часах транспорта, пока в нём набирают время курсора.
     clock: Option<ClockEdit>,
+    /// Сообщение редактора и когда оно появилось (время egui, с): в узкой строке транспорта
+    /// простое сообщение видно несколько секунд, предупреждение — пока его не сменит другое.
+    notice_since: Option<(String, f64)>,
     /// Окно эффектов дорожки.
     effects: EffectsWindow,
     /// Микшер: полоса внизу окна с фейдерами и индикаторами (Ctrl+M).
@@ -197,6 +200,7 @@ impl EditorApp {
             pane: Pane::default(),
             lesson_ask: None,
             clock: None,
+            notice_since: None,
             effects: EffectsWindow::default(),
             mixer: Mixer::default(),
             settings: None,
@@ -1505,7 +1509,7 @@ impl EditorApp {
         if let Some(edit) = self.clock.as_mut() {
             let mut output = egui::TextEdit::singleline(&mut edit.text)
                 .font(font)
-                .desired_width(132.0)
+                .desired_width(ui.available_width().min(132.0))
                 .char_limit(16)
                 .hint_text("12:34")
                 .show(ui);
@@ -1856,6 +1860,10 @@ impl EditorApp {
     fn transport(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let playing = self.editor.playing();
+        // рядом с панелью урока на ноутбуке строка узкая: часы уже, а ход экспорта и сообщение
+        // редактора уходят строкой ниже, чтобы ничего не заезжало на часы и кнопку микшера
+        let compact = ui.available_width() < FULL_TRANSPORT;
+        let gap = if compact { 6.0 } else { 10.0 };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let home = transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart);
@@ -1916,8 +1924,12 @@ impl EditorApp {
             if end.clicked() {
                 self.run(Command::GoEnd, &ctx);
             }
-            ui.add_space(10.0);
-            self.clock_box(ui, playing);
+            ui.add_space(gap);
+            self.clock_box(
+                ui,
+                playing,
+                if compact { CLOCK_WIDTH_COMPACT } else { CLOCK_WIDTH },
+            );
             // выделение времени числами, если в строке на него хватает места: рядом с панелью
             // урока окно бывает узким, и тогда выделение видно только на линейке
             let room = ui.available_width();
@@ -1925,56 +1937,111 @@ impl EditorApp {
                 ui.add_space(10.0);
                 self.selection_fields(ui);
             }
-            ui.add_space(10.0);
+            ui.add_space(gap);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.mixer_switch(ui);
-                if let Some(progress) = self.editor.export_progress() {
-                    if ui.button("Отмена").clicked() {
-                        self.editor.cancel_export();
-                    }
-                    let stage = match self.editor.export_stage() {
-                        Some(ExportStage::Measuring) => "Измерение",
-                        _ => "Экспорт",
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(160.0)
-                            .text(format!("{stage}: {:.0}%", progress * 100.0)),
-                    );
+                if compact {
+                    return;
                 }
-                if let Some(progress) = self.editor.collect_progress() {
-                    if ui
-                        .button("Отмена")
-                        .on_hover_text("Остановить копирование записей")
-                        .clicked()
-                    {
-                        self.editor.cancel_collect();
-                    }
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_width(160.0)
-                            .text(format!("Копирование: {:.0}%", progress * 100.0)),
-                    );
-                }
-                // сообщение занимает всё место, что осталось между часами и правым краем
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if let Some(notice) = self.editor.notice() {
-                        let color = match notice.kind {
-                            NoticeKind::Info => theme::text_dim(),
-                            NoticeKind::Warning => theme::warning(),
-                            NoticeKind::Error => theme::error(),
-                        };
-                        ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate())
-                            .on_hover_text(&notice.text);
-                    }
-                });
+                self.progress(ui);
+                // сообщение занимает всё место, что осталось между часами и кнопками
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.notice(ui));
             });
         });
+        if compact {
+            let busy = self.editor.export_progress().is_some() || self.editor.collect_progress().is_some();
+            let notice = self.fresh_notice(ui);
+            if busy || notice {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.progress(ui);
+                        if notice {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.notice(ui));
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    /// Ход экспорта и копирования записей с кнопками «Отмена» (в строке справа налево).
+    fn progress(&mut self, ui: &mut Ui) {
+        if let Some(progress) = self.editor.export_progress() {
+            if ui.button("Отмена").clicked() {
+                self.editor.cancel_export();
+            }
+            let stage = match self.editor.export_stage() {
+                Some(ExportStage::Measuring) => "Измерение",
+                _ => "Экспорт",
+            };
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(160.0)
+                    .text(format!("{stage}: {:.0}%", progress * 100.0)),
+            );
+        }
+        if let Some(progress) = self.editor.collect_progress() {
+            if ui
+                .button("Отмена")
+                .on_hover_text("Остановить копирование записей")
+                .clicked()
+            {
+                self.editor.cancel_collect();
+            }
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(160.0)
+                    .text(format!("Копирование: {:.0}%", progress * 100.0)),
+            );
+        }
+    }
+
+    /// Сообщение редактора: чем кончилась последняя команда. Не влезает — обрезано, целиком
+    /// оно в подсказке.
+    fn notice(&self, ui: &mut Ui) {
+        if let Some(notice) = self.editor.notice() {
+            let color = match notice.kind {
+                NoticeKind::Info => theme::text_dim(),
+                NoticeKind::Warning => theme::warning(),
+                NoticeKind::Error => theme::error(),
+            };
+            ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate())
+                .on_hover_text(&notice.text);
+        }
+    }
+
+    /// Показывать ли сообщение строкой под узкой строкой транспорта: простое — первые
+    /// `NOTICE_SECONDS` секунд, предупреждение и ошибку — пока их не сменит другое сообщение.
+    fn fresh_notice(&mut self, ui: &Ui) -> bool {
+        let Some(notice) = self.editor.notice() else {
+            self.notice_since = None;
+            return false;
+        };
+        let now = ui.input(|i| i.time);
+        if self
+            .notice_since
+            .as_ref()
+            .is_none_or(|(text, _)| *text != notice.text)
+        {
+            self.notice_since = Some((notice.text.clone(), now));
+        }
+        if notice.kind != NoticeKind::Info {
+            return true;
+        }
+        let since = self.notice_since.as_ref().map_or(now, |(_, at)| *at);
+        let left = NOTICE_SECONDS - (now - since);
+        if left <= 0.0 {
+            return false;
+        }
+        // строка уйдёт сама, даже если окно в это время ничем не трогают
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
+        true
     }
 
     /// Табло часов: подпись и время курсора крупными цифрами.
-    fn clock_box(&mut self, ui: &mut Ui, playing: bool) {
-        let (rect, _) = ui.allocate_exact_size(vec2(CLOCK_WIDTH, 40.0), Sense::hover());
+    fn clock_box(&mut self, ui: &mut Ui, playing: bool, width: f32) {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
         anchor::mark(ui.ctx(), Anchor::Clock, rect);
         let painter = ui.painter_at(rect.expand(1.0));
         painter.rect(
@@ -2081,8 +2148,9 @@ const EMPTY_HEIGHT: f32 = 380.0;
 const EMPTY_BUTTON: egui::Vec2 = egui::Vec2::new(170.0, 40.0);
 /// Кнопка транспорта.
 const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(36.0, 30.0);
-/// Ширина табло часов.
+/// Ширина табло часов, в узкой строке транспорта — поменьше.
 const CLOCK_WIDTH: f32 = 150.0;
+const CLOCK_WIDTH_COMPACT: f32 = 124.0;
 /// Ширина поля начала, конца или длины выделения.
 const TIME_FIELD_WIDTH: f32 = 76.0;
 /// Сколько места в строке транспорта занимает выделение: подпись и три поля.
@@ -2090,6 +2158,12 @@ const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
 /// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
 const MIXER_BUTTON_ROOM: f32 = 90.0;
 const NOTICE_ROOM: f32 = 160.0;
+/// Сколько нужно строке транспорта целиком: шесть кнопок, часы, микшер и место для сообщения.
+/// Уже — строка узкая: сообщение и ход экспорта уходят строкой ниже.
+const FULL_TRANSPORT: f32 =
+    6.0 * TRANSPORT_BUTTON.x + 5.0 * 4.0 + 10.0 + CLOCK_WIDTH + 10.0 + MIXER_BUTTON_ROOM + NOTICE_ROOM;
+/// Сколько секунд простое сообщение видно строкой под узкой строкой транспорта.
+const NOTICE_SECONDS: f64 = 8.0;
 
 /// Какую долю окна по ширине занимает панель урока, когда её открывают, и её пределы.
 const LESSON_SHARE: f32 = 0.36;

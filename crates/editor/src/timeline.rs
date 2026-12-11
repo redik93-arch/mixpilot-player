@@ -3184,20 +3184,31 @@ impl Timeline {
             rect.y_range(),
             Stroke::new(1.0, theme::panel_edge()),
         );
-        let (note, color) = if master.mute {
+        // слова о мастере: целиком, а где тесно (рядом с панелью урока на ноутбуке) — коротко
+        let (notes, color) = if master.mute {
             (
-                "Мастер заглушён: не слышно ничего, и готовый файл выйдет тихим",
+                [
+                    "Мастер заглушён: не слышно ничего, и готовый файл выйдет тихим",
+                    "Мастер заглушён",
+                ],
                 theme::error(),
             )
         } else {
             (
-                "Общий звук проекта: всё, что слышно и что уходит в готовый файл",
+                [
+                    "Общий звук проекта: всё, что слышно и что уходит в готовый файл",
+                    "Общий звук проекта",
+                ],
                 theme::text_faint(),
             )
         };
-        // справа индикатор мастера: два столбика, левый и правый канал, и цифры их пиков
+        // справа индикатор мастера: два столбика, левый и правый канал, и цифры их пиков; в
+        // узкой полосе он не шире, чем в ней есть места
         let lane_width = rect.right() - header.right();
-        let meter_width = (lane_width * 0.4).clamp(120.0, 320.0);
+        let meter_width = (lane_width * 0.4)
+            .clamp(120.0, 320.0)
+            .min(lane_width - 52.0 - 8.0 - 16.0)
+            .max(0.0);
         let numbers = Rect::from_min_max(
             pos2(rect.right() - 52.0, rect.top() + 4.0),
             pos2(rect.right() - 10.0, rect.bottom() - 5.0),
@@ -3208,13 +3219,23 @@ impl Timeline {
         );
         let channels = editor.meters().master();
         meters::draw(&painter, meter, channels, false);
+        // цифры шкалы справа налево, от 0 дБ: та, что зашла бы на соседнюю, пропускается
+        let mut free_left = f32::INFINITY;
         for mark in meters::MARKS {
             let x = meter.left() + meters::share(mark) * meter.width();
-            painter.text(
-                pos2(x, meter.top() - 2.0),
-                Align2::CENTER_BOTTOM,
+            let galley = painter.layout_no_wrap(
                 meters::mark_text(mark),
                 FontId::proportional(9.5),
+                theme::text_faint(),
+            );
+            let half = galley.size().x / 2.0;
+            if x + half > free_left - 3.0 {
+                continue;
+            }
+            free_left = x - half;
+            painter.galley(
+                pos2(x - half, meter.top() - 2.0 - galley.size().y),
+                galley,
                 theme::text_faint(),
             );
         }
@@ -3234,21 +3255,27 @@ impl Timeline {
                 Align2::RIGHT_CENTER,
             );
         }
-        // слова о мастере переносятся, чтобы не зайти на индикатор
-        let galley = painter.layout(
-            note.to_string(),
-            FontId::proportional(11.5),
-            color,
-            (meter.left() - 24.0 - header.right() - 12.0).max(60.0),
-        );
-        painter.galley(
-            pos2(
-                header.right() + 12.0,
-                rect.center().y - 1.0 - galley.size().y / 2.0,
-            ),
-            galley,
-            color,
-        );
+        // слова о мастере переносятся, чтобы не зайти на индикатор и его шкалу; не влезли и
+        // короткие — их нет, они есть в подсказке над словом «МАСТЕР»
+        let room = meter.left() - 24.0 - header.right() - 12.0;
+        let fits = notes.iter().find_map(|note| {
+            let galley = painter.layout(note.to_string(), FontId::proportional(11.5), color, room.max(1.0));
+            (room >= 40.0
+                && galley.size().x <= room + 0.5
+                && galley.rows.len() <= 3
+                && galley.size().y <= rect.height() - 8.0)
+                .then_some(galley)
+        });
+        if let Some(galley) = fits {
+            painter.galley(
+                pos2(
+                    header.right() + 12.0,
+                    rect.center().y - 1.0 - galley.size().y / 2.0,
+                ),
+                galley,
+                color,
+            );
+        }
 
         let row = Rect::from_center_size(
             pos2(header.center().x, rect.center().y - 1.0),
@@ -3261,7 +3288,9 @@ impl Timeline {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         child.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        let (title, _) = child.allocate_exact_size(vec2(62.0, ROW), Sense::hover());
+        let (title, about) = child.allocate_exact_size(vec2(62.0, ROW), Sense::hover());
+        // те же слова о мастере, что справа от него: в узкой полосе их там может не быть
+        about.on_hover_text(notes[0]);
         painter.text(
             title.left_center(),
             Align2::LEFT_CENTER,
