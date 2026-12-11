@@ -480,9 +480,12 @@ cargo build --release -p mixpilot-audio -p mixpilot-probe --features mixpilot-au
 
 - компилятор C++ из Visual Studio Build Tools;
 - LLVM (`libclang.dll`) и переменная `LIBCLANG_PATH`, например `C:\Program Files\LLVM\bin`;
-- SDK Steinberg ASIO. Скачай его с сайта Steinberg (<https://www.steinberg.net/asiosdk>), распакуй
-  и укажи папку, в которой лежат `common` и `host`, в переменной `CPAL_ASIO_DIR`. Библиотека cpal
-  умеет скачать SDK и сама, но из PowerShell 7 её распаковка не срабатывает.
+- SDK Steinberg ASIO версии 2.3.4: скачай архив
+  <https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip> (его же берёт сборка
+  на GitHub, SHA-256 `d5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca`), распакуй
+  и укажи папку, в которой лежат `common` и `host`, в переменной `CPAL_ASIO_DIR`. Новая 2.3.5
+  (10.12.2026) переложила исходники, и asio-sys 0.4 её не собирает. Библиотека cpal умеет скачать
+  SDK и сама, но из PowerShell 7 её распаковка не срабатывает.
 
 Готовые exe собирает GitHub Actions (`.github/workflows/build.yml`): на каждый коммит как
 артефакт сборки, на тег вида `v1.2.3` как выпуск с контрольными суммами. Вместе с программами
