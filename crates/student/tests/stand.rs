@@ -280,7 +280,7 @@ fn a_trial_stand_has_nothing_to_set_up() {
 fn before_the_first_start_the_stand_is_prepared_on_the_mixer() {
     let test = stand_lesson(false);
     assert!(test.shows("Пульт в стартовом состоянии."));
-    assert!(test.shows_part("Подготовь его и нажми «Старт» или пробел"));
+    assert!(test.shows("Подготовь его на Ui24R и нажми ▶ или пробел."));
     assert!(
         !test.shows("Открыть пульт в браузере"),
         "на стенде пульт — сам Ui24R, страницы /mixer нет"

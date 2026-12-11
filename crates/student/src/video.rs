@@ -7,7 +7,7 @@ use crate::link::VideoOpener;
 use crate::model::Video;
 use egui::{
     pos2, vec2, Align2, Color32, ColorImage, FontId, Rect, Role, Sense, TextureHandle, TextureOptions, Ui,
-    WidgetInfo,
+    Vec2, WidgetInfo,
 };
 use mixpilot_ui::theme;
 use mixpilot_video::{Player, State};
@@ -68,17 +68,18 @@ fn note(state: &State, t: f64) -> Option<String> {
     }
 }
 
-/// Нарисовать видео во всю ширину высотой `height`: кадр для времени видео `t`.
+/// Нарисовать видео размером `size` (кадр встаёт в него целиком): кадр для времени видео `t`. В
+/// углу — «Свернуть», видео сворачивается в полоску.
 pub(crate) fn show(
     ui: &mut Ui,
     video: &mut LessonVideo,
     t: f64,
     playing: bool,
-    height: f32,
+    size: Vec2,
     calib_ms: i32,
     actions: &mut Vec<Action>,
 ) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if let Some(frame) = video.player.update(t, playing) {
         let image =
             ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
@@ -95,13 +96,13 @@ pub(crate) fn show(
     let state = video.player.state();
     let note = note(&state, t);
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, Color32::BLACK);
+    painter.rect_filled(rect, theme::RADIUS_CARD, Color32::BLACK);
     if let Some(texture) = &video.texture {
         let size = texture.size_vec2();
         let scale = (rect.width() / size.x).min(rect.height() / size.y);
         painter.image(
             texture.id(),
-            Rect::from_center_size(rect.center(), size * scale),
+            Rect::from_center_size(rect.center(), size * scale).intersect(rect.shrink(1.0)),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             if note.is_some() {
                 Color32::from_gray(90)
@@ -148,6 +149,9 @@ pub(crate) fn show(
     response.on_hover_text(
         "Видео идёт за звуком. [ и ] — сдвинуть видео на 10 мс, если оно опережает звук или отстаёт",
     );
+    if fold(ui, rect) {
+        actions.push(Action::VideoShown(false));
+    }
     if matches!(state, State::Failed(_)) {
         // видео в браузере показывает страница ученика
         let link = Rect::from_center_size(rect.center_bottom() + vec2(0.0, -22.0), vec2(220.0, 20.0));
@@ -168,6 +172,35 @@ pub(crate) fn show(
         // на паузе кадр ждёт перемотки, а её очередь ещё не пришла
         ui.ctx().request_repaint_after(wait.max(SOONEST));
     }
+}
+
+/// «Свернуть» в правом верхнем углу видео: светлая плашка со стрелкой вверх.
+fn fold(ui: &mut Ui, video: Rect) -> bool {
+    let font = FontId::proportional(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("Свернуть".into(), font, Color32::from_gray(30));
+    let size = galley.size() + vec2(30.0, 8.0);
+    let rect = Rect::from_min_size(pos2(video.right() - size.x - 10.0, video.top() + 10.0), size);
+    let response = ui.interact(rect, ui.make_persistent_id("fold-video"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Свернуть видео"));
+    let response = response.on_hover_text("Свернуть видео в полоску: шагу урока — больше места");
+    let alpha = if response.hovered() { 240 } else { 200 };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, Color32::from_white_alpha(alpha));
+    painter.galley(
+        pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        Color32::from_gray(30),
+    );
+    // стрелка вверх: в шрифтах окна знака «▴» нет
+    let c = pos2(rect.right() - 13.0, rect.center().y);
+    painter.add(egui::Shape::convex_polygon(
+        vec![c + vec2(-3.6, 2.2), c + vec2(3.6, 2.2), c + vec2(0.0, -2.8)],
+        Color32::from_gray(30),
+        egui::Stroke::NONE,
+    ));
+    response.clicked()
 }
 
 #[cfg(test)]

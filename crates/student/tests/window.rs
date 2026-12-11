@@ -293,8 +293,10 @@ fn the_step_and_its_checks() {
 
 #[test]
 fn the_mixer_is_one_click_away() {
+    // пульта урока от программы нет: пульт — страница /mixer
     let mut test = in_lesson(1, 52.0);
-    test.click("открыть пульт в браузере");
+    assert!(test.shows("Пульт урока — на странице /mixer"));
+    test.click("Открыть пульт в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/mixer"]);
 }
 

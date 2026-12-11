@@ -54,8 +54,14 @@ pub struct Setup {
     pub open: Option<u32>,
 }
 
-/// Ширина полосы канала.
-const STRIP: f32 = 62.0;
+/// Полоса канала не уже этого: уже — пульт прокручивается вбок.
+const STRIP_LEAST: f32 = 52.0;
+/// И не шире этого, даже если каналов мало.
+const STRIP_MOST: f32 = 80.0;
+/// Промежуток между полосами.
+const STRIP_GAP: f32 = 4.0;
+/// Промежуток перед возвратами эффектов и перед мастером.
+const GROUP_GAP: f32 = 8.0;
 /// Ширина линейки дБFS слева.
 const RULER_W: f32 = 34.0;
 /// Деления линейки, дБFS.
@@ -69,13 +75,13 @@ const GAIN: (f64, f64) = (-30.0, 24.0);
 const HOLD_SECONDS: f64 = 0.6;
 
 /// Высота полосы вместе с подписями, кроме самих столбиков.
-const ROWS: f32 = 150.0;
+const ROWS: f32 = 154.0;
 /// Поля рамки пульта сверху и снизу вместе.
-const MARGINS: f32 = 16.0;
+const MARGINS: f32 = 20.0;
 /// Самые короткие столбики пульта; короче уровни не разглядеть.
 pub const BARS_LEAST: f32 = 80.0;
 /// Самые длинные столбики пульта.
-const BARS_MOST: f32 = 220.0;
+pub const BARS_MOST: f32 = 220.0;
 
 /// Доля высоты фейдера: −60…+10 дБ, ниже −60 — самый низ.
 pub fn fader_share(db: f64) -> f64 {
@@ -139,36 +145,47 @@ fn height(bars: f32) -> f32 {
     ROWS + bars
 }
 
-/// Столбики пульта, которому дали `room` точек в высоту вместе с рамкой.
-pub fn bars(room: f32) -> f32 {
-    (room - ROWS - MARGINS).clamp(BARS_LEAST, BARS_MOST)
+/// Высота пульта с рамкой без самих столбиков: подписи, гейн, кнопки, поля.
+pub fn frame_height() -> f32 {
+    ROWS + MARGINS
 }
 
-/// Нарисовать пульт во всю ширину, высотой не больше `room` вместе с рамкой (но не ниже, чем
-/// нужно самым коротким столбикам). Возвращает, что сделали с ручками.
-pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, room: f32) -> Vec<Knob> {
-    let bars = bars(room);
+/// Ширина полосы, если `count` полос с линейкой и промежутками должны встать в `width` точек:
+/// не уже [`STRIP_LEAST`] (тогда пульт прокручивается вбок) и не шире [`STRIP_MOST`].
+pub fn strip_width(width: f32, count: usize) -> f32 {
+    let count = count.max(1) as f32;
+    let fixed = RULER_W + STRIP_GAP * count + 2.0 * GROUP_GAP + 2.0;
+    ((width - fixed) / count).floor().clamp(STRIP_LEAST, STRIP_MOST)
+}
+
+/// Нарисовать пульт во всю ширину со столбиками высотой `bars`. Полосы каналов сужаются под
+/// ширину окна, пока не дойдут до самых узких, дальше пульт прокручивается вбок. Возвращает, что
+/// сделали с ручками.
+pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, bars: f32) -> Vec<Knob> {
+    let bars = bars.clamp(BARS_LEAST, BARS_MOST);
     let mut knobs = Vec::new();
     theme::tile_frame()
         .inner_margin(egui::Margin::symmetric(10, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let count = mirror.channels.len() + mirror.fx.len() + 1;
+            let width = strip_width(ui.available_width(), count);
             egui::ScrollArea::horizontal()
                 .id_salt("lesson-mixer")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = STRIP_GAP;
                         ruler(ui, bars);
                         for channel in &mirror.channels {
-                            channel_strip(ui, channel, setup, bars, &mut knobs);
+                            channel_strip(ui, channel, setup, width, bars, &mut knobs);
                         }
-                        ui.add_space(8.0);
+                        ui.add_space(GROUP_GAP);
                         for fx in &mirror.fx {
-                            fx_strip(ui, fx, setup, bars, &mut knobs);
+                            fx_strip(ui, fx, setup, width, bars, &mut knobs);
                         }
-                        ui.add_space(8.0);
-                        master_strip(ui, &mirror.master, setup, bars, &mut knobs);
+                        ui.add_space(GROUP_GAP);
+                        master_strip(ui, &mirror.master, setup, width, bars, &mut knobs);
                     });
                 });
         });
@@ -196,7 +213,7 @@ impl Rows {
             row
         };
         Rows {
-            name: take(14.0),
+            name: take(20.0),
             gain: take(28.0),
             peak: take(12.0),
             bars: take(bars),
@@ -263,12 +280,30 @@ fn dim(color: Color32, muted: bool) -> Color32 {
     }
 }
 
-fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs: &mut Vec<Knob>) {
+/// Столбики полосы шириной `width`: вход, после фейдера и фейдер — шире у широкой полосы.
+struct Columns {
+    input: f32,
+    meter: f32,
+    fader: f32,
+}
+
+impl Columns {
+    fn of(width: f32) -> Columns {
+        let k = ((width - STRIP_LEAST) / (STRIP_MOST - STRIP_LEAST)).clamp(0.0, 1.0);
+        Columns {
+            input: 8.0 + 2.0 * k,
+            meter: 12.0 + 2.0 * k,
+            fader: 16.0 + 4.0 * k,
+        }
+    }
+}
+
+fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, width: f32, bars: f32, knobs: &mut Vec<Knob>) {
     let name = ch.label();
     let open = setup.open == Some(ch.index);
     let rect = strip_rect(
         ui,
-        STRIP,
+        width,
         bars,
         if open {
             theme::panel_selected()
@@ -288,9 +323,10 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
         dim(theme::text_dim(), muted),
     );
     // столбики: вход, после фейдера, фейдер
-    let bars_x = rows.bars.center().x - 24.0;
+    let c = Columns::of(width);
+    let bars_x = rows.bars.center().x - (c.input + c.meter + c.fader + 12.0) / 2.0;
     let column = |left: f32, width: f32| Rect::from_x_y_ranges(left..=left + width, rows.bars.y_range());
-    let input = column(bars_x, 8.0);
+    let input = column(bars_x, c.input);
     meter(ui.painter(), input, ch.pre, Some(ch.peak), true, muted);
     if ch.clip {
         ui.painter().rect_stroke(
@@ -302,7 +338,7 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
     }
     meter(
         ui.painter(),
-        column(bars_x + 14.0, 12.0),
+        column(bars_x + c.input + 6.0, c.meter),
         ch.meter,
         None,
         false,
@@ -311,7 +347,7 @@ fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, bars: f32, knobs:
     let key = format!("i.{}.mix", ch.index.saturating_sub(1));
     let shown = fader(
         ui,
-        column(bars_x + 32.0, 16.0),
+        column(bars_x + c.input + c.meter + 12.0, c.fader),
         &key,
         &name,
         ch.fader,
@@ -367,16 +403,29 @@ fn halves(row: Rect) -> (Rect, Rect) {
     )
 }
 
-/// Имя канала. Дома у новой программы — кнопка: открывает панель канала (EQ, гейт, компрессор,
-/// посылы).
+/// Подпись полосы без кнопки: эффект, мастер, канал на стенде.
+fn strip_title(painter: &Painter, row: Rect, name: &str, color: Color32) {
+    let mut job = LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.5), color));
+    job.wrap = TextWrapping::truncate_at_width(row.width() - 6.0);
+    job.halign = Align::Center;
+    let galley = painter.layout_job(job);
+    painter.galley(
+        pos2(row.center().x, row.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+}
+
+/// Имя канала. Дома у новой программы — кнопка со стрелкой, как поле выбора: открывает панель
+/// канала (EQ, гейт, компрессор, посылы).
 fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
     let color = dim(theme::text(), ch.mute);
     if !(setup.control && setup.panel) {
-        text(ui.painter(), row, name, 11.0, color);
+        strip_title(ui.painter(), row, name, color);
         return;
     }
     let open = setup.open == Some(ch.index);
-    let rect = row.expand2(vec2(-2.0, 1.0));
+    let rect = row.shrink2(vec2(2.0, 0.0));
     let response = ui.interact(
         rect,
         ui.make_persistent_id(("channel-name", ch.index)),
@@ -391,26 +440,61 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
     if response.clicked() {
         knobs.push(Knob::Open { channel: ch.index });
     }
-    if response.hovered() || open {
-        ui.painter().rect_filled(
+    let fill = if open {
+        theme::toggle_on()
+    } else if response.hovered() {
+        theme::button_hover()
+    } else {
+        theme::field()
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    if !open {
+        painter.rect_stroke(
             rect,
-            3.0,
-            if open {
-                theme::toggle_on()
-            } else {
-                theme::button_hover()
-            },
+            6.0,
+            Stroke::new(1.0, theme::field_edge()),
+            StrokeKind::Inside,
         );
     }
     // на бирюзовой плашке открытого канала — светлые буквы, как на кнопках-переключателях
-    let color = if open { Color32::WHITE } else { color };
-    text(ui.painter(), row, name, 11.0, color);
-    if !open {
-        ui.painter().hline(
-            rect.center().x - 10.0..=rect.center().x + 10.0,
-            rect.bottom() + 1.0,
-            Stroke::new(1.0, theme::accent().gamma_multiply(0.6)),
-        );
+    let color = if open { theme::on_accent() } else { color };
+    // у узкой полосы стрелки нет: всё место — имени; и у широкой стрелка уступает место имени,
+    // если без неё имя влезает целиком («Оркестр R», а не «Оркестр…»)
+    let layout = |room: f32| {
+        let mut job =
+            LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.0), color));
+        job.wrap = TextWrapping::truncate_at_width(room);
+        painter.layout_job(job)
+    };
+    let mut arrow = rect.width() >= 60.0;
+    let mut galley = layout(rect.width() - if arrow { 13.0 } else { 6.0 });
+    if arrow && galley.elided {
+        let whole = layout(rect.width() - 6.0);
+        if !whole.elided {
+            arrow = false;
+            galley = whole;
+        }
+    }
+    let wide = galley.size().x + if arrow { 9.0 } else { 0.0 };
+    let left = rect.center().x - wide / 2.0;
+    let tip = pos2(left + galley.size().x + 6.0, rect.center().y + 0.5);
+    painter.galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, color);
+    if arrow {
+        // стрелка «раскрыть»: в шрифтах окна знака «▾» нет
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                tip + vec2(-3.0, -1.6),
+                tip + vec2(3.0, -1.6),
+                tip + vec2(0.0, 2.2),
+            ],
+            if open {
+                theme::on_accent()
+            } else {
+                theme::text_faint()
+            },
+            Stroke::NONE,
+        ));
     }
 }
 
@@ -455,16 +539,16 @@ fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
     );
 }
 
-fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<Knob>) {
+fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, width: f32, bars: f32, knobs: &mut Vec<Knob>) {
     let name = if fx.preset.is_empty() {
         format!("FX{}", fx.index)
     } else {
         format!("FX{} · {}", fx.index, fx.preset)
     };
-    let rect = strip_rect(ui, STRIP, bars, theme::fx_panel());
+    let rect = strip_rect(ui, width, bars, theme::fx_panel());
     let rows = Rows::of(rect, bars);
     let muted = fx.mute;
-    text(ui.painter(), rows.name, &name, 11.0, dim(theme::text(), muted));
+    strip_title(ui.painter(), rows.name, &name, dim(theme::text(), muted));
     let kind = if fx.kind.is_empty() {
         "эффект"
     } else {
@@ -477,13 +561,21 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
         10.0,
         dim(theme::text_faint(), muted),
     );
-    let bars_x = rows.bars.center().x - 16.0;
+    let c = Columns::of(width);
+    let bars_x = rows.bars.center().x - (c.meter + c.fader + 6.0) / 2.0;
     let column = |left: f32, width: f32| Rect::from_x_y_ranges(left..=left + width, rows.bars.y_range());
-    meter(ui.painter(), column(bars_x, 12.0), fx.meter, None, false, muted);
+    meter(
+        ui.painter(),
+        column(bars_x, c.meter),
+        fx.meter,
+        None,
+        false,
+        muted,
+    );
     let key = format!("f.{}.mix", fx.index.saturating_sub(1));
     let shown = fader(
         ui,
-        column(bars_x + 18.0, 16.0),
+        column(bars_x + c.meter + 6.0, c.fader),
         &key,
         &name,
         fx.fader,
@@ -509,11 +601,18 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, bars: f32, knobs: &mut Vec<
     );
 }
 
-fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knobs: &mut Vec<Knob>) {
+fn master_strip(
+    ui: &mut Ui,
+    master: &MasterStrip,
+    setup: Setup,
+    width: f32,
+    bars: f32,
+    knobs: &mut Vec<Knob>,
+) {
     let name = "Мастер";
-    let rect = strip_rect(ui, STRIP, bars, theme::master_panel());
+    let rect = strip_rect(ui, width, bars, theme::master_panel());
     let rows = Rows::of(rect, bars);
-    text(ui.painter(), rows.name, name, 11.0, theme::text());
+    strip_title(ui.painter(), rows.name, name, theme::text());
     text(
         ui.painter(),
         rows.peak,
@@ -521,9 +620,10 @@ fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knob
         10.0,
         theme::text_dim(),
     );
-    let bars_x = rows.bars.center().x - 16.0;
+    let c = Columns::of(width);
+    let bars_x = rows.bars.center().x - (c.meter + c.fader + 6.0) / 2.0;
     let column = |left: f32, width: f32| Rect::from_x_y_ranges(left..=left + width, rows.bars.y_range());
-    let level = column(bars_x, 12.0);
+    let level = column(bars_x, c.meter);
     meter(ui.painter(), level, master.meter, Some(master.peak), false, false);
     if master.clip {
         ui.painter().rect_stroke(
@@ -536,7 +636,7 @@ fn master_strip(ui: &mut Ui, master: &MasterStrip, setup: Setup, bars: f32, knob
     }
     let shown = fader(
         ui,
-        column(bars_x + 18.0, 16.0),
+        column(bars_x + c.meter + 6.0, c.fader),
         "m.mix",
         name,
         master.fader,
@@ -729,7 +829,14 @@ fn fader(
 fn mute(ui: &mut Ui, row: Rect, key: &str, name: &str, on: bool, setup: Setup, knobs: &mut Vec<Knob>) {
     let rect = Rect::from_center_size(row.center(), vec2(row.width().min(44.0), 18.0));
     // в половине ряда (рядом SOLO) — мельче
-    let size = if rect.width() < 40.0 { 9.0 } else { 10.0 };
+    // у самой узкой полосы — ещё мельче
+    let size = if rect.width() < 28.0 {
+        8.0
+    } else if rect.width() < 40.0 {
+        9.0
+    } else {
+        10.0
+    };
     if !setup.control {
         let response = ui.interact(rect, ui.make_persistent_id(("mute", key)), Sense::hover());
         response.widget_info(|| WidgetInfo::selected(Role::Label, false, on, format!("{name}: MUTE")));
@@ -816,9 +923,18 @@ fn solo(ui: &mut Ui, rect: Rect, key: &str, name: &str, on: bool, knobs: &mut Ve
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "SOLO",
-        FontId::proportional(9.0),
+        FontId::proportional(if rect.width() < 28.0 { 8.0 } else { 9.0 }),
         if on { theme::ink() } else { theme::text_dim() },
     );
+}
+
+/// Подпись гейна: «гейн +24.0», у узкой полосы — только число.
+fn gain_label(value: String, width: f32) -> String {
+    if width < 60.0 {
+        value
+    } else {
+        format!("гейн {value}")
+    }
 }
 
 /// Гейн канала. Дорожки записи (`reaper`) крутят здесь; преамп пульта только показываем.
@@ -831,7 +947,7 @@ fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, kno
             text(
                 ui.painter(),
                 row,
-                &format!("гейн {}", db_text(value)),
+                &gain_label(db_text(value), row.width()),
                 10.0,
                 dim(theme::text_faint(), muted),
             );
@@ -843,7 +959,10 @@ fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, kno
         }
     }
     let id = ui.make_persistent_id(("gain", ch.index));
-    let track = Rect::from_center_size(pos2(row.center().x, row.top() + 7.0), vec2(STRIP - 10.0, 10.0));
+    let track = Rect::from_center_size(
+        pos2(row.center().x, row.top() + 7.0),
+        vec2((row.width() - 12.0).min(60.0), 10.0),
+    );
     let response = ui.interact(track.expand2(vec2(0.0, 3.0)), id, Sense::click_and_drag());
     let server = ch.gain.unwrap_or(0.0).clamp(GAIN.0, GAIN.1);
     let mut shown = held(ui, id).unwrap_or(server);
@@ -876,7 +995,7 @@ fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, kno
             }
         }
     }
-    let label = format!("гейн {}", db_text(shown + setup.gain_offset));
+    let label = gain_label(db_text(shown + setup.gain_offset), row.width());
     response.widget_info(|| {
         let mut info = WidgetInfo::slider(true, shown + setup.gain_offset, format!("{name}: гейн"));
         info.current_text_value = Some(format!("{} дБ", db_text(shown + setup.gain_offset)));

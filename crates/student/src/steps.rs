@@ -1,6 +1,6 @@
 //! Шаг урока, который идёт сейчас, и его проверки: что нужно, что есть сейчас, что уже решено.
 
-use crate::model::{Check, CheckStatus, Session};
+use crate::model::{Check, CheckStatus, Session, SessionStep};
 use crate::timeline::mmss;
 use egui::{pos2, vec2, Color32, Painter, Rect, RichText, Sense, Shape, Stroke, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -112,6 +112,50 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         .iter()
         .position(|s| s.id == shown.id)
         .map_or(0, |i| i + 1);
+    let next = match (active, step) {
+        (Some(i), Some(_)) => session.steps.get(i + 1),
+        _ => None,
+    };
+    if ui.available_width() < crate::lesson::STEP_TWO_COLUMNS {
+        head(ui, session, shown, number);
+        let theory = checks(ui, session, shown);
+        next_line(ui, next);
+        return theory;
+    }
+    // широкая плитка: что сделать — слева, проверки — справа
+    let gap = 24.0;
+    let left = ((ui.available_width() - gap) * 0.46).floor();
+    let spacing = ui.spacing().item_spacing.x;
+    let mut theory = None;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(
+            vec2(left, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(left);
+                ui.spacing_mut().item_spacing.x = spacing;
+                head(ui, session, shown, number);
+                next_line(ui, next);
+            },
+        );
+        let right = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(right, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right);
+                ui.spacing_mut().item_spacing.x = spacing;
+                theory = checks(ui, session, shown);
+            },
+        );
+    });
+    theory
+}
+
+/// Начало шага: номер и время, название, что сделать.
+fn head(ui: &mut Ui, session: &Session, shown: &SessionStep, number: usize) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label(
@@ -134,6 +178,10 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         markdown::show(ui, &shown.text);
         ui.add_space(10.0);
     }
+}
+
+/// Проверки шага. Возвращает файл теории, который попросили открыть.
+fn checks(ui: &mut Ui, session: &Session, shown: &SessionStep) -> Option<String> {
     let mut theory = None;
     for check in session.checks_of(&shown.id) {
         if let Some(file) = check_row(ui, check) {
@@ -141,16 +189,17 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         }
         ui.add_space(4.0);
     }
-    if let (Some(i), Some(_)) = (active, step) {
-        if let Some(next) = session.steps.get(i + 1) {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
-                    .color(theme::text_faint()),
-            );
-        }
-    }
     theory
+}
+
+/// «Дальше: …» — следующий шаг, если он есть.
+fn next_line(ui: &mut Ui, next: Option<&SessionStep>) {
+    if let Some(next) = next {
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from))).color(theme::text_faint()),
+        );
+    }
 }
 
 /// Шаг, который идёт сейчас, одной строкой — «Шаг 3 из 7 · Срежь низ» — и итоги его проверок:

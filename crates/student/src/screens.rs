@@ -5,17 +5,12 @@
 use crate::app::{Action, LessonList, StudentApp};
 use crate::model::{CheckStatus, Session, Setting, Status};
 use crate::prefs::StartState;
-use crate::timeline::mmss;
 use crate::{account, courses, journal, media, report, rf, stand, steps, tablet};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, WidgetInfo,
 };
-use mixpilot_ui::icons::{self, Icon};
 use mixpilot_ui::theme;
-
-/// Кнопка транспорта.
-const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(40.0, 32.0);
 
 /// Режим на карточке первого экрана: курс, название, что это.
 fn mode_card_text(mode: &str, editor_app: Option<&str>) -> (&'static str, &'static str, &'static str) {
@@ -467,7 +462,15 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
             // высота переключателя своя, а не строки, в которой он стоит
             ui.spacing_mut().interact_size.y = 26.0;
             ui.horizontal(|ui| {
-                for (option, text) in options {
+                // в правой части строки ряд идёт справа налево: варианты — с конца, чтобы на
+                // экране они стояли в своём порядке
+                let backwards = ui.layout().prefer_right_to_left();
+                let order: Vec<_> = if backwards {
+                    options.iter().rev().collect()
+                } else {
+                    options.iter().collect()
+                };
+                for (option, text) in order {
                     let on = *value == *option;
                     let label = if on {
                         RichText::new(*text).color(theme::on_accent())
@@ -1185,205 +1188,6 @@ fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Actio
     }
     ui.add_space(6.0);
     journal::line(app, ui, actions, false);
-}
-
-/// Подсказки над полосой урока: до первого старта и когда запись доиграла.
-pub(crate) fn lesson_hints(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    if !session.ever_played && !app.playing() {
-        notice(ui, theme::accent(), |ui| {
-            let head = if session.start_applied {
-                "Пульт в стартовом состоянии."
-            } else {
-                "Пульт оставлен как есть."
-            };
-            ui.label(RichText::new(head).font(theme::strong(14.0)));
-            if !app.home() {
-                // стенд: пульт — настоящий Ui24R, его готовят на нём самом
-                ui.add(
-                    Label::new(
-                        "Подготовь его и нажми «Старт» или пробел. Проверки считаются только пока играет \
-                         музыка.",
-                    )
-                    .wrap(),
-                );
-                ui.add_space(6.0);
-                if ui.add(primary("Старт")).clicked() {
-                    actions.push(Action::TogglePlay);
-                }
-                return;
-            }
-            let closed = if session.start_applied {
-                "Все каналы закрыты — без звука. "
-            } else {
-                ""
-            };
-            let setup = app.mixer_setup();
-            let how = if app.mirror.is_some() && setup.faders && setup.panel {
-                "Открывай каналы прямо здесь внизу: сними MUTE, подними фейдер, а щелчок по имени канала \
-                 откроет EQ, гейт, компрессор и посылы на эффекты (или на планшете — страница /mixer)"
-            } else if app.mirror.is_some() && setup.faders {
-                "Открывай каналы прямо здесь внизу (сними MUTE, подними фейдер) или на планшете (страница \
-                 /mixer, там же EQ и компрессор)"
-            } else {
-                "Открывай каналы на пульте — страница /mixer на планшете или во втором окне (там же EQ и \
-                 компрессор)"
-            };
-            ui.add(
-                Label::new(format!(
-                    "{closed}{how}, потом нажми «Старт» или пробел. Проверки считаются только пока играет \
-                     музыка."
-                ))
-                .wrap(),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(primary("Старт")).clicked() {
-                    actions.push(Action::TogglePlay);
-                }
-                if ui.button("Открыть пульт в браузере").clicked() {
-                    actions.push(Action::Open("/mixer".into()));
-                }
-            });
-        });
-        ui.add_space(10.0);
-    }
-    if session.at_end {
-        notice(ui, theme::marker(), |ui| {
-            ui.label(RichText::new("Запись закончилась.").font(theme::strong(14.0)));
-            ui.add(
-                Label::new(
-                    "«Закончить урок» — отчёт; или перемотай назад и пройди фрагмент ещё раз — шаг засчитается \
-                     заново.",
-                )
-                .wrap(),
-            );
-        });
-        ui.add_space(10.0);
-    }
-}
-
-/// Кнопка транспорта со значком, как в редакторе. `name` — имя для экранного диктора и тестов.
-fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
-    let (rect, response) = ui.allocate_exact_size(TRANSPORT_BUTTON, Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-    let fill = if response.is_pointer_button_down_on() {
-        theme::button_down()
-    } else if response.hovered() {
-        theme::button_hover()
-    } else {
-        theme::button()
-    };
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, fill);
-    let color = if icon == Icon::Play {
-        theme::playhead()
-    } else {
-        theme::text()
-    };
-    icons::paint(
-        &painter,
-        Rect::from_center_size(rect.center(), vec2(16.0, 16.0)),
-        icon,
-        color,
-    );
-    response.on_hover_text(hint).clicked()
-}
-
-/// Под транспортом и пультом урока, когда урок уже пошёл: где остальной пульт. Дома EQ,
-/// компрессор и эффекты — на странице пульта в браузере; на стенде всё, кроме гейна дорожек, —
-/// на самом Ui24R.
-pub(crate) fn mixer_hint(ui: &mut Ui, mirror: bool, home: bool, panel: bool, actions: &mut Vec<Action>) {
-    if !home {
-        if mirror {
-            ui.add_space(10.0);
-            ui.add(
-                Label::new(
-                    RichText::new(
-                        "Пульт урока показывает Ui24R: фейдеры, MUTE, EQ и эффекты — на самом пульте, а здесь \
-                         крутится только гейн дорожек записи.",
-                    )
-                    .color(theme::text_faint()),
-                )
-                .wrap(),
-            );
-        }
-        return;
-    }
-    ui.add_space(if mirror { 10.0 } else { 18.0 });
-    let text = if mirror && panel {
-        "EQ, гейт, компрессор и посылы на эффекты — щелчок по имени канала · пульт на планшете — "
-    } else if mirror {
-        "EQ, компрессор и эффекты — на странице /mixer · "
-    } else {
-        "Пульт — страница /mixer на планшете или во втором окне · "
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(RichText::new(text).color(theme::text_faint()));
-        if ui
-            .link(RichText::new("открыть пульт в браузере").color(theme::accent()))
-            .clicked()
-        {
-            actions.push(Action::Open("/mixer".into()));
-        }
-    });
-}
-
-/// Транспорт под полосой урока: соседние шаги, старт и стоп, часы, конец урока.
-pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if transport_button(
-            ui,
-            "Предыдущий шаг",
-            "К началу шага, а от самого начала — к предыдущему (PageUp)",
-            Icon::ToStart,
-        ) {
-            actions.push(Action::Step(-1));
-        }
-        let (name, icon) = if app.playing() {
-            ("Стоп", Icon::Stop)
-        } else {
-            ("Старт", Icon::Play)
-        };
-        if transport_button(ui, name, "Пробел", icon) {
-            actions.push(Action::TogglePlay);
-        }
-        if transport_button(
-            ui,
-            "Следующий шаг",
-            "К началу следующего шага (PageDown)",
-            Icon::ToEnd,
-        ) {
-            actions.push(Action::Step(1));
-        }
-        ui.add_space(8.0);
-        let clock = format!("{} / {}", mmss(app.clock.now()), mmss(session.duration));
-        let (rect, _) = ui.allocate_exact_size(vec2(120.0, TRANSPORT_BUTTON.y), Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, theme::well());
-        ui.painter().rect_stroke(
-            rect,
-            4.0,
-            Stroke::new(1.0, theme::field_edge()),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            clock,
-            egui::FontId::monospace(14.0),
-            theme::text(),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .button("Закончить урок")
-                .on_hover_text("Урок закончится, отчёт — по пройденному")
-                .clicked()
-            {
-                actions.push(Action::Finish);
-            }
-        });
-    });
 }
 
 /// Урок закончен: итоги проверок, новый урок, что с итогом для MChat и отчёт — что разобрать,

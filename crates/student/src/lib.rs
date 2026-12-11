@@ -18,6 +18,7 @@ pub mod http;
 pub mod icon;
 mod issue;
 mod journal;
+mod lesson;
 pub mod link;
 mod listen;
 mod media;
