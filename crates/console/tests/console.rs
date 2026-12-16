@@ -414,3 +414,178 @@ fn changes_come_as_json() {
     assert_eq!(c.effect, Some(EffectSpec::Echo { seconds: 0.375 }));
     assert!(serde_json::from_str::<Change>(r#"{"ch":1,"volume":3}"#).is_err());
 }
+
+const HALL: EffectSpec = EffectSpec::Reverb {
+    seconds: 2.4,
+    damp: 0.45,
+    predelay: 0.03,
+    dense: false,
+};
+const PLATE: EffectSpec = EffectSpec::Reverb {
+    seconds: 1.6,
+    damp: 0.6,
+    predelay: 0.008,
+    dense: true,
+};
+const ROOM: EffectSpec = EffectSpec::Reverb {
+    seconds: 0.7,
+    damp: 0.9,
+    predelay: 0.012,
+    dense: false,
+};
+
+/// Канал 3 заглушён и шлёт до фейдера в шину 0 с эффектом `spec`; слышна только шина 0.
+fn fx_setup(spec: EffectSpec, bus_pan: f64) -> (Console, ConsoleControl) {
+    let (console, mut control) = new_console(SR);
+    mute_fx_returns(&mut control);
+    control
+        .apply(&Change {
+            effect: Some(spec),
+            fader: Some(1.0),
+            mute: Some(false),
+            pan: Some(bus_pan),
+            ..bus(0)
+        })
+        .unwrap();
+    control
+        .apply(&Change {
+            fader: Some(1.0),
+            mute: Some(true),
+            ..ch(3)
+        })
+        .unwrap();
+    control
+        .apply(&Change {
+            send: Some(0),
+            level: Some(1.0),
+            post: Some(false),
+            ..ch(3)
+        })
+        .unwrap();
+    (console, control)
+}
+
+fn noise(_: usize, i: usize) -> f32 {
+    (((i * 7919 + 13) % 1000) as f32 / 1000.0 - 0.5) * 0.5
+}
+
+fn hush(_: usize, _: usize) -> f32 {
+    0.0
+}
+
+fn change(control: &mut ConsoleControl, spec: EffectSpec) {
+    control
+        .apply(&Change {
+            effect: Some(spec),
+            ..bus(0)
+        })
+        .unwrap();
+}
+
+#[test]
+fn effect_change_lets_the_old_tail_ring_out() {
+    // хвост прежнего эффекта звучит так же, как звучал бы без смены: и такого же вида (реверб →
+    // реверб), и другого (реверб → дилей, дилей → хорус: законы панорамы у моно и стерео разные)
+    for (from, to) in [
+        (HALL, PLATE),
+        (HALL, EffectSpec::Echo { seconds: 0.1 }),
+        (EffectSpec::Echo { seconds: 0.25 }, EffectSpec::Chorus),
+    ] {
+        let (mut a, _ca) = fx_setup(from, 0.5);
+        let (mut b, mut cb) = fx_setup(from, 0.5);
+        run(&mut a, 120, &[3], noise);
+        run(&mut b, 120, &[3], noise);
+        run(&mut a, 4, &[3], hush);
+        run(&mut b, 4, &[3], hush);
+        change(&mut cb, to);
+        let (al, ar) = run(&mut a, 1000, &[3], hush);
+        let (bl, br) = run(&mut b, 1000, &[3], hush);
+        let peak = al.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.01, "{from:?}: хвост есть ({peak})");
+        // кадр в кадр, пока хвост не стал тише −120 дБFS; дальше прежний эффект уже не считается
+        if let Some(i) = (0..al.len()).find(|&i| al[i] != bl[i] || ar[i] != br[i]) {
+            let tiny = |y: &[f32]| y[i..].iter().all(|v| v.abs() <= 1e-6);
+            assert!(
+                tiny(&al) && tiny(&ar) && tiny(&bl) && tiny(&br),
+                "{from:?} → {to:?}: кадр {i}: {} {} против {} {}",
+                al[i],
+                ar[i],
+                bl[i],
+                br[i]
+            );
+        }
+        // хвост кончился: прежний эффект вернулся управляющему потоку (и эффект по умолчанию, если
+        // его заменили; зал — он и есть)
+        run(&mut b, 800, &[3], hush);
+        let default = (from != EffectSpec::DEFAULT) as usize;
+        assert_eq!(cb.collect_garbage(), 1 + default, "{from:?}");
+    }
+}
+
+#[test]
+fn third_change_fades_the_oldest_tail_in_20_ms() {
+    // A: зал → пластина посреди звука; B: то же и потом комната; G: зал без звука → пластина.
+    // Тогда хвост зала — A − G, и в B он уходит за 20 мс по плавной ступеньке, а хвост пластины
+    // звучит дальше как был.
+    let (mut a, mut ca) = fx_setup(HALL, 0.0);
+    let (mut b, mut cb) = fx_setup(HALL, 0.0);
+    let (mut g, mut cg) = fx_setup(HALL, 0.0);
+    run(&mut a, 56, &[3], noise);
+    run(&mut b, 56, &[3], noise);
+    run(&mut g, 56, &[3], hush);
+    for c in [&mut ca, &mut cb, &mut cg] {
+        change(c, PLATE);
+    }
+    for phase in [(56, noise as fn(usize, usize) -> f32), (20, hush)] {
+        let (al, _) = run(&mut a, phase.0, &[3], phase.1);
+        let (bl, _) = run(&mut b, phase.0, &[3], phase.1);
+        run(&mut g, phase.0, &[3], phase.1);
+        assert_eq!(al, bl);
+    }
+    change(&mut cb, ROOM);
+    let (al, ar) = run(&mut a, 40, &[3], hush);
+    let (bl, br) = run(&mut b, 40, &[3], hush);
+    let (gl, gr) = run(&mut g, 40, &[3], hush);
+    let fade = (0.02 * SR as f64) as usize;
+    let mut hall_gone = 0.0f32;
+    for n in 0..al.len() {
+        let p = (n as f64 / fade as f64).min(1.0);
+        let keep = (1.0 - p * p * (3.0 - 2.0 * p)) as f32;
+        for (x, y, z) in [(al[n], bl[n], gl[n]), (ar[n], br[n], gr[n])] {
+            let want = z + (x - z) * keep;
+            assert!((y - want).abs() < 1e-5, "кадр {n}: {y} против {want}");
+            if n >= fade {
+                hall_gone = hall_gone.max((x - z).abs());
+            }
+        }
+    }
+    assert!(hall_gone > 1e-3, "хвост зала ещё звучал бы ({hall_gone})");
+    // зал (он же эффект по умолчанию) ушёл и вернулся управляющему потоку; у A он ещё звучит, у G
+    // молчал и вернулся сразу
+    assert_eq!(HALL, EffectSpec::DEFAULT);
+    assert_eq!(cb.collect_garbage(), 1);
+    assert_eq!(ca.collect_garbage(), 0);
+    assert_eq!(cg.collect_garbage(), 1);
+}
+
+#[test]
+fn quick_changes_with_sound_wait_for_room_and_all_come_back() {
+    let (mut console, mut control) = fx_setup(HALL, 0.0);
+    run(&mut console, 4, &[3], noise);
+    let cycle = [EffectSpec::Chorus, EffectSpec::Echo { seconds: 0.1 }, PLATE];
+    let mut freed = 0;
+    let mut loudest = 0.0f32;
+    for i in 0..12 {
+        change(&mut control, cycle[i % 3]);
+        let (l, r) = run(&mut console, 2, &[3], noise);
+        loudest = l.iter().chain(&r).fold(loudest, |m, v| m.max(v.abs()));
+        freed += control.collect_garbage();
+    }
+    for _ in 0..150 {
+        let (l, r) = run(&mut console, 10, &[3], hush);
+        loudest = l.iter().chain(&r).fold(loudest, |m, v| m.max(v.abs()));
+        freed += control.collect_garbage();
+    }
+    assert!(loudest.is_finite() && loudest < 4.0, "{loudest}");
+    assert_eq!(freed, 12, "каждая смена вернула прежний эффект");
+}
