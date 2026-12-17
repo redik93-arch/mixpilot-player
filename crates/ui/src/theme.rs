@@ -109,6 +109,16 @@ pub struct Palette {
     pub envelope_lane: Color32,
     /// Столбик возврата эффекта в пульте урока.
     pub fx_panel: Color32,
+    /// Экран графика обработки: кривая эквалайзера, график компрессора и гейта.
+    pub screen: Color32,
+    /// Сетка на экране графика.
+    pub screen_grid: Color32,
+    /// Цвета полос эквалайзера по порядку: ручка полосы на кривой, её «колокол» и её
+    /// ручки-крутилки. Цвета подобраны так, чтобы соседние различались и при дальтонизме; полосы
+    /// дальше восьмой — серые ([`band`]), их отличает номер.
+    pub bands: [Color32; 8],
+    /// Цифра на ручке полосы.
+    pub on_band: Color32,
 
     pub cursor: Color32,
     pub playhead: Color32,
@@ -209,6 +219,19 @@ pub const DARK: Palette = Palette {
     envelope: Color32::from_rgb(0xb8, 0x9c, 0xff),
     envelope_lane: Color32::from_rgb(0x27, 0x26, 0x2e),
     fx_panel: Color32::from_rgb(0x2e, 0x2c, 0x35),
+    screen: Color32::from_rgb(0x1b, 0x1b, 0x19),
+    screen_grid: Color32::from_rgb(0x2e, 0x2e, 0x2b),
+    bands: [
+        Color32::from_rgb(0xe7, 0x66, 0x24),
+        Color32::from_rgb(0x00, 0xa8, 0x88),
+        Color32::from_rgb(0xd2, 0x8e, 0x05),
+        Color32::from_rgb(0x33, 0x8c, 0xed),
+        Color32::from_rgb(0xe2, 0x4d, 0x8b),
+        Color32::from_rgb(0x0a, 0xac, 0x23),
+        Color32::from_rgb(0x98, 0x87, 0xef),
+        Color32::from_rgb(0xeb, 0x62, 0x63),
+    ],
+    on_band: Color32::from_rgb(0x1a, 0x1a, 0x19),
 
     cursor: Color32::from_rgb(0xf2, 0xf2, 0xf0),
     playhead: Color32::from_rgb(0x5c, 0xc2, 0x7c),
@@ -307,6 +330,19 @@ pub const LIGHT: Palette = Palette {
     envelope: Color32::from_rgb(0x7b, 0x57, 0xe0),
     envelope_lane: Color32::from_rgb(0xef, 0xec, 0xf8),
     fx_panel: Color32::from_rgb(0xf1, 0xee, 0xf7),
+    screen: Color32::from_rgb(0xf7, 0xf7, 0xf5),
+    screen_grid: Color32::from_rgb(0xe4, 0xe4, 0xe1),
+    bands: [
+        Color32::from_rgb(0xd9, 0x59, 0x1f),
+        Color32::from_rgb(0x00, 0x8f, 0x74),
+        Color32::from_rgb(0xb9, 0x7f, 0x00),
+        Color32::from_rgb(0x1f, 0x6f, 0xcb),
+        Color32::from_rgb(0xd6, 0x45, 0x7f),
+        Color32::from_rgb(0x00, 0x8a, 0x17),
+        Color32::from_rgb(0x6a, 0x4c, 0xe2),
+        Color32::from_rgb(0xdc, 0x3c, 0x3d),
+    ],
+    on_band: Color32::from_rgb(0xff, 0xff, 0xff),
 
     cursor: Color32::from_rgb(0x24, 0x25, 0x23),
     playhead: Color32::from_rgb(0x1f, 0x9a, 0x53),
@@ -432,6 +468,9 @@ colours!(
     envelope,
     envelope_lane,
     fx_panel,
+    screen,
+    screen_grid,
+    on_band,
     cursor,
     playhead,
     marker,
@@ -458,6 +497,19 @@ colours!(
     glass,
     glass_edge,
 );
+
+/// Цвет полосы эквалайзера с номером `index` (с нуля) в теме, которая стоит сейчас. Своих цветов
+/// восемь; полосы дальше — серые: девятый цвет уже не отличить от первых, полосу узнают по номеру.
+pub fn band(index: usize) -> Color32 {
+    palette().band(index)
+}
+
+impl Palette {
+    /// Цвет полосы эквалайзера с номером `index` (с нуля) в этой теме, см. [`band`].
+    pub fn band(&self, index: usize) -> Color32 {
+        self.bands.get(index).copied().unwrap_or(self.text_dim)
+    }
+}
 
 /// Скругление кнопок и полей, как у плиток MChat (12 точек).
 pub const RADIUS: u8 = 10;
@@ -1036,6 +1088,36 @@ mod tests {
                     p.light
                 );
             }
+            // полосы эквалайзера видны на экране графика, цифра на ручке полосы читается
+            for (k, color) in p.bands.iter().enumerate() {
+                assert!(
+                    contrast(*color, p.screen) >= 3.0,
+                    "полоса {} на экране, светлая: {}",
+                    k + 1,
+                    p.light
+                );
+                assert!(
+                    contrast(p.on_band, *color) >= 3.0,
+                    "цифра на полосе {}, светлая: {}",
+                    k + 1,
+                    p.light
+                );
+            }
+            assert!(
+                contrast(p.text_dim, p.screen) >= 4.5 && contrast(p.text_faint, p.screen) >= 3.0,
+                "подписи на экране графика, светлая: {}",
+                p.light
+            );
+        }
+    }
+
+    #[test]
+    fn bands_past_the_eighth_are_grey() {
+        for p in [&DARK, &LIGHT] {
+            assert_eq!(p.band(0), p.bands[0]);
+            assert_eq!(p.band(7), p.bands[7]);
+            assert_eq!(p.band(8), p.text_dim);
+            assert_eq!(p.band(15), p.text_dim);
         }
     }
 }
