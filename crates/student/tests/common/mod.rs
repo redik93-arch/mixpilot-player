@@ -643,3 +643,148 @@ pub fn courses_reply() -> Event {
     }))
     .unwrap()))
 }
+
+/// Урок на сцене, каких много среди настоящих: 13 каналов и семь шагов. Сам урок, имена каналов
+/// и тексты проверок придуманы для тестов.
+pub fn stage_lesson() -> Value {
+    json!({
+        "id": "stage-1", "title": STAGE_TITLE, "description": "", "duration": 292,
+        "home": true, "video": { "position": 0, "soffs": 0, "url": "/media/stage-1/video" },
+        "steps": STAGE_STEPS.iter().map(|(id, title, from, to)| json!({
+            "id": id, "title": title, "text": "", "from": from, "to": to, "videoFrom": from,
+        })).collect::<Vec<Value>>(),
+        "markers": [],
+    })
+}
+
+const STAGE_TITLE: &str = "Концерт хора: солисты и запасные микрофоны";
+
+const STAGE_STEPS: [(&str, &str, f64, f64); 7] = [
+    ("prep", "Настройка перед номером", 0.0, 82.0),
+    ("intro", "Запев солистки", 82.0, 105.0),
+    ("tutti", "Хор вступает", 105.0, 163.0),
+    ("pause", "Тишина между частями", 163.0, 182.0),
+    ("verse", "Вторая часть", 182.0, 221.0),
+    ("finale", "Кода", 221.0, 276.0),
+    ("end", "Поклон", 276.0, 292.0),
+];
+
+/// Проверка урока на сцене: шаг, вид, мягкая ли, итог, что проверялось, цель, что было, пояснение
+/// и когда решилась.
+type StageRow = (
+    &'static str,
+    &'static str,
+    bool,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    String,
+    f64,
+);
+
+/// Каналы, которые в уроке на сцене открыты: так программа перечисляет их в проверке.
+pub const STAGE_OPEN: &str = "1 Оркестр L, 2 Оркестр R, 3 Барабаны, 4 Бас, 5 Гитара, 10 Хор L, 11 Хор R, \
+                              12 Рояль L, 13 Рояль R, 6 Вокал 1, 7 Вокал 2";
+
+/// Урок на сцене закончен: 25 проверок, из них 13 выполнены, 7 нет, 5 с замечанием. Пояснения — в
+/// том виде, в каком их пишет программа, и у уроков на сцене они длинные: перечень каналов, что не
+/// в норме сейчас и что к концу шага.
+pub fn stage_session() -> Value {
+    let spare = "не в норме: 8 Вокал 3 -11.6 дБ, 9 Вокал 4 -12.6 дБ";
+    let no_hpf = "не в норме: 5 Гитара выкл, 10 Хор L выкл, 11 Хор R выкл, 6 Вокал 1 выкл, 7 Вокал 2 выкл, \
+                  8 Вокал 3 выкл, 9 Вокал 4 выкл";
+    #[rustfmt::skip]
+    let rows: Vec<StageRow> = vec![
+        ("prep", "param", false, "ok", "Оркестр, ритм-группа, хор, рояль и оба солиста открыты до начала",
+         STAGE_OPEN, "все в норме", "в норме к концу шага".into(), 82.0),
+        ("prep", "param", true, "ok", "Открытые каналы стоят в рабочей зоне фейдера (−20…+6 дБ)",
+         STAGE_OPEN, "все в норме", "в норме к концу шага".into(), 82.0),
+        ("prep", "param", false, "fail",
+         "Запасные Вокал 3 и Вокал 4 закрыты до начала: MUTE или фейдер ниже −30 дБ",
+         "группа «запас»", spare, format!("к концу шага {spare}"), 88.0),
+        ("prep", "param", false, "fail", "Срез низа (HPF) от 80 Гц на гитаре, хоре и вокалах",
+         "5 Гитара, 10 Хор L, 11 Хор R, 6 Вокал 1, 7 Вокал 2, 8 Вокал 3, 9 Вокал 4", no_hpf,
+         format!("к концу шага {no_hpf}"), 88.0),
+        ("prep", "param", false, "ok", "Мастер-фейдер стоит между −6 и +3 дБ",
+         "мастер", "все в норме", "в норме к концу шага".into(), 82.0),
+        ("intro", "reaction", false, "fail", "1:23 — запела солистка: Вокал 1 не ниже −10 дБ через 4 секунды",
+         "6 Вокал 1", "-12.0 дБ", "не сделано за 4 с".into(), 88.0),
+        ("intro", "relative", true, "warn", "Вокал 1 громче оркестра на 2–10 дБ",
+         "6 Вокал 1 − группа «оркестр»", "разница +9.1 дБ", "в норме 43% времени".into(), 105.0),
+        ("intro", "param", true, "warn", "Запасные микрофоны по-прежнему закрыты",
+         "группа «запас»", spare, "в норме 0% времени".into(), 105.0),
+        ("intro", "input", true, "warn",
+         "Входы без перегруза и не слишком тихие: в среднем не ниже −36 дБFS на каждом канале",
+         "все каналы урока", "6 Вокал 1: перегруз ×5; 10 Хор L: перегруз ×4", String::new(), 105.0),
+        ("tutti", "reaction", false, "fail", "2:01 — вступил второй солист: Вокал 2 не ниже −10 дБ",
+         "7 Вокал 2", "-14.2 дБ", "не сделано за 4 с".into(), 125.0),
+        ("tutti", "relative", true, "ok", "Оба солиста на 0–10 дБ громче оркестра",
+         "группа «солисты» − группа «оркестр»", "разница +3.4 дБ", "в норме 92% времени".into(), 163.0),
+        ("tutti", "forbidden", false, "ok", "Пока поют, MUTE не нажимаем",
+         "все каналы урока", "", "не трогали".into(), 163.0),
+        ("pause", "forbidden", true, "ok", "В тишине оркестр, рояль и мастер остаются на месте",
+         "1 Оркестр L, 2 Оркестр R, 12 Рояль L, 13 Рояль R, мастер", "", "не трогали".into(), 182.0),
+        ("pause", "forbidden", false, "ok", "В тишине MUTE не нажимаем",
+         "все каналы урока", "", "не трогали".into(), 182.0),
+        ("verse", "reaction", false, "fail", "3:07 — Вокал 2 снова не ниже −10 дБ",
+         "7 Вокал 2", "-14.2 дБ", "не сделано за 4 с".into(), 191.0),
+        ("verse", "reaction", false, "ok", "3:13 — Вокал 1 снова не ниже −10 дБ",
+         "6 Вокал 1", "-1.1 дБ", String::new(), 193.0),
+        // та же проверка, что в шаге «Хор вступает»: в уроках проверки повторяются
+        ("verse", "relative", true, "ok", "Оба солиста на 0–10 дБ громче оркестра",
+         "группа «солисты» − группа «оркестр»", "разница +4.0 дБ", "в норме 88% времени".into(), 221.0),
+        ("finale", "reaction", false, "fail", "3:55 — оба солиста не ниже −10 дБ к началу коды",
+         "группа «солисты»", "-14.2 дБ, -1.1 дБ", "не сделано за 5 с".into(), 240.0),
+        ("finale", "param", true, "warn", "Запасные микрофоны закрыты до конца номера",
+         "группа «запас»", spare, "в норме 0% времени".into(), 276.0),
+        ("finale", "forbidden", false, "ok", "В коде MUTE не нажимаем",
+         STAGE_OPEN, "", "не трогали".into(), 276.0),
+        ("finale", "param", false, "ok", "К последней ноте мастер между −6 и +3 дБ",
+         "мастер", "все в норме", "в норме к концу шага".into(), 276.0),
+        ("finale", "input", false, "ok", "На мастере нет перегруза",
+         "мастер", "перегрузов нет", String::new(), 276.0),
+        ("end", "reaction", false, "fail", "Номер кончился: Вокал 1 и Вокал 2 закрыты за 8 секунд",
+         "группа «солисты»", "-14.2 дБ, -1.1 дБ", "не сделано за 8 с".into(), 284.0),
+        ("end", "param", false, "ok", "Ведущий говорит в микрофон хора: Хор L открыт",
+         "10 Хор L", "все в норме", "в норме 100% времени".into(), 292.0),
+        ("end", "reaction", true, "warn", "Гитара и ритм-группа убраны после номера",
+         "3 Барабаны, 4 Бас, 5 Гитара", "-3.0 дБ, -3.0 дБ, -3.0 дБ", "не сделано за 10 с".into(), 286.0),
+    ];
+    let checks: Vec<Value> = rows
+        .into_iter()
+        .enumerate()
+        .map(
+            |(n, (step, kind, soft, status, message, target, value, detail, decided))| {
+                json!({
+                    "id": format!("s{}", n + 1), "stepId": step, "type": kind,
+                    "severity": if soft { "soft" } else { "hard" }, "message": message, "target": target,
+                    "status": status, "value": value, "detail": detail, "decidedAt": decided,
+                    "reaction": if kind == "reaction" && status == "ok" { json!(0.6) } else { Value::Null },
+                    "theory": if status == "ok" { Value::Null } else { json!("теория.md") },
+                })
+            },
+        )
+        .collect();
+    json!({
+        "student": "Аня Смирнова", "lessonId": "stage-1", "lessonTitle": STAGE_TITLE,
+        "mode": "practice", "status": "finished", "pos": 292.0, "playing": false, "everPlayed": true,
+        "atEnd": true, "startApplied": true, "duration": 292, "activeStep": -1,
+        "steps": STAGE_STEPS.iter().map(|(id, title, from, to)| json!({
+            "id": id, "title": title, "text": "", "from": from, "to": to, "attempt": 1,
+        })).collect::<Vec<Value>>(),
+        "checks": checks,
+        "reportFile": "C:\\ProgramData\\MixPilot\\students\\Аня Смирнова\\2026-12-17T23-47_stage-1_practice.html",
+    })
+}
+
+/// Окно размером `size` при масштабе `scale`, в котором урок на сцене только что закончился.
+pub fn stage_finished(size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
+    test.hello(
+        status_with(json!({ "lesson": "stage-1", "session": "finished" })),
+        stage_lesson(),
+        stage_session(),
+    );
+    test
+}

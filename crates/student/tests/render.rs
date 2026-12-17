@@ -55,8 +55,8 @@ fn video_settles(test: &mut Test) {
     test.window.run_steps(2);
 }
 
-/// Снять окно в файл и проверить, что на снимке что-то нарисовано.
-fn shoot(test: &mut Test, name: &str) {
+/// Снять окно в файл и проверить, что на снимке что-то нарисовано. Возвращает снимок.
+fn shoot(test: &mut Test, name: &str) -> image::RgbaImage {
     video_settles(test);
     let image = test.window.render().expect("окно нарисовалось");
     image.save(shots().join(name)).unwrap();
@@ -82,6 +82,7 @@ fn shoot(test: &mut Test, name: &str) {
         most < 99.0 && text > 0.05,
         "{name}: окно нарисовано не так, как ожидалось: один цвет занимает {most:.1}% снимка, текст {text:.2}%"
     );
+    image
 }
 
 #[test]
@@ -875,6 +876,42 @@ fn the_lesson_report() {
     let summary = serde_json::from_value(common::report_summary()).unwrap();
     test.arrive(vec![Event::Summary(Ok(summary))]);
     shoot(&mut test, "54в-отчёт-150-процентов.png");
+}
+
+/// Отчёт урока на сцене: у настоящих уроков пояснение к проверке длинное — перечень каналов, что
+/// не в норме сейчас и что к концу шага. Короткое пояснение стоит справа от проверки, длинное —
+/// под ней, во всю ширину строки.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_report_of_a_stage_lesson() {
+    for (name, size, scale) in [
+        // окно на весь экран 1920×1080: без заголовка окна и панели задач Windows
+        ("54г-отчёт-сцена-1920x1080.png", Vec2::new(1920.0, 1009.0), 1.0),
+        ("54д-отчёт-сцена-1280x800.png", Vec2::new(1280.0, 800.0), 1.0),
+        ("54е-отчёт-сцена-1280x720.png", Vec2::new(1280.0, 720.0), 1.0),
+        // 1280×800 при 150 %: итоги над отчётом, одной прокруткой
+        ("54ж-отчёт-сцена-853x533-150.png", Vec2::new(853.0, 533.0), 1.5),
+    ] {
+        let mut test = common::stage_finished(size, scale);
+        let summary = serde_json::from_value(common::report_summary()).unwrap();
+        test.arrive(vec![Event::Summary(Ok(summary))]);
+        let image = shoot(&mut test, name);
+        if size.x >= 1000.0 {
+            // плитка отчёта не уходит за край окна: у правого края — «земля», а не плитка
+            let at = image.get_pixel(image.width() - 4, image.height() / 2);
+            let ground = theme::window();
+            let near = |a: u8, b: u8| a.abs_diff(b) <= 4;
+            assert!(
+                near(at[0], ground.r()) && near(at[1], ground.g()) && near(at[2], ground.b()),
+                "{name}: у правого края окна {at:?}, а «земля» — {ground:?}"
+            );
+        }
+    }
+    // узкое окно, прокрученное к отчёту
+    let mut test = common::stage_finished(Vec2::new(853.0, 533.0), 1.5);
+    test.window.get_by_label("Тишина между частями").scroll_to_me();
+    test.window.run_steps(3);
+    shoot(&mut test, "54з-отчёт-сцена-853x533-150-проверки.png");
 }
 
 /// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):

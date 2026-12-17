@@ -231,3 +231,124 @@ fn an_old_summary_does_not_stick_to_the_next_lesson() {
         "и ждать нечего"
     );
 }
+
+/// Как окно называет итог проверки.
+fn word(status: &str) -> &'static str {
+    match status {
+        "ok" => "выполнено",
+        "fail" => "не выполнено",
+        "warn" => "с замечанием",
+        _ => "пропущено",
+    }
+}
+
+/// Пояснение проверки, как окно пишет его в строке отчёта: что нужно, реакция, что было и чем
+/// кончилось. «Что было», которое программа повторила в пояснении, второй раз не пишется.
+fn detail_of(check: &Value) -> String {
+    let text = |key: &str| check[key].as_str().unwrap_or_default().to_string();
+    let reaction = check["reaction"]
+        .as_f64()
+        .map(|seconds| format!("реакция {seconds:.1} с"))
+        .unwrap_or_default();
+    let value = if !text("value").is_empty() && text("detail").ends_with(&format!(" {}", text("value"))) {
+        String::new()
+    } else {
+        text("value")
+    };
+    [text("target"), reaction, value, text("detail")]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// Урок на сцене: пояснение проверки — перечень каналов, длиннее строки отчёта. Раньше оно стояло
+/// справа одной строкой и забирало всю ширину: проверка, «мягкая» и «Теория» переносились по
+/// букве, пояснение уходило за левый край плитки, а сама плитка — за край окна.
+#[test]
+fn a_long_detail_goes_under_the_check_and_squeezes_nothing() {
+    for (size, scale) in [
+        // окно на весь экран 1920×1080, ноутбуки 1280×800 и 1280×720, 1280×800 при 150 %
+        (egui::Vec2::new(1920.0, 1009.0), 1.0),
+        (egui::Vec2::new(1280.0, 800.0), 1.0),
+        (egui::Vec2::new(1280.0, 720.0), 1.0),
+        (egui::Vec2::new(853.0, 533.0), 1.5),
+    ] {
+        let test = common::stage_finished(size, scale);
+        let at = format!("окно {}×{}", size.x, size.y);
+        let session = common::stage_session();
+        let checks = session["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 25);
+        let mut beside = 0;
+        let mut under = 0;
+        for check in checks {
+            let message = check["message"].as_str().unwrap();
+            let label = format!("{message}: {}", word(check["status"].as_str().unwrap()));
+            let rows: Vec<egui::Rect> = test
+                .window
+                .query_all_by_label(&label)
+                .map(|node| node.rect())
+                .collect();
+            assert!(!rows.is_empty(), "{at}: нет строки «{label}»");
+            for row in &rows {
+                // короткая проверка — в одну строку, самая длинная — в две даже в узком окне
+                assert!(
+                    row.height() < 24.0 || (row.width() > 150.0 && row.height() < 60.0),
+                    "{at}: проверку «{message}» сжало: {row:?}"
+                );
+            }
+            let detail = detail_of(check);
+            let details: Vec<egui::Rect> = test
+                .window
+                .query_all_by_label(&detail)
+                .map(|node| node.rect())
+                .collect();
+            assert!(!details.is_empty(), "{at}: нет пояснения «{detail}»");
+            for rect in &details {
+                assert!(
+                    rect.left() >= rows[0].left() - 1.0 && rect.right() <= size.x,
+                    "{at}: пояснение «{detail}» вышло за строку: {rect:?}, проверка {:?}",
+                    rows[0]
+                );
+                assert!(rect.height() < 70.0, "{at}: пояснение «{detail}» сжало: {rect:?}");
+                // справа от проверки — на её строке, иначе — под ней
+                let same_line = rows
+                    .iter()
+                    .any(|row| (row.center().y - rect.center().y).abs() < 4.0);
+                if same_line {
+                    beside += 1;
+                    assert!(
+                        rows.iter().all(|row| {
+                            (row.center().y - rect.center().y).abs() >= 4.0 || row.right() < rect.left()
+                        }),
+                        "{at}: пояснение «{detail}» легло на проверку: {rect:?} и {rows:?}"
+                    );
+                } else {
+                    under += 1;
+                }
+            }
+        }
+        // слова при проверке не переносятся по букве; «Теория» есть и в «Что разобрать» — там
+        // она не наша: смотрим те, что в отчёте (правее и ниже начала вкладок)
+        let tabs = test.window.get_by_label("Проверки по шагам").rect();
+        for word in ["мягкая", "Теория"] {
+            let mut count = 0;
+            for node in test.window.query_all_by_label(word) {
+                let rect = node.rect();
+                if rect.left() < tabs.left() - 1.0 || rect.top() < tabs.bottom() {
+                    continue;
+                }
+                count += 1;
+                assert!(
+                    rect.height() < 30.0 && rect.width() > 30.0,
+                    "{at}: «{word}» {rect:?}"
+                );
+            }
+            assert!(count > 0, "{at}: «{word}» в отчёте есть");
+        }
+        assert!(under > 0, "{at}: длинные пояснения — под проверками");
+        if size.x >= 1900.0 {
+            assert!(beside > 0, "{at}: в широком окне короткие пояснения — справа");
+        }
+    }
+}

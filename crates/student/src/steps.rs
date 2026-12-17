@@ -230,16 +230,35 @@ fn detail_text(check: &Check) -> String {
         ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
         _ => String::new(),
     };
-    [&check.target, &reaction, &check.value, &check.detail]
-        .into_iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ")
+    // к концу шага программа повторяет «что есть» в пояснении («не в норме: … · к концу шага не в
+    // норме: …»): второй раз тот же перечень каналов не пишем
+    let repeated = !check.value.is_empty()
+        && check
+            .detail
+            .strip_suffix(check.value.as_str())
+            .is_some_and(|before| before.is_empty() || before.ends_with(' '));
+    let value = if repeated { "" } else { check.value.as_str() };
+    [
+        check.target.as_str(),
+        reaction.as_str(),
+        value,
+        check.detail.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
-/// Строка проверки в отчёте конца урока: значок и что проверялось слева, что нужно и что было —
-/// справа, одной строкой; у невыполненной — «Теория».
+/// Просвет между значком итога, проверкой, «мягкая» и «Теория» в строке отчёта.
+const HEAD_GAP: f32 = 6.0;
+/// Наименьший просвет между проверкой и пояснением справа от неё.
+const DETAIL_GAP: f32 = 16.0;
+
+/// Строка проверки в отчёте конца урока: значок, что проверялось, у невыполненной — «Теория»; что
+/// нужно и что было — справа на той же строке, когда всё помещается в одну строку, иначе под
+/// проверкой, с переносом по словам. У уроков на сцене пояснение длинное — перечень каналов; в
+/// одной строке с проверкой оно забирало всю ширину, и проверка переносилась по букве.
 pub(crate) fn report_row(ui: &mut Ui, check: &Check) -> Option<String> {
     let mut theory = None;
     let (fill, edge) = row_colors(check.status);
@@ -248,44 +267,104 @@ pub(crate) fn report_row(ui: &mut Ui, check: &Check) -> Option<String> {
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::containers::Sides::new().shrink_left().wrap().show(
-                ui,
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    mark(ui, check.status);
-                    let message = ui.label(&check.message);
-                    message.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Label,
-                            true,
-                            format!("{}: {}", check.message, status_word(check.status)),
-                        )
-                    });
-                    if check.soft() {
-                        ui.label(RichText::new("мягкая").color(theme::text_faint()));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = vec2(HEAD_GAP, 0.0);
+                // значок — по середине первой строки; всё остальное — правее него, и перенесённые
+                // строки начинаются под текстом проверки, а не под значком
+                let line = ui.spacing().interact_size.y;
+                let side = ui.text_style_height(&egui::TextStyle::Body);
+                let (place, _) = ui.allocate_exact_size(vec2(side, line), Sense::hover());
+                check_mark(
+                    ui.painter(),
+                    Rect::from_center_size(place.center(), vec2(side, side)),
+                    check.status,
+                );
+                let width = ui.available_width();
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    if detail.is_empty() {
+                        ui.horizontal_wrapped(|ui| theory = report_head(ui, check));
+                        return;
                     }
-                    let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
-                    if let (Some(file), true) = (&check.theory, failed) {
-                        if ui
-                            .link(RichText::new("Теория").color(theme::accent()))
-                            .on_hover_text("Что это и как сделать — откроется здесь же")
-                            .clicked()
-                        {
-                            theory = Some(file.clone());
-                        }
+                    let mut font = egui::TextStyle::Body.resolve(ui.style());
+                    font.size -= 1.5;
+                    let text = RichText::new(&detail).color(theme::text_dim()).size(font.size);
+                    let wanted = text_width(ui, &detail, font);
+                    if head_width(ui, check) + DETAIL_GAP + wanted <= width {
+                        // всё в одну строку: пояснение — у правого края
+                        ui.horizontal(|ui| {
+                            theory = report_head(ui, check);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(text).extend());
+                            });
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| theory = report_head(ui, check));
+                        ui.add(egui::Label::new(text).wrap());
+                        ui.add_space(2.0);
                     }
-                },
-                |ui| {
-                    if !detail.is_empty() {
-                        ui.label(
-                            RichText::new(&detail)
-                                .color(theme::text_dim())
-                                .size(theme::body_size(ui.style()) - 1.5),
-                        );
-                    }
-                },
-            );
+                });
+            });
         });
+    theory
+}
+
+/// Ширина текста одной строкой, с точкой в запас на округление.
+fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, theme::text())
+        .size()
+        .x
+        .ceil()
+        + 1.0
+}
+
+/// Сколько места просит начало строки отчёта одной строкой: проверка, «мягкая» и «Теория».
+fn head_width(ui: &Ui, check: &Check) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut width = text_width(ui, &check.message, font.clone());
+    if check.soft() {
+        width += HEAD_GAP + text_width(ui, "мягкая", font.clone());
+    }
+    if theory_of(check).is_some() {
+        width += HEAD_GAP + text_width(ui, "Теория", font);
+    }
+    width
+}
+
+/// Теория проверки, если её стоит открыть: проверка не выполнена или с замечанием.
+fn theory_of(check: &Check) -> Option<&String> {
+    let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
+    check.theory.as_ref().filter(|_| failed)
+}
+
+/// Начало строки отчёта: что проверялось, «мягкая» и «Теория». Возвращает файл теории, который
+/// попросили открыть.
+fn report_head(ui: &mut Ui, check: &Check) -> Option<String> {
+    let mut theory = None;
+    ui.spacing_mut().item_spacing.x = HEAD_GAP;
+    let message = ui.label(&check.message);
+    message.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            true,
+            format!("{}: {}", check.message, status_word(check.status)),
+        )
+    });
+    // слово и ссылка не переносятся посреди себя, а целиком уходят на следующую строку
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    if check.soft() {
+        ui.label(RichText::new("мягкая").color(theme::text_faint()));
+    }
+    if let Some(file) = theory_of(check) {
+        if ui
+            .link(RichText::new("Теория").color(theme::accent()))
+            .on_hover_text("Что это и как сделать — откроется здесь же")
+            .clicked()
+        {
+            theory = Some(file.clone());
+        }
+    }
     theory
 }
 
@@ -338,4 +417,66 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
             });
         });
     theory
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detail_text;
+    use crate::model::Check;
+
+    fn check(kind: &str, target: &str, value: &str, detail: &str, reaction: Option<f64>) -> Check {
+        Check {
+            kind: kind.into(),
+            target: target.into(),
+            value: value.into(),
+            detail: detail.into(),
+            reaction,
+            ..Check::default()
+        }
+    }
+
+    #[test]
+    fn the_detail_names_what_was_needed_and_what_was() {
+        let fader = check("fader", "−10…−4 дБ", "−6,5 дБ", "", None);
+        assert_eq!(detail_text(&fader), "−10…−4 дБ · −6,5 дБ");
+        let fast = check("reaction", "6 Вокал 1", "-1.1 дБ", "", Some(0.62));
+        assert_eq!(detail_text(&fast), "6 Вокал 1 · реакция 0.6 с · -1.1 дБ");
+        let mostly = check(
+            "param",
+            "группа «запас»",
+            "все в норме",
+            "в норме 100% времени",
+            None,
+        );
+        assert_eq!(
+            detail_text(&mostly),
+            "группа «запас» · все в норме · в норме 100% времени"
+        );
+        assert_eq!(detail_text(&check("forbidden", "", "", "", None)), "");
+    }
+
+    /// К концу шага программа пишет в пояснении то же, что в «что есть»: перечень каналов не
+    /// повторяем.
+    #[test]
+    fn the_detail_does_not_repeat_the_value() {
+        let value = "не в норме: 8 Вокал 3 -11.6 дБ, 9 Вокал 4 -12.6 дБ";
+        let at_end = check(
+            "param",
+            "группа «запас»",
+            value,
+            &format!("к концу шага {value}"),
+            None,
+        );
+        assert_eq!(
+            detail_text(&at_end),
+            "группа «запас» · к концу шага не в норме: 8 Вокал 3 -11.6 дБ, 9 Вокал 4 -12.6 дБ"
+        );
+        // случайное совпадение посреди пояснения — не повтор
+        let late = check("reaction", "6 Вокал 1", "4", "не сделано за 4 с", None);
+        assert_eq!(detail_text(&late), "6 Вокал 1 · 4 · не сделано за 4 с");
+        let glued = check("param", "мастер", "выкл", "к концу шага всё выкл", None);
+        assert_eq!(detail_text(&glued), "мастер · к концу шага всё выкл");
+        let part = check("param", "мастер", "кл", "к концу шага выкл", None);
+        assert_eq!(detail_text(&part), "мастер · кл · к концу шага выкл");
+    }
 }

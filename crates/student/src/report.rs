@@ -22,6 +22,8 @@ pub(crate) const TWO_COLUMNS_HEIGHT: f32 = 460.0;
 const RESULTS_SHARE: f32 = 0.38;
 const RESULTS_LEAST: f32 = 340.0;
 const RESULTS_MOST: f32 = 520.0;
+/// На сколько полоса прокрутки плитки правее её содержимого (поля плитки — 20 и 24).
+const SCROLL_GUTTER: f32 = 10.0;
 
 /// Вкладка отчёта.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -89,10 +91,7 @@ pub(crate) fn screen(app: &StudentApp, ui: &mut Ui, session: &Session, actions: 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("report-results")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| results(ui, session, summary, actions));
+                    scrolled(ui, "report-results", |ui| results(ui, session, summary, actions));
                 });
         });
     let mut column = ui.new_child(UiBuilder::new().max_rect(right));
@@ -120,17 +119,33 @@ pub(crate) fn screen(app: &StudentApp, ui: &mut Ui, session: &Session, actions: 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("report-tab")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if let Some(file) = tab_content(ui, tab, session, summary) {
-                                actions.push(Action::Theory(file));
-                            }
-                        });
+                    scrolled(ui, "report-tab", |ui| {
+                        if let Some(file) = tab_content(ui, tab, session, summary) {
+                            actions.push(Action::Theory(file));
+                        }
+                    });
                 });
         });
     ui.advance_cursor_after_rect(area);
+}
+
+/// Прокрутка середины плитки. Полоса прокрутки — в поле плитки, на [`SCROLL_GUTTER`] правее
+/// содержимого: так она не ложится на текст и на края строк проверок.
+fn scrolled(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    let room = ui.available_rect_before_wrap();
+    let mut wide = ui.new_child(UiBuilder::new().max_rect(room.with_max_x(room.right() + SCROLL_GUTTER)));
+    // середина плитки обрезает всё, что шире неё: полосе в поле плитки нужно место
+    let mut clip = ui.clip_rect();
+    clip.max.x += SCROLL_GUTTER;
+    wide.set_clip_rect(clip);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(&mut wide, |ui| {
+            ui.set_width(room.width());
+            add(ui);
+        });
+    ui.advance_cursor_after_rect(room);
 }
 
 /// Итоги: заголовок, счёт проверок, что разобрать.
