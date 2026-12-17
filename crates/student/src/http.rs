@@ -6,8 +6,16 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// Дольше этого программа не отвечает только тогда, когда с ней что-то не так.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// Сколько ждать ответа на обычный запрос. Долгим делам программы (рендер проекта, точка доступа
+/// Windows) окно даёт свой срок: `post_json_within`.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Запрос остался без ответа за отведённое время: программа приняла соединение и молчит. Она
+/// работает и занята, а не остановилась — когда её нет, соединение не открывается совсем (Windows
+/// называет истёкшее ожидание `TimedOut`, Linux — `WouldBlock`).
+pub fn timed_out(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
 
 /// Где программа MixPilot ждёт окно.
 #[derive(Debug, Clone, PartialEq, Eq)]

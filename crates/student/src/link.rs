@@ -174,7 +174,23 @@ pub enum Call {
     OpenPage,
 }
 
+/// Сколько ждать ответа на кнопки прямого подключения планшета. Программа отвечает на них, когда
+/// Windows включила или выключила точку доступа (включение — до 150 с, выключение — до 40 с), а
+/// «Подготовить компьютер» и «Починить раздачу адресов» сначала ждут ответа человека на «Разрешить?»
+/// и своей настройки (до 240 с) и потом включают точку доступа заново.
+const HOTSPOT_WAIT: Duration = Duration::from_secs(480);
+
 impl Call {
+    /// Сколько ждать ответа программы.
+    fn wait(&self) -> Duration {
+        match self {
+            Call::HotspotStart | Call::HotspotStop | Call::HotspotRepair | Call::HotspotPrepare { .. } => {
+                HOTSPOT_WAIT
+            }
+            _ => http::TIMEOUT,
+        }
+    }
+
     /// Куда и что отправить.
     fn post(&self) -> (String, Value) {
         let path = match self {
@@ -471,27 +487,39 @@ pub fn video_timeline(address: &Address, path: &str) -> io::Result<Option<Timeli
     )
 }
 
-/// Слова для человека, когда программа не отвечает.
+/// Слова для человека, когда программы нет: соединение с ней не открывается.
 pub const GONE: &str =
     "нет связи с программой MixPilot — она остановилась. Запусти MixPilot с ярлыка ещё раз";
+
+/// Слова для человека, когда программа приняла запрос, но не ответила за отведённое время: она
+/// работает и занята долгим делом. Сказать тут «остановилась» — неправда: так окно пугало посреди
+/// скачивания обновления, хотя программа качала дальше.
+pub const SLOW: &str = "программа MixPilot долго не отвечает. Подожди немного и попробуй ещё раз";
+
+/// Что сказать человеку о запросе без ответа: программы нет — или она есть, но не успела ответить.
+pub fn unanswered(error: &io::Error) -> String {
+    if http::timed_out(error) { SLOW } else { GONE }.to_string()
+}
 
 /// Выполнить запрос и сложить ответ в событие.
 fn answer(address: &Address, request: Request) -> Event {
     // ответ программы: JSON из тела (пустое тело — `null`) или её слова, что не так
-    let call = |path: &str, body: Value| -> Result<Value, String> {
-        let response = http::post_json(address, path, &body.to_string()).map_err(|_| GONE.to_string())?;
+    let call_within = |path: &str, body: Value, wait: Duration| -> Result<Value, String> {
+        let response =
+            http::post_json_within(address, path, &body.to_string(), wait).map_err(|e| unanswered(&e))?;
         if response.ok() {
             Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
         } else {
             Err(response.error())
         }
     };
+    let call = |path: &str, body: Value| call_within(path, body, http::TIMEOUT);
     let post = |path: &str, body: Value| call(path, body).map(|_| ());
     let done = |request: Request, result: Result<Value, String>| Event::Done(request, result);
     match request {
         Request::Lessons => Event::Lessons(
             http::get(address, "/api/lessons")
-                .map_err(|_| GONE.to_string())
+                .map_err(|e| unanswered(&e))
                 .and_then(|response| {
                     if !response.ok() {
                         return Err(response.error());
@@ -517,7 +545,7 @@ fn answer(address: &Address, request: Request) -> Event {
                     http::component(&file)
                 ),
             )
-            .map_err(|_| GONE.to_string())
+            .map_err(|e| unanswered(&e))
             .map(|response| {
                 if response.ok() {
                     response.text()
@@ -538,7 +566,7 @@ fn answer(address: &Address, request: Request) -> Event {
         }
         Request::Courses => Event::Courses(
             http::get(address, "/api/account/courses")
-                .map_err(|_| GONE.to_string())
+                .map_err(|e| unanswered(&e))
                 .and_then(|response| {
                     if !response.ok() {
                         return Err(response.error());
@@ -553,7 +581,7 @@ fn answer(address: &Address, request: Request) -> Event {
         ),
         Request::Call(what) => {
             let (path, body) = what.post();
-            let result = call(&path, body);
+            let result = call_within(&path, body, what.wait());
             done(Request::Call(what), result)
         }
         Request::IssueDraft { selfcheck } => Event::IssueDraft(read(
@@ -597,20 +625,12 @@ fn answer(address: &Address, request: Request) -> Event {
         Request::SelfCheck => Event::Check(CheckEvent::Failed("самопроверка идёт потоком".into())),
         Request::Editor(what) => {
             let (path, body) = what.post();
-            let result = http::post_json_within(address, path, &body.to_string(), EDITOR_WAIT)
-                .map_err(|_| GONE.to_string())
-                .and_then(|response| {
-                    if response.ok() {
-                        Ok(serde_json::from_slice(&response.body).unwrap_or(Value::Null))
-                    } else {
-                        Err(response.error())
-                    }
-                });
+            let result = call_within(path, body, EDITOR_WAIT);
             done(Request::Editor(what), result)
         }
         Request::Image(path) => {
             let picture = http::get(address, &path)
-                .map_err(|_| GONE.to_string())
+                .map_err(|e| unanswered(&e))
                 .and_then(|response| {
                     if response.ok() {
                         Picture::decode(&response.body)
@@ -622,7 +642,7 @@ fn answer(address: &Address, request: Request) -> Event {
         }
         Request::Clip { path, to } => {
             let file = http::get_within(address, &path, CLIP_WAIT)
-                .map_err(|_| GONE.to_string())
+                .map_err(|e| unanswered(&e))
                 .and_then(|response| {
                     if !response.ok() {
                         return Err("файла нет: его ещё не записали".to_string());
@@ -655,7 +675,7 @@ fn answer(address: &Address, request: Request) -> Event {
 
 /// Ответ программы на `GET` нужного вида; не вышло — слова для человека.
 fn read<T: serde::de::DeserializeOwned>(address: &Address, path: &str, what: &str) -> Result<T, String> {
-    let response = http::get(address, path).map_err(|_| GONE.to_string())?;
+    let response = http::get(address, path).map_err(|e| unanswered(&e))?;
     if !response.ok() {
         return Err(response.error());
     }
@@ -709,7 +729,7 @@ fn self_check(address: &Address, tell: &dyn Fn(Event) -> bool) {
     });
     if !finished && alive {
         let why = match result {
-            Err(_) => GONE.to_string(),
+            Err(e) => unanswered(&e),
             Ok(()) => "связь с программой прервалась".to_string(),
         };
         tell(Event::Check(CheckEvent::Failed(why)));
@@ -803,6 +823,55 @@ fn serve(
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(_) => return true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Запрос без ответа: программы нет — «остановилась», программа молчит — «долго не отвечает».
+    #[test]
+    fn a_silent_program_is_not_a_stopped_one() {
+        assert_eq!(unanswered(&io::Error::from(io::ErrorKind::TimedOut)), SLOW);
+        assert_eq!(unanswered(&io::Error::from(io::ErrorKind::WouldBlock)), SLOW);
+        assert_eq!(
+            unanswered(&io::Error::from(io::ErrorKind::ConnectionRefused)),
+            GONE
+        );
+        assert_eq!(unanswered(&io::Error::from(io::ErrorKind::ConnectionReset)), GONE);
+        assert_eq!(
+            unanswered(&io::Error::new(io::ErrorKind::InvalidData, "ответ оборвался")),
+            GONE
+        );
+    }
+
+    /// Кнопки прямого подключения ждут ответа столько, сколько программа может их выполнять:
+    /// подготовка компьютера (до 240 с) и включение точки доступа после неё (до 150 с). Остальным
+    /// хватает обычного срока.
+    #[test]
+    fn slow_buttons_get_time_to_answer() {
+        let hotspot = [
+            Call::HotspotStart,
+            Call::HotspotStop,
+            Call::HotspotRepair,
+            Call::HotspotPrepare { loopback: true },
+        ];
+        for call in hotspot {
+            assert!(call.wait() >= Duration::from_secs(240 + 150), "{call:?}");
+        }
+        let quick = [
+            Call::CheckUpdate,
+            Call::InstallUpdate,
+            Call::CheckMedia,
+            Call::DownloadMedia,
+            Call::CancelMedia,
+            Call::SaveIssue("x".into()),
+            Call::OpenPage,
+        ];
+        for call in quick {
+            assert_eq!(call.wait(), http::TIMEOUT, "{call:?}");
         }
     }
 }

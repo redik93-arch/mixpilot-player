@@ -2,9 +2,9 @@
 //! MixPilot здесь играет маленький сервер теста: здоровается, как программа, записывает команды
 //! и отвечает на запросы.
 
-use mixpilot_student::http::Address;
+use mixpilot_student::http::{self, Address};
 use mixpilot_student::link::{
-    AccountCall, Call, CheckEvent, Event, Issue, JournalCall, Remote, Request, Server, GONE,
+    self, AccountCall, Call, CheckEvent, Event, Issue, JournalCall, Remote, Request, Server, GONE, SLOW,
 };
 use mixpilot_student::model::{ServerMessage, Setting};
 use serde_json::{json, Value};
@@ -651,6 +651,58 @@ fn without_the_program_requests_say_so() {
         [Event::Lessons(Err(GONE.into()))],
         "связи не было ни разу"
     );
+}
+
+/// Программа приняла запрос и долго молчит (так было с «Обновить сейчас»: до 0.20.1 она отвечала,
+/// только когда установщик скачан и запущен). Окно не говорит, что она остановилась: она работает.
+#[test]
+fn a_slow_answer_is_not_called_a_stopped_program() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = Address::local(listener.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(String::new()));
+    let heard = asked.clone();
+    // программа читает запрос и держит соединение без ответа, пока окно само его не закроет
+    let program = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            heard
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
+    let started = Instant::now();
+    let error = http::post_json_within(&address, "/api/update/install", "{}", Duration::from_millis(300))
+        .expect_err("ответа не было");
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(10),
+        "окно ждало свой срок: {waited:?}"
+    );
+    assert!(http::timed_out(&error), "ответа не дождались: {error:?}");
+    assert_eq!(link::unanswered(&error), SLOW);
+    program.join().unwrap();
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .starts_with("POST /api/update/install HTTP/1.1\r\n"),
+        "запрос до программы дошёл"
+    );
+
+    // программы нет совсем: соединение не открывается — вот тогда она «остановилась»
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let error = http::post_json(&Address::local(port), "/api/update/install", "{}").expect_err("никого нет");
+    assert!(!http::timed_out(&error), "{error:?}");
+    assert_eq!(link::unanswered(&error), GONE);
 }
 
 #[test]
