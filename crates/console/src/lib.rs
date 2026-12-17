@@ -28,6 +28,7 @@ pub mod glide;
 pub mod ir;
 pub mod pan;
 pub mod rta;
+pub mod space;
 pub mod strip;
 pub mod webaudio;
 
@@ -38,4 +39,5 @@ pub use console::{
     new_console, Change, ChangeError, Console, ConsoleControl, EngineMeters, MeterFrame, CHANNELS, FX_BUSES,
 };
 pub use fx::EffectSpec;
+pub use space::SpaceSpec;
 pub use strip::{Band, StripMeter, StripParams, StripUpdate};

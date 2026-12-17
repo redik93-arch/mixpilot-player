@@ -144,6 +144,8 @@ enum Command {
     Strip(usize, StripSettings),
     Param(Param, f32),
     Effect(usize, FxProcessor),
+    /// Новые ручки эффекта шины на ходу (тот же эффект, см. [`EffectSpec::tweakable`]).
+    Tweak(usize, EffectSpec),
     Rta(Option<Tap>),
 }
 
@@ -331,13 +333,15 @@ impl FxBus {
     }
 
     /// Прежний эффект доигрывает хвост рядом с новым; если хвостов стало два, старший уходит.
+    /// Дилей на удержании повторов сам не замолчит: он уходит сразу, за те же 20 мс.
     fn spill_tail(&mut self, fx: FxProcessor, fade_frames: usize) {
         if self.spill[0].is_none() {
             self.spill.swap(0, 1);
         }
         let slot = if self.spill[0].is_none() { 0 } else { 1 };
         debug_assert!(self.spill[slot].is_none(), "место проверил drain_commands");
-        self.spill[slot] = Some(Spill { fx, fade: None });
+        let fade = fx.endless().then_some((0, fade_frames));
+        self.spill[slot] = Some(Spill { fx, fade });
         if slot == 1 {
             if let Some(older) = &mut self.spill[0] {
                 older.fade.get_or_insert((0, fade_frames));
@@ -421,7 +425,10 @@ struct BusState {
     mute: bool,
     solo: bool,
     pan: f64,
+    /// Эффект с последними ручками.
     effect: EffectSpec,
+    /// Под какие числа эффект построен: ручки дальше только подкручивают его.
+    built: EffectSpec,
 }
 
 /// Создать пульт для частоты `sample_rate`. Эффекты на шинах — большой зал, как у браузера, пока
@@ -504,6 +511,7 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
                 solo: false,
                 pan: 0.0,
                 effect: EffectSpec::DEFAULT,
+                built: EffectSpec::DEFAULT,
             })
             .collect(),
         master: 1.0,
@@ -628,6 +636,7 @@ impl Console {
                         bus.spill_tail(old, self.fade_frames);
                     }
                 }
+                Command::Tweak(k, spec) => self.buses[k].fx.tweak(spec),
                 Command::Rta(tap) => self.tap = tap,
             }
         }
@@ -1002,17 +1011,8 @@ impl ConsoleControl {
             }
             let fader = c.fader.map(|v| gain("fader", v)).transpose()?;
             let pan = c.pan.map(pan_value).transpose()?;
-            if let Some(EffectSpec::Reverb {
-                seconds,
-                damp,
-                predelay,
-                ..
-            }) = c.effect
-            {
-                let ok = |v: f64, hi: f64| v.is_finite() && (0.0..=hi).contains(&v);
-                if !ok(seconds, 10.0) || !ok(damp, 1.0) || !ok(predelay, 1.0) {
-                    return err("реверб: seconds 0…10, damp 0…1, predelay 0…1");
-                }
+            if let Some(spec) = &c.effect {
+                spec.check().map_err(ChangeError)?;
             }
             let bus = &mut self.buses[k];
             if fader.is_some() || c.mute.is_some() {
@@ -1030,10 +1030,17 @@ impl ConsoleControl {
                 self.param(Param::BusPan(k), p);
             }
             if let Some(spec) = c.effect {
-                if spec != self.buses[k].effect {
-                    self.buses[k].effect = spec;
-                    let fx = FxProcessor::new(spec, self.rate);
-                    self.send(Command::Effect(k, fx));
+                let bus = &mut self.buses[k];
+                if spec != bus.effect {
+                    bus.effect = spec;
+                    if bus.built.tweakable(&spec) {
+                        // тот же эффект: ручки на ходу, хвост гаснет уже по-новому
+                        self.send(Command::Tweak(k, spec));
+                    } else {
+                        bus.built = spec;
+                        let fx = FxProcessor::new(spec, self.rate);
+                        self.send(Command::Effect(k, fx));
+                    }
                 }
             }
             if let Some(solo) = c.solo {
@@ -1173,6 +1180,7 @@ impl ConsoleControl {
             let (pan, effect) = (b.pan.clamp(-1.0, 1.0) as f32, b.effect);
             self.param(Param::Return(k), ret);
             self.param(Param::BusPan(k), pan);
+            self.buses[k].built = effect;
             if effect != EffectSpec::DEFAULT {
                 let fx = FxProcessor::new(effect, self.rate);
                 self.send(Command::Effect(k, fx));
