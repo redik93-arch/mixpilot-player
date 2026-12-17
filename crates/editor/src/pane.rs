@@ -34,6 +34,8 @@ const SMALL_WIDTH: u32 = 880;
 pub enum PaneAction {
     Regime(Regime),
     Start,
+    /// Урок подсказками: после объяснений шага на экране появилось его задание.
+    OpenTask,
     Check,
     Hint,
     /// Показать решение преподавателя на ленте или убрать его.
@@ -1359,7 +1361,8 @@ fn result_block(ui: &mut Ui, result: &ResultState) {
 }
 
 /// Вопросы теста. До ответа — выбор вариантов и кнопка, после — разбор. Возвращает, нажали ли
-/// «Ответить».
+/// «Ответить». Варианты стоят в порядке этого занятия (`QuizItem::order`), а не как в уроке;
+/// ответ ученика — номер варианта в уроке.
 fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, salt: &str) -> bool {
     if answers.len() != quiz.total() {
         *answers = vec![None; quiz.total()];
@@ -1371,7 +1374,8 @@ fn quiz_block(ui: &mut Ui, quiz: &QuizState, answers: &mut Vec<Option<usize>>, s
             body(ui),
             theme::text(),
         ));
-        for (option, text) in item.options.iter().enumerate() {
+        for &option in &item.order {
+            let text = &item.options[option];
             if quiz.answered {
                 let (chosen, right) = (item.chosen == Some(option), item.answer == Some(option));
                 ui.horizontal_top(|ui| {

@@ -13,9 +13,17 @@
 //! - в режиме «Обучение» дальше пускают, когда жёсткие проверки шага выполнены; в «Практике» и на
 //!   «Экзамене» остановок нет, на экзамене нет и подсказок;
 //! - проект поменяли после готового файла — его проверки ждут новой кнопки «Проверить».
+//!
+//! Два правила у редактора свои:
+//!
+//! - в уроке подсказками объяснения шага всплывают раньше задания, и то, что ученик нажимал, пока
+//!   их читал, шагу не засчитывается: счёт идёт с той минуты, когда задание появилось
+//!   (`open_task`);
+//! - варианты ответа в тестах у каждого занятия стоят по-своему (`Setup::shuffle`): верный ответ
+//!   нельзя угадать по месту.
 
 use crate::checks::{describe_target, evaluate, ActionDone, Context, RenderOutcome, Seen, Verdict};
-use crate::lesson::{Anchor, Lesson, Question, Severity, Slide, When};
+use crate::lesson::{Anchor, Lesson, Question, Severity, Slide, View, When};
 use crate::report::measure_summary;
 use crate::stamp;
 use mixpilot_editor_audio::Measure;
@@ -139,7 +147,12 @@ pub enum StepStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuizItem {
     pub q: String,
+    /// Варианты ответа, как они записаны в уроке.
     pub options: Vec<String>,
+    /// В каком порядке варианты стоят на экране: номера из `options`, каждый один раз. Ответ
+    /// ученика, верный вариант, лог и отчёт называют вариант его номером в `options`, а не местом
+    /// на экране.
+    pub order: Vec<usize>,
     /// Что выбрал ученик; `None` — без ответа.
     pub chosen: Option<usize>,
     /// Верный вариант и разбор открываются после ответа.
@@ -156,8 +169,35 @@ pub struct QuizState {
     pub items: Vec<QuizItem>,
 }
 
+/// Перемешивание вариантов ответа. Зерно приходит снаружи, как и часы: одно и то же занятие
+/// всегда даёт один и тот же порядок.
+struct Shuffle(u64);
+
+impl Shuffle {
+    /// Следующее число (SplitMix64): соседние зёрна дают непохожие ряды, поэтому зерном годится
+    /// и время начала занятия.
+    fn number(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Порядок `count` вариантов: каждый стоит на любом месте с равной вероятностью.
+    fn order(&mut self, count: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..count).collect();
+        for last in (1..count).rev() {
+            let pick = (self.number() % (last as u64 + 1)) as usize;
+            order.swap(last, pick);
+        }
+        order
+    }
+}
+
 impl QuizState {
-    fn new(questions: &[Question]) -> Option<QuizState> {
+    /// `shuffle` — чем перемешать варианты на экране; без него они стоят как в уроке.
+    fn new(questions: &[Question], shuffle: &mut Option<Shuffle>) -> Option<QuizState> {
         if questions.is_empty() {
             return None;
         }
@@ -169,6 +209,10 @@ impl QuizState {
                 .map(|question| QuizItem {
                     q: question.q.clone(),
                     options: question.options.clone(),
+                    order: match shuffle {
+                        Some(shuffle) => shuffle.order(question.options.len()),
+                        None => (0..question.options.len()).collect(),
+                    },
                     chosen: None,
                     answer: None,
                     correct: None,
@@ -295,6 +339,9 @@ pub struct Setup {
     pub work_dir: PathBuf,
     /// Проект ученика. `None` — урок идёт в том проекте, который открыт.
     pub project_file: Option<PathBuf>,
+    /// Зерно, по которому перемешаны варианты ответа в тестах: у каждого занятия своё, чтобы
+    /// верный ответ не стоял на одном и том же месте. `None` — варианты стоят как в уроке.
+    pub shuffle: Option<u64>,
 }
 
 /// Чем кончилось «Проверить».
@@ -399,7 +446,10 @@ pub struct LessonSession {
     finished_ms: i64,
     step_started_ms: i64,
 
-    // что накоплено за шаг
+    /// Задание активного шага уже перед учеником. В уроке подсказками объяснения шага всплывают
+    /// раньше задания: пока оно не появилось, сделанное на шаге не копится.
+    task_open: bool,
+    // что накоплено за шаг — с той минуты, когда появилось его задание
     actions: BTreeSet<ActionDone>,
     seen: BTreeSet<Seen>,
     render: Option<RenderOutcome>,
@@ -431,6 +481,7 @@ impl LessonSession {
             text.replace("{workDir}", &setup.work_dir.to_string_lossy())
                 .replace("{student}", &setup.student)
         };
+        let mut shuffle = setup.shuffle.map(Shuffle);
         let steps = lesson
             .steps
             .iter()
@@ -450,7 +501,7 @@ impl LessonSession {
                     })
                     .collect(),
                 anchor: step.anchor,
-                quiz: QuizState::new(&step.quiz),
+                quiz: QuizState::new(&step.quiz, &mut shuffle),
                 status: if index == 0 {
                     StepStatus::Active
                 } else {
@@ -500,7 +551,7 @@ impl LessonSession {
             slots.push(row);
         }
         LessonSession {
-            quiz: QuizState::new(&lesson.quiz),
+            quiz: QuizState::new(&lesson.quiz, &mut shuffle),
             lesson,
             student: setup.student,
             regime: setup.regime,
@@ -520,6 +571,7 @@ impl LessonSession {
             started_ms: 0,
             finished_ms: 0,
             step_started_ms: 0,
+            task_open: true,
             actions: BTreeSet::new(),
             seen: BTreeSet::new(),
             render: None,
@@ -598,6 +650,12 @@ impl LessonSession {
 
     pub fn can_advance(&self) -> bool {
         self.can_advance
+    }
+
+    /// Задание активного шага уже перед учеником: сделанное на шаге копится. В уроке подсказками
+    /// у шага с объяснениями это так с вызова `open_task`, у остальных шагов — с начала шага.
+    pub fn task_open(&self) -> bool {
+        self.task_open
     }
 
     /// Идёт «Проверить»: редактор собирает готовый файл.
@@ -721,6 +779,12 @@ impl LessonSession {
         }
     }
 
+    /// Шаг начинается с объяснений, а его задание появляется после них: так идёт урок
+    /// подсказками. В уроке с панелью задание видно с начала шага, рядом с объяснением.
+    fn explains_first(&self, step: usize) -> bool {
+        self.lesson.view == View::Tour && !self.lesson.steps[step].slides.is_empty()
+    }
+
     fn running(&self) -> Result<(), String> {
         if self.phase == Phase::Running {
             Ok(())
@@ -729,16 +793,43 @@ impl LessonSession {
         }
     }
 
-    /// Вердикты проверок активного шага: место в `checks` и что вышло.
+    /// Вердикты проверок активного шага: место в `checks` и что вышло. Проверка с полем `after`
+    /// ждёт названную в нём: пока та не выполнена, эта не выполнена тоже, что бы ни было в проекте.
     fn verdicts_of_step(&self, world: &World, live_only: bool) -> Vec<(usize, Verdict)> {
         let ctx = self.context(world);
-        self.lesson.steps[self.active]
+        // что вышло у проверок шага, стоящих выше: место в `checks` и выполнена ли
+        let mut above: Vec<(&str, usize, bool)> = Vec::new();
+        let mut verdicts = Vec::new();
+        for (check, slot) in self.lesson.steps[self.active]
             .checks
             .iter()
             .zip(&self.slots[self.active])
-            .filter(|(check, _)| !live_only || check.when == When::Live)
-            .filter_map(|(check, slot)| slot.map(|slot| (slot, evaluate(check, &ctx))))
-            .collect()
+        {
+            let Some(slot) = *slot else {
+                continue;
+            };
+            if live_only && check.when != When::Live {
+                continue;
+            }
+            // проверку, которую редактор не считает, не ждут: иначе шаг было бы не пройти
+            let waits_for = check.after.as_deref().and_then(|first| {
+                above
+                    .iter()
+                    .find(|(id, _, ok)| *id == first && !ok)
+                    .map(|(_, slot, _)| *slot)
+            });
+            let verdict = match waits_for {
+                Some(first) => Verdict {
+                    ok: Some(false),
+                    value: "пока нет".into(),
+                    detail: format!("сначала — «{}»", self.checks[first].message),
+                },
+                None => evaluate(check, &ctx),
+            };
+            above.push((&check.id, slot, verdict.ok == Some(true)));
+            verdicts.push((slot, verdict));
+        }
+        verdicts
     }
 
     /// Живые проверки активного шага: до первого «Проверить» невыполненная ждёт, после —
@@ -782,6 +873,7 @@ impl LessonSession {
         self.phase = Phase::Running;
         self.started_ms = world.now_ms;
         self.step_started_ms = world.now_ms;
+        self.task_open = !self.explains_first(0);
         // всё, что уже есть в журнале, сделал редактор, когда собирал проект, а не ученик
         self.epoch = world.epoch;
         self.journal_seen = world.journal.last().map_or(0, |entry| entry.seq);
@@ -851,33 +943,71 @@ impl LessonSession {
                 JournalEvent::Undo { .. } => Some(("undo".to_string(), "Отменить")),
                 JournalEvent::Redo { .. } => Some(("redo".to_string(), "Вернуть")),
                 JournalEvent::Note { code } => {
-                    match code.as_str() {
-                        "play" => self.seen.insert(Seen::Playing),
-                        "cursor" | "seek" => self.seen.insert(Seen::CursorMoved),
-                        "repeat" => self.seen.insert(Seen::Repeat),
-                        _ => false,
-                    };
+                    if self.task_open {
+                        match code.as_str() {
+                            "play" => self.seen.insert(Seen::Playing),
+                            "cursor" | "seek" => self.seen.insert(Seen::CursorMoved),
+                            "repeat" => self.seen.insert(Seen::Repeat),
+                            _ => false,
+                        };
+                    }
                     None
                 }
                 // действие не выполнилось: проект не менялся
                 JournalEvent::Do { error: Some(_), .. } => None,
             };
             if let Some((code, label)) = done {
+                // в лог действие идёт всегда, а шагу засчитывается, только когда задание уже показано
                 self.log(
                     world,
                     attempts,
                     "action",
                     json!({ "step": step, "action": label, "code": code, "serial": world.serial }),
                 );
-                self.actions.insert(ActionDone {
-                    code,
-                    label: label.to_string(),
-                });
+                if self.task_open {
+                    self.actions.insert(ActionDone {
+                        code,
+                        label: label.to_string(),
+                    });
+                }
             }
             self.journal_seen = entry.seq;
         }
+        if self.task_open {
+            self.notice(world);
+        }
+        changed |= self.actions.len() != before_actions || self.seen.len() != before_seen;
 
-        // что видно прямо сейчас: кнопки горят, ручки сдвинуты, время выделено
+        // проект менялся после готового файла: его проверки ждут новой кнопки «Проверить»
+        if let (Some(result), Some(built_at)) = (&mut self.result, self.render_at) {
+            if !result.stale && (world.epoch, world.serial) != built_at && !self.checking {
+                result.stale = true;
+                if let Some(last) = &mut self.last_result {
+                    last.stale = true;
+                }
+                for check in self.checks.iter_mut().filter(|check| check.step == step) {
+                    let decided = matches!(check.status, Status::Ok | Status::Fail | Status::Warn);
+                    if check.when == When::Check && decided {
+                        check.status = Status::Pending;
+                        check.detail = STALE.into();
+                    }
+                }
+                changed = true;
+            }
+        }
+
+        let mark = Mark::of(world);
+        if !changed && self.mark == Some(mark) {
+            return false;
+        }
+        self.mark = Some(mark);
+        self.evaluate_live(world);
+        true
+    }
+
+    /// Что видно прямо сейчас: кнопки горят, ручки сдвинуты, звук идёт, время выделено. То, что
+    /// осталось включённым к появлению задания, тоже считается: оно включено и при нём.
+    fn notice(&mut self, world: &World) {
         if world.playing {
             self.seen.insert(Seen::Playing);
         }
@@ -907,33 +1037,27 @@ impl LessonSession {
         if world.project.master.gain_db.abs() > 0.5 {
             self.seen.insert(Seen::MasterVol);
         }
-        changed |= self.actions.len() != before_actions || self.seen.len() != before_seen;
+    }
 
-        // проект менялся после готового файла: его проверки ждут новой кнопки «Проверить»
-        if let (Some(result), Some(built_at)) = (&mut self.result, self.render_at) {
-            if !result.stale && (world.epoch, world.serial) != built_at && !self.checking {
-                result.stale = true;
-                if let Some(last) = &mut self.last_result {
-                    last.stale = true;
-                }
-                for check in self.checks.iter_mut().filter(|check| check.step == step) {
-                    let decided = matches!(check.status, Status::Ok | Status::Fail | Status::Warn);
-                    if check.when == When::Check && decided {
-                        check.status = Status::Pending;
-                        check.detail = STALE.into();
-                    }
-                }
-                changed = true;
-            }
+    /// Задание активного шага появилось перед учеником. В уроке подсказками объяснения шага
+    /// всплывают раньше задания, а окно под ними работает: ученик пробует кнопки, пока читает.
+    /// Заданию это не засчитывается — счёт сделанного на шаге начинается отсюда. Экран зовёт это,
+    /// когда показывает задание; второй раз на том же шаге вызов ничего не меняет, и «объяснение
+    /// ещё раз» счёт не сбрасывает.
+    pub fn open_task(&mut self, world: &World) {
+        if self.phase != Phase::Running || self.task_open {
+            return;
         }
-
-        let mark = Mark::of(world);
-        if !changed && self.mark == Some(mark) {
-            return false;
-        }
-        self.mark = Some(mark);
-        self.evaluate_live(world);
-        true
+        // всё, что есть в журнале к этой минуте, сделано за объяснениями
+        self.observe(world);
+        self.task_open = true;
+        let (attempts, step) = (
+            self.steps[self.active].attempts,
+            self.steps[self.active].id.clone(),
+        );
+        self.log(world, attempts, "task_start", json!({ "step": step }));
+        self.mark = None;
+        self.observe(world);
     }
 
     /// «Проверить». Если шагу нужен готовый файл, возвращает, куда его собрать; тогда занятие
@@ -1238,6 +1362,7 @@ impl LessonSession {
         }
         self.active += 1;
         self.steps[self.active].status = StepStatus::Active;
+        self.task_open = !self.explains_first(self.active);
         self.actions.clear();
         self.seen.clear();
         self.render = None;

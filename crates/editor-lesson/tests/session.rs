@@ -2,12 +2,18 @@
 
 mod common;
 
-use common::{changed, in_work_dir, measure, parse, secs, teacher_project, Class, Desk, START_MS, WORK_DIR};
+use common::{
+    changed, in_work_dir, lesson_with_a_return, measure, parse, secs, teacher_project, Class, Desk, START_MS,
+    WORK_DIR,
+};
 use mixpilot_editor_core::{Action, Time};
 use mixpilot_editor_lesson::checks::RenderOutcome;
+use mixpilot_editor_lesson::lesson::Lesson;
 use mixpilot_editor_lesson::session::{
     CheckStart, Hint, LessonSession, Phase, Regime, Setup, Status, StepStatus,
 };
+use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Первый шаг позади: мини-тест отвечен, открыт шаг «Убери лишнее».
@@ -1041,6 +1047,7 @@ fn a_lesson_without_its_own_project_runs_in_the_open_one() {
         regime: Regime::Learn,
         work_dir: WORK_DIR.into(),
         project_file: None,
+        shuffle: None,
     };
     let mut run = LessonSession::new(lesson, setup);
     assert_eq!(run.phase(), Phase::Ready);
@@ -1146,6 +1153,7 @@ fn the_lesson_project_showing_up_first_is_not_a_return() {
         regime: Regime::Learn,
         work_dir: WORK_DIR.into(),
         project_file: Some(Class::project_file()),
+        shuffle: None,
     };
     let mut run = LessonSession::new(common::lesson(), setup);
     run.start(&other.world());
@@ -1186,4 +1194,329 @@ fn closing_the_lesson_looks_at_the_project_first() {
     assert!(!class.run.steps()[1].passed);
     assert_eq!(class.status(1, 9), "skipped");
     assert_eq!(class.run.checks_of("cut").nth(9).unwrap().value, "да");
+}
+
+/// Выдуманный урок, идущий подсказками: у второго шага тоже появилось объяснение.
+fn tour_lesson() -> Lesson {
+    let text = changed("module: Проба", "module: Проба\nview: tour").replacen(
+        "    title: Убери лишнее\n",
+        "    title: Убери лишнее\n    slides:\n      - text: Кнопка **M** глушит дорожку.\n",
+        1,
+    );
+    parse(&text).unwrap()
+}
+
+#[test]
+fn in_a_tour_what_was_tried_during_the_explanations_does_not_count() {
+    let mut class = Class::with_lesson(tour_lesson(), Regime::Learn);
+    // шаг начался с объяснений: задания на экране ещё нет
+    assert!(!class.run.task_open());
+    // ученик пробует, пока читает: включил звук и остановил
+    class.desk.session.note("play");
+    class.desk.playing = true;
+    class.look();
+    class.desk.session.note("stop");
+    class.desk.playing = false;
+    class.look();
+    assert_eq!(
+        class.status(0, 0),
+        "watching",
+        "звук включали за объяснениями: заданию это не засчитано"
+    );
+    assert_eq!(class.status(0, 1), "ok", "что есть в проекте, видно и до задания");
+
+    // объяснения пролистаны, задание появилось: счёт начинается отсюда
+    class.open_task();
+    assert!(class.run.task_open());
+    assert_eq!(class.status(0, 0), "watching");
+    class.desk.session.note("play");
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+
+    // второй шаг: кнопку M нажали и отпустили, запись разрезали и вернули — всё за объяснением
+    class.answer_step(&[Some(0)]).unwrap();
+    class.next().unwrap();
+    assert!(!class.run.task_open(), "у нового шага снова сначала объяснение");
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    class.act(Action::SetTrackMute { track, mute: false });
+    class.act(Action::Split {
+        items: vec![class.talk],
+        at: secs(10.0),
+    });
+    assert!(class.desk.session.undo());
+    class.look();
+    let pressed = class.run.checks_of("cut").nth(14).unwrap();
+    assert_eq!(pressed.message, "Кнопка M нажималась");
+    assert_eq!(
+        (pressed.status, pressed.value.as_str()),
+        (Status::Watching, "пока нет")
+    );
+    assert_eq!(class.status(1, 12), "watching", "разрез за объяснением не в счёт");
+    assert_eq!(class.status(1, 9), "ok", "дорожка не заглушена: это видно всегда");
+
+    class.open_task();
+    assert_eq!(
+        (class.status(1, 14), class.status(1, 12)),
+        ("watching", "watching"),
+        "задание появилось с пустым счётом"
+    );
+    // в логе пробы есть и стоят до появления задания: по нему видно, что ученик делал и когда
+    let types = class.log_types();
+    let from = types.iter().rposition(|kind| kind == "step_start").unwrap();
+    assert_eq!(
+        types[from..],
+        ["step_start", "action", "action", "action", "action", "task_start"]
+    );
+    let opened = class.run.events().last().unwrap();
+    assert_eq!(
+        (&opened["type"], &opened["step"]),
+        (&json!("task_start"), &json!("cut"))
+    );
+
+    // а теперь то же самое засчитано
+    class.act(Action::SetTrackMute { track, mute: true });
+    assert_eq!((class.status(1, 14), class.status(1, 9)), ("ok", "watching"));
+    class.act(Action::SetTrackMute { track, mute: false });
+    assert_eq!((class.status(1, 14), class.status(1, 9)), ("ok", "ok"));
+    class.act(Action::Split {
+        items: vec![class.talk],
+        at: secs(10.0),
+    });
+    assert_eq!(class.status(1, 12), "ok");
+
+    // «объяснение ещё раз» и снова задание: сделанное на шаге остаётся
+    class.open_task();
+    assert_eq!((class.status(1, 14), class.status(1, 12)), ("ok", "ok"));
+    assert_eq!(
+        class
+            .log_types()
+            .iter()
+            .filter(|kind| *kind == "task_start")
+            .count(),
+        2,
+        "по одной записи на шаг"
+    );
+}
+
+#[test]
+fn what_is_still_on_when_the_task_shows_up_counts() {
+    // кнопку M зажгли за объяснением и оставили: при задании она горит, и «горела» выполнено
+    let mut class = Class::with_lesson(tour_lesson(), Regime::Practice);
+    class.next().unwrap_err();
+    class.answer_step(&[Some(0)]).unwrap();
+    class.next().unwrap();
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    assert_eq!(class.status(1, 14), "watching");
+    class.open_task();
+    assert_eq!((class.status(1, 14), class.status(1, 9)), ("ok", "watching"));
+}
+
+#[test]
+fn a_step_left_before_its_task_showed_up_has_nothing_counted() {
+    // урок закрыли на объяснении шага: что нажимали за ним, в отчёт выполненным не попадает
+    let mut class = Class::with_lesson(tour_lesson(), Regime::Learn);
+    class.answer_step(&[Some(0)]).unwrap();
+    class.next().unwrap();
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    class.act(Action::SetTrackMute { track, mute: false });
+    class.finish("урок закрыт");
+    assert_eq!(class.status(1, 14), "skipped");
+    // до начала и после конца урока появление задания ничего не значит
+    class.open_task();
+    assert_eq!(class.log_types().last().map(String::as_str), Some("session_end"));
+}
+
+#[test]
+fn with_a_lesson_pane_the_task_is_there_from_the_start_of_the_step() {
+    // в уроке с панелью задание стоит рядом с объяснением: счёт идёт с начала шага
+    let mut class = Class::new(Regime::Learn);
+    assert!(class.run.task_open());
+    class.desk.session.note("play");
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+    class.open_task();
+    assert!(!class.log_types().contains(&"task_start".to_string()));
+    // в уроке подсказками у шага без объяснений — тоже
+    let text = changed("module: Проба", "module: Проба\nview: tour").replacen(
+        "    slides:\n      - image: img/wave.png\n        text: Так запись выглядит на ленте.\n      - text: А это подпись без картинки.\n",
+        "",
+        1,
+    );
+    let mut class = Class::with_lesson(parse(&text).unwrap(), Regime::Learn);
+    assert!(class.run.task_open());
+    class.desk.session.note("play");
+    class.look();
+    assert_eq!(class.status(0, 0), "ok");
+}
+
+/// Занятие по уроку с парой «нажми и верни как было»; открыт шаг «Убери лишнее».
+fn at_cut_with_a_return(regime: Regime) -> Class {
+    let mut class = Class::with_lesson(parse(&lesson_with_a_return()).unwrap(), regime);
+    class.answer_step(&[Some(0)]).unwrap();
+    class.next().unwrap();
+    assert_eq!(class.run.step().id, "cut");
+    class
+}
+
+/// Что с проверкой шага «Убери лишнее» по её имени: статус, что сейчас, что нужно.
+fn named(class: &Class, id: &str) -> (Status, String, String) {
+    let check = class
+        .run
+        .checks_of("cut")
+        .find(|check| check.id == id)
+        .unwrap_or_else(|| panic!("проверки {id} нет"));
+    (check.status, check.value.clone(), check.detail.clone())
+}
+
+#[test]
+fn a_check_waits_for_the_check_it_names() {
+    let mut class = at_cut_with_a_return(Regime::Learn);
+    // кнопку M ещё не трогали: дорожка звучит, и простая проверка «не заглушена» выполнена сразу,
+    // а «выключена обратно» выполненной не стоит — возвращать пока нечего
+    assert_eq!(class.status(1, 9), "ok");
+    assert_eq!(named(&class, "pressed").0, Status::Watching);
+    assert_eq!(
+        named(&class, "released"),
+        (
+            Status::Watching,
+            "пока нет".to_string(),
+            "сначала — «Кнопка M нажималась»".to_string()
+        )
+    );
+    assert!(!class.run.can_advance());
+
+    // нажали: первая выполнена, вторая смотрит уже на саму кнопку — та горит
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    assert_eq!(named(&class, "pressed").0, Status::Ok);
+    let released = named(&class, "released");
+    assert_eq!(released.0, Status::Watching);
+    assert_ne!(released.2, "сначала — «Кнопка M нажималась»");
+
+    // отпустили: выполнены обе
+    class.act(Action::SetTrackMute { track, mute: false });
+    assert_eq!(
+        (named(&class, "pressed").0, named(&class, "released").0),
+        (Status::Ok, Status::Ok)
+    );
+}
+
+#[test]
+fn a_waiting_check_is_an_error_after_the_button_and_says_what_comes_first() {
+    let mut class = at_cut_with_a_return(Regime::Learn);
+    class.run.set_reference(Some(teacher_project()), Some(measure()));
+    class.solve_cut_without_the_button();
+    // всё сделано, кроме кнопки M: «Проверить» называет и «нажималась», и «обратно»
+    let report = class.check(None);
+    assert!(!report.ok);
+    assert_eq!(named(&class, "pressed").0, Status::Fail);
+    assert_eq!(
+        named(&class, "released"),
+        (
+            Status::Fail,
+            "пока нет".to_string(),
+            "сначала — «Кнопка M нажималась»".to_string()
+        )
+    );
+    let track = class.desk.track(0);
+    class.act(Action::SetTrackMute { track, mute: true });
+    class.act(Action::SetTrackMute { track, mute: false });
+    class.save();
+    assert!(class.check(None).ok);
+    assert!(class.run.can_advance());
+}
+
+/// Занятие по уроку с перемешанными вариантами ответа.
+fn shuffled(lesson: &Lesson, seed: u64) -> LessonSession {
+    let setup = Setup {
+        student: "Иван Петров".into(),
+        regime: Regime::Practice,
+        work_dir: WORK_DIR.into(),
+        project_file: Some(Class::project_file()),
+        shuffle: Some(seed),
+    };
+    LessonSession::new(lesson.clone(), setup)
+}
+
+/// Как стоят на экране варианты мини-теста первого шага.
+fn step_quiz_order(run: &LessonSession) -> &[usize] {
+    &run.steps()[0].quiz.as_ref().unwrap().items[0].order
+}
+
+#[test]
+fn answer_options_stand_in_their_own_order_in_every_run() {
+    // без зерна варианты стоят как в уроке
+    let class = Class::new(Regime::Learn);
+    let quiz = class.run.quiz().unwrap();
+    assert_eq!(quiz.items[0].order, [0, 1, 2]);
+    assert_eq!(class.run.step().quiz.as_ref().unwrap().items[0].order, [0, 1]);
+
+    // с зерном порядок свой, но это те же варианты, каждый по разу; сами варианты и их номера —
+    // как в уроке
+    let lesson = common::lesson();
+    let mut first_place = [0usize; 3];
+    let mut orders = BTreeSet::new();
+    for seed in 0..600u64 {
+        let run = shuffled(&lesson, seed);
+        let quiz = run.quiz().unwrap();
+        let item = &quiz.items[0];
+        assert_eq!(item.options, ["Громкость на слух", "Пик сигнала", "Длину файла"]);
+        let mut sorted = item.order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2], "зерно {seed}: {:?}", item.order);
+        first_place[item.order[0]] += 1;
+        orders.insert(item.order.clone());
+        // то же зерно — тот же порядок
+        assert_eq!(shuffled(&lesson, seed).quiz().unwrap().items[0].order, item.order);
+    }
+    assert_eq!(orders.len(), 6, "встречаются все шесть порядков");
+    // верный вариант (в уроке он первый) стоит первым примерно в трети занятий, а не всегда
+    for (option, count) in first_place.into_iter().enumerate() {
+        assert!(
+            (150..=250).contains(&count),
+            "вариант {option} первым {count} раз из 600"
+        );
+    }
+    // соседние зёрна (занятия, начатые с разницей в миллисекунду) дают разные порядки
+    let neighbours: BTreeSet<Vec<usize>> = (START_MS as u64..START_MS as u64 + 10)
+        .map(|seed| shuffled(&lesson, seed).quiz().unwrap().items[0].order.clone())
+        .collect();
+    assert!(neighbours.len() >= 4, "{neighbours:?}");
+
+    // вопросы одного занятия перемешаны каждый по-своему: двое вариантов — тоже
+    let swapped = (0..40u64)
+        .filter(|seed| step_quiz_order(&shuffled(&lesson, *seed)) == [1, 0])
+        .count();
+    assert!((10..=30).contains(&swapped), "{swapped} из 40");
+}
+
+#[test]
+fn answers_are_graded_by_the_numbers_of_the_lesson_whatever_the_order() {
+    // зерно, с которым верный вариант мини-теста стоит на экране вторым
+    let lesson = common::lesson();
+    let seed = (0..u64::MAX)
+        .find(|seed| step_quiz_order(&shuffled(&lesson, *seed)) == [1, 0])
+        .unwrap();
+    let desk = Desk::with_talk().0;
+    let mut run = shuffled(&lesson, seed);
+    run.start(&desk.world());
+    // ученик выбрал «Пробелом»: в уроке это вариант 0, где бы он ни стоял на экране
+    let quiz = run.answer_step_quiz(&desk.world(), &[Some(0)]).unwrap();
+    let item = &quiz.items[0];
+    assert_eq!(item.order, [1, 0]);
+    assert_eq!(
+        (item.chosen, item.answer, item.correct),
+        (Some(0), Some(0), Some(true))
+    );
+    assert_eq!(quiz.correct, 1);
+    // в логе — номера вариантов урока
+    let event = run.events().last().unwrap();
+    assert_eq!(event["type"], "quiz");
+    assert_eq!(
+        event["answers"],
+        json!([{ "chosen": 0, "answer": 0, "correct": true }])
+    );
 }

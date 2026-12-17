@@ -388,6 +388,7 @@ fn the_page_brings_theory_for_what_went_wrong() {
             regime: Regime::Practice,
             work_dir: WORK_DIR.into(),
             project_file: Some(Class::project_file()),
+            shuffle: None,
         };
         let mut run = mixpilot_editor_lesson::session::LessonSession::new(lesson, setup);
         run.start(&desk.world());

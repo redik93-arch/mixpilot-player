@@ -8,7 +8,7 @@
 mod common;
 
 use common::scratch;
-use common::window::{click, lesson_window_in, settle, LessonWindow, Window};
+use common::window::{click, lesson_window_in, settle, LessonWindow, Window, LESSON_START_MS};
 use egui::accesskit::Role;
 use egui::{Pos2, Rect, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -17,7 +17,7 @@ use mixpilot_editor::dialogs::Folders;
 use mixpilot_editor::lesson::Stage;
 use mixpilot_editor::pane::TourShown;
 use mixpilot_editor::probe;
-use mixpilot_editor_lesson::session::{Regime, Status};
+use mixpilot_editor_lesson::session::{LessonSession, Regime, Setup, Status};
 use mixpilot_editor_lesson::{Anchor, View};
 
 const SIZE: Vec2 = Vec2::new(1280.0, 760.0);
@@ -26,6 +26,23 @@ fn open(name: &str, regime: Regime) -> LessonWindow {
     let dir = scratch(name);
     let lesson_dir = probe::write_tour(&dir.join("lessons")).unwrap();
     lesson_window_in(&dir, &lesson_dir, Some(regime), None, SIZE, 1.0)
+}
+
+/// Тот же урок, но у шага с кнопкой M пара «нажми и верни как было», как в уроке знакомства с
+/// окном: «нажимали» (что ученик делал за шаг) и «выключена обратно» (ждёт первую — поле `after`).
+fn open_with_a_return(name: &str) -> LessonWindow {
+    let dir = scratch(name);
+    let lesson_dir = probe::write_tour(&dir.join("lessons")).unwrap();
+    let file = lesson_dir.join("lesson.native.yaml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let state = "      - id: muted\n        type: track\n        track: 1\n        prop: mute\n        \
+                 equals: true\n        message: Звук дорожки выключен\n";
+    let pair = "      - id: pressed\n        type: seen\n        what: mute\n        track: 1\n        \
+                message: Кнопку M нажимали\n      - id: released\n        type: track\n        track: 1\n        \
+                prop: mute\n        equals: false\n        after: pressed\n        message: M выключена обратно\n";
+    assert!(text.contains(state), "в пробном уроке нет проверки «muted»");
+    std::fs::write(&file, text.replacen(state, pair, 1)).unwrap();
+    lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, SIZE, 1.0)
 }
 
 fn stage(harness: &Window) -> Stage {
@@ -122,6 +139,42 @@ fn mute_by_hand(harness: &mut Window) {
     harness.get_by_role_and_label(Role::Button, "M").click();
     harness.run_steps(3);
     assert!(harness.state().editor.project().tracks[0].mute);
+}
+
+/// Снять заглушение той же кнопкой.
+fn unmute_by_hand(harness: &mut Window) {
+    harness.get_by_role_and_label(Role::Button, "M").click();
+    harness.run_steps(3);
+    assert!(!harness.state().editor.project().tracks[0].mute);
+}
+
+/// Задание активного шага уже перед учеником: занятие считает сделанное на шаге.
+fn task_open(harness: &Window) -> bool {
+    let lesson = harness.state().lesson().expect("в окне есть урок");
+    lesson.session().expect("урок начат").task_open()
+}
+
+/// Виды записей лога занятия с начала активного шага.
+fn log_of_the_step(harness: &Window) -> Vec<String> {
+    let lesson = harness.state().lesson().expect("в окне есть урок");
+    let events = lesson.session().expect("урок начат").events();
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap_or("?").to_string())
+        .collect();
+    let from = kinds.iter().rposition(|kind| kind == "step_start").unwrap();
+    kinds[from..].to_vec()
+}
+
+/// В каком порядке на экране стоят варианты мини-теста шага с кнопкой M: номера вариантов урока.
+fn quiz_order(session: &LessonSession) -> Vec<usize> {
+    session.steps()[1]
+        .quiz
+        .as_ref()
+        .expect("у шага есть мини-тест")
+        .items[0]
+        .order
+        .clone()
 }
 
 #[test]
@@ -283,6 +336,145 @@ fn a_task_follows_its_check_live_while_the_window_works_under_it() {
     assert_eq!(step(harness), 2);
     harness.get_by_label("Эта кнопка запускает запись.");
     beside(harness, Anchor::Play);
+}
+
+#[test]
+fn what_was_pressed_while_reading_the_explanation_is_not_counted_for_the_task() {
+    let mut window = open_with_a_return("tour-early");
+    let harness = &mut window.harness;
+    start(harness);
+    pass_first_step(harness);
+
+    // на экране объяснение шага, задания ещё нет. Окно под подсказкой работает, и ученик пробует
+    // кнопку M, пока читает: нажал и отпустил
+    harness.get_by_label("Слева у дорожки — её панель.");
+    assert!(bubble(harness).dimmed);
+    assert!(!task_open(harness));
+    mute_by_hand(harness);
+    unmute_by_hand(harness);
+    assert_eq!(status(harness, "pressed"), Status::Watching);
+
+    // задание появилось: ни одной галочки. «Нажимали» считают с этой минуты, а «выключена
+    // обратно» ждёт, пока кнопку нажмут, хотя дорожка и так звучит
+    click(harness, "Дальше");
+    for label in ["Кнопку M нажимали", "M выключена обратно"] {
+        harness.get_by_label(label);
+    }
+    assert!(!bubble(harness).dimmed);
+    assert!(task_open(harness));
+    assert_eq!(
+        (status(harness, "pressed"), status(harness, "released")),
+        (Status::Watching, Status::Watching)
+    );
+    assert!(!enabled(harness, "Дальше"));
+    // в логе нажатия за объяснением есть, и стоят они до появления задания
+    assert_eq!(
+        log_of_the_step(harness),
+        ["step_start", "action", "action", "task_start"]
+    );
+
+    // то же самое при задании засчитано
+    mute_by_hand(harness);
+    assert_eq!(
+        (status(harness, "pressed"), status(harness, "released")),
+        (Status::Ok, Status::Watching)
+    );
+    unmute_by_hand(harness);
+    assert_eq!(
+        (status(harness, "pressed"), status(harness, "released")),
+        (Status::Ok, Status::Ok)
+    );
+    assert!(enabled(harness, "Дальше"));
+
+    // «Объяснение ещё раз» сделанное не сбрасывает
+    click(harness, "Объяснение ещё раз");
+    harness.get_by_label("Слева у дорожки — её панель.");
+    click(harness, "Дальше");
+    assert_eq!(
+        (status(harness, "pressed"), status(harness, "released")),
+        (Status::Ok, Status::Ok)
+    );
+    assert_eq!(
+        log_of_the_step(harness),
+        ["step_start", "action", "action", "task_start", "action", "action"]
+    );
+}
+
+#[test]
+fn what_is_still_on_when_the_task_shows_up_is_counted() {
+    let mut window = open_with_a_return("tour-still-on");
+    let harness = &mut window.harness;
+    start(harness);
+    pass_first_step(harness);
+    // кнопку M зажгли за объяснением и так оставили: при задании она горит
+    mute_by_hand(harness);
+    assert_eq!(status(harness, "pressed"), Status::Watching);
+    click(harness, "Дальше");
+    assert_eq!(
+        (status(harness, "pressed"), status(harness, "released")),
+        (Status::Ok, Status::Watching)
+    );
+    unmute_by_hand(harness);
+    assert_eq!(status(harness, "released"), Status::Ok);
+}
+
+#[test]
+fn answer_options_stand_in_the_order_of_this_run() {
+    let mut window = open("tour-order", Regime::Learn);
+    // занятие, начатое в эту миллисекунду, ставит верный вариант мини-теста вторым
+    let lesson = window
+        .harness
+        .state()
+        .lesson()
+        .expect("в окне есть урок")
+        .lesson()
+        .clone();
+    let order_at = |start_ms: i64| {
+        let setup = Setup {
+            student: "Иван Петров".into(),
+            regime: Regime::Learn,
+            work_dir: window.dir.join("students"),
+            project_file: None,
+            shuffle: Some(start_ms as u64),
+        };
+        quiz_order(&LessonSession::new(lesson.clone(), setup))
+    };
+    let start_ms = (LESSON_START_MS..)
+        .find(|start_ms| order_at(*start_ms) == [1, 0])
+        .unwrap();
+    // а начатое в другую — первым: порядок у каждого занятия свой
+    assert!((LESSON_START_MS..LESSON_START_MS + 40).any(|start_ms| order_at(start_ms) == [0, 1]));
+    window.now.set(start_ms);
+
+    let harness = &mut window.harness;
+    start(harness);
+    let session = harness
+        .state()
+        .lesson()
+        .and_then(|lesson| lesson.session())
+        .unwrap();
+    assert_eq!(quiz_order(session), [1, 0]);
+    pass_first_step(harness);
+    click(harness, "Дальше");
+    mute_by_hand(harness);
+    click(harness, "Дальше");
+    harness.get_by_label("1. Что делает кнопка M?");
+
+    // на экране варианты стоят в порядке занятия: неверный выше верного
+    let right = harness.get_by_label("Выключает звук дорожки").rect();
+    let wrong = harness.get_by_label("Ставит маркер").rect();
+    assert!(
+        wrong.bottom() <= right.top(),
+        "«Ставит маркер» ({wrong:?}) должен стоять выше «Выключает звук дорожки» ({right:?})"
+    );
+    // ответ засчитывается по самому варианту, где бы он ни стоял
+    click(harness, "Выключает звук дорожки");
+    click(harness, "Ответить");
+    harness.get_by_label("Верных ответов: 1 из 1");
+    // после ответа варианты стоят так же
+    let right = harness.get_by_label("Выключает звук дорожки").rect();
+    let wrong = harness.get_by_label("Ставит маркер").rect();
+    assert!(wrong.bottom() <= right.top());
 }
 
 #[test]

@@ -766,6 +766,7 @@ impl EditorApp {
         match action {
             PaneAction::Regime(regime) => lesson.set_regime(regime),
             PaneAction::Start => self.guard(Pending::Lesson, ctx),
+            PaneAction::OpenTask => lesson.open_task(&self.editor),
             PaneAction::Check => lesson.check(&mut self.editor),
             PaneAction::Hint => {
                 if let Some(Hint::Theory(file)) = lesson.hint(&self.editor) {

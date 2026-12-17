@@ -136,6 +136,11 @@ impl Pane {
         let step = session.step();
         self.tour_at = self.tour_at.min(step.slides.len());
         let explaining = self.tour_at < step.slides.len();
+        if !explaining && !session.task_open() {
+            // объяснения кончились, появилось задание: шагу засчитывается то, что сделано с этой
+            // минуты, а не то, что ученик пробовал, пока читал объяснения
+            actions.push(PaneAction::OpenTask);
+        }
         let place = if explaining {
             step.slides[self.tour_at].anchor
         } else {

@@ -522,6 +522,9 @@ impl LessonRun {
                 problems.push(format!("Запись {} не открылась: {why}", source.path));
             }
         }
+        // варианты ответа в тестах у каждого занятия стоят по-своему: порядок берётся от времени
+        // начала, и верный ответ не угадать по месту ни с первого раза, ни при повторе урока
+        let shuffle = (self.clock.now_ms)() as u64;
         let mut session = LessonSession::new(
             lesson.clone(),
             Setup {
@@ -529,6 +532,7 @@ impl LessonRun {
                 regime: self.regime,
                 work_dir: places.work_dir.clone(),
                 project_file,
+                shuffle: Some(shuffle),
             },
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -584,6 +588,17 @@ impl LessonRun {
         live.session.observe(&world(editor, now));
         live.flush();
         self.conclude_once(editor, now);
+    }
+
+    /// Задание шага появилось на экране после объяснений (урок подсказками): с этой минуты
+    /// занятие считает, что ученик сделал на шаге. Нажатое за объяснениями не засчитано.
+    pub fn open_task(&mut self, editor: &Editor) {
+        let now = (self.clock.now_ms)();
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        live.session.open_task(&world(editor, now));
+        live.flush();
     }
 
     /// «Проверить»: посчитать проверки шага. Если среди них есть проверки по готовому файлу,

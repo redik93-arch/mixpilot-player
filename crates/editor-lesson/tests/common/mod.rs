@@ -267,6 +267,17 @@ quiz:
     answer: 0
 "#;
 
+/// Тот же урок с парой «нажми и верни как было» у шага «Убери лишнее»: проверка `released`
+/// («M выключена обратно») ждёт проверку `pressed` («Кнопка M нажималась») — поле `after`.
+pub fn lesson_with_a_return() -> String {
+    changed(
+        "      - type: seen\n        what: mute\n        track: 1\n        message: Кнопка M нажималась\n",
+        "      - id: pressed\n        type: seen\n        what: mute\n        track: 1\n        \
+         message: Кнопка M нажималась\n      - id: released\n        type: track\n        track: 1\n        \
+         prop: mute\n        equals: false\n        after: pressed\n        message: M выключена обратно\n",
+    )
+}
+
 /// Одна проверка, записанная как в файле урока: `type: item, track: 1, prop: count, equals: 1`.
 pub fn check(fields: &str) -> Check {
     let text = format!(
@@ -551,6 +562,7 @@ impl Class {
             regime,
             work_dir: WORK_DIR.into(),
             project_file: Some(Class::project_file()),
+            shuffle: None,
         };
         let mut run = LessonSession::new(lesson, setup);
         run.start(&desk.world());
@@ -608,6 +620,12 @@ impl Class {
         self.run.next(&world, false)
     }
 
+    /// Урок подсказками: объяснения шага пролистаны, на экране появилось его задание.
+    pub fn open_task(&mut self) {
+        let world = self.desk.world();
+        self.run.open_task(&world);
+    }
+
     pub fn hint(&mut self) -> Result<Hint, String> {
         let world = self.desk.world();
         self.run.hint(&world)
@@ -645,6 +663,15 @@ impl Class {
 
     /// Шаг «Убери лишнее» сделан как надо: монтаж, маркер, регион, кнопка M, сохранение.
     pub fn solve_cut(&mut self) {
+        self.solve_cut_without_the_button();
+        let track = self.desk.track(0);
+        self.act(Action::SetTrackMute { track, mute: true });
+        self.act(Action::SetTrackMute { track, mute: false });
+        self.save();
+    }
+
+    /// То же, но кнопку M ученик не трогал: монтаж, маркер, регион, сохранение.
+    pub fn solve_cut_without_the_button(&mut self) {
         cut(&mut self.desk, self.talk, 1.6, (10.1, 12.0), 20.4);
         self.desk.apply(Action::AddMarker {
             pos: secs(1.6),
@@ -655,9 +682,6 @@ impl Class {
             to: secs(5.0),
             name: "вступление".into(),
         });
-        let track = self.desk.track(0);
-        self.act(Action::SetTrackMute { track, mute: true });
-        self.act(Action::SetTrackMute { track, mute: false });
         self.save();
     }
 

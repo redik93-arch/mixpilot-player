@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{changed, lesson, lesson_dir, parse, FakeDisk, LESSON};
+use common::{changed, lesson, lesson_dir, lesson_with_a_return, parse, FakeDisk, LESSON};
 use mixpilot_editor_core::{BandKind, EffectType};
 use mixpilot_editor_lesson::lesson::{
     effect_type_of, images_in, normalized, Anchor, AudioFormat, BandField, BandSel, Check, CheckKind,
@@ -900,6 +900,74 @@ fn broken_checks_are_refused_with_the_place() {
         &text,
         &["проверкам по готовому файлу (type: result) нужен блок render у урока"],
     );
+}
+
+#[test]
+fn a_check_can_wait_for_another_check_of_its_step() {
+    let text = lesson_with_a_return();
+    let lesson = parse(&text).unwrap();
+    let checks = &lesson.step("cut").unwrap().checks;
+    let released = checks.iter().find(|check| check.id == "released").unwrap();
+    assert_eq!(released.after.as_deref(), Some("pressed"));
+    // без поля after проверка никого не ждёт
+    assert!(checks
+        .iter()
+        .filter(|check| check.id != "released")
+        .all(|check| check.after.is_none()));
+
+    // ждать можно только проверку того же шага
+    refused(
+        &text.replacen("after: pressed", "after: one-item", 1),
+        &["шаг «cut»: проверка «released» ждёт проверку «one-item» (поле after), а выше в этом шаге такой нет"],
+    );
+    // и только ту, что стоит выше: ни себя, ни следующую
+    refused(
+        &text.replacen("after: pressed", "after: released", 1),
+        &[
+            "проверка «released» ждёт проверку «released»",
+            "выше в этом шаге такой нет",
+        ],
+    );
+    let swapped = text.replacen("        after: pressed\n", "", 1).replacen(
+        "      - id: pressed\n",
+        "      - id: pressed\n        after: released\n",
+        1,
+    );
+    assert!(swapped.contains("after: released"));
+    refused(
+        &swapped,
+        &[
+            "проверка «pressed» ждёт проверку «released»",
+            "выше в этом шаге такой нет",
+        ],
+    );
+    // проверку по готовому файлу не ждут: она считается только по кнопке
+    let after_render = changed(
+        "        equals: 0\n        severity: soft\n        message: Посылов с дорожки нет\n",
+        "        equals: 0\n        severity: soft\n        after: export-1\n        message: Посылов с дорожки нет\n",
+    );
+    refused(
+        &after_render,
+        &[
+            "шаг «export»: проверка «export-6» ждёт проверку «export-1» (поле after)",
+            "считается только по кнопке «Проверить»",
+        ],
+    );
+    // а проверка по готовому файлу ждать живую может
+    let render_after = changed(
+        "      - type: result\n        prop: lufs\n",
+        "      - type: result\n        after: export-1\n        prop: lufs\n",
+    );
+    refused(&render_after, &["считается только по кнопке «Проверить»"]);
+    let render_after = changed(
+        "      - type: render\n        prop: exists\n        message: Готовый файл собран\n",
+        "      - id: quiet\n        type: track\n        track: 1\n        prop: mute\n        equals: false\n        \
+         message: Дорожка звучит\n      - type: render\n        after: quiet\n        prop: exists\n        \
+         message: Готовый файл собран\n",
+    );
+    let lesson = parse(&render_after).unwrap();
+    let built = &lesson.step("export").unwrap().checks[1];
+    assert_eq!((built.when, built.after.as_deref()), (When::Check, Some("quiet")));
 }
 
 /// Урок с местом окна у первого шага.

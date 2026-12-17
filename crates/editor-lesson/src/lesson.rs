@@ -621,6 +621,10 @@ pub struct Check {
     /// Файл теории в папке `theory`, который объясняет эту проверку.
     pub theory: Option<String>,
     pub when: When,
+    /// Проверка этого же шага, после которой считается эта (поле `after`): пока та не выполнена,
+    /// эта ждёт. Так пишут «верни как было»: «M выключена обратно» ждёт «Кнопку M нажимали» и не
+    /// стоит выполненной, пока кнопку ещё не трогали.
+    pub after: Option<String>,
     pub cond: Cond,
     pub kind: CheckKind,
 }
@@ -1708,6 +1712,22 @@ impl Reader<'_> {
             if checks.iter().any(|other| other.id == check.id) {
                 return fail(format!("{place}: проверка «{}» встречается дважды", check.id));
             }
+            if let Some(first) = &check.after {
+                // ждать можно только проверку, которая стоит выше: так очередь не замкнётся
+                let Some(other) = checks.iter().find(|other| other.id == *first) else {
+                    return fail(format!(
+                        "{place}: проверка «{}» ждёт проверку «{first}» (поле after), а выше в этом шаге такой нет",
+                        check.id
+                    ));
+                };
+                if other.when != When::Live {
+                    return fail(format!(
+                        "{place}: проверка «{}» ждёт проверку «{first}» (поле after), а та считается только по \
+                         кнопке «Проверить»",
+                        check.id
+                    ));
+                }
+            }
             checks.push(check);
         }
         let quiz = match f.list("quiz")? {
@@ -1745,6 +1765,7 @@ impl Reader<'_> {
         let severity = f.choice("severity", Severity::parse, Severity::choices)?;
         let message = self.fill(shared, f.need_words("message")?)?;
         let theory = self.theory(shared, &place, f.words("theory")?)?;
+        let after = f.words("after")?;
 
         let mut when = When::Live;
         let mut cond = Cond::default();
@@ -2087,6 +2108,7 @@ impl Reader<'_> {
             message,
             theory,
             when,
+            after,
             cond,
             kind,
         })
