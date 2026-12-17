@@ -4,21 +4,45 @@
 //! Пики приходят от плеера по мере того, как звук уходит в звуковую карту
 //! (`Player::take_levels`). Шкала, столбики и цифры пиков общие с окном ученика: они живут в
 //! `mixpilot_ui::meters` и видны здесь под прежними именами.
+//!
+//! Тем же путём приходят показания эффектов дорожек: уровень, по которому работает гейт,
+//! компрессор, де-эссер или лимитер, и на сколько он сейчас убавляет звук. Их рисует окно
+//! эффектов.
 
 pub use mixpilot_ui::meters::*;
 
 use crate::editor::Editor;
 use egui::{Align2, FontId, Rect, Role, Sense, Ui, WidgetInfo};
-use mixpilot_editor_audio::Levels;
-use mixpilot_editor_core::TrackId;
+use mixpilot_editor_audio::{FxMeter, Levels, METER_SILENT_DB};
+use mixpilot_editor_core::{EffectId, TrackId};
 use std::collections::HashMap;
 use std::time::Instant;
+
+/// Как быстро отпускает показанное ослабление эффекта, дБ в секунду: вверх оно прыгает сразу,
+/// вниз идёт плавно, чтобы короткое сжатие успели увидеть.
+pub const FX_RELEASE_DB_PER_SEC: f32 = 30.0;
+/// Уровень эффекта ниже этого с экрана ушёл: показания забываются.
+const FX_GONE_DB: f32 = -120.0;
+/// Сколько секунд показания последнего сыгранного отрезка считаются показаниями «сейчас»: звук
+/// приходит отрезками, и между ними проходит несколько кадров.
+pub const FX_FRESH_SEC: f32 = 0.15;
+
+/// Показания одного эффекта: удержанные (вверх сразу, вниз плавно) и последнего отрезка как есть.
+#[derive(Clone, Copy, Debug, Default)]
+struct FxShown {
+    held: FxMeter,
+    now: FxMeter,
+    /// Сколько секунд назад пришёл последний отрезок.
+    age: f32,
+}
 
 /// Индикаторы всех дорожек и мастера.
 #[derive(Default)]
 pub struct Meters {
     tracks: HashMap<TrackId, [Channel; 2]>,
     master: [Channel; 2],
+    /// Показания эффектов, через которые недавно шёл звук.
+    effects: HashMap<EffectId, FxShown>,
     last: Option<Instant>,
 }
 
@@ -33,6 +57,14 @@ impl Meters {
         for channel in self.tracks.values_mut().flatten().chain(&mut self.master) {
             channel.fall(passed);
         }
+        for shown in self.effects.values_mut() {
+            let held = &mut shown.held;
+            held.level_db = (held.level_db - FALL_DB_PER_SEC * passed).max(METER_SILENT_DB);
+            held.reduction_db = (held.reduction_db - FX_RELEASE_DB_PER_SEC * passed).max(0.0);
+            shown.age += passed;
+        }
+        self.effects
+            .retain(|_, shown| shown.held.level_db > FX_GONE_DB || shown.held.reduction_db > 0.0);
         let Some(levels) = levels else {
             return;
         };
@@ -41,8 +73,30 @@ impl Meters {
             channels[0].raise(peak[0]);
             channels[1].raise(peak[1]);
         }
+        for (id, meter) in levels.effects() {
+            let shown = self.effects.entry(*id).or_default();
+            shown.held.merge(meter);
+            shown.now = *meter;
+            shown.age = 0.0;
+        }
         self.master[0].raise(levels.master[0]);
         self.master[1].raise(levels.master[1]);
+    }
+
+    /// Показания эффекта для глаза: уровень, по которому он работает, и на сколько он убавляет
+    /// звук. Вверх они прыгают сразу, вниз идут плавно, как столбик индикатора. `None` — звук
+    /// через него не идёт (или давно не шёл).
+    pub fn effect(&self, id: EffectId) -> Option<FxMeter> {
+        self.effects.get(&id).map(|shown| shown.held)
+    }
+
+    /// Показания эффекта за последний сыгранный отрезок, как есть, без плавного отпускания: для
+    /// гейта, который открывается и закрывается сразу. `None` — звук через эффект сейчас не идёт.
+    pub fn effect_now(&self, id: EffectId) -> Option<FxMeter> {
+        self.effects
+            .get(&id)
+            .filter(|shown| shown.age <= FX_FRESH_SEC)
+            .map(|shown| shown.now)
     }
 
     /// Индикатор дорожки: левый и правый канал после её громкости и панорамы.
@@ -83,11 +137,13 @@ impl Meters {
 
     /// Какой-то столбик ещё не опустился до конца: окну нужно рисовать дальше.
     pub fn moving(&self) -> bool {
-        self.tracks
-            .values()
-            .flatten()
-            .chain(&self.master)
-            .any(|c| c.level_db > f32::NEG_INFINITY)
+        !self.effects.is_empty()
+            || self
+                .tracks
+                .values()
+                .flatten()
+                .chain(&self.master)
+                .any(|c| c.level_db > f32::NEG_INFINITY)
     }
 }
 
@@ -175,5 +231,61 @@ mod tests {
         // дорожки, которой не стало, нет и в индикаторах
         meters.retain(|_| false);
         assert_eq!(meters.track(TrackId(7)), [Channel::default(); 2]);
+    }
+
+    #[test]
+    fn an_effect_meter_jumps_up_and_lets_go_slowly() {
+        let mut meters = Meters::default();
+        let start = Instant::now();
+        assert_eq!(meters.effect(EffectId(3)), None);
+        let mut levels = Levels::default();
+        levels.add_effect(
+            EffectId(3),
+            FxMeter {
+                level_db: -12.0,
+                reduction_db: 9.0,
+            },
+        );
+        meters.feed(Some(&levels), start);
+        let shown = meters.effect(EffectId(3)).unwrap();
+        assert_eq!((shown.level_db, shown.reduction_db), (-12.0, 9.0));
+        assert_eq!(meters.effect_now(EffectId(3)), Some(shown));
+        assert!(meters.moving());
+        // звук стал тише: показания не прыгают вниз, а отпускают
+        let mut soft = Levels::default();
+        soft.add_effect(
+            EffectId(3),
+            FxMeter {
+                level_db: -40.0,
+                reduction_db: 0.0,
+            },
+        );
+        meters.feed(Some(&soft), start + Duration::from_millis(100));
+        let shown = meters.effect(EffectId(3)).unwrap();
+        assert!((shown.level_db + 14.4).abs() < 0.01, "{shown:?}");
+        assert!((shown.reduction_db - 6.0).abs() < 0.01, "{shown:?}");
+        // а показания «сейчас» — как есть: гейт закрылся или открылся в этот же миг
+        let now = meters.effect_now(EffectId(3)).unwrap();
+        assert_eq!((now.level_db, now.reduction_db), (-40.0, 0.0));
+        // громче и сильнее — сразу
+        meters.feed(Some(&levels), start + Duration::from_millis(120));
+        assert_eq!(meters.effect(EffectId(3)).unwrap().reduction_db, 9.0);
+        // между отрезками звука проходит несколько кадров: «сейчас» держится на последнем отрезке
+        meters.feed(None, start + Duration::from_millis(220));
+        assert_eq!(meters.effect_now(EffectId(3)).unwrap().reduction_db, 9.0);
+        // звук кончился: «сейчас» показаний нет, сжатие отпускает за треть секунды, уровень уходит
+        // со шкалы, и показаний нет совсем
+        meters.feed(None, start + Duration::from_millis(520));
+        assert_eq!(meters.effect_now(EffectId(3)), None);
+        let shown = meters.effect(EffectId(3)).unwrap();
+        assert_eq!(shown.reduction_db, 0.0);
+        assert!((shown.level_db + 21.6).abs() < 0.01, "{shown:?}");
+        meters.feed(None, start + Duration::from_secs(6));
+        assert_eq!(meters.effect(EffectId(3)), None);
+        assert!(!meters.moving());
+        // другой проект — показаний нет
+        meters.feed(Some(&levels), start + Duration::from_secs(7));
+        meters.clear();
+        assert_eq!(meters.effect(EffectId(3)), None);
     }
 }

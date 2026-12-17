@@ -1292,12 +1292,17 @@ fn an_effect_check_reads_what_to_look_at() {
     // чего в редакторе нет, урок читает, но не считает
     for (fields, why) in [
         (
-            "        name: Компрессор\n",
-            "эффекта «Компрессор» в редакторе нет",
+            "        name: Хорус\n",
+            "эффекта «Хорус» в редакторе нет: есть эквалайзер, шумоподавление, гейт, компрессор, де-эссер, \
+             лимитер и ревербератор",
         ),
         (
-            "        name: EQ\n        prop: position\n        before: Компрессор\n",
-            "эффекта «Компрессор»",
+            "        name: EQ\n        prop: position\n        before: Хорус\n",
+            "эффекта «Хорус»",
+        ),
+        (
+            "        name: ReaVerbate\n        prop: param\n        param: Room size\n",
+            "у эффекта «Ревербератор» в редакторе нет параметра «Room size»",
         ),
         (
             "        name: Gate\n        prop: param\n        param: Ratio\n",
@@ -1381,7 +1386,22 @@ fn effects_are_known_by_the_words_lessons_name_them_with() {
         // гейт против шума — гейт
         ("Noise Gate", Some(EffectType::Gate)),
         ("гейт", Some(EffectType::Gate)),
-        ("Компрессор", None),
+        ("ReaComp", Some(EffectType::Compressor)),
+        ("VST: ReaXcomp (Cockos)", Some(EffectType::Compressor)),
+        ("Компрессор", Some(EffectType::Compressor)),
+        ("ReaLimit", Some(EffectType::Limiter)),
+        ("JS: Master Limiter", Some(EffectType::Limiter)),
+        ("лимитер", Some(EffectType::Limiter)),
+        ("De-esser", Some(EffectType::DeEsser)),
+        ("JS: Liteon/deesser", Some(EffectType::DeEsser)),
+        // де-эссер, сделанный компрессором, — де-эссер
+        ("De-Esser (compressor)", Some(EffectType::DeEsser)),
+        ("де-эссер", Some(EffectType::DeEsser)),
+        ("ReaVerbate", Some(EffectType::Reverb)),
+        ("Reverb", Some(EffectType::Reverb)),
+        ("ревербератор", Some(EffectType::Reverb)),
+        ("Хорус", None),
+        ("Delay", None),
         ("  ", None),
     ] {
         assert_eq!(effect_type_of(name), kind, "{name}");

@@ -285,8 +285,10 @@ impl BandSel {
 
 /// Эффект редактора, который проверка ищет по имени. Уроки называют эффекты по-своему, часто
 /// именами эффектов REAPER: эквалайзер узнаётся по «eq» и «эквал», шумоподавление — по «fir»,
-/// «denois», «noise» и «шум», гейт — по «gate» и «гейт», а любой эффект — по части своего
-/// названия в редакторе, русского или английского. `None` — такого эффекта в редакторе нет.
+/// «denois», «noise» и «шум», гейт — по «gate» и «гейт», де-эссер — по «de-ess», «deess» и
+/// «де-эсс», компрессор — по «comp» и «компрес», лимитер — по «limit» и «лимит», ревербератор —
+/// по «verb» и «реверб», а любой эффект — по части своего названия в редакторе, русского или
+/// английского. `None` — такого эффекта в редакторе нет.
 pub fn effect_type_of(name: &str) -> Option<EffectType> {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
@@ -297,11 +299,24 @@ pub fn effect_type_of(name: &str) -> Option<EffectType> {
     if says(&["gate", "гейт"]) {
         return Some(EffectType::Gate);
     }
+    // де-эссер раньше остальных: его называют и «de-esser (compressor)»
+    if says(&["de-ess", "deess", "de ess", "де-эсс", "деэсс", "де эсс"]) {
+        return Some(EffectType::DeEsser);
+    }
     if says(&["eq", "эквал"]) {
         return Some(EffectType::Equalizer);
     }
     if says(&["fir", "denois", "noise", "шум"]) {
         return Some(EffectType::Denoise);
+    }
+    if says(&["comp", "компрес"]) {
+        return Some(EffectType::Compressor);
+    }
+    if says(&["limit", "лимит"]) {
+        return Some(EffectType::Limiter);
+    }
+    if says(&["verb", "реверб"]) {
+        return Some(EffectType::Reverb);
     }
     EffectType::ALL.into_iter().find(|kind| {
         kind.title().to_lowercase().contains(&name) || kind.english().to_lowercase().contains(&name)
@@ -323,7 +338,8 @@ pub fn find_param<'a>(params: &'a [Param], name: &str) -> Option<&'a Param> {
         })
 }
 
-const EFFECTS_THERE: &str = "есть эквалайзер, шумоподавление и гейт";
+const EFFECTS_THERE: &str =
+    "есть эквалайзер, шумоподавление, гейт, компрессор, де-эссер, лимитер и ревербератор";
 
 named!(
     /// Что проверка читает у огибающей: число точек, громкость каждой точки, размах громкости.

@@ -7,7 +7,9 @@
 //!
 //! Пуск, стоп и перемотка начинают новую «эпоху»: очередь сбрасывается, звук считается с нового
 //! места. Чтобы на стыке не щёлкало, старый звук сводится к нулю за несколько миллисекунд, а
-//! новый так же плавно нарастает.
+//! новый так же плавно нарастает. Эффекты дорожек с нового места разгоняются на звуке перед ним,
+//! но хвост ревербератора — не дольше полсекунды (быстрый пуск сведения): иначе пуск и каждый
+//! оборот повтора ждали бы, пока просчитаются секунды звука.
 //!
 //! Правка проекта звук не прерывает: следующий блок считается уже по новому проекту, а на стыке
 //! прежнее состояние плавно переходит в новое. Слышно правку через то время, на которое очередь
@@ -366,7 +368,7 @@ impl Player {
         self.change(|control, _| {
             control.playing = true;
             control.start = start;
-            control.stops_at_end = from < control.project.end();
+            control.stops_at_end = from < control.project.sound_end();
             control.epoch += 1;
         });
     }
@@ -421,7 +423,7 @@ impl Player {
                 self.position(&control),
                 control.playing,
                 control.stops_at_end,
-                control.project.end(),
+                control.project.sound_end(),
                 control.looping,
             )
         };
@@ -507,6 +509,8 @@ fn run(
 ) {
     let mut mixer = Mixer::new(rate);
     mixer.set_metering(true);
+    // пуск и перескок повтора не ждут, пока разгонится долгий ревербератор
+    mixer.set_quick_start(true);
     let mut block = vec![0.0f32; BLOCK * 2];
     let mut before = vec![0.0f32; BLOCK * 2];
     let fade = fade_frames(rate);
@@ -542,7 +546,7 @@ fn run(
                         // несколько правок между блоками: переход идёт от того, что звучало
                         previous.get_or_insert((old_project, old_bank));
                     }
-                    end = project.end().to_frames_ceil(rate);
+                    end = project.sound_end().to_frames_ceil(rate);
                 }
                 if control.epoch != epoch {
                     epoch = control.epoch;

@@ -1,9 +1,10 @@
-//! Эффекты дорожки в проекте: цепочка, настройки, обход, отпечаток шума и файл проекта.
+//! Эффекты дорожки в проекте: цепочка, настройки, обход, отпечаток шума, хвост ревербератора и
+//! файл проекта.
 
 use mixpilot_editor_core::effect::{BAND_GAIN_MAX_DB, FREQ_MAX, FREQ_MIN, WIDTH_MIN};
 use mixpilot_editor_core::{
-    file, Action, ActionError, Band, BandKind, Denoise, EffectId, EffectKind, EffectType, Equalizer, Gate,
-    NoiseProfile, Project, Time, TrackId,
+    file, Action, ActionError, Band, BandKind, Compressor, DeEsser, Denoise, EffectId, EffectKind,
+    EffectType, Equalizer, Gate, Limiter, NoiseProfile, Project, Reverb, ReverbKind, Time, TrackId,
 };
 use std::path::Path;
 
@@ -578,4 +579,487 @@ fn the_bands_of_an_equalizer_are_told_apart_in_its_description() {
         eq.describe(),
         "ФВЧ 100 Гц; Полоса 400 Гц −4,0 дБ, 1,00 окт; Вырез 2,5 кГц, 0,10 окт"
     );
+}
+
+// ---------------------------------------------------------------- компрессор, де-эссер, лимитер, ревербератор
+
+fn shown(project: &Project, track: TrackId, index: usize) -> Vec<(&'static str, &'static str, String)> {
+    project.track(track).unwrap().fx[index]
+        .kind
+        .params()
+        .into_iter()
+        .map(|p| (p.name, p.english, p.text))
+        .collect()
+}
+
+#[test]
+fn the_menu_lists_seven_effects_in_the_order_of_a_voice_chain() {
+    assert_eq!(
+        EffectType::ALL.map(EffectType::title),
+        [
+            "Эквалайзер",
+            "Шумоподавление",
+            "Гейт",
+            "Компрессор",
+            "Де-эссер",
+            "Лимитер",
+            "Ревербератор"
+        ]
+    );
+    for kind in EffectType::ALL {
+        assert_eq!(kind.fresh().kind(), kind);
+        assert!(!kind.hint().is_empty() && !kind.english().is_empty());
+        // обычные настройки уже в своих пределах
+        assert_eq!(kind.fresh().clamped().unwrap(), kind.fresh());
+    }
+}
+
+#[test]
+fn the_new_effects_show_their_settings_with_units() {
+    let (mut project, track) = with_track();
+    for kind in [
+        EffectType::Compressor,
+        EffectType::DeEsser,
+        EffectType::Limiter,
+        EffectType::Reverb,
+    ] {
+        add(&mut project, track, kind, None);
+    }
+    let text = |index: usize| -> Vec<(&'static str, &'static str, String)> { shown(&project, track, index) };
+    let line = |name: &'static str, english: &'static str, value: &str| (name, english, value.to_string());
+    assert_eq!(
+        text(0),
+        [
+            line("Порог", "Threshold", "−18,0 дБ"),
+            line("Отношение", "Ratio", "3:1"),
+            line("Атака", "Attack", "10 мс"),
+            line("Восстановление", "Release", "120 мс"),
+            line("Колено", "Knee", "+6,0 дБ"),
+            line("Усиление", "Makeup gain", "0,0 дБ"),
+        ]
+    );
+    assert_eq!(
+        text(1),
+        [
+            line("Частота", "Frequency", "6 кГц"),
+            line("Порог", "Threshold", "−30,0 дБ"),
+            line("Глубина", "Range", "+10,0 дБ"),
+        ]
+    );
+    assert_eq!(
+        text(2),
+        [
+            line("Усиление", "Gain", "0,0 дБ"),
+            line("Потолок", "Ceiling", "−1,0 дБ"),
+            line("Восстановление", "Release", "100 мс"),
+        ]
+    );
+    assert_eq!(
+        text(3),
+        [
+            line("Вид", "Type", "Зал"),
+            line("Время", "Decay time", "2,2 с"),
+            line("Предзадержка", "Pre-delay", "25 мс"),
+            line("Срез низа", "Low cut", "120 Гц"),
+            line("Затухание верхов", "High damping", "5 кГц"),
+            line("Доля", "Mix", "20 %"),
+        ]
+    );
+    // числа параметров — в тех же единицах, что написаны: доля в процентах, время в секундах
+    let reverb = project.track(track).unwrap().fx[3].kind.params();
+    assert!(reverb[0].value.is_nan());
+    assert!((reverb[1].value - 2.2).abs() < 1e-6);
+    assert!((reverb[5].value - 20.0).abs() < 1e-4);
+    let comp = project.track(track).unwrap().fx[0].kind.params();
+    assert_eq!(comp[1].value, 3.0);
+
+    // и одной строкой, для решения преподавателя словами
+    let said: Vec<String> = project
+        .track(track)
+        .unwrap()
+        .fx
+        .iter()
+        .map(|e| e.kind.describe())
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "порог −18,0 дБ, отношение 3:1, атака 10 мс, восстановление 120 мс",
+            "вокруг 6 кГц, порог −30,0 дБ, глубина 10,0 дБ",
+            "потолок −1,0 дБ",
+            "зал, время 2,2 с, доля 20 %",
+        ]
+    );
+    let loud = EffectKind::Compressor(Compressor {
+        ratio: 2.5,
+        makeup_db: 4.0,
+        ..Compressor::default()
+    });
+    assert_eq!(
+        loud.describe(),
+        "порог −18,0 дБ, отношение 2,5:1, атака 10 мс, восстановление 120 мс, усиление +4,0 дБ"
+    );
+    let pushed = EffectKind::Limiter(Limiter {
+        gain_db: 6.0,
+        ..Limiter::default()
+    });
+    assert_eq!(pushed.describe(), "потолок −1,0 дБ, усиление +6,0 дБ");
+}
+
+#[test]
+fn the_compressor_curve_bends_at_the_threshold() {
+    let hard = Compressor {
+        threshold_db: -20.0,
+        ratio: 4.0,
+        knee_db: 0.0,
+        ..Compressor::default()
+    };
+    // ниже порога не трогает, выше — оставляет четверть превышения
+    assert_eq!(hard.reduction_db(-30.0), 0.0);
+    assert_eq!(hard.reduction_db(-20.0), 0.0);
+    assert!((hard.reduction_db(-8.0) + 9.0).abs() < 1e-5);
+    assert!((hard.output_db(0.0) + 15.0).abs() < 1e-5);
+    // колено: переход плавный, на пороге уже немного убавляет, за коленом совпадает с изломом
+    let soft = Compressor {
+        knee_db: 12.0,
+        ..hard
+    };
+    assert_eq!(soft.reduction_db(-26.0), 0.0);
+    assert!((soft.reduction_db(-20.0) + 0.75 * 36.0 / 24.0).abs() < 1e-5);
+    assert!((soft.reduction_db(-14.0) - hard.reduction_db(-14.0)).abs() < 1e-5);
+    let mut last = 0.0;
+    for step in 0..=600 {
+        let now = soft.reduction_db(-60.0 + step as f32 * 0.1);
+        assert!(now <= last + 1e-6, "кривая идёт только вниз");
+        last = now;
+    }
+    // отношение 1:1 ничего не сжимает, усиление поднимает всю кривую
+    let flat = Compressor {
+        ratio: 1.0,
+        makeup_db: 5.0,
+        ..hard
+    };
+    assert_eq!(flat.reduction_db(0.0), 0.0);
+    assert_eq!(flat.output_db(-10.0), -5.0);
+}
+
+#[test]
+fn settings_of_the_new_effects_stay_inside_their_limits() {
+    let (mut project, track) = with_track();
+    let comp = add(&mut project, track, EffectType::Compressor, None);
+    let deesser = add(&mut project, track, EffectType::DeEsser, None);
+    let limiter = add(&mut project, track, EffectType::Limiter, None);
+    let reverb = add(&mut project, track, EffectType::Reverb, None);
+    apply(
+        &mut project,
+        Action::SetCompressor {
+            track,
+            effect: comp,
+            compressor: Compressor {
+                threshold_db: -200.0,
+                ratio: 0.2,
+                attack_ms: 0.0,
+                release_ms: 1.0,
+                knee_db: 90.0,
+                makeup_db: 60.0,
+            },
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetDeEsser {
+            track,
+            effect: deesser,
+            deesser: DeEsser {
+                freq: 100.0,
+                threshold_db: 12.0,
+                range_db: 90.0,
+            },
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetLimiter {
+            track,
+            effect: limiter,
+            limiter: Limiter {
+                gain_db: -6.0,
+                ceiling_db: 3.0,
+                release_ms: 0.0,
+            },
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetReverb {
+            track,
+            effect: reverb,
+            reverb: Reverb {
+                kind: ReverbKind::Plate,
+                decay_sec: 60.0,
+                predelay_ms: -5.0,
+                low_cut_hz: 5.0,
+                damping_hz: 100.0,
+                mix: 2.0,
+            },
+        },
+    );
+    let kinds: Vec<EffectKind> = project
+        .track(track)
+        .unwrap()
+        .fx
+        .iter()
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            EffectKind::Compressor(Compressor {
+                threshold_db: -60.0,
+                ratio: 1.0,
+                attack_ms: 0.1,
+                release_ms: 10.0,
+                knee_db: 24.0,
+                makeup_db: 24.0,
+            }),
+            EffectKind::DeEsser(DeEsser {
+                freq: 2000.0,
+                threshold_db: 0.0,
+                range_db: 24.0,
+            }),
+            EffectKind::Limiter(Limiter {
+                gain_db: 0.0,
+                ceiling_db: 0.0,
+                release_ms: 10.0,
+            }),
+            EffectKind::Reverb(Reverb {
+                kind: ReverbKind::Plate,
+                decay_sec: 10.0,
+                predelay_ms: 0.0,
+                low_cut_hz: 20.0,
+                damping_hz: 1000.0,
+                mix: 1.0,
+            }),
+        ]
+    );
+
+    // настройки одного эффекта другому не подходят
+    let wrong = [
+        Action::SetCompressor {
+            track,
+            effect: limiter,
+            compressor: Compressor::default(),
+        },
+        Action::SetDeEsser {
+            track,
+            effect: comp,
+            deesser: DeEsser::default(),
+        },
+        Action::SetLimiter {
+            track,
+            effect: reverb,
+            limiter: Limiter::default(),
+        },
+        Action::SetReverb {
+            track,
+            effect: deesser,
+            reverb: Reverb::default(),
+        },
+    ];
+    for action in wrong {
+        assert!(matches!(fails(&project, action), ActionError::Invalid(_)));
+    }
+    // и нечисло не проходит
+    assert!(matches!(
+        fails(
+            &project,
+            Action::SetCompressor {
+                track,
+                effect: comp,
+                compressor: Compressor {
+                    ratio: f32::NAN,
+                    ..Compressor::default()
+                },
+            }
+        ),
+        ActionError::Invalid(_)
+    ));
+    assert!(matches!(
+        fails(
+            &project,
+            Action::SetReverb {
+                track,
+                effect: reverb,
+                reverb: Reverb {
+                    mix: f32::NAN,
+                    ..Reverb::default()
+                },
+            }
+        ),
+        ActionError::Invalid(_)
+    ));
+    // у каждой настройки своё имя в журнале и в отмене
+    let names = [
+        (
+            Action::SetCompressor {
+                track,
+                effect: comp,
+                compressor: Compressor::default(),
+            },
+            "compressor",
+            "Настройка компрессора",
+        ),
+        (
+            Action::SetDeEsser {
+                track,
+                effect: deesser,
+                deesser: DeEsser::default(),
+            },
+            "de-esser",
+            "Настройка де-эссера",
+        ),
+        (
+            Action::SetLimiter {
+                track,
+                effect: limiter,
+                limiter: Limiter::default(),
+            },
+            "limiter",
+            "Настройка лимитера",
+        ),
+        (
+            Action::SetReverb {
+                track,
+                effect: reverb,
+                reverb: Reverb::default(),
+            },
+            "reverb",
+            "Настройка ревербератора",
+        ),
+    ];
+    for (action, code, label) in names {
+        assert_eq!((action.code(), action.label()), (code, label));
+    }
+}
+
+#[test]
+fn each_reverb_kind_has_its_usual_settings_and_keeps_the_mix() {
+    assert_eq!(Reverb::default(), ReverbKind::Hall.usual());
+    for kind in ReverbKind::ALL {
+        let usual = kind.usual();
+        assert_eq!(usual.kind, kind);
+        assert_eq!(usual.clamped().unwrap(), usual);
+    }
+    // комната короче зала, пластина ярче обоих
+    let (room, hall, plate) = (
+        ReverbKind::Room.usual(),
+        ReverbKind::Hall.usual(),
+        ReverbKind::Plate.usual(),
+    );
+    assert!(room.decay_sec < plate.decay_sec && plate.decay_sec < hall.decay_sec);
+    assert!(plate.damping_hz > room.damping_hz && room.damping_hz > hall.damping_hz);
+    // смена вида ставит его обычные настройки, а долю отзвука оставляет
+    let mine = Reverb {
+        decay_sec: 4.0,
+        mix: 0.35,
+        ..hall
+    };
+    assert_eq!(mine.of_kind(ReverbKind::Room), Reverb { mix: 0.35, ..room });
+    // хвост: предзадержка, время затухания и десятая секунды
+    assert_eq!(hall.tail(), Time::from_millis(2200 + 25 + 100));
+}
+
+#[test]
+fn a_reverb_makes_the_project_sound_longer_than_its_tape() {
+    let (mut project, track) = with_track();
+    // пустая дорожка с ревербератором не звучит
+    let reverb = add(&mut project, track, EffectType::Reverb, None);
+    assert_eq!(project.sound_end(), Time::ZERO);
+    apply(
+        &mut project,
+        Action::ImportFile {
+            path: "/записи/голос.wav".into(),
+            sample_rate: RATE,
+            channels: 1,
+            frames: 3 * u64::from(RATE),
+            track: Some(track),
+            pos: Time::from_secs(1),
+        },
+    );
+    let tail = Reverb::default().tail();
+    assert_eq!(project.end(), Time::from_secs(4));
+    assert_eq!(project.track(track).unwrap().tail(), tail);
+    assert_eq!(project.sound_end(), Time::from_secs(4) + tail);
+    // компрессор хвоста не даёт, второй ревербератор добавляет свой
+    add(&mut project, track, EffectType::Compressor, None);
+    assert_eq!(project.sound_end(), Time::from_secs(4) + tail);
+    let second = apply(
+        &mut project,
+        Action::AddEffect {
+            track,
+            effect: EffectKind::Reverb(ReverbKind::Room.usual()),
+            index: None,
+        },
+    )
+    .effect
+    .unwrap();
+    assert_eq!(
+        project.sound_end(),
+        Time::from_secs(4) + tail + ReverbKind::Room.usual().tail()
+    );
+    // ревербератор в обходе не звучит
+    for effect in [reverb, second] {
+        apply(
+            &mut project,
+            Action::SetEffectEnabled {
+                track,
+                effect,
+                enabled: false,
+            },
+        );
+    }
+    assert_eq!(project.sound_end(), project.end());
+}
+
+#[test]
+fn a_project_with_the_new_effects_is_written_as_format_two() {
+    let dir = Path::new("/проекты");
+    let (mut project, track) = with_track();
+    add(&mut project, track, EffectType::Equalizer, None);
+    add(&mut project, track, EffectType::Gate, None);
+    // без новых эффектов формат прежний: такой проект открывает и прежняя версия редактора
+    let old = file::to_text(&project, dir);
+    assert!(old.contains("\"version\": 1,"), "{old}");
+
+    add(&mut project, track, EffectType::Compressor, None);
+    add(&mut project, track, EffectType::DeEsser, None);
+    add(&mut project, track, EffectType::Limiter, None);
+    let reverb = add(&mut project, track, EffectType::Reverb, None);
+    apply(
+        &mut project,
+        Action::SetReverb {
+            track,
+            effect: reverb,
+            reverb: ReverbKind::Plate.usual(),
+        },
+    );
+    let text = file::to_text(&project, dir);
+    assert!(text.contains("\"version\": 2,"), "{text}");
+    for kind in ["compressor", "de-esser", "limiter", "reverb"] {
+        assert!(text.contains(&format!("\"type\": \"{kind}\"")), "{kind}: {text}");
+    }
+    // вид ревербератора записан словом в своём поле: слово type занято видом эффекта
+    assert!(text.contains("\"space\": \"plate\""), "{text}");
+    assert!(text.contains("\"decaySec\": 1.5"), "{text}");
+    assert_eq!(file::from_text(&text, dir).unwrap(), project);
+    // оба формата читаются
+    assert!(file::from_text(&old, dir).is_ok());
+
+    // настройки вне пределов в файле — файл не открывается
+    let broken = text.replace("\"decaySec\": 1.5", "\"decaySec\": 500.0");
+    assert_ne!(broken, text);
+    assert!(file::from_text(&broken, dir).is_err());
+    // незнакомый вид помещения — тоже
+    let unknown = text.replace("\"space\": \"plate\"", "\"space\": \"cave\"");
+    assert!(file::from_text(&unknown, dir).is_err());
 }

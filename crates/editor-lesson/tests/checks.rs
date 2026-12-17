@@ -1371,6 +1371,152 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
 }
 
 #[test]
+fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects() {
+    let (mut desk, _) = Desk::with_talk();
+    let track = desk.track(0);
+    let comp = add_effect(&mut desk, EffectType::Compressor);
+    let deesser = add_effect(&mut desk, EffectType::DeEsser);
+    let reverb = add_effect(&mut desk, EffectType::Reverb);
+    let limiter = add_effect(&mut desk, EffectType::Limiter);
+    // по именам из REAPER и по своим
+    for (name, title) in [
+        ("ReaComp", "Компрессор"),
+        ("компрессор", "Компрессор"),
+        ("De-esser", "Де-эссер"),
+        ("ReaVerbate", "Ревербератор"),
+        ("ReaLimit", "Лимитер"),
+    ] {
+        assert_eq!(
+            desk.see(&format!("type: fx, track: 1, name: {name}")),
+            yes(title),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: ReaComp, prop: position, before: ReaLimit"),
+        yes("Компрессор 1-й, Лимитер 4-й")
+    );
+    assert_eq!(
+        desk.see("type: track, track: 1, prop: fxCount, equals: 4"),
+        yes("4")
+    );
+
+    // параметры пишутся со своими единицами: дБ, отношение числом, мс, Гц, секунды, проценты
+    let threshold =
+        desk.verdict("type: fx, track: 1, name: ReaComp, prop: param, param: Thresh, min: -24, max: -12");
+    assert_eq!(
+        (threshold.ok, threshold.value.as_str(), threshold.detail.as_str()),
+        (Some(true), "Порог: −18,0 дБ", "от −24,0 дБ до −12,0 дБ")
+    );
+    let ratio = desk.verdict("type: fx, track: 1, name: ReaComp, prop: param, param: Ratio, min: 2, max: 4");
+    assert_eq!(
+        (ratio.ok, ratio.value.as_str(), ratio.detail.as_str()),
+        (Some(true), "Отношение: 3:1", "от 2 до 4")
+    );
+    desk.apply(Action::SetCompressor {
+        track,
+        effect: comp,
+        compressor: mixpilot_editor_core::Compressor {
+            ratio: 8.0,
+            attack_ms: 2.5,
+            ..Default::default()
+        },
+    });
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: ReaComp, prop: param, param: Ratio, min: 2, max: 4"),
+        no("Отношение: 8:1")
+    );
+    let attack = desk.verdict("type: fx, track: 1, name: компрессор, prop: param, param: Атака, max: 5");
+    assert_eq!(
+        (attack.ok, attack.value.as_str(), attack.detail.as_str()),
+        (Some(true), "Атака: 2,5 мс", "не больше 5,0 мс")
+    );
+    let freq = desk
+        .verdict("type: fx, track: 1, name: de-esser, prop: param, param: Frequency, min: 4000, max: 9000");
+    assert_eq!(
+        (freq.ok, freq.value.as_str(), freq.detail.as_str()),
+        (Some(true), "Частота: 6 кГц", "от 4,0 кГц до 9,0 кГц")
+    );
+    desk.apply(Action::SetDeEsser {
+        track,
+        effect: deesser,
+        deesser: mixpilot_editor_core::DeEsser {
+            range_db: 4.0,
+            ..Default::default()
+        },
+    });
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: де-эссер, prop: param, param: Глубина, min: 6"),
+        no("Глубина: +4,0 дБ")
+    );
+    let ceiling = desk.verdict("type: fx, track: 1, name: ReaLimit, prop: param, param: Ceiling, max: -1");
+    assert_eq!(
+        (ceiling.ok, ceiling.value.as_str(), ceiling.detail.as_str()),
+        (Some(true), "Потолок: −1,0 дБ", "не больше −1,0 дБ")
+    );
+    desk.apply(Action::SetLimiter {
+        track,
+        effect: limiter,
+        limiter: mixpilot_editor_core::Limiter {
+            ceiling_db: -0.3,
+            ..Default::default()
+        },
+    });
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: лимитер, prop: param, param: Потолок, max: -1"),
+        no("Потолок: −0,3 дБ")
+    );
+
+    // ревербератор: вид словами, время в секундах, доля в процентах
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: Reverb, prop: param, param: Type, matches: \"зал|hall\""),
+        yes("Вид: Зал")
+    );
+    let decay = desk.verdict("type: fx, track: 1, name: Reverb, prop: param, param: Decay, min: 1, max: 2");
+    assert_eq!(
+        (decay.ok, decay.value.as_str(), decay.detail.as_str()),
+        (Some(false), "Время: 2,2 с", "от 1,00 с до 2,00 с")
+    );
+    let mix = desk.verdict("type: fx, track: 1, name: ревербератор, prop: param, param: Доля, max: 30");
+    assert_eq!(
+        (mix.ok, mix.value.as_str(), mix.detail.as_str()),
+        (Some(true), "Доля: 20 %", "не больше 30 %")
+    );
+    let low_cut = desk.verdict("type: fx, track: 1, name: Reverb, prop: param, param: Low cut, min: 80");
+    assert_eq!(
+        (low_cut.ok, low_cut.value.as_str(), low_cut.detail.as_str()),
+        (Some(true), "Срез низа: 120 Гц", "не меньше 80 Гц")
+    );
+    // как у преподавателя
+    desk.keep_as_reference();
+    desk.apply(Action::SetReverb {
+        track,
+        effect: reverb,
+        reverb: mixpilot_editor_core::Reverb {
+            decay_sec: 3.5,
+            mix: 0.4,
+            ..mixpilot_editor_core::ReverbKind::Plate.usual()
+        },
+    });
+    let near =
+        desk.verdict("type: fx, track: 1, name: Reverb, prop: param, param: Mix, near: ref, tolerance: 10");
+    assert_eq!(
+        (near.ok, near.value.as_str(), near.detail.as_str()),
+        (Some(false), "Доля: 40 %", "±10 % от эталона (20 %)")
+    );
+    let near = desk
+        .verdict("type: fx, track: 1, name: Reverb, prop: param, param: Время, near: ref, tolerance: 0.5");
+    assert_eq!(
+        (near.ok, near.value.as_str(), near.detail.as_str()),
+        (Some(false), "Время: 3,5 с", "±500 мс от эталона (2,20 с)")
+    );
+    assert_eq!(
+        desk.see("type: fx, track: 1, name: Reverb, prop: param, param: Вид, equals: Пластина"),
+        yes("Вид: Пластина")
+    );
+}
+
+#[test]
 fn bands_of_the_equalizer_are_found_by_kind() {
     let (mut desk, _) = Desk::with_talk();
     let track = desk.track(0);
@@ -1476,9 +1622,10 @@ fn bands_of_the_equalizer_are_found_by_kind() {
 fn checks_the_editor_cannot_count_say_so() {
     let (desk, _) = Desk::with_talk();
     for fields in [
-        "type: fx, track: 1, name: Компрессор",
+        "type: fx, track: 1, name: Хорус",
         "type: fx, track: master, name: Эквалайзер",
-        "type: fx, track: 1, name: Эквалайзер, prop: position, before: Компрессор",
+        "type: fx, track: 1, name: Эквалайзер, prop: position, before: Хорус",
+        "type: fx, track: 1, name: ReaVerbate, prop: param, param: Room size",
         "type: fx, track: 1, name: Гейт, prop: param, param: Ratio",
         "type: fx, track: 1, name: Гейт, prop: param, param: 3",
         "type: fx, track: 1, name: Гейт, prop: band, band: hpf",

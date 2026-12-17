@@ -1,17 +1,22 @@
-//! Эффекты дорожки в звуке: эквалайзер, шумоподавление и гейт.
+//! Эффекты дорожки в звуке: эквалайзер, шумоподавление и гейт здесь, компрессор, де-эссер и
+//! лимитер — в `dynamics`, ревербератор — в `reverb`; здесь же цепочка, которая их связывает.
 //!
-//! Эффект помнит звук между блоками (фильтры, огибающая гейта, окна спектра), поэтому цепочка
-//! дорожки живёт в сведении от блока к блоку. Если следующий блок начинается не там, где кончился
-//! прежний (пуск с другого места, перемотка, повтор), цепочка начинается заново и сначала
-//! прогоняет через себя полсекунды звука перед этим местом: так звук с любого места такой же,
-//! как при непрерывном воспроизведении, с точностью до хвостов, которые за полсекунды затихают.
-//! Звук, разрезанный на блоки любой длины, выходит тем же до бита.
+//! Эффект помнит звук между блоками (фильтры, огибающая гейта, окна спектра, отзвук), поэтому
+//! цепочка дорожки живёт в сведении от блока к блоку. Если следующий блок начинается не там, где
+//! кончился прежний (пуск с другого места, перемотка, повтор), цепочка начинается заново и
+//! сначала прогоняет через себя звук перед этим местом: полсекунды, а с ревербератором ещё и
+//! его хвост (не больше шести секунд). Так звук с любого места такой же, как при непрерывном
+//! воспроизведении, с точностью до хвостов, которые за это время затихают. Звук, разрезанный на
+//! блоки любой длины, выходит тем же до бита.
 //!
-//! Шумоподавление считает спектр окнами и отдаёт звук с задержкой в одно окно. Сведение читает
-//! дорожку на эту задержку вперёд, и звук остаётся на своём месте ленты.
+//! Шумоподавление считает спектр окнами и отдаёт звук с задержкой в одно окно, лимитер — с
+//! задержкой в 5 мс, на которые он видит звук вперёд. Сведение читает дорожку на задержку
+//! цепочки вперёд, и звук остаётся на своём месте ленты.
 
+use crate::dynamics::{peak_db, CompressorStage, DeEsserStage, FxMeter, LimiterStage};
 use crate::fft::{fft, inverse_fft};
 use crate::mix::{Mixer, SourceBank};
+use crate::reverb::ReverbStage;
 use mixpilot_editor_core::{
     Band, BandKind, Denoise, Effect, EffectId, EffectKind, Equalizer, Gate, NoiseProfile, Project, Time,
     TrackId, TICKS_PER_SECOND,
@@ -233,6 +238,9 @@ struct GateStage {
     gain: f64,
     open: bool,
     held: usize,
+    /// Для индикатора: наибольший пик и наименьший множитель с прошлого раза.
+    seen_peak: f64,
+    seen_gain: f64,
 }
 
 impl GateStage {
@@ -251,11 +259,24 @@ impl GateStage {
             gain: 0.0,
             open: false,
             held: 0,
+            seen_peak: 0.0,
+            seen_gain: 1.0,
         };
         stage.configure();
         // гейт начинает закрытым: первый же звук громче порога его откроет
         stage.gain = stage.floor;
         stage
+    }
+
+    /// Показания индикатора с прошлого раза: пик на входе и на сколько гейт убавлял звук.
+    fn take_meter(&mut self) -> FxMeter {
+        let meter = FxMeter {
+            level_db: peak_db(self.seen_peak),
+            reduction_db: -peak_db(self.seen_gain.max(1e-6)).min(0.0),
+        };
+        self.seen_peak = 0.0;
+        self.seen_gain = 1.0;
+        meter
     }
 
     fn configure(&mut self) {
@@ -297,6 +318,8 @@ impl GateStage {
                 self.release
             };
             self.gain += (target - self.gain) * speed;
+            self.seen_peak = self.seen_peak.max(peak);
+            self.seen_gain = self.seen_gain.min(self.gain);
             for sample in frame.iter_mut() {
                 *sample = (f64::from(*sample) * self.gain) as f32;
             }
@@ -672,6 +695,10 @@ enum Stage {
     Eq(EqStage),
     Denoise(Box<DenoiseStage>),
     Gate(GateStage),
+    Compressor(CompressorStage),
+    DeEsser(DeEsserStage),
+    Limiter(Box<LimiterStage>),
+    Reverb(Box<ReverbStage>),
 }
 
 impl Stage {
@@ -680,6 +707,10 @@ impl Stage {
             EffectKind::Equalizer(eq) => Stage::Eq(EqStage::new(eq, rate)),
             EffectKind::Denoise(d) => Stage::Denoise(Box::new(DenoiseStage::new(d, rate))),
             EffectKind::Gate(g) => Stage::Gate(GateStage::new(g, rate)),
+            EffectKind::Compressor(c) => Stage::Compressor(CompressorStage::new(c, rate)),
+            EffectKind::DeEsser(d) => Stage::DeEsser(DeEsserStage::new(d, rate)),
+            EffectKind::Limiter(l) => Stage::Limiter(Box::new(LimiterStage::new(l, rate))),
+            EffectKind::Reverb(r) => Stage::Reverb(Box::new(ReverbStage::new(r, rate))),
         }
     }
 
@@ -694,6 +725,10 @@ impl Stage {
             )),
             Stage::Denoise(stage) => Stage::Denoise(Box::new(DenoiseStage::new(&stage.settings, rate))),
             Stage::Gate(stage) => Stage::Gate(GateStage::new(&stage.settings, rate)),
+            Stage::Compressor(stage) => Stage::Compressor(CompressorStage::new(&stage.settings, rate)),
+            Stage::DeEsser(stage) => Stage::DeEsser(DeEsserStage::new(&stage.settings, rate)),
+            Stage::Limiter(stage) => Stage::Limiter(Box::new(LimiterStage::new(&stage.settings, rate))),
+            Stage::Reverb(stage) => Stage::Reverb(Box::new(ReverbStage::new(&stage.settings, rate))),
         }
     }
 
@@ -703,6 +738,10 @@ impl Stage {
             (Stage::Eq(_), EffectKind::Equalizer(_))
                 | (Stage::Denoise(_), EffectKind::Denoise(_))
                 | (Stage::Gate(_), EffectKind::Gate(_))
+                | (Stage::Compressor(_), EffectKind::Compressor(_))
+                | (Stage::DeEsser(_), EffectKind::DeEsser(_))
+                | (Stage::Limiter(_), EffectKind::Limiter(_))
+                | (Stage::Reverb(_), EffectKind::Reverb(_))
         )
     }
 
@@ -711,6 +750,10 @@ impl Stage {
             (Stage::Eq(stage), EffectKind::Equalizer(eq)) => stage.update(eq),
             (Stage::Denoise(stage), EffectKind::Denoise(d)) => stage.update(d),
             (Stage::Gate(stage), EffectKind::Gate(g)) => stage.update(g),
+            (Stage::Compressor(stage), EffectKind::Compressor(c)) => stage.update(c),
+            (Stage::DeEsser(stage), EffectKind::DeEsser(d)) => stage.update(d),
+            (Stage::Limiter(stage), EffectKind::Limiter(l)) => stage.update(l),
+            (Stage::Reverb(stage), EffectKind::Reverb(r)) => stage.update(r),
             _ => {}
         }
     }
@@ -718,7 +761,17 @@ impl Stage {
     fn latency(&self) -> usize {
         match self {
             Stage::Denoise(stage) => stage.latency(),
-            Stage::Eq(_) | Stage::Gate(_) => 0,
+            Stage::Limiter(stage) => stage.latency(),
+            Stage::Eq(_) | Stage::Gate(_) | Stage::Compressor(_) | Stage::DeEsser(_) | Stage::Reverb(_) => 0,
+        }
+    }
+
+    /// Сколько звука перед местом пуска ступени нужно сверх обычной полсекунды, кадры: хвост
+    /// ревербератора.
+    fn tail(&self, rate: f64) -> usize {
+        match self {
+            Stage::Reverb(stage) => (stage.settings.tail().as_secs_f64() * rate).ceil() as usize,
+            _ => 0,
         }
     }
 
@@ -727,6 +780,21 @@ impl Stage {
             Stage::Eq(stage) => stage.process(io),
             Stage::Denoise(stage) => stage.process(io),
             Stage::Gate(stage) => stage.process(io),
+            Stage::Compressor(stage) => stage.process(io),
+            Stage::DeEsser(stage) => stage.process(io),
+            Stage::Limiter(stage) => stage.process(io),
+            Stage::Reverb(stage) => stage.process(io),
+        }
+    }
+
+    /// Показания индикатора ступени с прошлого раза. `None` — у эффекта индикатора нет.
+    fn take_meter(&mut self) -> Option<FxMeter> {
+        match self {
+            Stage::Gate(stage) => Some(stage.take_meter()),
+            Stage::Compressor(stage) => Some(stage.take_meter()),
+            Stage::DeEsser(stage) => Some(stage.take_meter()),
+            Stage::Limiter(stage) => Some(stage.take_meter()),
+            Stage::Eq(_) | Stage::Denoise(_) | Stage::Reverb(_) => None,
         }
     }
 }
@@ -778,6 +846,23 @@ impl Chain {
     /// Задержка всей цепочки, кадры.
     pub fn latency(&self) -> usize {
         self.stages.iter().map(|(_, s)| s.latency()).sum()
+    }
+
+    /// На скольких кадрах звука перед местом пуска цепочка разгоняется, когда начинается
+    /// заново: полсекунды и хвосты ревербераторов. `tail_max` — сколько кадров хвостов брать
+    /// самое большее: с ним пуск быстрее, но отзвук звука, который был раньше, слышен не весь.
+    pub fn warm(&self, tail_max: Option<usize>) -> usize {
+        let tails = self.stages.iter().map(|(_, s)| s.tail(self.rate)).sum::<usize>();
+        (self.rate / 2.0) as usize + tail_max.map_or(tails, |max| tails.min(max))
+    }
+
+    /// Показания индикаторов эффектов с прошлого раза: гейта, компрессора, де-эссера и лимитера.
+    pub fn take_meters(&mut self, mut each: impl FnMut(EffectId, FxMeter)) {
+        for (id, stage) in &mut self.stages {
+            if let Some(meter) = stage.take_meter() {
+                each(*id, meter);
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {

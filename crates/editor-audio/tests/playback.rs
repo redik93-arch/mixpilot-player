@@ -5,7 +5,7 @@ mod common;
 use common::{bank, import, mix, noise, run, scratch, secs, write_wav};
 use mixpilot_editor_audio::playback::AudioCallback;
 use mixpilot_editor_audio::{Player, SampleFormat, SourceBank};
-use mixpilot_editor_core::{Action, Project, Time};
+use mixpilot_editor_core::{Action, EffectKind, Project, Reverb, ReverbKind, Time};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -290,6 +290,64 @@ fn playback_ends_at_the_end_of_the_project() {
     assert!(!player.state().playing && !player.state().at_end);
 
     // пуск правее конца играет тишину и сам не заканчивается
+    player.play(secs(5.0));
+    let silence = pull(&player, &mut callback, 4800);
+    assert!(silence.iter().all(|&s| s == 0.0));
+    let state = player.state();
+    assert!(state.playing && !state.at_end && state.position > secs(5.0));
+}
+
+#[test]
+fn playback_goes_on_through_the_tail_of_the_reverb() {
+    let dir = scratch("play-tail");
+    let mut project = short_project(&dir);
+    let track = project.tracks[0].id;
+    let reverb = Reverb {
+        decay_sec: 0.3,
+        mix: 0.5,
+        ..ReverbKind::Room.usual()
+    };
+    run(
+        &mut project,
+        Action::AddEffect {
+            track,
+            effect: EffectKind::Reverb(reverb),
+            index: None,
+        },
+    );
+    // запись кончается на четверти секунды, а звук — когда затихнет отзвук
+    assert_eq!(project.end(), secs(0.25));
+    let sound_end = project.sound_end().to_frames_ceil(RATE) as usize;
+    assert_eq!(sound_end, 12_000 + 14_400 + 240 + 4800);
+    let project = Arc::new(project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank(&project));
+    player.play(secs(0.2));
+    let heard = pull(&player, &mut callback, sound_end - 9600);
+    assert!(heard == faded_in(mix(&project, &bank(&project), RATE, 9600, sound_end - 9600)));
+    // за концом записи отзвук ещё слышен
+    assert!(heard[(12_000 - 9600 + 2400) * 2..]
+        .iter()
+        .any(|&s| s.abs() > 1e-3));
+    let rest = drain(&player, &mut callback, 20);
+    // до конца блока сведения доигрывает остаток хвоста: он уже тише −60 дБ
+    assert!(rest.iter().all(|&s| s.abs() < 1e-3));
+    let state = player.state();
+    assert!(state.playing && state.at_end, "{state:?}");
+    assert!(state.position >= project.sound_end());
+    assert_eq!(state.underruns, 0);
+    player.stop();
+
+    // пуск внутри хвоста тоже доходит до конца и останавливается
+    player.play(secs(0.4));
+    let tail = pull(&player, &mut callback, sound_end - 19_200);
+    assert!(tail == faded_in(mix(&project, &bank(&project), RATE, 19_200, sound_end - 19_200)));
+    drain(&player, &mut callback, 20);
+    let state = player.state();
+    assert!(state.playing && state.at_end, "{state:?}");
+    player.stop();
+
+    // а пуск правее хвоста играет тишину и сам не заканчивается
     player.play(secs(5.0));
     let silence = pull(&player, &mut callback, 4800);
     assert!(silence.iter().all(|&s| s == 0.0));

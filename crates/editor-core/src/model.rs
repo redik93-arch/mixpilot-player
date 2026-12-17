@@ -369,6 +369,25 @@ impl Track {
     pub fn end(&self) -> Time {
         self.items.iter().map(Item::end).max().unwrap_or(Time::ZERO)
     }
+
+    /// Хвост дорожки: сколько её включённые эффекты звучат после последнего элемента. Хвост даёт
+    /// ревербератор; у двух ревербераторов подряд хвосты складываются.
+    pub fn tail(&self) -> Time {
+        self.fx
+            .iter()
+            .filter(|effect| effect.enabled)
+            .fold(Time::ZERO, |sum, effect| sum + effect.kind.tail())
+    }
+
+    /// Где дорожка замолкает: конец последнего элемента и хвост эффектов после него. У пустой
+    /// дорожки звука нет.
+    pub fn sound_end(&self) -> Time {
+        if self.items.is_empty() {
+            Time::ZERO
+        } else {
+            self.end() + self.tail()
+        }
+    }
 }
 
 /// Мастер: общий звук проекта. Через него проходит всё, что слышно и что уходит в готовый файл.
@@ -479,9 +498,20 @@ impl Project {
         self.markers.iter().find(|m| m.id == id)
     }
 
-    /// Конец последнего элемента: длина проекта для готового файла.
+    /// Конец последнего элемента: длина проекта на ленте.
     pub fn end(&self) -> Time {
         self.tracks.iter().map(|t| t.end()).max().unwrap_or(Time::ZERO)
+    }
+
+    /// Где проект замолкает: конец последнего элемента и хвост ревербератора после него. Это
+    /// длина готового файла, и до этого места доигрывает воспроизведение. Без ревербераторов —
+    /// то же, что `end`.
+    pub fn sound_end(&self) -> Time {
+        self.tracks
+            .iter()
+            .map(|t| t.sound_end())
+            .max()
+            .unwrap_or(Time::ZERO)
     }
 
     pub fn item_count(&self) -> usize {

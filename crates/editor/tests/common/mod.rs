@@ -158,6 +158,18 @@ impl Card {
         }
     }
 
+    /// Дождаться первого звука после пуска. Эффекты дорожки (ревербератор, шумоподавление) в
+    /// отладочной сборке разгоняются заметную долю секунды, дольше, чем `play` ждёт звука, пока не
+    /// решит, что проект кончился.
+    pub fn wait_for_sound(&mut self, player: &Player) {
+        self.settle(player);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.callback.queued() == 0 {
+            assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// «Проиграть» `frames` кадров. Возвращает, сколько их пришло на самом деле: меньше, если
     /// проект кончился раньше.
     pub fn play(&mut self, player: &Player, frames: usize) -> usize {
