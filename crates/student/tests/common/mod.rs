@@ -329,6 +329,20 @@ impl Test {
         self.window.run_steps(3);
     }
 
+    /// Провернуть колесо мыши над точкой окна на `lines` щелчков: от себя — плюс.
+    pub fn wheel(&mut self, pos: Pos2, lines: f32) {
+        self.window.event(egui::Event::PointerMoved(pos));
+        self.window.run_steps(2);
+        self.window.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        });
+        self.window.run_steps(3);
+    }
+
     pub fn key(&mut self, modifiers: egui::Modifiers, key: egui::Key) {
         self.window.key_press_modifiers(modifiers, key);
         self.window.run_steps(2);

@@ -1866,13 +1866,17 @@ impl StudentApp {
     /// Шаг урока, а пока открыта панель канала — она на его месте (шаг остаётся строкой).
     fn step_or_panel(&self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         if let Some(panel) = &self.channel_panel {
-            let gr = self
+            let strip = self
                 .mirror
                 .as_ref()
-                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel))
-                .map_or(0.0, |c| c.gr);
+                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel));
+            let live = channel::Live {
+                gr: strip.map_or(0.0, |c| c.gr),
+                pre: strip.map(|c| c.pre).filter(|pre| *pre > -150.0),
+                fx: self.mirror.as_ref().map_or(&[], |mirror| mirror.fx.as_slice()),
+            };
             let step = steps::brief(session);
-            let knobs = channel::show(ui, panel, gr, step.as_ref());
+            let knobs = channel::show(ui, panel, &live, step.as_ref());
             actions.extend(knobs.into_iter().map(Action::Knob));
         } else if let Some(file) = steps::show(ui, session) {
             actions.push(Action::Theory(file));

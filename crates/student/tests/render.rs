@@ -839,6 +839,86 @@ fn the_channel_panel() {
     // экран 1280×800 с масштабом 150 %
     let mut test = channel_panel(Vec2::new(853.0, 533.0), 1.5);
     shoot(&mut test, "52-панель-канала-150-процентов.png");
+
+    // экран 1920×1080, канал настроен: под кривой ручки всех четырёх полос
+    let mut test = tuned_panel(Vec2::new(1920.0, 1080.0));
+    shoot(&mut test, "52б-панель-канала-1920-eq.png");
+    test.click("Гейт");
+    shoot(&mut test, "52в-панель-канала-1920-гейт.png");
+    test.click("Компрессор");
+    shoot(&mut test, "52г-панель-канала-1920-компрессор.png");
+    test.click("Посылы");
+    shoot(&mut test, "52д-панель-канала-1920-посылы.png");
+
+    // узкое окно: график, под ним ручки в два ряда
+    let mut test = tuned_panel(Vec2::new(900.0, 800.0));
+    test.click("EQ");
+    shoot(&mut test, "52е-панель-канала-узкое-eq.png");
+    test.click("Компрессор");
+    shoot(&mut test, "52ж-панель-канала-узкое-компрессор.png");
+    test.click("Посылы");
+    shoot(&mut test, "52з-панель-канала-узкое-посылы.png");
+    test.click("EQ");
+}
+
+/// Панель канала, который уже настроили: полосы EQ подняты и убраны, гейт включён, компрессор
+/// сжимает, посыл на реверберацию открыт. Числа — как их считает программа.
+fn tuned_panel(size: Vec2) -> Test {
+    let mut test = window_sized(None, size, 1.0);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    mirror["channels"][0]["eq"] = json!(true);
+    mirror["channels"][0]["comp"] = json!(true);
+    mirror["channels"][0]["gate"] = json!(true);
+    mirror["channels"][0]["gr"] = json!(0.3);
+    mirror["channels"][0]["pre"] = json!(-11);
+    mirror["fx"][0]["fader"] = json!(-6);
+    mirror["fx"][0]["mute"] = json!(false);
+    mirror["fx"][0]["meter"] = json!(-24);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test.click("Голос: панель канала");
+    let mut detail = common::channel_detail(1);
+    let raw = [
+        ("eq.hpf.freq", 0.229),
+        ("eq.hpf.slope", 1.0),
+        ("eq.b1.freq", 0.329),
+        ("eq.b1.gain", 0.4),
+        ("eq.b1.q", 0.55),
+        ("eq.b2.freq", 0.43),
+        ("eq.b2.gain", 0.4125),
+        ("eq.b2.q", 0.6),
+        ("eq.b3.freq", 0.727),
+        ("eq.b3.gain", 0.6),
+        ("eq.b3.q", 0.5),
+        ("eq.b4.freq", 0.887),
+        ("eq.b4.gain", 0.575),
+        ("eq.b4.q", 0.4),
+        ("gate.bypass", 0.0),
+        ("gate.enabled", 1.0),
+        ("dyn.softknee", 1.0),
+        ("fx.0.value", 0.6),
+        ("pan", 0.4),
+    ];
+    for (key, value) in raw {
+        detail["raw"][format!("i.0.{key}")] = json!(value);
+    }
+    detail["units"]["eq"] = json!({
+        "on": true, "hpf": 100, "hpfSlope": 24, "lpf": 0, "lpfSlope": 12, "bands": [
+            { "hz": 200, "db": -4, "q": 1.15 }, { "hz": 407, "db": -3.5, "q": 1.53 },
+            { "hz": 3250, "db": 4, "q": 0.87 }, { "hz": 10000, "db": 3, "q": 0.49 } ],
+    });
+    detail["units"]["gate"] =
+        json!({ "on": true, "threshold": -46, "depth": -24, "attack": 2.6, "hold": 120, "release": 300 });
+    detail["units"]["comp"] = json!({
+        "on": true, "threshold": -20, "ratio": 3, "attack": 12, "release": 150, "out": 3, "soft": true,
+    });
+    detail["units"]["sends"] = json!([{ "fx": 1, "name": "Plate", "db": -12.5, "on": true, "post": true }]);
+    detail["units"]["pan"] = json!(-20);
+    test.message(detail);
+    test
 }
 
 #[test]

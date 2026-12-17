@@ -2,17 +2,26 @@
 //! панорама и фаза одного канала — то же, что на странице `/mixer`, но в окне. Открывается
 //! щелчком по имени канала на пульте урока и встаёт в боковую колонку на место шагов урока.
 //!
+//! Выглядит панель как экран цифрового пульта: у EQ — кривая с цветными полосами, ручки полос
+//! на ней тянут мышью; у компрессора и гейта — график «вход и выход» и метр сжатия; под графиками
+//! — ручки-крутилки с подписью и значением.
+//!
 //! Ручки ходят положениями 0…1, как ручки пульта Ui24R, и уходят программе командой `mixer-set`.
 //! Подписи в единицах (Гц, дБ, мс) и кривую EQ окно берёт из панели, которую присылает программа:
-//! шкалы пульта считает она.
+//! шкалы пульта считает она. Ручка полосы на кривой — это две ручки пульта, положенные на поле
+//! графика: ход частоты лежит по его ширине, ход усиления — по высоте.
 
 use crate::mirror::{db_text, Knob};
-use crate::model::{Band, ChannelDetail, CheckStatus, EqUnits};
+use crate::model::{
+    Band, ChannelDetail, CheckStatus, CompUnits, DetailUnits, EqUnits, FxStrip, GateUnits, SendUnits,
+};
 use crate::steps;
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Id, Rect, Response, RichText, Role, Sense, Stroke, Ui, WidgetInfo,
+    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Rect, Response, RichText, Role, Sense,
+    Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
-use mixpilot_ui::theme;
+use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
+use mixpilot_ui::{knob, theme};
 use std::f64::consts::{PI, SQRT_2};
 
 /// Открытая панель канала.
@@ -26,32 +35,20 @@ pub struct Panel {
     pub detail: Option<ChannelDetail>,
 }
 
-/// Ширина подписи ручки слева, не больше.
-const LABEL_W: f32 = 112.0;
-/// Ширина значения ручки справа.
-const VALUE_W: f32 = 66.0;
-
-/// Ширина подписи ручки в ряду шириной `width`: в узкой колонке подпись уже, дорожке — место.
-fn label_width(width: f32) -> f32 {
-    (width * 0.34).clamp(84.0, LABEL_W)
+/// Что сейчас происходит на пульте с открытым каналом: метры и возвраты эффектов.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Live<'a> {
+    /// Сжатие компрессора канала сейчас, доля 0…1 (×20 дБ).
+    pub gr: f64,
+    /// Уровень на входе канала сейчас, дБFS; `None` — сигнала нет.
+    pub pre: Option<f64>,
+    /// Возвраты эффектов пульта: по ним видно, слышен ли посыл.
+    pub fx: &'a [FxStrip],
 }
 
-/// Подпись слева в ряду ручки: прижата влево, не влезла — обрезается.
-fn caption(ui: &mut Ui, text: &str, width: f32) {
-    ui.allocate_ui_with_layout(
-        vec2(width, 20.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_width(width);
-            ui.add(egui::Label::new(RichText::new(text).color(theme::text_dim()).size(12.5)).truncate());
-        },
-    );
-}
 /// Сколько держать своё положение ручки после того, как её отпустили: пока программа не
 /// пришлёт новое.
 const HOLD_SECONDS: f64 = 0.6;
-/// Частоты сетки кривой EQ.
-const GRID_HZ: [f64; 8] = [50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0];
 
 /// Вкладка панели, как на Ui24R: EQ, гейт, компрессор, посылы (с панорамой и фазой канала).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,19 +60,68 @@ enum Tab {
     Sends,
 }
 
-/// Панель шире этого — ручки в колонки, уже — столбиком.
+/// Панель шире этого — график и ручки рядом, уже — столбиком.
 const WIDE: f32 = 520.0;
 
 /// Панель ниже этого (низкое окно, крупный текст) — шапка одной строкой: назад, канал и вкладки;
 /// шаг урока тогда в подсказке у «← К шагам урока», а место — ручкам.
 const LOW: f32 = 200.0;
 
-/// Нарисовать панель на месте шага урока. `gr` — сжатие компрессора канала сейчас, доля 0…1
-/// (×20 дБ); `step` — шаг урока, который идёт сейчас, одной строкой и итоги его проверок
-/// ([`steps::brief`]), чтобы видеть, засчитано ли то, что крутишь. Ручки — на вкладках EQ, Гейт,
-/// Компрессор, Посылы: каждая помещается без прокрутки. Возвращает, что сделали с ручками;
-/// закрыли панель — [`Knob::Close`].
-pub fn show(ui: &mut Ui, panel: &Panel, gr: f64, step: Option<&(String, Vec<CheckStatus>)>) -> Vec<Knob> {
+/// Края поля кривой EQ: ход ручки частоты (20 Гц…22 кГц) лежит по ширине поля, ход ручки
+/// усиления (±20 дБ) — по его высоте.
+const EQ_LOW_HZ: f64 = 20.0;
+const EQ_HIGH_HZ: f64 = 22_050.0;
+const EQ_SPAN_DB: f64 = 20.0;
+/// Фильтр, ручку которого на кривой довели почти до края, выключается: ближе этой доли хода.
+const FILTER_SNAP: f64 = 0.012;
+/// Один щелчок колеса мыши над ручкой полосы на кривой — такая доля хода её Q.
+const Q_WHEEL_STEP: f64 = 0.02;
+
+/// Диаметр ручки-крутилки в ряду под кривой EQ; в просторной панели — крупнее.
+const DIAL: f32 = 36.0;
+const DIAL_BIG: f32 = 44.0;
+/// Панель выше и шире этого — просторная: ручки под кривой EQ крупные.
+const ROOMY: Vec2 = vec2(600.0, 380.0);
+/// Ширина места под ручку в ряду EQ: на столько шире самой ручки, от и до.
+const CELL_LEAST: f32 = 12.0;
+const CELL_MOST: f32 = 30.0;
+/// Промежуток между группами ручек EQ и между ручками в группе.
+const GROUP_GAP: f32 = 14.0;
+const CELL_GAP: f32 = 2.0;
+/// Ширина места под кнопки среза HPF «12 | 24».
+const SLOPE_W: f32 = 48.0;
+/// Ширина кнопки полосы («1 · 120 Гц») в узкой панели и номера полосы в широкой.
+const CHIP_W: f32 = 84.0;
+const BADGE_W: f32 = 20.0;
+/// Панель шире этого — под кривой ручки всех четырёх полос диаметром `dial`; уже — ручки
+/// выбранной полосы.
+const fn all_bands(dial: f32) -> f32 {
+    14.0 * (dial + CELL_LEAST) + 2.0 * CELL_GAP + SLOPE_W + 4.0 * (BADGE_W + 3.0 * CELL_GAP) + 5.0 * GROUP_GAP
+}
+
+/// Края графика «вход и выход» компрессора и гейта, дБFS.
+const LEVEL_LOW_DB: f64 = -60.0;
+const LEVEL_HIGH_DB: f64 = 6.0;
+/// Ширина мягкого колена компрессора пульта, дБ (`crates/console`, `comp_knee`).
+const SOFT_KNEE_DB: f64 = 12.0;
+/// Низ шкалы метра сжатия, дБ.
+const REDUCTION_MOST_DB: f32 = 20.0;
+/// Ширина метра сжатия рядом с графиком компрессора.
+const METER_W: f32 = 50.0;
+/// За сколько секунд точка уровня и метр сжатия доходят до нового значения: метры от программы
+/// приходят раз пять в секунду, между ними рисунок идёт плавно.
+const GLIDE: f32 = 0.15;
+
+/// Размер выключателя раздела.
+const POWER: Vec2 = vec2(62.0, 24.0);
+/// Место под полосу прокрутки справа, когда панель не помещается по высоте.
+const SCROLL_ROOM: f32 = 12.0;
+
+/// Нарисовать панель на месте шага урока. `live` — метры канала сейчас; `step` — шаг урока,
+/// который идёт сейчас, одной строкой и итоги его проверок ([`steps::brief`]), чтобы видеть,
+/// засчитано ли то, что крутишь. Ручки — на вкладках EQ, Гейт, Компрессор, Посылы: каждая
+/// помещается без прокрутки. Возвращает, что сделали с ручками; закрыли панель — [`Knob::Close`].
+pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<CheckStatus>)>) -> Vec<Knob> {
     let mut knobs = Vec::new();
     let name = panel
         .detail
@@ -83,8 +129,16 @@ pub fn show(ui: &mut Ui, panel: &Panel, gr: f64, step: Option<&(String, Vec<Chec
         .map(|d| d.name.clone())
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| panel.name.clone());
+    let room = ui.available_height();
+    // панель не поместилась в прошлом кадре — справа место под полосу прокрутки: иначе она ляжет
+    // на ручки
+    let fits_id = ui.make_persistent_id("channel-fits");
+    let fits = ui.data(|d| d.get_temp::<bool>(fits_id)).unwrap_or(true);
+    if !fits {
+        ui.set_max_width((ui.available_width() - SCROLL_ROOM).max(0.0));
+    }
     let wide = ui.available_width() >= WIDE;
-    let low = wide && ui.available_height() < LOW;
+    let low = wide && room < LOW;
     // ряд 1: назад к шагу и сам шаг одной строкой
     let mut back = false;
     if !low {
@@ -162,57 +216,41 @@ pub fn show(ui: &mut Ui, panel: &Panel, gr: f64, step: Option<&(String, Vec<Chec
         });
         return knobs;
     };
+    // колесо мыши крутит ручки, только пока панель помещается целиком: иначе оно её прокручивает
     let mut knob = Knobs {
         detail,
         list: &mut knobs,
+        wheel: fits,
     };
     match tab {
-        Tab::Eq => eq(ui, &mut knob, wide),
-        Tab::Gate => gate(ui, &mut knob, wide),
-        Tab::Comp => comp(ui, &mut knob, gr, wide),
-        Tab::Sends => sends(ui, &mut knob, wide),
+        Tab::Eq => eq(ui, &mut knob, low),
+        Tab::Gate => gate(ui, &mut knob, live, wide, low),
+        Tab::Comp => comp(ui, &mut knob, live, wide, low),
+        Tab::Sends => sends(ui, &mut knob, live, wide),
     }
+    let fits = ui.min_rect().height() <= room + 0.5;
+    ui.data_mut(|d| d.insert_temp(fits_id, fits));
     knobs
-}
-
-/// Две колонки ручек рядом (в широкой панели) или одна под другой: `add` рисует колонку 0 и 1.
-fn two_columns(ui: &mut Ui, wide: bool, mut add: impl FnMut(&mut Ui, usize)) {
-    if !wide {
-        add(ui, 0);
-        ui.add_space(4.0);
-        add(ui, 1);
-        return;
-    }
-    let gap = 24.0;
-    let width = ((ui.available_width() - gap) / 2.0).floor();
-    let spacing = ui.spacing().item_spacing.x;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for column in 0..2 {
-            ui.allocate_ui_with_layout(
-                vec2(width, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    // промежутки внутри колонки — обычные, не как между колонками
-                    ui.spacing_mut().item_spacing.x = spacing;
-                    add(ui, column);
-                },
-            );
-        }
-    });
 }
 
 /// Панель и куда складывать, что крутили.
 struct Knobs<'a> {
     detail: &'a ChannelDetail,
     list: &'a mut Vec<Knob>,
+    /// Колесо мыши крутит ручки.
+    wheel: bool,
 }
 
 impl Knobs<'_> {
     /// Ключ ручки канала: `eq.hpf.freq` → `i.2.eq.hpf.freq`.
     fn key(&self, part: &str) -> String {
         format!("i.{}.{part}", self.detail.channel.saturating_sub(1))
+    }
+
+    /// Имя ручки в окне: под ним же лежит её своё положение, пока её держат. Одно на всё окно:
+    /// ручку полосы на кривой и ручку-крутилку под кривой держат одни и те же положения.
+    fn id(&self, part: &str) -> Id {
+        Id::unique(("channel-knob", self.key(part)))
     }
 
     fn raw(&self, part: &str) -> f64 {
@@ -228,6 +266,19 @@ impl Knobs<'_> {
             .unwrap_or([0.0, 1.0])
     }
 
+    /// Своё положение ручки, пока её держат и чуть после.
+    fn held(&self, ui: &Ui, part: &str) -> Option<f64> {
+        held(ui, self.id(part))
+    }
+
+    /// Положение ручки на экране: своё, пока её держат и чуть после, иначе — от программы.
+    fn shown(&self, ui: &Ui, part: &str) -> f64 {
+        let [min, max] = self.limits(part);
+        self.held(ui, part)
+            .unwrap_or_else(|| self.raw(part))
+            .clamp(min, max)
+    }
+
     fn set(&mut self, part: &str, value: f64, last: bool) {
         self.list.push(Knob::Set {
             key: self.key(part),
@@ -235,228 +286,12 @@ impl Knobs<'_> {
             last,
         });
     }
-}
 
-/// Ряд «вкл/выкл» вкладки и пояснение рядом. Возвращает, что переключатель нажали.
-fn switch(ui: &mut Ui, title: &str, on: bool, note: &str) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        clicked = toggle(
-            ui,
-            if on { "вкл" } else { "выкл" },
-            &format!("{title}: вкл/выкл"),
-            on,
-            true,
-        );
-        ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(note).color(theme::text_faint()).size(12.5)).truncate());
-    });
-    ui.add_space(6.0);
-    clicked
-}
-
-/// Кнопка-переключатель: подсвечена, когда включена.
-fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
-    let fill = if on { theme::toggle_on() } else { theme::button() };
-    let response = ui.add_enabled(
-        enabled,
-        // на бирюзовой заливке включённой кнопки — светлые буквы в обеих темах
-        egui::Button::new(RichText::new(text).size(12.0).color(if on {
-            Color32::WHITE
-        } else {
-            theme::text_dim()
-        }))
-        .fill(fill)
-        .min_size(vec2(36.0, 20.0)),
-    );
-    let label = label.to_string();
-    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, label.clone()));
-    response.clicked()
-}
-
-/// Ряд выбора из двух-трёх положений ручки: `options` — подпись и положение.
-fn choice(ui: &mut Ui, knob: &mut Knobs, title: &str, part: &str, options: &[(&str, f64)], enabled: bool) {
-    let current = knob.raw(part);
-    ui.horizontal(|ui| {
-        caption(ui, title, label_width(ui.available_width()));
-        for (text, value) in options {
-            let selected = (current - value).abs() < 0.25;
-            if toggle(ui, text, &format!("{title}: {text}"), selected, enabled) && !selected {
-                knob.set(part, *value, true);
-            }
-        }
-    });
-}
-
-/// Ручка: подпись, дорожка с положением и значение в единицах — в одну строку. Щелчок ставит
-/// ручку в точку, протяжка ведёт её; `reset` — положение по двойному щелчку.
-fn slider(
-    ui: &mut Ui,
-    knob: &mut Knobs,
-    label: &str,
-    part: &str,
-    text: &str,
-    enabled: bool,
-    reset: Option<f64>,
-) {
-    ui.horizontal(|ui| {
-        caption(ui, label_tail(label), label_width(ui.available_width()));
-        let gap = ui.spacing().item_spacing.x;
-        let track_w = (ui.available_width() - VALUE_W - gap).max(60.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(track_w, 20.0), Sense::hover());
-        track(ui, knob, rect, label, part, text, enabled, reset);
-        ui.add_sized(
-            vec2(VALUE_W, 20.0),
-            egui::Label::new(RichText::new(text).monospace().size(12.0).color(if enabled {
-                theme::text()
-            } else {
-                theme::text_faint()
-            })),
-        );
-    });
-}
-
-/// Ручка в колонке полосы EQ: подпись и значение строкой, дорожка под ними во всю ширину.
-#[allow(clippy::too_many_arguments)]
-fn cell(
-    ui: &mut Ui,
-    knob: &mut Knobs,
-    label: &str,
-    part: &str,
-    text: &str,
-    enabled: bool,
-    reset: Option<f64>,
-) {
-    let width = ui.available_width();
-    let (row, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
-    let painter = ui.painter();
-    painter.text(
-        row.left_center(),
-        Align2::LEFT_CENTER,
-        label_tail(label),
-        FontId::proportional(11.0),
-        theme::text_faint(),
-    );
-    painter.text(
-        row.right_center(),
-        Align2::RIGHT_CENTER,
-        text,
-        FontId::monospace(11.0),
-        if enabled {
-            theme::text()
-        } else {
-            theme::text_faint()
-        },
-    );
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
-    track(ui, knob, rect, label, part, text, enabled, reset);
-    ui.add_space(2.0);
-}
-
-/// Дорожка ручки в `rect`: щелчок и протяжка, подпись для экранного диктора, рисунок.
-#[allow(clippy::too_many_arguments)]
-fn track(
-    ui: &mut Ui,
-    knob: &mut Knobs,
-    rect: Rect,
-    label: &str,
-    part: &str,
-    text: &str,
-    enabled: bool,
-    reset: Option<f64>,
-) {
-    let key = knob.key(part);
-    let [min, max] = knob.limits(part);
-    let id = ui.make_persistent_id(("channel-knob", &key));
-    let value = held(ui, id).unwrap_or_else(|| knob.raw(part)).clamp(min, max);
-    let sense = if enabled {
-        Sense::click_and_drag()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(rect, id, sense);
-    let mut shown = value;
-    if enabled {
-        let at = |response: &Response| {
-            response.interact_pointer_pos().map(|p| {
-                let share = f64::from((p.x - rect.left() - 6.0) / (rect.width() - 12.0)).clamp(0.0, 1.0);
-                min + share * (max - min)
-            })
-        };
-        if let (true, Some(reset)) = (response.double_clicked(), reset) {
-            shown = reset;
-            hold(ui, id, shown, HOLD_SECONDS);
-            knob.set(part, shown, true);
-        } else if response.drag_stopped() || response.clicked() {
-            if let Some(v) = at(&response) {
-                shown = v;
-            }
-            hold(ui, id, shown, HOLD_SECONDS);
-            knob.set(part, shown, true);
-        } else if response.is_pointer_button_down_on() {
-            if let Some(v) = at(&response) {
-                if v != shown || held(ui, id).is_none() {
-                    shown = v;
-                    hold(ui, id, shown, 3600.0);
-                    knob.set(part, shown, false);
-                }
-            }
-        }
+    /// Ручку повернули: показать это у себя сразу и сказать программе.
+    fn turn(&mut self, ui: &Ui, part: &str, value: f64, last: bool) {
+        hold(ui, self.id(part), value, HOLD_SECONDS);
+        self.set(part, value, last);
     }
-    let text = text.to_string();
-    let name = label.to_string();
-    response.widget_info(|| {
-        let mut info = WidgetInfo::slider(enabled, shown, name.clone());
-        info.current_text_value = Some(text.clone());
-        info
-    });
-    if enabled {
-        // ручки ходят, как на пульте Ui24R
-        response.clone().on_hover_text(if reset.is_some() {
-            "Тяни или щёлкни; двойной щелчок — в середину"
-        } else {
-            "Тяни или щёлкни в нужное место"
-        });
-    }
-    paint_track(
-        ui,
-        rect,
-        (shown - min) / (max - min),
-        enabled,
-        response.hovered() || response.is_pointer_button_down_on(),
-    );
-}
-
-/// Подпись ручки без раздела: «Полоса 1: частота» → «частота».
-fn label_tail(label: &str) -> &str {
-    label.rsplit_once(": ").map_or(label, |(_, tail)| tail)
-}
-
-fn paint_track(ui: &Ui, rect: Rect, share: f64, enabled: bool, active: bool) {
-    let painter = ui.painter();
-    let line = Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 4.0));
-    painter.rect_filled(line, 2.0, theme::well());
-    let x = line.left() + share.clamp(0.0, 1.0) as f32 * line.width();
-    let fill = Rect::from_x_y_ranges(line.left()..=x, line.y_range());
-    painter.rect_filled(
-        fill,
-        2.0,
-        if enabled {
-            theme::accent().gamma_multiply(0.7)
-        } else {
-            theme::button()
-        },
-    );
-    let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(10.0, 16.0));
-    let color = if !enabled {
-        theme::button_hover()
-    } else if active {
-        theme::text()
-    } else {
-        theme::thumb()
-    };
-    painter.rect_filled(knob, 2.0, color);
-    painter.hline(knob.x_range(), knob.center().y, Stroke::new(1.0, theme::ink()));
 }
 
 /// Своё положение ручки, пока её держат и чуть после.
@@ -474,385 +309,1714 @@ fn hold(ui: &Ui, id: Id, value: f64, seconds: f64) {
         .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
 }
 
-/// Вкладка EQ: кривая, под ней колонки «HPF · LPF» и четырёх полос (в узкой панели — столбиком).
-fn eq(ui: &mut Ui, knob: &mut Knobs, wide: bool) {
-    let units = knob.detail.units.eq.clone();
-    // под кривой — колонки ручек: их высота намерена в прошлом кадре, кривой — остальное
-    let columns_id = ui.make_persistent_id("eq-columns");
-    let below = if wide {
-        ui.data(|d| d.get_temp::<f32>(columns_id)).unwrap_or(120.0) + 8.0
+/// Сколько шагов прошло колесо мыши в этом кадре: от себя — плюс.
+fn wheel_steps(ui: &Ui) -> f64 {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .map(|event| match event {
+                Event::MouseWheel { unit, delta, .. } => match unit {
+                    MouseWheelUnit::Point => f64::from(delta.y) / 40.0,
+                    MouseWheelUnit::Line => f64::from(delta.y),
+                    MouseWheelUnit::Page => f64::from(delta.y) * 10.0,
+                },
+                _ => 0.0,
+            })
+            .sum()
+    })
+}
+
+/// Подпись ручки без раздела: «Полоса 1: частота» → «частота».
+fn label_tail(label: &str) -> &str {
+    label.rsplit_once(": ").map_or(label, |(_, tail)| tail)
+}
+
+// ---------------------------------------------------------------- кнопки и ручки
+
+/// Выключатель раздела в `rect`: огонёк и «вкл» или «выкл». Возвращает, что его нажали.
+fn power_at(ui: &mut Ui, rect: Rect, label: &str, on: bool) -> bool {
+    let response = ui.interact(rect, Id::unique(("channel-power", label)), Sense::click());
+    let name = label.to_string();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name.clone()));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if response.is_pointer_button_down_on() {
+            theme::button_down()
+        } else if response.hovered() {
+            theme::button_hover()
+        } else if on {
+            theme::accent_tint()
+        } else {
+            theme::button()
+        };
+        painter.rect_filled(rect, theme::RADIUS, fill);
+        let edge = if on { theme::accent() } else { theme::border() };
+        painter.rect_stroke(rect, theme::RADIUS, Stroke::new(1.0, edge), StrokeKind::Inside);
+        graph::led(
+            painter,
+            pos2(rect.left() + 13.0, rect.center().y),
+            on,
+            theme::ok(),
+        );
+        painter.text(
+            pos2(rect.left() + 24.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            if on { "вкл" } else { "выкл" },
+            theme::strong(12.5),
+            if on { theme::text() } else { theme::text_dim() },
+        );
+    }
+    response
+        .on_hover_text(if on {
+            "Работает. Щелчок — выключить (обход)"
+        } else {
+            "Выключено: звук идёт мимо. Щелчок — включить"
+        })
+        .clicked()
+}
+
+/// Выключатель раздела в ряду.
+fn power(ui: &mut Ui, label: &str, on: bool) -> bool {
+    let (_, rect) = ui.allocate_space(POWER);
+    power_at(ui, rect, label, on)
+}
+
+/// Кнопка-переключатель: подсвечена, когда включена.
+fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
+    toggle_sized(ui, text, label, on, enabled, vec2(36.0, 22.0))
+}
+
+fn toggle_sized(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool, least: Vec2) -> bool {
+    let fill = if on { theme::toggle_on() } else { theme::button() };
+    let response = ui.add_enabled(
+        enabled,
+        // на бирюзовой заливке включённой кнопки — светлые буквы в обеих темах
+        egui::Button::new(RichText::new(text).size(12.0).color(if on {
+            Color32::WHITE
+        } else {
+            theme::text_dim()
+        }))
+        .fill(fill)
+        .min_size(least),
+    );
+    let label = label.to_string();
+    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, on, label.clone()));
+    response.clicked()
+}
+
+/// Выбор из двух положений ручки в ряду: подпись и кнопки. `options` — текст кнопки и положение.
+fn choice(ui: &mut Ui, knob: &mut Knobs, title: &str, part: &str, options: &[(&str, f64)], enabled: bool) {
+    let current = knob.raw(part);
+    ui.spacing_mut().item_spacing.x = 3.0;
+    ui.label(RichText::new(title).color(theme::text_dim()).size(12.5));
+    ui.add_space(2.0);
+    for (text, value) in options {
+        let selected = (current - value).abs() < 0.25;
+        if toggle(ui, text, &format!("{title}: {text}"), selected, enabled) && !selected {
+            knob.set(part, *value, true);
+        }
+    }
+}
+
+/// Ручка-крутилка пульта: что на ней написано и какой ручкой пульта она крутит.
+struct Dial<'a> {
+    /// Имя для экранного диктора: «Полоса 1: частота». Над ручкой — то, что после двоеточия.
+    label: &'a str,
+    /// Ключ ручки канала: `eq.b1.freq`.
+    part: &'a str,
+    /// Значение в единицах, от программы.
+    text: &'a str,
+    /// Что ручка делает, для подсказки.
+    hint: &'a str,
+    enabled: bool,
+    /// Положение по двойному щелчку.
+    reset: Option<f64>,
+    /// Кольцо растёт от этого положения в обе стороны.
+    origin: Option<f64>,
+    color: Color32,
+}
+
+impl<'a> Dial<'a> {
+    fn new(label: &'a str, part: &'a str, text: &'a str, hint: &'a str, enabled: bool) -> Dial<'a> {
+        Dial {
+            label,
+            part,
+            text,
+            hint,
+            enabled,
+            reset: None,
+            origin: None,
+            color: theme::accent(),
+        }
+    }
+
+    /// Ручка с нулём посередине: двойной щелчок ставит её в нуль, кольцо растёт от нуля.
+    fn centered(mut self) -> Self {
+        self.reset = Some(0.5);
+        self.origin = Some(0.5);
+        self
+    }
+
+    fn color(mut self, color: Color32) -> Self {
+        self.color = color;
+        self
+    }
+}
+
+/// Нарисовать ручку-крутилку диаметром `diameter` на месте шириной `width`.
+fn dial(ui: &mut Ui, knob: &mut Knobs, diameter: f32, width: f32, dial: &Dial) -> Response {
+    let how = if dial.reset.is_some() {
+        "Тяни вверх или вправо, с Shift — точнее. Двойной щелчок — в нуль."
     } else {
-        0.0
+        "Тяни вверх или вправо, с Shift — точнее."
     };
-    let height = (ui.available_height() - below).clamp(70.0, 140.0);
-    let rect = curve(ui, &units, height);
-    // «вкл/выкл» EQ — в правом верхнем углу кривой
-    let at = Rect::from_min_size(pos2(rect.right() - 50.0, rect.top() + 6.0), vec2(44.0, 20.0));
-    // свой кусок окна поверх кривой: место под кривой уже отведено
-    let mut corner = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(at)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    let hint = format!("{}\n{how}", dial.hint);
+    let mut widget = knob::Knob::new(knob.id(dial.part), dial.label, knob.shown(ui, dial.part))
+        .caption(label_tail(dial.label))
+        .text(dial.text)
+        .range(knob.limits(dial.part))
+        .reset(dial.reset)
+        .color(dial.color)
+        .enabled(dial.enabled)
+        .size(diameter, width)
+        .wheel(knob.wheel)
+        .hint(&hint);
+    if let Some(origin) = dial.origin {
+        widget = widget.origin(origin);
+    }
+    let (response, turn) = widget.show(ui);
+    if let Some(turn) = turn {
+        knob.turn(ui, dial.part, turn.value, turn.last);
+    }
+    response
+}
+
+/// Диаметр ручек-крутилок гейта и компрессора: от самого крупного, который пробуем, к меньшим.
+const DIAL_SIZES: [f32; 3] = [64.0, 56.0, 48.0];
+/// Самый мелкий: когда места мало.
+const DIAL_SMALL: f32 = 38.0;
+/// Ширина места под ручку гейта и компрессора: не меньше подписи «восстановление» и не шире этого.
+const DIAL_CELL_LEAST: f32 = 96.0;
+const DIAL_CELL_MOST: f32 = 150.0;
+/// Столько высоты крупные ручки оставляют под пояснение.
+const NOTE_ROOM: f32 = 44.0;
+
+/// Какого диаметра ручки встанут в `lines` рядов на месте высотой `room` при ширине места под
+/// ручку `cell`: чем просторнее, тем крупнее. Самые крупные оставляют место пояснению под собой.
+fn dial_size(lines: usize, cell: f32, room: f32) -> f32 {
+    let fits =
+        |d: f32, spare: f32| d + 40.0 <= cell && lines as f32 * (knob::height(d) + 8.0) + spare <= room;
+    DIAL_SIZES
+        .into_iter()
+        .find(|d| fits(*d, if *d > 48.0 { NOTE_ROOM } else { 0.0 }))
+        .unwrap_or(DIAL_SMALL)
+}
+
+/// Ручки рядами, как они собраны в `rows` (уровни в одном ряду, времена в другом); все в один
+/// ряд, если каждой хватает места на подпись.
+fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
+    let width = ui.available_width();
+    let count: usize = rows.iter().map(|row| row.len()).sum();
+    let longest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
+    if count == 0 {
+        return;
+    }
+    let one = width / count as f32 >= DIAL_CELL_LEAST;
+    let (per_row, lines) = if one { (count, 1) } else { (longest, rows.len()) };
+    let cell = (width / per_row as f32).floor().min(DIAL_CELL_MOST);
+    let diameter = dial_size(lines, cell, ui.available_height());
+    if one {
+        dial_line(ui, knob, diameter, cell, rows.iter().flat_map(|row| row.iter()));
+    } else {
+        for row in rows {
+            dial_line(ui, knob, diameter, cell, row.iter());
+        }
+    }
+}
+
+/// Один ряд ручек-крутилок.
+fn dial_line<'a, 'b: 'a>(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    diameter: f32,
+    cell: f32,
+    row: impl Iterator<Item = &'a Dial<'b>>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for d in row {
+            dial(ui, knob, diameter, cell, d);
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// Высота места под фейдер посыла и размер его ручки.
+const FADER_H: f32 = 30.0;
+const FADER_CAP: Vec2 = vec2(16.0, 26.0);
+
+/// Фейдер в ряду: дорожка с заливкой до ручки. Щелчок ставит ручку в точку, протяжка ведёт её.
+#[allow(clippy::too_many_arguments)]
+fn fader(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    width: f32,
+    label: &str,
+    part: &str,
+    text: &str,
+    color: Color32,
+    enabled: bool,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FADER_H), Sense::hover());
+    let [min, max] = knob.limits(part);
+    let id = knob.id(part);
+    let value = knob.shown(ui, part);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    let mut shown = value;
+    if enabled {
+        let at = |response: &Response| {
+            response.interact_pointer_pos().map(|p| {
+                let share = f64::from((p.x - rect.left() - FADER_CAP.x / 2.0) / (rect.width() - FADER_CAP.x));
+                min + share.clamp(0.0, 1.0) * (max - min)
+            })
+        };
+        if response.drag_stopped() || response.clicked() {
+            shown = at(&response).unwrap_or(shown);
+            knob.turn(ui, part, shown, true);
+        } else if response.is_pointer_button_down_on() {
+            if let Some(v) = at(&response) {
+                if v != shown || knob.held(ui, part).is_none() {
+                    shown = v;
+                    knob.turn(ui, part, shown, false);
+                }
+            }
+        }
+    }
+    let (text, name) = (text.to_string(), label.to_string());
+    response.widget_info(|| {
+        let mut info = WidgetInfo::slider(enabled, shown, name.clone());
+        info.current_text_value = Some(text.clone());
+        info
+    });
+    let active = response.hovered() || response.is_pointer_button_down_on();
+    if enabled {
+        // фейдер ходит, как на пульте Ui24R
+        response.on_hover_text("Тяни или щёлкни в нужное место");
+    }
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let share = ((shown - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    let groove = Rect::from_center_size(rect.center(), vec2(rect.width() - FADER_CAP.x, 8.0));
+    // дорожка и заливка выходят под края ручки, чтобы у упора не было зазора
+    let track = groove.expand2(vec2(4.0, 0.0));
+    painter.rect_filled(track, 4.0, theme::well());
+    painter.rect_stroke(track, 4.0, Stroke::new(1.0, theme::border()), StrokeKind::Inside);
+    let x = groove.left() + share * groove.width();
+    painter.rect_filled(
+        Rect::from_x_y_ranges(track.left()..=x, track.y_range()).shrink(1.0),
+        3.0,
+        if enabled { color } else { theme::button_hover() },
     );
-    let switched = toggle(
-        &mut corner,
-        if units.on { "вкл" } else { "выкл" },
-        "EQ: вкл/выкл",
-        units.on,
-        true,
+    let cap = Rect::from_center_size(pos2(x, rect.center().y), FADER_CAP);
+    let shade = if theme::is_light() { 22 } else { 70 };
+    painter.rect_filled(
+        cap.translate(vec2(0.0, 1.5)),
+        4.0,
+        Color32::from_black_alpha(shade),
     );
-    if switched {
+    let fill = if !enabled {
+        theme::button_hover()
+    } else if active {
+        theme::thumb_hover()
+    } else {
+        theme::thumb()
+    };
+    painter.rect_filled(cap, 4.0, fill);
+    painter.rect_stroke(cap, 4.0, Stroke::new(1.0, theme::knob_edge()), StrokeKind::Inside);
+    painter.hline(
+        cap.left() + 3.0..=cap.right() - 3.0,
+        cap.center().y,
+        Stroke::new(1.5, theme::ink().gamma_multiply(0.75)),
+    );
+}
+
+// ---------------------------------------------------------------- EQ
+
+/// За какую ручку на кривой EQ взялись.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Grab {
+    Hpf,
+    Lpf,
+    /// Полоса, с нуля.
+    Band(usize),
+}
+
+impl Grab {
+    /// Ключи ручек пульта под этой ручкой на кривой: частота, усиление и Q.
+    fn parts(self) -> (String, Option<String>, Option<String>) {
+        match self {
+            Grab::Hpf => ("eq.hpf.freq".into(), None, None),
+            Grab::Lpf => ("eq.lpf.freq".into(), None, None),
+            Grab::Band(k) => {
+                let n = k + 1;
+                (
+                    format!("eq.b{n}.freq"),
+                    Some(format!("eq.b{n}.gain")),
+                    Some(format!("eq.b{n}.q")),
+                )
+            }
+        }
+    }
+
+    /// Имя ручки на кривой для экранного диктора.
+    fn label(self) -> String {
+        match self {
+            Grab::Hpf => "HPF на кривой".into(),
+            Grab::Lpf => "LPF на кривой".into(),
+            Grab::Band(k) => format!("Полоса {} на кривой", k + 1),
+        }
+    }
+}
+
+/// Срез фильтра словами: «80 Гц» или «выкл».
+fn filter_text(hz: f64) -> String {
+    if hz <= 0.0 {
+        "выкл".into()
+    } else {
+        self::hz(hz)
+    }
+}
+
+/// Вкладка EQ: кривая с цветными полосами и ручками на ней, под кривой — ручки-крутилки.
+fn eq(ui: &mut Ui, knob: &mut Knobs, low: bool) {
+    let units = knob.detail.units.eq.clone();
+    let width = ui.available_width();
+    let band_id = Id::unique("channel-eq-band");
+    let mut selected = ui
+        .data(|d| d.get_temp::<usize>(band_id))
+        .unwrap_or(0)
+        .min(units.bands.len().clamp(1, 4) - 1);
+    // под кривой — ряд ручек: его высота намерена в прошлом кадре, кривой — остальное
+    let rows_id = Id::unique("channel-eq-rows");
+    let gap = 8.0 + 2.0 * ui.spacing().item_spacing.y;
+    let below = ui
+        .data(|d| d.get_temp::<f32>(rows_id))
+        .unwrap_or(knob::height(DIAL))
+        + gap;
+    let least = if low { 70.0 } else { 120.0 };
+    // в просторной панели ручки под кривой крупнее; ручки всех полос сразу важнее их размера
+    let all = units.bands.len() >= 4 && width >= all_bands(DIAL);
+    let fit = if all { all_bands(DIAL_BIG) } else { ROOMY.x };
+    let roomy = !low && width >= fit && ui.available_height() >= ROOMY.y;
+    let row = EqRow {
+        dial: if roomy { DIAL_BIG } else { DIAL },
+        all,
+    };
+    let height = (ui.available_height() - below).clamp(least, 460.0);
+    let (place, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Кривая EQ"));
+    // выключатель EQ — в правом верхнем углу экрана; в низкой панели он закрыл бы ручку LPF и
+    // стоит справа от экрана
+    let (screen, corner) = if low {
+        let screen = place.with_max_x(place.right() - POWER.x - 8.0);
+        let at = pos2(place.right() - POWER.x / 2.0, place.center().y);
+        (screen, Rect::from_center_size(at, POWER))
+    } else {
+        let at = pos2(place.right() - POWER.x - 8.0, place.top() + 8.0);
+        (place, Rect::from_min_size(at, POWER))
+    };
+    let plot = FreqPlot::inside(screen, EQ_LOW_HZ, EQ_HIGH_HZ, EQ_SPAN_DB);
+    let hot = eq_handles(ui, knob, &plot, &units, &mut selected);
+    eq_screen(ui, knob, screen, &plot, &units, selected, hot);
+    if power_at(ui, corner, "EQ: вкл/выкл", units.on) {
         knob.set("eq.bypass", if units.on { 1.0 } else { 0.0 }, true);
     }
     ui.add_space(8.0);
-    let on = units.on;
-    let hpf = if units.hpf <= 0.0 {
-        "выкл".to_string()
-    } else {
-        hz(units.hpf)
-    };
-    let lpf = if units.lpf <= 0.0 {
-        "выкл".to_string()
-    } else {
-        hz(units.lpf)
-    };
-    if !wide {
-        slider(ui, knob, "EQ: HPF", "eq.hpf.freq", &hpf, on, None);
-        choice(
-            ui,
-            knob,
-            "срез HPF",
-            "eq.hpf.slope",
-            &[("12 дБ/окт", 0.0), ("24 дБ/окт", 1.0)],
-            on,
-        );
-        for (k, band) in units.bands.iter().enumerate().take(4) {
-            let n = k + 1;
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("полоса {n}"))
-                    .color(theme::text_faint())
-                    .size(12.0),
-            );
-            band_knobs(ui, knob, n, band, on, slider);
+    let rows = ui
+        .vertical(|ui| eq_dials(ui, knob, &units, &mut selected, width, row))
+        .response
+        .rect
+        .height();
+    ui.data_mut(|d| {
+        d.insert_temp(rows_id, rows);
+        d.insert_temp(band_id, selected);
+    });
+}
+
+/// EQ, как его показывать сейчас. Ручку, которую держат, увели от положения, которое знает
+/// программа: на столько же долей хода её частота и усиление сдвинуты по полю графика. Остальное —
+/// от программы. Так кривая идёт за рукой сразу, не дожидаясь ответа, и ручка на кривой не
+/// отстаёт от указателя.
+fn eq_shown(ui: &Ui, knob: &Knobs, units: &EqUnits, plot: &FreqPlot) -> EqUnits {
+    let mut eq = units.clone();
+    let moved = |part: &str| knob.held(ui, part).map(|raw| raw - knob.raw(part));
+    for (k, band) in eq.bands.iter_mut().enumerate().take(4) {
+        let (freq, gain, _) = Grab::Band(k).parts();
+        if let Some(by) = moved(&freq) {
+            band.hz = plot.hz_at(plot.share(band.hz) + by);
         }
-        ui.add_space(4.0);
-        slider(ui, knob, "EQ: LPF", "eq.lpf.freq", &lpf, on, None);
+        if let Some(by) = gain.and_then(|gain| moved(&gain)) {
+            band.db = (band.db + 2.0 * by * plot.span).clamp(-plot.span, plot.span);
+        }
+    }
+    // фильтр у края своего хода выключен; выключенный стоит у края поля
+    if let Some(raw) = knob.held(ui, "eq.hpf.freq") {
+        let [min, _] = knob.limits("eq.hpf.freq");
+        let from = if eq.hpf > 0.0 { plot.share(eq.hpf) } else { 0.0 };
+        eq.hpf = if raw <= min {
+            0.0
+        } else {
+            plot.hz_at(from + raw - knob.raw("eq.hpf.freq"))
+        };
+    }
+    if let Some(raw) = knob.held(ui, "eq.lpf.freq") {
+        let [_, max] = knob.limits("eq.lpf.freq");
+        let from = if eq.lpf > 0.0 { plot.share(eq.lpf) } else { 1.0 };
+        eq.lpf = if raw >= max {
+            0.0
+        } else {
+            plot.hz_at(from + raw - knob.raw("eq.lpf.freq"))
+        };
+    }
+    eq
+}
+
+/// Где на поле графика стоит ручка: фильтры — на линии нуля у своего среза (выключенные — у
+/// края), полосы — на своей частоте и своём усилении.
+fn handle_center(plot: &FreqPlot, eq: &EqUnits, grab: Grab) -> egui::Pos2 {
+    match grab {
+        Grab::Hpf => pos2(
+            if eq.hpf > 0.0 {
+                plot.x(eq.hpf)
+            } else {
+                plot.area.left()
+            },
+            plot.y(0.0),
+        ),
+        Grab::Lpf => pos2(
+            if eq.lpf > 0.0 {
+                plot.x(eq.lpf)
+            } else {
+                plot.area.right()
+            },
+            plot.y(0.0),
+        ),
+        Grab::Band(k) => {
+            let band = eq.bands.get(k).cloned().unwrap_or_default();
+            pos2(plot.x(band.hz), plot.y(band.db))
+        }
+    }
+}
+
+/// В каком порядке стоят ручки на кривой: фильтры снизу, выбранная полоса сверху — её и берёт
+/// указатель, когда ручки сошлись.
+fn handle_order(eq: &EqUnits, selected: usize) -> Vec<Grab> {
+    let bands = eq.bands.len().min(4);
+    let mut order = vec![Grab::Hpf, Grab::Lpf];
+    order.extend((0..bands).filter(|k| *k != selected).map(Grab::Band));
+    if selected < bands {
+        order.push(Grab::Band(selected));
+    }
+    order
+}
+
+/// Ручки на кривой EQ: что с ними делает мышь. Протяжка ведёт частоту (вбок) и усиление (вверх
+/// и вниз), колесо — Q, двойной щелчок ставит усиление в нуль. Возвращает ручку под указателем.
+fn eq_handles(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    plot: &FreqPlot,
+    units: &EqUnits,
+    selected: &mut usize,
+) -> Option<Grab> {
+    let now = eq_shown(ui, knob, units, plot);
+    let mut hot = None;
+    for grab in handle_order(units, *selected) {
+        let center = handle_center(plot, &now, grab);
+        let id = Id::unique(("channel-eq-handle", grab));
+        let rect = Rect::from_center_size(center, Vec2::splat(2.0 * graph::HANDLE_GRAB));
+        let sense = if units.on {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, id, sense);
+        let (name, on) = (grab.label(), units.on);
+        let text = match grab {
+            Grab::Hpf => filter_text(units.hpf),
+            Grab::Lpf => filter_text(units.lpf),
+            Grab::Band(k) => units.bands.get(k).map(band_text).unwrap_or_default(),
+        };
+        response.widget_info(|| {
+            let mut info = WidgetInfo::labeled(Role::Slider, on, name.clone());
+            info.current_text_value = Some(text.clone());
+            info
+        });
+        if response.hovered() || response.dragged() || response.is_pointer_button_down_on() {
+            hot = Some(grab);
+        }
+        if !units.on {
+            continue;
+        }
+        let (freq, gain, q) = grab.parts();
+        if let Grab::Band(k) = grab {
+            if response.drag_started() || response.clicked() || response.double_clicked() {
+                *selected = k;
+            }
+        }
+        let grip_id = id.with("grip");
+        let (w, h) = (plot.area.width(), plot.area.height());
+        if response.drag_started() {
+            // то, что мышь прошла до того, как окно поняло, что это протяжка, тоже в счёт
+            let start = response.total_drag_delta().unwrap_or_default() - response.drag_delta();
+            let f = knob.shown(ui, &freq) + f64::from(start.x / w);
+            let g = gain.as_ref().map_or(0.5, |gain| knob.shown(ui, gain)) - f64::from(start.y / h);
+            ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
+        }
+        let grip = ui.data(|d| d.get_temp::<[f64; 2]>(grip_id));
+        if let (true, Some(gain)) = (response.double_clicked(), &gain) {
+            knob.turn(ui, gain, 0.5, true);
+        } else if let (true, Some([mut f, mut g])) = (response.dragged() || response.drag_stopped(), grip) {
+            let slow = if ui.input(|i| i.modifiers.shift) {
+                knob::FINE
+            } else {
+                1.0
+            };
+            let delta = response.drag_delta() * slow;
+            f += f64::from(delta.x / w);
+            g -= f64::from(delta.y / h);
+            let last = response.drag_stopped();
+            if last {
+                ui.data_mut(|d| d.remove::<[f64; 2]>(grip_id));
+            } else {
+                ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
+            }
+            let [min, max] = knob.limits(&freq);
+            let mut to = f.clamp(min, max);
+            // фильтр у самого края хода — выключен
+            match grab {
+                Grab::Hpf if to < min + FILTER_SNAP => to = min,
+                Grab::Lpf if to > max - FILTER_SNAP => to = max,
+                _ => {}
+            }
+            if last || to != knob.shown(ui, &freq) {
+                knob.turn(ui, &freq, to, last);
+            }
+            if let Some(gain) = &gain {
+                let [min, max] = knob.limits(gain);
+                let to = g.clamp(min, max);
+                if last || to != knob.shown(ui, gain) {
+                    knob.turn(ui, gain, to, last);
+                }
+            }
+        } else if let (true, true, Some(q)) = (knob.wheel, response.hovered(), &q) {
+            let steps = wheel_steps(ui);
+            if steps != 0.0 {
+                let [min, max] = knob.limits(q);
+                let to = (knob.shown(ui, q) + steps * Q_WHEEL_STEP).clamp(min, max);
+                knob.turn(ui, q, to, true);
+            }
+        }
+    }
+    hot
+}
+
+/// Полоса словами: «1.25 кГц · +4.5 дБ · Q 1.41».
+fn band_text(band: &Band) -> String {
+    format!("{} · {} дБ · Q {:.2}", hz(band.hz), db_text(band.db), band.q)
+}
+
+/// Экран EQ: сетка, «колокол» каждой полосы её цветом, общая кривая, ручки полос и фильтров.
+fn eq_screen(
+    ui: &Ui,
+    knob: &Knobs,
+    screen: Rect,
+    plot: &FreqPlot,
+    units: &EqUnits,
+    selected: usize,
+    hot: Option<Grab>,
+) {
+    if !ui.is_rect_visible(screen) {
         return;
     }
-    let gap = 14.0;
-    let width = ((ui.available_width() - 4.0 * gap) / 5.0).floor();
-    let columns = ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        let column = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-            ui.allocate_ui_with_layout(
-                vec2(width, ui.available_height()),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    add(ui);
-                },
-            );
-        };
-        column(ui, &mut |ui| {
-            ui.label(RichText::new("HPF · LPF").font(theme::strong(12.5)));
-            cell(ui, knob, "EQ: HPF", "eq.hpf.freq", &hpf, on, None);
-            slope(ui, knob, on);
-            cell(ui, knob, "EQ: LPF", "eq.lpf.freq", &lpf, on, None);
-        });
-        for (k, band) in units.bands.iter().enumerate().take(4) {
-            let n = k + 1;
-            column(ui, &mut |ui| {
-                ui.label(RichText::new(format!("Полоса {n}")).font(theme::strong(12.5)));
-                band_knobs(ui, knob, n, band, on, cell);
-            });
+    let eq = eq_shown(ui, knob, units, plot);
+    let painter = ui.painter_at(screen);
+    graph::screen(&painter, screen);
+    plot.grid(&painter, screen);
+    let freqs = plot.freqs();
+    let zero = plot.y(0.0);
+    let stages = Stages::of(&eq);
+    // кривая идёт от края экрана до края: за полем графика — с тем же наклоном, что у его края
+    let to_edges = |mut points: Vec<egui::Pos2>| {
+        let n = points.len();
+        if n >= 2 {
+            let reach = |from: egui::Pos2, next: egui::Pos2, x: f32| {
+                pos2(x, from.y + (from.y - next.y) / (from.x - next.x) * (x - from.x))
+            };
+            let first = reach(points[0], points[1], screen.left());
+            let last = reach(points[n - 1], points[n - 2], screen.right());
+            points.insert(0, first);
+            points.push(last);
         }
-    });
-    let used = columns.response.rect.height();
-    ui.data_mut(|d| d.insert_temp(columns_id, used));
+        points
+    };
+    if eq.on {
+        // срезы фильтров — серой тенью, «колокола» полос — их цветами
+        for stage in [stages.hpf, stages.lpf].into_iter().flatten() {
+            let points = to_edges(plot.points(&freqs, |k| level(&[stage], freqs[k])));
+            graph::fill(&painter, &points, zero, theme::text_faint(), 0.2, 0.2);
+        }
+        for (k, stage) in stages.bands.iter().enumerate() {
+            let Some(stage) = stage else { continue };
+            let levels: Vec<f64> = freqs.iter().map(|hz| level(&[*stage], *hz)).collect();
+            let points = plot.points(&freqs, |i| levels[i]);
+            graph::fill(&painter, &points, zero, theme::band(k), 0.5, 0.1);
+            // контур «колокола» — только там, где полоса что-то меняет: вдали от неё он лёг бы
+            // на линию нуля
+            let outline: Vec<_> = points
+                .iter()
+                .zip(&levels)
+                .filter(|(_, db)| db.abs() > 0.1)
+                .map(|(p, _)| *p)
+                .collect();
+            painter.add(Shape::line(
+                outline,
+                Stroke::new(1.0, theme::band(k).gamma_multiply(0.9)),
+            ));
+        }
+    }
+    let all = stages.all();
+    let points = to_edges(plot.points(&freqs, |k| level(&all, freqs[k])));
+    let line = if eq.on { theme::text() } else { theme::text_faint() };
+    painter.add(Shape::line(points, Stroke::new(2.0, line)));
+    for grab in handle_order(&eq, selected) {
+        let (color, mark, active) = match grab {
+            Grab::Hpf => (theme::text_dim(), Mark::HighPass, eq.on && eq.hpf > 0.0),
+            Grab::Lpf => (theme::text_dim(), Mark::LowPass, eq.on && eq.lpf > 0.0),
+            Grab::Band(k) => (theme::band(k), Mark::Text(BAND_DIGITS[k.min(3)]), eq.on),
+        };
+        graph::handle(
+            &painter,
+            &Handle {
+                center: handle_center(plot, &eq, grab),
+                color,
+                mark,
+                selected: eq.on && grab == Grab::Band(selected),
+                hot: eq.on && hot == Some(grab),
+                active,
+            },
+        );
+    }
+    // подпись у ручки под указателем: числа — от программы
+    if let Some(grab) = hot {
+        let text = match grab {
+            Grab::Hpf if units.hpf > 0.0 => format!("HPF · {} · {} дБ/окт", hz(units.hpf), units.hpf_slope),
+            Grab::Hpf => "HPF выключен: потяните вправо".into(),
+            Grab::Lpf if units.lpf > 0.0 => format!("LPF · {}", hz(units.lpf)),
+            Grab::Lpf => "LPF выключен: потяните влево".into(),
+            Grab::Band(k) => units.bands.get(k).map(band_text).unwrap_or_default(),
+        };
+        graph::bubble(&painter, handle_center(plot, &eq, grab), &text, screen);
+    }
 }
 
-/// Ручка одного вида: строкой ([`slider`]) или в колонке ([`cell`]).
-type KnobFn = fn(&mut Ui, &mut Knobs, &str, &str, &str, bool, Option<f64>);
+/// Цифры на ручках полос.
+const BAND_DIGITS: [&str; 4] = ["1", "2", "3", "4"];
 
-/// Частота, усиление и Q полосы `n`.
-fn band_knobs(ui: &mut Ui, knob: &mut Knobs, n: usize, band: &Band, on: bool, add: KnobFn) {
-    add(
-        ui,
-        knob,
-        &format!("Полоса {n}: частота"),
-        &format!("eq.b{n}.freq"),
-        &hz(band.hz),
-        on,
-        None,
-    );
-    add(
-        ui,
-        knob,
-        &format!("Полоса {n}: усиление"),
-        &format!("eq.b{n}.gain"),
-        &format!("{} дБ", db_text(band.db)),
-        on,
-        Some(0.5),
-    );
-    add(
-        ui,
-        knob,
-        &format!("Полоса {n}: Q"),
-        &format!("eq.b{n}.q"),
-        &format!("{:.2}", band.q),
-        on,
-        None,
-    );
+/// Группа ручек под кривой EQ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part {
+    /// Срез HPF и его крутизна.
+    Hpf,
+    Lpf,
+    /// Кнопки четырёх полос: какую полосу крутят ручки рядом.
+    Chips,
+    /// Частота, усиление и Q полосы (с нуля).
+    Band(usize),
 }
 
-/// Крутизна HPF в колонке: «12 | 24» дБ на октаву.
-fn slope(ui: &mut Ui, knob: &mut Knobs, enabled: bool) {
-    let current = knob.raw("eq.hpf.slope");
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label(RichText::new("срез").color(theme::text_faint()).size(11.0));
-        for (text, value) in [("12", 0.0), ("24", 1.0)] {
-            let selected = (current - value).abs() < 0.25;
-            let label = format!("срез HPF: {text} дБ/окт");
-            if toggle(ui, text, &label, selected, enabled) && !selected {
-                knob.set("eq.hpf.slope", value, true);
+/// Ряд ручек под кривой EQ: какого они диаметра и все ли полосы в нём сразу.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EqRow {
+    dial: f32,
+    /// Ручки всех четырёх полос; перед ручками полосы стоит её номер.
+    all: bool,
+}
+
+/// Ширина группы ручек при ширине места под ручку `cell`. `badge` — перед ручками полосы стоит
+/// её номер.
+fn part_width(part: Part, cell: f32, badge: bool) -> f32 {
+    match part {
+        Part::Hpf => cell + CELL_GAP + SLOPE_W,
+        Part::Lpf => cell,
+        Part::Chips => 2.0 * CHIP_W + 4.0,
+        Part::Band(_) if badge => BADGE_W + 3.0 * (cell + CELL_GAP),
+        Part::Band(_) => 3.0 * cell + 2.0 * CELL_GAP,
+    }
+}
+
+/// Разложить группы шириной `widths` в ряды шириной не больше `width`: сколько групп в каждом
+/// ряду.
+fn wrap(widths: &[f32], width: f32, gap: f32) -> Vec<usize> {
+    let mut rows = Vec::new();
+    let (mut count, mut used) = (0, 0.0);
+    for w in widths {
+        let next = if count == 0 { *w } else { used + gap + *w };
+        if count > 0 && next > width + 0.5 {
+            rows.push(count);
+            (count, used) = (1, *w);
+        } else {
+            (count, used) = (count + 1, next);
+        }
+    }
+    if count > 0 {
+        rows.push(count);
+    }
+    rows
+}
+
+/// Ручки под кривой EQ. В широкой панели — все: HPF, четыре полосы по три ручки, LPF. В панели
+/// поуже — HPF, кнопки полос, три ручки выбранной полосы, LPF; совсем узкой — в два ряда.
+fn eq_dials(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, selected: &mut usize, width: f32, row: EqRow) {
+    let EqRow { dial: size, all } = row;
+    let parts: Vec<Part> = if all {
+        let mut parts = vec![Part::Hpf];
+        parts.extend((0..4).map(Part::Band));
+        parts.push(Part::Lpf);
+        parts
+    } else {
+        vec![Part::Hpf, Part::Chips, Part::Band(*selected), Part::Lpf]
+    };
+    // ручкам — места побольше, но не ценой лишнего ряда
+    let rows_at = |cell: f32| {
+        let widths: Vec<f32> = parts.iter().map(|p| part_width(*p, cell, all)).collect();
+        wrap(&widths, width, GROUP_GAP)
+    };
+    let fewest = rows_at(size + CELL_LEAST).len();
+    let mut cell = size + CELL_MOST;
+    while cell > size + CELL_LEAST && rows_at(cell).len() > fewest {
+        cell -= 1.0;
+    }
+    let rows = rows_at(cell);
+    let mut next = 0;
+    for count in &rows {
+        let row = &parts[next..next + count];
+        // один ряд — группы от края до края: HPF под низом кривой, LPF под её верхом
+        let used: f32 = row.iter().map(|p| part_width(*p, cell, all)).sum();
+        let gap = if rows.len() == 1 && row.len() > 1 {
+            ((width - used) / (row.len() - 1) as f32)
+                .clamp(GROUP_GAP, 64.0)
+                .floor()
+        } else {
+            GROUP_GAP
+        };
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for part in row {
+                eq_part(ui, knob, units, selected, *part, cell, EqRow { dial: size, all });
+            }
+        });
+        next += count;
+    }
+}
+
+/// Одна группа ручек под кривой EQ.
+fn eq_part(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    units: &EqUnits,
+    selected: &mut usize,
+    part: Part,
+    cell: f32,
+    row: EqRow,
+) {
+    let on = units.on;
+    let EqRow { dial: d, all: badge } = row;
+    let size = vec2(part_width(part, cell, badge), knob::height(d));
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Min), |ui| {
+        ui.set_min_size(size);
+        ui.spacing_mut().item_spacing.x = CELL_GAP;
+        match part {
+            Part::Hpf => {
+                let text = filter_text(units.hpf);
+                let spec = Dial::new(
+                    "EQ: HPF",
+                    "eq.hpf.freq",
+                    &text,
+                    "Срез низких частот: убирает всё, что ниже. Влево до упора — выключен.",
+                    on,
+                )
+                .color(theme::text_dim());
+                dial(ui, knob, d, cell, &spec);
+                slope(ui, knob, on, d);
+            }
+            Part::Lpf => {
+                let text = filter_text(units.lpf);
+                let spec = Dial::new(
+                    "EQ: LPF",
+                    "eq.lpf.freq",
+                    &text,
+                    "Срез высоких частот: убирает всё, что выше. Вправо до упора — выключен.",
+                    on,
+                )
+                .color(theme::text_dim());
+                dial(ui, knob, d, cell, &spec);
+            }
+            Part::Chips => chips(ui, units, selected, d),
+            Part::Band(k) => {
+                let Some(band) = units.bands.get(k) else {
+                    return;
+                };
+                let n = k + 1;
+                if badge {
+                    badge_of(ui, k, on, *selected == k, d);
+                }
+                let (freq, gain, q) = Grab::Band(k).parts();
+                let (gain, q) = (gain.unwrap_or_default(), q.unwrap_or_default());
+                let labels = [
+                    format!("Полоса {n}: частота"),
+                    format!("Полоса {n}: усиление"),
+                    format!("Полоса {n}: Q"),
+                ];
+                let texts = [
+                    hz(band.hz),
+                    format!("{} дБ", db_text(band.db)),
+                    format!("{:.2}", band.q),
+                ];
+                let color = theme::band(k);
+                let dials = [
+                    Dial::new(
+                        &labels[0],
+                        &freq,
+                        &texts[0],
+                        "Частота, на которой работает полоса.",
+                        on,
+                    )
+                    .color(color),
+                    Dial::new(
+                        &labels[1],
+                        &gain,
+                        &texts[1],
+                        "Усиление: поднять эту частоту или убрать её.",
+                        on,
+                    )
+                    .centered()
+                    .color(color),
+                    Dial::new(
+                        &labels[2],
+                        &q,
+                        &texts[2],
+                        "Ширина полосы: чем больше Q, тем полоса уже.",
+                        on,
+                    )
+                    .color(color),
+                ];
+                for spec in &dials {
+                    let response = dial(ui, knob, d, cell, spec);
+                    if response.dragged() || response.clicked() || response.double_clicked() {
+                        *selected = k;
+                    }
+                }
             }
         }
     });
-    ui.add_space(2.0);
 }
 
-/// Вкладка «Гейт»: порог, глубина, атака, удержание, восстановление.
-fn gate(ui: &mut Ui, knob: &mut Knobs, wide: bool) {
-    let gate = knob.detail.units.gate.clone();
-    if switch(
-        ui,
-        "Гейт",
-        gate.on,
-        "Гейт закрывает канал, пока сигнал тише порога: шум и подзвук между фразами.",
-    ) {
-        let on = !gate.on;
-        knob.set("gate.bypass", if on { 0.0 } else { 1.0 }, true);
-        knob.set("gate.enabled", if on { 1.0 } else { 0.0 }, true);
+/// Номер полосы перед её ручками: кружок цвета полосы, как её ручка на кривой.
+fn badge_of(ui: &mut Ui, k: usize, on: bool, selected: bool, dial: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(BADGE_W, knob::height(dial)), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
     }
-    let on = gate.on;
-    two_columns(ui, wide, |ui, column| {
-        if column == 0 {
-            slider(
-                ui,
-                knob,
-                "Гейт: порог",
-                "gate.thresh",
-                &format!("{} дБ", db_text(gate.threshold)),
-                on,
-                None,
-            );
-            slider(
-                ui,
-                knob,
-                "Гейт: глубина",
-                "gate.depth",
-                &format!("{} дБ", db_text(gate.depth)),
-                on,
-                None,
-            );
-            slider(ui, knob, "Гейт: атака", "gate.attack", &ms(gate.attack), on, None);
-        } else {
-            slider(ui, knob, "Гейт: удержание", "gate.hold", &ms(gate.hold), on, None);
-            slider(
-                ui,
-                knob,
-                "Гейт: восстановление",
-                "gate.release",
-                &ms(gate.release),
-                on,
-                None,
-            );
-        }
-    });
-}
-
-/// Вкладка «Компрессор»: метр сжатия, порог, ratio, атака, восстановление, выход, колено.
-fn comp(ui: &mut Ui, knob: &mut Knobs, gr: f64, wide: bool) {
-    let comp = knob.detail.units.comp.clone();
-    if switch(
-        ui,
-        "Компрессор",
-        comp.on,
-        "Сжимает громкое выше порога: ratio — во сколько раз, выход — вернуть громкость.",
-    ) {
-        knob.set("dyn.bypass", if comp.on { 1.0 } else { 0.0 }, true);
+    let center = pos2(rect.center().x, rect.top() + knob::center(dial));
+    let painter = ui.painter();
+    let color = if on { theme::band(k) } else { theme::button_hover() };
+    painter.circle_filled(center, 8.5, color);
+    if selected && on {
+        painter.circle_stroke(center, 11.0, Stroke::new(1.2, theme::text_dim()));
     }
-    reduction(ui, if comp.on { gr } else { 0.0 });
-    ui.add_space(4.0);
-    let on = comp.on;
-    two_columns(ui, wide, |ui, column| {
-        if column == 0 {
-            slider(
-                ui,
-                knob,
-                "Компрессор: порог",
-                "dyn.threshold",
-                &format!("{} дБ", db_text(comp.threshold)),
-                on,
-                None,
-            );
-            slider(
-                ui,
-                knob,
-                "Компрессор: ratio",
-                "dyn.ratio",
-                &ratio(comp.ratio),
-                on,
-                None,
-            );
-            slider(
-                ui,
-                knob,
-                "Компрессор: атака",
-                "dyn.attack",
-                &ms(comp.attack),
-                on,
-                None,
-            );
-        } else {
-            slider(
-                ui,
-                knob,
-                "Компрессор: восстановление",
-                "dyn.release",
-                &ms(comp.release),
-                on,
-                None,
-            );
-            slider(
-                ui,
-                knob,
-                "Компрессор: выход",
-                "dyn.outgain",
-                &format!("{} дБ", db_text(comp.out)),
-                on,
-                None,
-            );
-            choice(
-                ui,
-                knob,
-                "колено",
-                "dyn.softknee",
-                &[("жёсткое", 0.0), ("мягкое", 1.0)],
-                on,
-            );
-        }
-    });
+    painter.text(
+        center + vec2(0.0, -0.5),
+        Align2::CENTER_CENTER,
+        BAND_DIGITS[k.min(3)],
+        theme::strong(11.0),
+        if on { theme::on_band() } else { theme::text_faint() },
+    );
 }
 
-/// Метр сжатия компрессора: доля 0…1 — до 20 дБ.
-fn reduction(ui: &mut Ui, gr: f64) {
-    let db = (gr * 20.0).clamp(0.0, 20.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+/// Кнопки полос в панели поуже: номер полосы её цветом и её частота. Нажатая — та, чьи ручки
+/// стоят рядом.
+fn chips(ui: &mut Ui, units: &EqUnits, selected: &mut usize, dial: f32) {
+    let size = vec2(2.0 * CHIP_W + 4.0, knob::height(dial));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let chip = vec2(CHIP_W, (size.y - 4.0) / 2.0);
+    for (k, band) in units.bands.iter().enumerate().take(4) {
+        let at = Rect::from_min_size(
+            rect.min + vec2((k % 2) as f32 * (chip.x + 4.0), (k / 2) as f32 * (chip.y + 4.0)),
+            chip,
+        );
+        let response = ui.interact(at, Id::unique(("channel-eq-chip", k)), Sense::click());
+        if response.clicked() {
+            *selected = k;
+        }
+        let on = *selected == k;
+        let (name, text) = (format!("Полоса {}", k + 1), band_text(band));
+        response.widget_info(|| {
+            let mut info = WidgetInfo::selected(Role::Button, true, on, name.clone());
+            info.current_text_value = Some(text.clone());
+            info
+        });
+        if !ui.is_rect_visible(at) {
+            continue;
+        }
+        let painter = ui.painter();
+        let color = if units.on {
+            theme::band(k)
+        } else {
+            theme::button_hover()
+        };
+        let fill = if on {
+            // подложка цвета полосы поверх плитки
+            theme::tile().lerp_to_gamma(color, 0.22)
+        } else if response.hovered() {
+            theme::button_hover()
+        } else {
+            theme::button()
+        };
+        painter.rect_filled(at, theme::RADIUS - 2, fill);
+        painter.rect_stroke(
+            at,
+            theme::RADIUS - 2,
+            Stroke::new(
+                if on { 1.5 } else { 1.0 },
+                if on { color } else { theme::border() },
+            ),
+            StrokeKind::Inside,
+        );
+        let dot = pos2(at.left() + 15.0, at.center().y);
+        painter.circle_filled(dot, 8.5, color);
+        painter.text(
+            dot + vec2(0.0, -0.5),
+            Align2::CENTER_CENTER,
+            BAND_DIGITS[k.min(3)],
+            theme::strong(11.0),
+            if units.on {
+                theme::on_band()
+            } else {
+                theme::text_faint()
+            },
+        );
+        painter.text(
+            pos2(at.left() + 29.0, at.center().y),
+            Align2::LEFT_CENTER,
+            hz(band.hz),
+            FontId::proportional(12.0),
+            if units.on {
+                theme::text()
+            } else {
+                theme::text_faint()
+            },
+        );
+        response.on_hover_text(format!("Полоса {}: {}", k + 1, band_text(band)));
+    }
+}
+
+/// Крутизна HPF рядом с его ручкой: «12 | 24» дБ на октаву.
+fn slope(ui: &mut Ui, knob: &mut Knobs, enabled: bool, dial: f32) {
+    let current = knob.raw("eq.hpf.slope");
+    let (rect, _) = ui.allocate_exact_size(vec2(SLOPE_W, knob::height(dial)), Sense::hover());
+    let dim = if enabled {
+        theme::text_dim()
+    } else {
+        theme::text_faint()
+    };
+    ui.painter().text(
+        knob::caption_at(rect),
+        Align2::CENTER_CENTER,
+        "срез",
+        knob::caption_font(),
+        dim,
+    );
+    ui.painter().text(
+        knob::value_at(rect),
+        Align2::CENTER_CENTER,
+        "дБ/окт",
+        knob::caption_font(),
+        dim,
+    );
+    let buttons = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + knob::center(dial)),
+        vec2(SLOPE_W, 22.0),
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(buttons)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 2.0;
+    row.spacing_mut().button_padding.x = 2.0;
+    for (text, value) in [("12", 0.0), ("24", 1.0)] {
+        let selected = (current - value).abs() < 0.25;
+        let label = format!("срез HPF: {text} дБ/окт");
+        if toggle_sized(&mut row, text, &label, selected, enabled, vec2(23.0, 22.0)) && !selected {
+            knob.set("eq.hpf.slope", value, true);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- гейт и компрессор
+
+/// Сторона квадратного графика «вход и выход» на вкладке.
+fn level_side(ui: &Ui, wide: bool, low: bool) -> f32 {
+    if wide {
+        let least = if low { 120.0 } else { 150.0 };
+        ui.available_height()
+            .clamp(least, 380.0)
+            .min(ui.available_width() * 0.42)
+    } else {
+        (ui.available_width() - METER_W - 8.0).clamp(140.0, 240.0)
+    }
+}
+
+/// График «вход и выход»: что на нём нарисовано.
+struct Transfer<'a> {
+    /// Имя графика для экранного диктора.
+    label: &'a str,
+    /// Что видно на графике, для подсказки.
+    hint: &'a str,
+    /// Раздел включён: выключенный рисуется серым, без точки уровня.
+    on: bool,
+    /// Порог, дБ.
+    threshold: f64,
+    /// Уровень на выходе по уровню на входе, дБ.
+    law: &'a dyn Fn(f64) -> f64,
+    /// Уровень на входе сейчас, дБ.
+    level: Option<f64>,
+    /// На сколько сейчас сжимает, дБ: рядом с точкой уровня — столбик такой высоты.
+    squeeze: f64,
+}
+
+/// Нарисовать график «вход и выход» со стороной `side`.
+fn transfer(ui: &mut Ui, side: f32, t: &Transfer) {
+    let (screen, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    let name = t.label.to_string();
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, name.clone()));
+    let response = response.on_hover_text(t.hint);
+    if !ui.is_rect_visible(screen) {
+        return;
+    }
+    let painter = ui.painter_at(screen);
+    graph::screen(&painter, screen);
+    let plot = LevelPlot::inside(screen, LEVEL_LOW_DB, LEVEL_HIGH_DB);
+    plot.grid(&painter, screen);
+    let font = FontId::proportional(10.0);
+    painter.text(
+        plot.area.right_bottom() + vec2(-4.0, -3.0),
+        Align2::RIGHT_BOTTOM,
+        "вход, дБ",
+        font.clone(),
+        theme::text_faint(),
+    );
+    painter.text(
+        plot.area.left_top() + vec2(4.0, 3.0),
+        Align2::LEFT_TOP,
+        "выход",
+        font.clone(),
+        theme::text_faint(),
+    );
+    let inside = painter.with_clip_rect(plot.area.intersect(painter.clip_rect()));
+    let curve = plot.curve(t.law);
+    let color = if t.on {
+        theme::accent()
+    } else {
+        theme::text_faint()
+    };
+    if t.on {
+        graph::fill(&inside, &curve, plot.area.bottom(), color, 0.3, 0.04);
+    }
+    // порог: пунктир во всю высоту и подпись у его верха
+    let x = plot.x(t.threshold);
+    if plot.area.x_range().contains(x) {
+        inside.extend(Shape::dashed_line(
+            &[pos2(x, plot.area.top()), pos2(x, plot.area.bottom())],
+            Stroke::new(1.0, theme::text_dim().gamma_multiply(0.8)),
+            3.0,
+            3.0,
+        ));
+        let left = x > plot.area.center().x;
+        inside.text(
+            pos2(x + if left { -4.0 } else { 4.0 }, plot.area.top() + 16.0),
+            if left { Align2::RIGHT_TOP } else { Align2::LEFT_TOP },
+            "порог",
+            font,
+            theme::text_dim(),
+        );
+    }
+    inside.add(Shape::line(curve, Stroke::new(2.0, color)));
+    if plot.area.x_range().contains(x) {
+        inside.circle(
+            plot.at(t.threshold, (t.law)(t.threshold)),
+            3.5,
+            theme::screen(),
+            Stroke::new(1.5, color),
+        );
+    }
+    let Some(level) = t.level.filter(|level| t.on && *level > LEVEL_LOW_DB) else {
+        return;
+    };
+    // уровень сейчас: точка на кривой; над ней — сколько компрессор отнял
+    let level = f64::from(ui.ctx().animate_value_with_time(
+        response.id.with("level"),
+        level.min(LEVEL_HIGH_DB) as f32,
+        GLIDE,
+    ));
+    let at = plot.at(level, (t.law)(level));
+    let squeezing = t.squeeze > 0.2;
+    if squeezing {
+        inside.line_segment(
+            [plot.at(level, (t.law)(level) + t.squeeze), at],
+            Stroke::new(3.0, theme::warning()),
+        );
+    }
+    graph::ball(
+        &inside,
+        at,
+        if squeezing {
+            theme::warning()
+        } else {
+            theme::text()
+        },
+    );
+}
+
+/// Сколько компрессор отнимает у уровня `input`, дБ (≤ 0): выше порога — по `ratio`, вокруг
+/// порога — плавный переход шириной `knee`.
+fn comp_gain(input: f64, threshold: f64, ratio: Option<f64>, knee: f64) -> f64 {
+    let slope = ratio.map_or(-1.0, |r| 1.0 / r.max(1.0) - 1.0);
+    let over = input - threshold;
+    if knee > 0.0 && over.abs() < knee / 2.0 {
+        slope * (over + knee / 2.0).powi(2) / (2.0 * knee)
+    } else if over > 0.0 {
+        slope * over
+    } else {
+        0.0
+    }
+}
+
+/// Уровень на входе компрессора, при котором он сжимает на `squeeze` дБ: обратный ход
+/// [`comp_gain`]. `None` — так сжать он не может (ratio 1:1).
+fn comp_input(squeeze: f64, threshold: f64, ratio: Option<f64>, knee: f64) -> Option<f64> {
+    let slope = ratio.map_or(-1.0, |r| 1.0 / r.max(1.0) - 1.0);
+    if slope > -1e-6 || squeeze <= 0.0 {
+        return None;
+    }
+    let over = squeeze / -slope;
+    if knee > 0.0 && over < knee / 2.0 {
+        // в колене: squeeze = −slope · (over + knee/2)² / (2 · knee)
+        Some(threshold + (2.0 * knee * squeeze / -slope).sqrt() - knee / 2.0)
+    } else {
+        Some(threshold + over)
+    }
+}
+
+/// Метр сжатия рядом с графиком компрессора: столбик сверху вниз и число под ним.
+fn reduction(ui: &mut Ui, height: f32, db: f64) {
+    let (screen, response) = ui.allocate_exact_size(vec2(METER_W, height), Sense::hover());
     response.widget_info(|| {
         let mut info = WidgetInfo::labeled(Role::Meter, true, "Компрессор: сжатие");
         info.value = Some(db);
         info.current_text_value = Some(format!("{db:.0} дБ"));
         info
     });
-    let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, theme::well());
-    let fill = Rect::from_x_y_ranges(
-        rect.left()..=rect.left() + (gr.clamp(0.0, 1.0) as f32) * rect.width(),
-        rect.y_range(),
-    );
-    painter.rect_filled(fill, 3.0, theme::warning().gamma_multiply(0.8));
+    let response = response.on_hover_text("Сжатие: на сколько децибел компрессор сейчас делает тише");
+    if !ui.is_rect_visible(screen) {
+        return;
+    }
+    let shown = ui
+        .ctx()
+        .animate_value_with_time(response.id.with("gr"), db as f32, GLIDE);
+    let painter = ui.painter_at(screen);
+    graph::screen(&painter, screen);
     painter.text(
-        rect.left_center() + vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        format!("сжатие {db:.0} дБ"),
-        FontId::proportional(11.0),
-        theme::text(),
+        pos2(screen.center().x, screen.top() + 5.0),
+        Align2::CENTER_TOP,
+        "сжатие",
+        FontId::proportional(10.0),
+        theme::text_faint(),
     );
-    ui.add_space(4.0);
+    let bar = Rect::from_min_max(
+        pos2(screen.left() + 11.0, screen.top() + 22.0),
+        pos2(screen.right() - 6.0, screen.bottom() - 28.0),
+    );
+    graph::reduction(&painter, bar, shown, REDUCTION_MOST_DB);
+    let squeezing = db >= 0.5;
+    painter.text(
+        pos2(screen.center().x, screen.bottom() - 6.0),
+        Align2::CENTER_BOTTOM,
+        if squeezing {
+            format!("−{db:.0} дБ")
+        } else {
+            "0 дБ".into()
+        },
+        theme::strong(11.5),
+        if squeezing {
+            theme::warning()
+        } else {
+            theme::text_faint()
+        },
+    );
 }
 
-/// Вкладка «Посылы»: посылы на эффекты урока, рядом сам канал — панорама и фаза.
-fn sends(ui: &mut Ui, knob: &mut Knobs, wide: bool) {
-    let list = knob.detail.units.sends.clone();
-    let units = knob.detail.units.clone();
-    two_columns(ui, wide, |ui, column| {
-        if column == 0 {
-            ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
-            ui.add_space(2.0);
-            if list.is_empty() {
-                ui.label(RichText::new("в этом уроке эффектов нет").color(theme::text_faint()));
-            }
-            for send in &list {
-                let fx = send.fx.max(1);
-                let part = |what: &str| format!("fx.{}.{what}", fx - 1);
-                let title = if send.name.is_empty() {
-                    format!("FX{fx}")
-                } else {
-                    format!("FX{fx} · {}", send.name)
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&title).color(theme::text_dim()).size(12.5));
-                    if toggle(
-                        ui,
-                        if send.on { "вкл" } else { "выкл" },
-                        &format!("FX{fx}: вкл/выкл"),
-                        send.on,
-                        true,
-                    ) {
-                        knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
-                    }
-                    if toggle(
-                        ui,
-                        "после фейдера",
-                        &format!("FX{fx}: после фейдера"),
-                        send.post,
-                        true,
-                    ) && !send.post
-                    {
-                        knob.set(&part("post"), 1.0, true);
-                    }
-                    if toggle(ui, "до фейдера", &format!("FX{fx}: до фейдера"), !send.post, true) && send.post
-                    {
-                        knob.set(&part("post"), 0.0, true);
-                    }
-                });
-                let level = send
-                    .db
-                    .map_or_else(|| "−∞".to_string(), |db| format!("{} дБ", db_text(db)));
-                slider(
-                    ui,
-                    knob,
-                    &format!("FX{fx}: уровень"),
-                    &part("value"),
-                    &level,
-                    send.on,
-                    None,
-                );
-                ui.add_space(6.0);
-            }
+/// Пояснение под ручками, если для него осталось место.
+fn note(ui: &mut Ui, text: &str) {
+    if ui.available_height() >= 30.0 {
+        ui.add_space(2.0);
+        ui.label(RichText::new(text).color(theme::text_faint()).size(12.5));
+    }
+}
+
+/// График слева, всё остальное (`rest`) справа; в узкой панели — график, под ним остальное.
+fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
+    if !wide {
+        ui.horizontal_top(graph);
+        ui.add_space(6.0);
+        rest(ui);
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        graph(ui);
+        ui.add_space(6.0);
+        let size = ui.available_size();
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(size.x);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            rest(ui);
+        });
+    });
+}
+
+/// Вкладка «Гейт»: график «вход и выход» с порогом и глубиной, рядом выключатель и ручки.
+fn gate(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
+    let gate: GateUnits = knob.detail.units.gate.clone();
+    let on = gate.on;
+    let side = level_side(ui, wide, low);
+    let law = |input: f64| {
+        if input >= gate.threshold {
+            input
         } else {
-            ui.label(RichText::new("Канал").font(theme::strong(13.5)));
-            ui.add_space(2.0);
-            slider(
+            input + gate.depth.min(0.0)
+        }
+    };
+    let texts = [
+        format!("{} дБ", db_text(gate.threshold)),
+        format!("{} дБ", db_text(gate.depth)),
+        ms(gate.attack),
+        ms(gate.hold),
+        ms(gate.release),
+    ];
+    beside_graph(
+        ui,
+        wide,
+        |ui| {
+            transfer(
                 ui,
-                knob,
-                "Канал: панорама",
-                "pan",
-                &pan_text(units.pan),
-                true,
-                Some(0.5),
+                side,
+                &Transfer {
+                    label: "График гейта",
+                    hint: "Слева от порога гейт закрыт: звук тише на глубину. Точка — уровень на входе \
+                           канала сейчас.",
+                    on,
+                    threshold: gate.threshold,
+                    law: &law,
+                    level: live.pre,
+                    squeeze: 0.0,
+                },
             );
+        },
+        |ui| {
             ui.horizontal(|ui| {
-                let indent = label_width(ui.available_width()) + ui.spacing().item_spacing.x;
-                ui.add_space(indent);
-                if toggle(ui, "фаза Ø", "Канал: фаза", units.invert, true) {
-                    knob.set("invert", if units.invert { 0.0 } else { 1.0 }, true);
+                if power(ui, "Гейт: вкл/выкл", on) {
+                    knob.set("gate.bypass", if on { 1.0 } else { 0.0 }, true);
+                    knob.set("gate.enabled", if on { 0.0 } else { 1.0 }, true);
                 }
             });
+            ui.add_space(6.0);
+            let dials = [
+                Dial::new(
+                    "Гейт: порог",
+                    "gate.thresh",
+                    &texts[0],
+                    "Порог: тише этого уровня гейт закрывает канал.",
+                    on,
+                ),
+                Dial::new(
+                    "Гейт: глубина",
+                    "gate.depth",
+                    &texts[1],
+                    "Глубина: на сколько гейт делает тише, когда закрыт.",
+                    on,
+                ),
+                Dial::new(
+                    "Гейт: атака",
+                    "gate.attack",
+                    &texts[2],
+                    "Атака: как быстро гейт открывается.",
+                    on,
+                ),
+                Dial::new(
+                    "Гейт: удержание",
+                    "gate.hold",
+                    &texts[3],
+                    "Удержание: сколько гейт остаётся открытым после того, как стало тише порога.",
+                    on,
+                ),
+                Dial::new(
+                    "Гейт: восстановление",
+                    "gate.release",
+                    &texts[4],
+                    "Восстановление: как плавно гейт закрывается.",
+                    on,
+                ),
+            ];
+            // уровни — в верхнем ряду, времена — в нижнем
+            dial_rows(ui, knob, &[&dials[..2], &dials[2..]]);
+            note(
+                ui,
+                "Гейт закрывает канал, пока сигнал тише порога: шум и подзвук между фразами.",
+            );
+        },
+    );
+}
+
+/// Вкладка «Компрессор»: график «вход и выход», метр сжатия, рядом выключатель, колено и ручки.
+fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
+    let comp: CompUnits = knob.detail.units.comp.clone();
+    let on = comp.on;
+    let squeeze = if on {
+        (live.gr * 20.0).clamp(0.0, 20.0)
+    } else {
+        0.0
+    };
+    let knee = if comp.soft { SOFT_KNEE_DB } else { 0.0 };
+    let side = level_side(ui, wide, low);
+    let law = |input: f64| input + comp_gain(input, comp.threshold, comp.ratio, knee) + comp.out;
+    // где сейчас уровень: когда компрессор сжимает — там, где кривая даёт такое сжатие; иначе —
+    // уровень на входе канала, но не выше начала сжатия
+    let level = comp_input(squeeze, comp.threshold, comp.ratio, knee)
+        .filter(|_| squeeze > 0.2)
+        .or_else(|| live.pre.map(|pre| pre.min(comp.threshold - knee / 2.0)));
+    let texts = [
+        format!("{} дБ", db_text(comp.threshold)),
+        ratio(comp.ratio),
+        format!("{} дБ", db_text(comp.out)),
+        ms(comp.attack),
+        ms(comp.release),
+    ];
+    beside_graph(
+        ui,
+        wide,
+        |ui| {
+            transfer(
+                ui,
+                side,
+                &Transfer {
+                    label: "График компрессора",
+                    hint: "Правее порога кривая идёт положе: громкое становится тише. Точка — уровень \
+                           сейчас, жёлтый столбик над ней — сжатие.",
+                    on,
+                    threshold: comp.threshold,
+                    law: &law,
+                    level,
+                    squeeze,
+                },
+            );
+            reduction(ui, side, squeeze);
+        },
+        |ui| {
+            ui.horizontal(|ui| {
+                if power(ui, "Компрессор: вкл/выкл", on) {
+                    knob.set("dyn.bypass", if on { 1.0 } else { 0.0 }, true);
+                }
+                ui.add_space(8.0);
+                choice(
+                    ui,
+                    knob,
+                    "колено",
+                    "dyn.softknee",
+                    &[("жёсткое", 0.0), ("мягкое", 1.0)],
+                    on,
+                );
+            });
+            ui.add_space(6.0);
+            let dials = [
+                Dial::new(
+                    "Компрессор: порог",
+                    "dyn.threshold",
+                    &texts[0],
+                    "Порог: громче этого уровня компрессор начинает сжимать.",
+                    on,
+                ),
+                Dial::new(
+                    "Компрессор: ratio",
+                    "dyn.ratio",
+                    &texts[1],
+                    "Ratio: во сколько раз сжимать то, что громче порога.",
+                    on,
+                ),
+                Dial::new(
+                    "Компрессор: выход",
+                    "dyn.outgain",
+                    &texts[2],
+                    "Выход: вернуть громкость, которую компрессор отнял.",
+                    on,
+                ),
+                Dial::new(
+                    "Компрессор: атака",
+                    "dyn.attack",
+                    &texts[3],
+                    "Атака: как быстро компрессор начинает сжимать.",
+                    on,
+                ),
+                Dial::new(
+                    "Компрессор: восстановление",
+                    "dyn.release",
+                    &texts[4],
+                    "Восстановление: как быстро компрессор отпускает, когда стало тише.",
+                    on,
+                ),
+            ];
+            // уровни — в верхнем ряду, времена — в нижнем
+            dial_rows(ui, knob, &[&dials[..3], &dials[3..]]);
+            note(
+                ui,
+                "Сжимает громкое выше порога: ratio — во сколько раз, выход — вернуть громкость.",
+            );
+        },
+    );
+}
+
+// ---------------------------------------------------------------- посылы
+
+/// Вкладка «Посылы»: посылы на эффекты урока, рядом сам канал — панорама и фаза.
+fn sends(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool) {
+    let list = knob.detail.units.sends.clone();
+    let units = knob.detail.units.clone();
+    if !wide {
+        send_rows(ui, knob, &list, live);
+        ui.add_space(8.0);
+        channel_knobs(ui, knob, &units);
+        return;
+    }
+    let right = 196.0;
+    let gap = 28.0;
+    let left = (ui.available_width() - right - gap).max(200.0);
+    let row = ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let column = |ui: &mut Ui, width: f32, add: &mut dyn FnMut(&mut Ui)| {
+            ui.allocate_ui_with_layout(
+                vec2(width, ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    add(ui);
+                },
+            )
+            .response
+            .rect
+        };
+        let first = column(ui, left, &mut |ui| send_rows(ui, knob, &list, live));
+        column(ui, right, &mut |ui| channel_knobs(ui, knob, &units));
+        first.right() + gap / 2.0
+    });
+    // черта между посылами и ручками канала
+    ui.painter().vline(
+        row.inner,
+        row.response.rect.y_range(),
+        Stroke::new(1.0, theme::border()),
+    );
+}
+
+/// Посылы канала на эффекты: у каждого имя эффекта, фейдер, уровень, «вкл» и «до или после
+/// фейдера».
+fn send_rows(ui: &mut Ui, knob: &mut Knobs, list: &[SendUnits], live: &Live) {
+    ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
+    ui.add_space(4.0);
+    if list.is_empty() {
+        ui.label(RichText::new("в этом уроке эффектов нет").color(theme::text_faint()));
+    }
+    for send in list {
+        // посыл — плашкой того же цвета, что полоса его эффекта на пульте урока
+        egui::Frame::new()
+            .fill(theme::fx_panel())
+            .corner_radius(theme::RADIUS)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                send_row(ui, knob, send, live);
+            });
+        ui.add_space(6.0);
+    }
+    if !list.is_empty() {
+        note(
+            ui,
+            "Посыл подмешивает канал в эффект. «После» — посыл идёт за фейдером канала, «до» — \
+             не зависит от него.",
+        );
+    }
+}
+
+/// Один посыл: имя эффекта и уровень, под ними фейдер и кнопки.
+fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
+    let fx = send.fx.max(1);
+    let part = |what: &str| format!("fx.{}.{what}", fx - 1);
+    let back = live.fx.iter().find(|strip| strip.index == fx);
+    let level = send
+        .db
+        .map_or_else(|| "−∞".to_string(), |db| format!("{} дБ", db_text(db)));
+    // имя эффекта и уровень посыла
+    egui::containers::Sides::new().shrink_left().truncate().show(
+        ui,
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let title = if send.name.is_empty() {
+                format!("FX{fx}")
+            } else {
+                format!("FX{fx} · {}", send.name)
+            };
+            ui.label(RichText::new(title).font(theme::strong(12.5)));
+            if let Some(kind) = back.map(|strip| strip.kind.as_str()).filter(|k| !k.is_empty()) {
+                ui.add(
+                    egui::Label::new(RichText::new(kind).color(theme::text_faint()).size(12.0)).truncate(),
+                );
+            }
+        },
+        |ui| {
+            ui.label(RichText::new(&level).font(theme::strong(12.5)).color(if send.on {
+                theme::text()
+            } else {
+                theme::text_faint()
+            }));
+        },
+    );
+    // фейдер посыла и его кнопки
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let buttons = 40.0 + 56.0 + 36.0 + 3.0 * 3.0 + 8.0;
+        let width = (ui.available_width() - buttons).max(80.0);
+        fader(
+            ui,
+            knob,
+            width,
+            &format!("FX{fx}: уровень"),
+            &part("value"),
+            &level,
+            theme::envelope(),
+            send.on,
+        );
+        ui.add_space(8.0);
+        if toggle_sized(
+            ui,
+            if send.on { "вкл" } else { "выкл" },
+            &format!("FX{fx}: вкл/выкл"),
+            send.on,
+            true,
+            vec2(40.0, 22.0),
+        ) {
+            knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
+        }
+        if toggle_sized(
+            ui,
+            "после",
+            &format!("FX{fx}: после фейдера"),
+            send.post,
+            true,
+            vec2(56.0, 22.0),
+        ) && !send.post
+        {
+            knob.set(&part("post"), 1.0, true);
+        }
+        if toggle_sized(
+            ui,
+            "до",
+            &format!("FX{fx}: до фейдера"),
+            !send.post,
+            true,
+            vec2(36.0, 22.0),
+        ) && send.post
+        {
+            knob.set(&part("post"), 0.0, true);
+        }
+    });
+    // посыл открыт, а возврат эффекта на пульте закрыт — эффекта не слышно
+    let shut = back.is_some_and(|strip| strip.mute || strip.fader < -90.0);
+    if shut && send.on && send.db.is_some() {
+        ui.label(
+            RichText::new(format!(
+                "Возврат FX{fx} на пульте закрыт: посыл не слышно, пока не поднят его фейдер."
+            ))
+            .color(theme::warning())
+            .size(12.0),
+        );
+    }
+}
+
+/// Ручки самого канала на вкладке «Посылы»: панорама и фаза.
+fn channel_knobs(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits) {
+    ui.label(RichText::new("Канал").font(theme::strong(13.5)));
+    ui.add_space(4.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let text = pan_text(units.pan);
+        let spec = Dial::new(
+            "Канал: панорама",
+            "pan",
+            &text,
+            "Панорама: где канал стоит между левой и правой колонкой.",
+            true,
+        )
+        .centered();
+        dial(ui, knob, 46.0, 86.0, &spec);
+        // фаза: кнопка на высоте ручки, сверху и снизу — подпись и состояние, как у ручки
+        let size = vec2(92.0, knob::height(46.0));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter().text(
+            knob::caption_at(rect),
+            Align2::CENTER_CENTER,
+            "фаза",
+            knob::caption_font(),
+            theme::text_dim(),
+        );
+        ui.painter().text(
+            knob::value_at(rect),
+            Align2::CENTER_CENTER,
+            if units.invert {
+                "перевёрнута"
+            } else {
+                "прямая"
+            },
+            knob::value_font(),
+            theme::text(),
+        );
+        let at = Rect::from_center_size(
+            pos2(rect.center().x, rect.top() + knob::center(46.0)),
+            vec2(44.0, 28.0),
+        );
+        let mut cell = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        if toggle_sized(&mut cell, "Ø", "Канал: фаза", units.invert, true, at.size()) {
+            knob.set("invert", if units.invert { 0.0 } else { 1.0 }, true);
         }
     });
 }
@@ -896,76 +2060,6 @@ pub fn pan_text(v: f64) -> String {
         v if v < 0 => format!("L {}", -v),
         v => format!("R {v}"),
     }
-}
-
-/// Кривая EQ высотой `height`: сетка частот и уровней, АЧХ и точки полос.
-fn curve(ui: &mut Ui, eq: &EqUnits, height: f32) -> Rect {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Кривая EQ"));
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 8.0, theme::well());
-    let x = |f: f64| rect.left() + ((f / 20.0).ln() / 1102.5_f64.ln()) as f32 * rect.width();
-    let y = |db: f64| rect.center().y - (db / 24.0) as f32 * rect.height() / 2.0;
-    let grid = Stroke::new(1.0, theme::lane_line().gamma_multiply(1.6));
-    let font = FontId::proportional(9.5);
-    for f in GRID_HZ {
-        painter.vline(x(f), rect.y_range(), grid);
-        let label = if f >= 1000.0 {
-            format!("{}k", f / 1000.0)
-        } else {
-            format!("{f}")
-        };
-        painter.text(
-            pos2(x(f) + 2.0, rect.bottom() - 2.0),
-            Align2::LEFT_BOTTOM,
-            label,
-            font.clone(),
-            theme::text_faint(),
-        );
-    }
-    for db in [-12.0, 0.0, 12.0] {
-        painter.hline(rect.x_range(), y(db), grid);
-        let label = if db > 0.0 {
-            format!("+{db}")
-        } else {
-            db_text(db).replace(".0", "")
-        };
-        painter.text(
-            pos2(rect.left() + 2.0, y(db) - 1.0),
-            Align2::LEFT_BOTTOM,
-            label,
-            font.clone(),
-            theme::text_faint(),
-        );
-    }
-    let points: Vec<_> = response_points(eq, 160)
-        .into_iter()
-        .map(|(f, db)| pos2(x(f), y(db).clamp(rect.top(), rect.bottom())))
-        .collect();
-    let color = if eq.on {
-        theme::accent()
-    } else {
-        theme::text_faint()
-    };
-    painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
-    if eq.on {
-        for (k, band) in eq.bands.iter().enumerate() {
-            let at = pos2(
-                x(band.hz.max(20.0)),
-                y(band.db).clamp(rect.top() + 4.0, rect.bottom() - 4.0),
-            );
-            painter.circle_filled(at, 4.0, theme::marker());
-            painter.text(
-                at + vec2(6.0, -4.0),
-                Align2::LEFT_BOTTOM,
-                format!("{}", k + 1),
-                font.clone(),
-                theme::marker(),
-            );
-        }
-    }
-    rect
 }
 
 // --- АЧХ канального EQ: те же биквады, что в звуке пульта (RBJ при 48 кГц)
@@ -1034,33 +2128,63 @@ fn mag2(Coef([b0, b1, b2, a1, a2]): Coef, w: f64) -> f64 {
     (nr * nr + ni * ni) / (dr * dr + di * di)
 }
 
+/// Звено EQ: биквад и сколько раз он стоит подряд (срез 24 дБ на октаву — дважды).
+type Stage = (Coef, usize);
+
+/// Звенья EQ по отдельности: по ним рисуются и общая кривая, и «колокол» каждой полосы.
+struct Stages {
+    hpf: Option<Stage>,
+    /// По звену на полосу; `None` — полоса в нуле и кривую не меняет.
+    bands: Vec<Option<Stage>>,
+    lpf: Option<Stage>,
+}
+
+impl Stages {
+    fn of(eq: &EqUnits) -> Stages {
+        let times = |slope: u32| if slope >= 24 { 2 } else { 1 };
+        Stages {
+            hpf: (eq.hpf > 0.0)
+                .then(|| high_pass(eq.hpf.clamp(20.0, 1000.0), SQRT_2 / 2.0))
+                .flatten()
+                .map(|c| (c, times(eq.hpf_slope))),
+            bands: eq
+                .bands
+                .iter()
+                .map(|Band { hz, db, q }| peak(hz.max(20.0), q.max(0.05), *db).map(|c| (c, 1)))
+                .collect(),
+            lpf: (eq.lpf > 0.0)
+                .then(|| low_pass(eq.lpf.clamp(1000.0, 22_050.0), SQRT_2 / 2.0))
+                .flatten()
+                .map(|c| (c, times(eq.lpf_slope))),
+        }
+    }
+
+    /// Все звенья подряд, как их проходит звук.
+    fn all(&self) -> Vec<Stage> {
+        self.hpf
+            .into_iter()
+            .chain(self.bands.iter().flatten().copied())
+            .chain(self.lpf)
+            .collect()
+    }
+}
+
+/// Уровень звеньев `stages` на частоте `hz`, дБ.
+fn level(stages: &[Stage], hz: f64) -> f64 {
+    let w = 2.0 * PI * hz / SR;
+    let m2: f64 = stages.iter().map(|(c, n)| mag2(*c, w).powi(*n as i32)).product();
+    10.0 * m2.max(1e-12).log10()
+}
+
 /// Точки АЧХ (Гц, дБ) по логарифмической сетке 20 Гц…22 кГц. Выключенный EQ рисуется тоже
 /// (серым), как на странице `/mixer`.
 pub fn response_points(eq: &EqUnits, points: usize) -> Vec<(f64, f64)> {
-    let stages = |slope: u32| if slope >= 24 { 2 } else { 1 };
-    let mut list: Vec<(Coef, usize)> = Vec::new();
-    if eq.hpf > 0.0 {
-        if let Some(c) = high_pass(eq.hpf.clamp(20.0, 1000.0), SQRT_2 / 2.0) {
-            list.push((c, stages(eq.hpf_slope)));
-        }
-    }
-    for Band { hz, db, q } in &eq.bands {
-        if let Some(c) = peak(hz.max(20.0), q.max(0.05), *db) {
-            list.push((c, 1));
-        }
-    }
-    if eq.lpf > 0.0 {
-        if let Some(c) = low_pass(eq.lpf.clamp(1000.0, 22_050.0), SQRT_2 / 2.0) {
-            list.push((c, stages(eq.lpf_slope)));
-        }
-    }
+    let stages = Stages::of(eq).all();
     let points = points.max(2);
     (0..points)
         .map(|k| {
-            let f = 20.0 * 1102.5_f64.powf(k as f64 / (points - 1) as f64);
-            let w = 2.0 * PI * f / SR;
-            let m2: f64 = list.iter().map(|(c, n)| mag2(*c, w).powi(*n as i32)).product();
-            (f, 10.0 * m2.max(1e-12).log10())
+            let f = EQ_LOW_HZ * (EQ_HIGH_HZ / EQ_LOW_HZ).powf(k as f64 / (points - 1) as f64);
+            (f, level(&stages, f))
         })
         .collect()
 }
@@ -1127,6 +2251,87 @@ mod tests {
         assert!((at(&gentle, 50.0) + 12.3).abs() < 1.0, "{}", at(&gentle, 50.0));
         assert!((at(&steep, 50.0) - 2.0 * at(&gentle, 50.0)).abs() < 0.5);
         assert!(at(&gentle, 1000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn each_band_has_its_own_bell() {
+        let eq = eq(100.0, 12, &[(120.0, 0.0, 1.0), (1000.0, 6.0, 1.0)]);
+        let stages = Stages::of(&eq);
+        assert!(stages.hpf.is_some() && stages.lpf.is_none());
+        assert!(stages.bands[0].is_none(), "полоса в нуле кривую не меняет");
+        let bell = stages.bands[1].unwrap();
+        assert!((level(&[bell], 1000.0) - 6.0).abs() < 0.05);
+        assert!(level(&[bell], 60.0).abs() < 0.2, "вдали от полосы — нуль");
+        // общая кривая — сумма звеньев
+        let all = stages.all();
+        assert_eq!(all.len(), 2);
+        let sum = level(&[stages.hpf.unwrap()], 300.0) + level(&[bell], 300.0);
+        assert!((level(&all, 300.0) - sum).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_compressor_curve_and_its_way_back() {
+        // жёсткое колено: ниже порога не трогает, выше — по ratio
+        assert_eq!(comp_gain(-30.0, -18.0, Some(4.0), 0.0), 0.0);
+        assert!((comp_gain(-6.0, -18.0, Some(4.0), 0.0) + 9.0).abs() < 1e-9);
+        assert!(
+            (comp_gain(-6.0, -18.0, None, 0.0) + 12.0).abs() < 1e-9,
+            "∞:1 — всё, что выше"
+        );
+        // мягкое колено начинается за полширины до порога и сходится с прямой через полширины
+        assert_eq!(comp_gain(-24.0, -18.0, Some(4.0), 12.0), 0.0);
+        assert!((comp_gain(-18.0, -18.0, Some(4.0), 12.0) + 1.125).abs() < 1e-9);
+        assert!((comp_gain(-12.0, -18.0, Some(4.0), 12.0) + 4.5).abs() < 1e-9);
+        // по сжатию находится уровень на входе
+        for knee in [0.0, 12.0] {
+            for input in [-20.0, -15.0, -9.0, 0.0] {
+                let squeeze = -comp_gain(input, -18.0, Some(4.0), knee);
+                if squeeze <= 0.0 {
+                    continue;
+                }
+                let back = comp_input(squeeze, -18.0, Some(4.0), knee).unwrap();
+                assert!((back - input).abs() < 1e-9, "колено {knee}: {input} → {back}");
+            }
+        }
+        assert_eq!(comp_input(3.0, -18.0, Some(1.0), 0.0), None, "1:1 не сжимает");
+        assert_eq!(comp_input(0.0, -18.0, Some(4.0), 0.0), None);
+    }
+
+    #[test]
+    fn groups_of_knobs_wrap_into_rows() {
+        assert_eq!(wrap(&[100.0, 100.0, 100.0], 330.0, 10.0), [3]);
+        assert_eq!(wrap(&[100.0, 100.0, 100.0], 300.0, 10.0), [2, 1]);
+        assert_eq!(wrap(&[100.0, 250.0, 100.0], 260.0, 10.0), [1, 1, 1]);
+        assert_eq!(wrap(&[400.0], 260.0, 10.0), [1], "шире ряда — всё равно в ряд");
+        assert!(wrap(&[], 260.0, 10.0).is_empty());
+        // широкая панель вмещает ручки всех полос в один ряд
+        let parts = [
+            Part::Hpf,
+            Part::Band(0),
+            Part::Band(1),
+            Part::Band(2),
+            Part::Band(3),
+            Part::Lpf,
+        ];
+        for dial in [DIAL, DIAL_BIG] {
+            let widths: Vec<f32> = parts
+                .iter()
+                .map(|p| part_width(*p, dial + CELL_LEAST, true))
+                .collect();
+            assert_eq!(wrap(&widths, all_bands(dial), GROUP_GAP), [6], "ручки {dial}");
+        }
+    }
+
+    #[test]
+    fn knobs_grow_with_the_room() {
+        // просторно — ручки крупные, и пояснению под ними остаётся место
+        assert_eq!(dial_size(2, 140.0, 300.0), 64.0);
+        // место под ручку поуже — ручка по нему
+        assert_eq!(dial_size(2, 100.0, 300.0), 56.0);
+        // тесно по высоте — мельче, до самой мелкой
+        assert_eq!(dial_size(2, 140.0, 190.0), 48.0);
+        assert_eq!(dial_size(2, 140.0, 150.0), DIAL_SMALL);
+        assert_eq!(dial_size(1, 80.0, 400.0), DIAL_SMALL);
     }
 
     #[test]
