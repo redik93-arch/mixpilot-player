@@ -11,8 +11,7 @@ use mixpilot_rf::pack::Song as Recording;
 use mixpilot_rf::sound::{fade_edges, peak, synth_voice, Music, Song};
 use serde::Deserialize;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Петля без записи урока: столько секунд поёт синтезатор.
 const SYNTH_SECONDS: f64 = 30.0;
@@ -93,6 +92,24 @@ pub struct StemItem {
 /// Дорожка канала: звук (моно, на частоте карты), `None` — в петле её нет, или почему не загрузилась.
 type TrackResult = Result<Option<Vec<f32>>, String>;
 
+/// Счёт загруженных дорожек. Дорожки грузятся каждая в своём потоке, а окну «готово N из M» нужно
+/// по порядку. Поэтому счёт и сообщение о нём идут под одним замком: без него поток, досчитавший
+/// до трёх, успевал сообщить раньше потока, досчитавшего до двух, и загрузка кончалась на «2 из 3».
+struct Count<'a> {
+    done: Mutex<u32>,
+    total: u32,
+    progress: &'a (dyn Fn(u32, u32) + Sync),
+}
+
+impl Count<'_> {
+    /// Ещё одна дорожка готова.
+    fn one_more(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        *done += 1;
+        (self.progress)(*done, self.total);
+    }
+}
+
 /// Загрузить голоса и фон. `progress(готово, всего)` — по мере дорожек. Не выходит с записями —
 /// поёт синтезатор, поэтому ответ есть всегда.
 pub fn load(address: &Address, ask: &SongAsk, progress: &(dyn Fn(u32, u32) + Sync)) -> Loaded {
@@ -122,21 +139,24 @@ pub fn load(address: &Address, ask: &SongAsk, progress: &(dyn Fn(u32, u32) + Syn
         let mut seen = std::collections::HashSet::new();
         want.retain(|ch| seen.insert(*ch));
         let total = want.len() as u32;
-        let done = AtomicU32::new(0);
+        let count = Count {
+            done: Mutex::new(0),
+            total,
+            progress,
+        };
         progress(0, total);
         let results: Vec<(u32, TrackResult)> = std::thread::scope(|scope| {
             let jobs: Vec<_> = want
                 .iter()
                 .map(|&ch| {
                     let stem = stems.iter().find(|s| s.channel == ch).cloned();
-                    let done = &done;
+                    let count = &count;
                     scope.spawn(move || {
                         let track = match stem {
                             Some(stem) => track(address, &stem, rec.from_s, rec.to_s, rate),
                             None => Ok(None),
                         };
-                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        progress(n, total);
+                        count.one_more();
                         (ch, track)
                     })
                 })
@@ -389,6 +409,31 @@ pub fn place(out: &mut [f32], at: usize, piece: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Дорожки досчитываются в разных потоках, а «готово N из M» приходит по порядку: 1, 2, 3…
+    #[test]
+    fn progress_comes_in_order_from_many_threads() {
+        // как у окна: сообщение уходит в очередь событий, порядок в ней — порядок вызовов
+        let seen = Mutex::new(Vec::new());
+        let progress = |done: u32, total: u32| seen.lock().unwrap().push((done, total));
+        let count = Count {
+            done: Mutex::new(0),
+            total: 4_000,
+            progress: &progress,
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let count = &count;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        count.one_more();
+                    }
+                });
+            }
+        });
+        let want: Vec<(u32, u32)> = (1..=4_000).map(|n| (n, 4_000)).collect();
+        assert_eq!(seen.into_inner().unwrap(), want);
+    }
 
     fn wav(channels: u16, rate: u32, bits: u16, float: bool, frames: &[Vec<f32>]) -> Vec<u8> {
         let bytes = bits / 8;
