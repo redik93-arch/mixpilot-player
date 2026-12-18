@@ -14,6 +14,7 @@
 #[cfg(windows)]
 mod cpal_backend;
 mod device;
+mod mixdown;
 mod player;
 mod protocol;
 

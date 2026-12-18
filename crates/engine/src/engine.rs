@@ -324,8 +324,27 @@ impl Engine {
         self.rate as u32
     }
 
-    fn audible(&self) -> bool {
+    /// Песня звучит: играет или ещё затухает после стопа.
+    pub fn audible(&self) -> bool {
         self.playing || self.fade > 0.0
+    }
+
+    /// Отметить выходы, куда назначены дорожки текущей песни. Для пульта домашнего режима: в
+    /// канал без дорожки звук не идёт вовсе, как в браузере, где у такого канала нет источника.
+    pub fn fill_routes(&self, routed: &mut [bool]) {
+        routed.fill(false);
+        if let Some(song) = &self.song {
+            for track in song.tracks.iter().take(MAX_TRACKS) {
+                if let Some(r) = routed.get_mut(track.out) {
+                    *r = true;
+                }
+            }
+        }
+    }
+
+    /// Выходы, в которые идёт тестовый тон (пока он переходит в другой выход — оба).
+    pub fn tone_outs(&self) -> [Option<usize>; 2] {
+        [self.tone.out, self.tone.want_out].map(|out| (out != NO_OUT).then_some(out))
     }
 
     /// Поставить песню: позиция 0, стоп, гейны из песни, петли нет.
