@@ -16,7 +16,8 @@ pub mod time;
 
 pub use action::{Action, ActionError, ItemGain, Outcome, GAIN_MAX_DB, GAIN_MIN_DB};
 pub use effect::{
-    Band, BandKind, Denoise, Effect, EffectKind, EffectType, Equalizer, Gate, NoiseProfile, Param,
+    Band, BandKind, Compressor, DeEsser, Denoise, Effect, EffectKind, EffectType, Equalizer, Gate, Limiter,
+    NoiseProfile, Param, Reverb, ReverbKind,
 };
 pub use model::{
     envelope_db, Channels, EffectId, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Master,

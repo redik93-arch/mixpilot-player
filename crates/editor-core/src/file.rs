@@ -7,6 +7,7 @@
 //! Записи, которые лежат в папке проекта, записываются в файл относительно неё: папку можно
 //! перенести на другой диск или другой компьютер, и проект откроется.
 
+use crate::effect::EffectKind;
 use crate::model::Project;
 use crate::time::TICKS_PER_SECOND;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,29 @@ use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 /// Расширение файла проекта.
 pub const EXTENSION: &str = "mixproj";
 const FORMAT: &str = "mixpilot-project";
-const VERSION: u32 = 1;
+/// Самый новый формат, который редактор читает. Формат 2 появился вместе с компрессором,
+/// де-эссером, лимитером и ревербератором.
+const VERSION: u32 = 2;
+
+/// Каким форматом записать проект. Проект без новых эффектов по-прежнему пишется форматом 1:
+/// его открывает и прежняя версия редактора. Проект с ними пишется форматом 2: прежняя версия
+/// его не поймёт и по номеру формата скажет, что редактор пора обновить.
+fn version_of(project: &Project) -> u32 {
+    let newer = project.tracks.iter().flat_map(|track| &track.fx).any(|effect| {
+        matches!(
+            effect.kind,
+            EffectKind::Compressor(_)
+                | EffectKind::DeEsser(_)
+                | EffectKind::Limiter(_)
+                | EffectKind::Reverb(_)
+        )
+    });
+    if newer {
+        2
+    } else {
+        1
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,7 +108,7 @@ pub fn to_text(project: &Project, dir: &Path) -> String {
     }
     let file = ProjectFile {
         format: FORMAT.into(),
-        version: VERSION,
+        version: version_of(&project),
         ticks_per_second: TICKS_PER_SECOND,
         project,
     };
@@ -110,7 +133,7 @@ pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
         return Err(FileError::Format("это не проект MixPilot Studio".into()));
     }
     match head.version {
-        Some(VERSION) => {}
+        Some(v) if (1..=VERSION).contains(&v) => {}
         Some(v) if v > VERSION => {
             return Err(FileError::Format(format!(
                 "проект записан более новой версией редактора (формат {v}): обновите редактор"

@@ -32,13 +32,20 @@ use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::theme;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{SampleFormat, WavWriter};
-use mixpilot_editor_core::{file, Action, Band, BandKind, Channels, EffectType, FadeShape, Session, Time};
+use mixpilot_editor_core::{
+    file, Action, Band, BandKind, Channels, EffectType, FadeShape, Limiter, Session, Time,
+};
 use mixpilot_editor_lesson::session::Regime;
 use std::path::{Path, PathBuf};
 
 fn window(scale: f32) -> Window {
+    window_sized(Vec2::new(1280.0, 760.0), scale)
+}
+
+/// Окно редактора размером `size` точек.
+fn window_sized(size: Vec2, scale: f32) -> Window {
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 760.0))
+        .with_size(size)
         .with_pixels_per_point(scale)
         .with_theme(harness_theme())
         .build_eframe(|cc| {
@@ -642,10 +649,12 @@ fn the_volume_envelope_under_the_track() {
     assert_eq!(missing, [0, 0, 0], "линия там, где её быть не должно");
 }
 
-/// Запись с фоном: шипение и гул 50 Гц всю дорогу, а со второй секунды поверх них тон.
-fn hum_and_hiss(path: &Path, seconds: f64) {
+/// Запись для окна эффектов: фон (шипение и гул 50 Гц) всю дорогу, с первой секунды голос —
+/// тон 330 Гц, который то громче, то тише, а с 2,75 до 3,25 секунды поверх него шипящая «с».
+fn sermon(path: &Path, seconds: f64) {
     let frames = (RATE as f64 * seconds).round() as usize;
     let mut seed: u32 = 7;
+    let mut last = 0.0;
     let mut samples = Vec::with_capacity(frames * 2);
     for n in 0..frames {
         let t = n as f64 / RATE as f64;
@@ -655,6 +664,11 @@ fn hum_and_hiss(path: &Path, seconds: f64) {
         if t >= 1.0 {
             sample += 0.3 * (2.0 * std::f64::consts::PI * 330.0 * t).sin() * (t * 2.0).sin().abs();
         }
+        if (2.75..3.25).contains(&t) {
+            // разность соседних отсчётов шума: почти вся его сила выше 4 кГц
+            sample += 0.125 * (white - last);
+        }
+        last = white;
         samples.extend_from_slice(&[sample as f32, sample as f32]);
     }
     let mut writer = WavWriter::create(path, RATE, 2, SampleFormat::Float32).unwrap();
@@ -662,17 +676,35 @@ fn hum_and_hiss(path: &Path, seconds: f64) {
     writer.finish().unwrap();
 }
 
-/// Окно эффектов дорожки: цепочка из эквалайзера, шумоподавления и гейта, график эквалайзера
-/// с ручками полос, отпечаток шума, настройки гейта. Кнопка FX дорожки нажата.
+/// Сколько точек области окрашено в сторону цвета `color` (и полупрозрачной заливкой тоже).
+fn tinted_pixels(image: &egui::ColorImage, area: egui::Rect, color: egui::Color32, share: f32) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|(x, y)| tinted(image.pixels[y * image.size[0] + x], color, share))
+        .count()
+}
+
+/// Окно эффектов дорожки: цепочка из семи эффектов, у каждого свой экран и ручки. Эквалайзер —
+/// кривая с цветными полосами и ручками на ней, шумоподавление — отпечаток шума, гейт,
+/// компрессор и лимитер — график «вход и выход» с точкой звука и метром сжатия, де-эссер —
+/// провал на его частоте, ревербератор — затухание отзвука. Звук идёт: показания живые. Кнопка
+/// FX дорожки нажата.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_effects_window_of_a_track() {
-    let mut harness = window(1.0);
+    let (mut harness, mut card) = window_with_card(1.0);
     let wav = scratch("render-effects").join("проповедь.wav");
-    hum_and_hiss(&wav, 6.0);
+    sermon(&wav, 6.0);
     let editor = &mut harness.state_mut().editor;
     assert_eq!(editor.import_files(&[wav]), 1);
     let track = editor.project().tracks[0].id;
+    // окно эффектов большое и закроет ленту: что она нарисована, видно до него
+    settle(&mut harness);
+    looks_right(&picture(&mut harness)).unwrap();
+    let editor = &mut harness.state_mut().editor;
     editor.open_effects(track);
     let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
     let mut body = Band::new(BandKind::Peak, 400.0);
@@ -694,20 +726,36 @@ fn the_effects_window_of_a_track() {
     editor.select_time(secs(0.1), secs(0.9));
     assert!(editor.learn_noise_from_selection(track, denoise));
     let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    let compressor = editor.add_effect(track, EffectType::Compressor).unwrap();
+    let deesser = editor.add_effect(track, EffectType::DeEsser).unwrap();
+    let limiter = editor.add_effect(track, EffectType::Limiter).unwrap();
+    // лимитер с усилением: голос упирается в потолок
+    editor.apply(Action::SetLimiter {
+        track,
+        effect: limiter,
+        limiter: Limiter {
+            gain_db: 12.0,
+            ..Limiter::default()
+        },
+    });
+    let reverb = editor.add_effect(track, EffectType::Reverb).unwrap();
     editor.clear_selection();
     editor.choose_effect(eq);
     settle(&mut harness);
     let graph = harness.get_by_label("График эквалайзера").rect();
-    // указатель над вырезом: в углу графика его частота и глубина
-    let x = graph.left() + graph.width() * (2870f32 / 20.0).ln() / 1000f32.ln();
-    harness.event(egui::Event::PointerMoved(Pos2::new(x, graph.center().y)));
+    // указатель над ручкой выреза (она на краю его провала): рядом с ней его частота и ширина
+    let plot = mixpilot_editor::effects::eq_plot(graph);
+    harness.event(egui::Event::PointerMoved(Pos2::new(plot.x(2870.0), plot.y(0.3))));
     harness.run_steps(2);
     let image = shoot(&mut harness, "47-эффекты-эквалайзер.png");
-    looks_right(&image).unwrap();
-    assert!(
-        accent_pixels(&image, graph) > 400,
-        "кривая и ручки полос на графике"
-    );
+    for band in 0..4 {
+        let seen = tinted_pixels(&image, graph, theme::band(band), 0.7);
+        assert!(
+            seen > 150,
+            "ручка и колокол полосы {} на графике: {seen} точек",
+            band + 1
+        );
+    }
 
     harness.state_mut().editor.choose_effect(denoise);
     harness.event(egui::Event::PointerMoved(Pos2::new(5.0, 700.0)));
@@ -716,9 +764,72 @@ fn the_effects_window_of_a_track() {
     let image = shoot(&mut harness, "48-эффекты-шумоподавление.png");
     assert!(red_pixels(&image, print) > 150, "линия отпечатка шума");
 
+    // звук пошёл со второй секунды, где голос громкий: у эффектов появились показания
+    harness.state_mut().editor.set_cursor(secs(2.0));
     harness.state_mut().editor.choose_effect(gate);
+    harness.run_steps(2);
+    harness.state_mut().editor.toggle_play();
+    let quarter = RATE as usize / 4;
+    // семь эффектов в отладочной сборке разгоняются дольше, чем карта ждёт звука
+    card.wait_for_sound(harness.state().editor.player());
+    let mut play = |harness: &mut Window| {
+        assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
+        harness.run_steps(1);
+    };
+    play(&mut harness);
+    let image = shoot(&mut harness, "49-эффекты-гейт.png");
+    // голос громче порога: гейт открыт, и огонёк рядом с этими словами горит зелёным
+    let words = harness.get_by_label("открыт: звук идёт как есть").rect();
+    let led = egui::Rect::from_min_max(
+        Pos2::new(words.left() - 22.0, words.top() - 2.0),
+        words.left_bottom(),
+    );
+    assert!(
+        tinted_pixels(&image, led, theme::ok(), 0.6) > 20,
+        "огонёк открытого гейта: {}",
+        tinted_pixels(&image, led, theme::ok(), 0.6)
+    );
+
+    harness.state_mut().editor.choose_effect(compressor);
+    harness.run_steps(2);
+    play(&mut harness);
+    let image = shoot(&mut harness, "49b-эффекты-компрессор.png");
+    let squeeze = harness.get_by_label("Компрессор: сжатие").rect();
+    assert!(
+        tinted_pixels(&image, squeeze, theme::warning(), 0.6) > 40,
+        "компрессор сжимает: столбик метра"
+    );
+
+    harness.state_mut().editor.choose_effect(limiter);
+    harness.run_steps(2);
+    play(&mut harness);
+    let image = shoot(&mut harness, "49d-эффекты-лимитер.png");
+    let squeeze = harness.get_by_label("Лимитер: сжатие").rect();
+    assert!(
+        tinted_pixels(&image, squeeze, theme::warning(), 0.6) > 10,
+        "лимитер держит потолок: столбик метра"
+    );
+
+    // здесь в записи шипящая «с»
+    harness.state_mut().editor.choose_effect(deesser);
+    harness.run_steps(2);
+    play(&mut harness);
+    let image = shoot(&mut harness, "49c-эффекты-де-эссер.png");
+    let screen = harness.get_by_label("График де-эссера").rect();
+    assert!(
+        tinted_pixels(&image, screen, theme::warning(), 0.6) > 100,
+        "де-эссер убавляет «с»: жёлтый провал"
+    );
+
+    harness.state_mut().editor.toggle_play();
+    harness.state_mut().editor.choose_effect(reverb);
     harness.run_steps(3);
-    shoot(&mut harness, "49-эффекты-гейт.png");
+    let image = shoot(&mut harness, "49e-эффекты-ревербератор.png");
+    let tail = harness.get_by_label("График ревербератора").rect();
+    assert!(
+        tinted_pixels(&image, tail, theme::accent(), 0.6) > 300,
+        "затухание отзвука на графике"
+    );
 
     // закрытая кнопка FX горит зелёным, пока на дорожке есть включённые эффекты, а эффекты в
     // обходе её не зажигают
@@ -726,7 +837,7 @@ fn the_effects_window_of_a_track() {
     harness.run_steps(3);
     let button = harness.get_by_label("Эффекты дорожки 1").rect();
     let lit = green_pixels(&picture(&mut harness), button);
-    for effect in [eq, denoise, gate] {
+    for effect in [eq, denoise, gate, compressor, deesser, limiter, reverb] {
         harness
             .state_mut()
             .editor
@@ -739,6 +850,92 @@ fn the_effects_window_of_a_track() {
         "подсвечено {lit} точек из {}, в обходе {bypassed}",
         (button.width() * button.height()) as usize
     );
+}
+
+/// Окно эффектов на маленьком экране: окно Studio 853×533 точки (экран 1280×800 при масштабе
+/// 150 %) и самое маленькое, 820×420. Окно эффектов помещается по ширине (цепочка уже), а что не
+/// влезло по высоте, прокручивается: и экран эквалайзера, и кнопка «Добавить полосу» достижимы.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_effects_window_fits_a_small_screen() {
+    for (size, scale, name) in [
+        (Vec2::new(853.0, 533.0), 1.5, "49f-эффекты-853x533-150.png"),
+        (Vec2::new(820.0, 420.0), 1.0, "49g-эффекты-820x420.png"),
+    ] {
+        let mut harness = window_sized(size, scale);
+        let wav = scratch("render-effects-small").join("запись.wav");
+        tone(&wav, RATE, 2, 3.0);
+        let editor = &mut harness.state_mut().editor;
+        assert_eq!(editor.import_files(&[wav]), 1);
+        let track = editor.project().tracks[0].id;
+        editor.clear_selection();
+        editor.open_effects(track);
+        let eq = editor.add_effect(track, EffectType::Equalizer).unwrap();
+        let mut body = Band::new(BandKind::Peak, 400.0);
+        body.gain_db = -4.0;
+        let mut air = Band::new(BandKind::HighShelf, 8000.0);
+        air.gain_db = 3.0;
+        editor.apply(Action::SetEqualizer {
+            track,
+            effect: eq,
+            bands: vec![
+                Band::new(BandKind::HighPass, 100.0),
+                body,
+                Band::new(BandKind::Notch, 2870.0),
+                air,
+            ],
+        });
+        for kind in [EffectType::Compressor, EffectType::Reverb] {
+            editor.add_effect(track, kind).unwrap();
+        }
+        editor.choose_effect(eq);
+        settle(&mut harness);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, size);
+        let inside = |harness: &Window, label: &str| {
+            let rect = harness.get_by_label(label).rect();
+            assert!(
+                rect.left() >= screen.left() && rect.right() <= screen.right(),
+                "{name}: «{label}» вышло за экран по ширине: {rect:?}"
+            );
+            rect
+        };
+        // цепочка над настройками: имена эффектов целиком, кнопки — у выбранного
+        for (label, title) in [
+            ("1. Эквалайзер", "1. Эквалайзер"),
+            ("2. Компрессор", "2. Компрессор"),
+            ("3. Ревербератор", "3. Ревербератор"),
+        ] {
+            let rect = inside(&harness, label);
+            let text = harness.get_by_label(label).rect();
+            assert!(rect.width() >= text.width(), "{name}: {title}");
+        }
+        assert!(
+            harness.query_by_label("Ниже эффект 2").is_none(),
+            "кнопки только у выбранного"
+        );
+        inside(&harness, "Ниже эффект 1");
+        let chain = harness.get_by_label("3. Ревербератор").rect();
+        let graph = inside(&harness, "График эквалайзера");
+        assert!(chain.bottom() < graph.top(), "{name}: цепочка над настройками");
+        shoot(&mut harness, name);
+        // что не влезло по высоте, прокручивается
+        harness.get_by_label("Добавить полосу").scroll_to_me();
+        harness.run_steps(3);
+        let add = inside(&harness, "Добавить полосу");
+        assert!(
+            add.bottom() <= screen.bottom(),
+            "{name}: кнопка «Добавить полосу» за нижним краем: {add:?}"
+        );
+        // у ревербератора тоже всё на месте
+        let reverb = harness.state().editor.project().tracks[0].fx[2].id;
+        harness.state_mut().editor.choose_effect(reverb);
+        harness.run_steps(3);
+        inside(&harness, "График ревербератора");
+        harness.get_by_label("Доля ревербератора").scroll_to_me();
+        harness.run_steps(3);
+        let mix = inside(&harness, "Доля ревербератора");
+        assert!(mix.bottom() <= screen.bottom(), "{name}: {mix:?}");
+    }
 }
 
 /// Нарисовать окно и вернуть картинку, не сохраняя её.

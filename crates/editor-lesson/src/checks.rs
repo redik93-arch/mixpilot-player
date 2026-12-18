@@ -151,6 +151,8 @@ enum Unit {
     Ring,
     /// Время параметра эффекта в миллисекундах: «1,0 мс», «200 мс».
     Millis,
+    /// Доля параметра эффекта в процентах, без знака: «20 %».
+    Part,
 }
 
 impl Unit {
@@ -178,6 +180,8 @@ impl Unit {
                 format!("{} мс", fmt::fixed(v, if v.abs() < 10.0 { 1 } else { 0 }))
             }
             Unit::Millis => "—".into(),
+            Unit::Part if v.is_finite() => format!("{} %", fmt::whole(v)),
+            Unit::Part => "—".into(),
             Unit::Channels => Channels::ALL
                 .into_iter()
                 .find(|mode| f64::from(mode.number()) == v)
@@ -196,7 +200,9 @@ impl Unit {
             Unit::Level(_) | Unit::Gain | Unit::Spread | Unit::Ring => format!("{} дБ", fmt::fixed(v, 1)),
             Unit::Whole | Unit::SignedWhole | Unit::Channels => fmt::whole(v),
             Unit::Percent => format!("{}%", fmt::whole(v)),
-            Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation | Unit::Millis => self.show(v),
+            Unit::Number | Unit::Hertz | Unit::Share | Unit::Correlation | Unit::Millis | Unit::Part => {
+                self.show(v)
+            }
         }
     }
 
@@ -886,12 +892,19 @@ fn is_on_text(text: &str) -> bool {
     )
 }
 
-/// В чём измеряется параметр эффекта: по тому, как он написан в окне.
+/// В чём измеряется параметр эффекта: по тому, как он написан в окне. Число параметра — в тех
+/// же единицах: время ревербератора в секундах, частоты в герцах, доля в процентах.
 fn param_unit(text: &str) -> Unit {
     if text.ends_with(" дБ") {
         Unit::Gain
     } else if text.ends_with(" мс") {
         Unit::Millis
+    } else if text.ends_with(" Гц") || text.ends_with(" кГц") {
+        Unit::Hertz
+    } else if text.ends_with(" с") {
+        Unit::Duration
+    } else if text.ends_with(" %") {
+        Unit::Part
     } else {
         Unit::Number
     }

@@ -4,17 +4,18 @@
 mod common;
 
 use common::window::{
-    add_recording, click, double_click, down, key, live_window, move_to, press, send, type_text, up,
-    window_with_recording, Window,
+    add_recording, click, double_click, down, key, live_window, move_to, press, send, settle, type_text, up,
+    window_with_card, window_with_recording, Window,
 };
-use common::{editor, scratch, secs, RATE};
+use common::{editor, scratch, secs, steady_tone, RATE};
 use egui::accesskit::Toggled;
 use egui::{vec2, Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::editor::Editor;
 use mixpilot_editor_audio::{SampleFormat, WavWriter};
 use mixpilot_editor_core::{
-    Action, Band, BandKind, Denoise, EffectId, EffectKind, EffectType, Gate, NoiseProfile, Time, TrackId,
+    Action, Band, BandKind, Compressor, DeEsser, Denoise, EffectId, EffectKind, EffectType, Gate, Limiter,
+    NoiseProfile, Reverb, ReverbKind, Time, TrackId,
 };
 use std::path::Path;
 
@@ -438,15 +439,17 @@ fn the_fx_button_opens_the_window_where_effects_are_added_and_set() {
     assert_eq!(harness.state().editor.effects_track(), Some(track));
 }
 
-/// Где на графике стоит частота `hz`: шкала логарифмическая, от 20 Гц до 20 кГц.
+/// Где на графике стоит частота `hz`: шкала логарифмическая, от 20 Гц до 20 кГц; у краёв экрана
+/// поле в 14 точек, чтобы ручка на краю хода была видна целиком.
 fn graph_x(graph: Rect, hz: f32) -> f32 {
-    graph.left() + graph.width() * (hz / 20.0).ln() / 1000f32.ln()
+    graph.left() + 14.0 + (graph.width() - 28.0) * (hz / 20.0).ln() / 1000f32.ln()
 }
 
-/// Высота громкости `db` на графике эквалайзера: от −24 до +24 дБ, снизу поле в 16 точек под
-/// подписи частот, сверху в 8.
+/// Высота громкости `db` на графике эквалайзера: от −24 до +24 дБ, сверху поле в 12 точек, снизу
+/// в 18 под подписи частот.
 fn graph_y(graph: Rect, db: f32) -> f32 {
-    graph.bottom() - 16.0 - (db + 24.0) / 48.0 * (graph.height() - 24.0)
+    let (top, bottom) = (graph.top() + 12.0, graph.bottom() - 18.0);
+    (top + bottom) / 2.0 - db / 24.0 * (bottom - top) / 2.0
 }
 
 #[test]
@@ -769,4 +772,392 @@ fn the_noise_buttons_belong_to_their_own_denoiser() {
     harness.state_mut().editor.choose_effect(first);
     harness.run_steps(3);
     assert_eq!(harness.state().editor.shown(), harness.state().editor.project());
+}
+
+/// Что сказано в поле, ручке или на экране окна эффектов с этим именем.
+fn said(harness: &Window, label: &str) -> String {
+    harness.get_by_label(label).value().unwrap_or_default()
+}
+
+/// Набрать число в поле и проверить, что оно легло в проект одним шагом с этим именем.
+fn typed(harness: &mut Window, label: &str, text: &str, undo: &str) {
+    let steps = harness.state().editor.session().serial();
+    type_into(harness, label, text);
+    assert_eq!(
+        harness.state().editor.session().serial(),
+        steps + 1,
+        "«{text}» в поле «{label}» — одним шагом"
+    );
+    assert_eq!(
+        harness.state().editor.session().undo_label(),
+        Some(undo),
+        "{label}"
+    );
+}
+
+/// Компрессор, де-эссер, лимитер и ревербератор ставят из меню «Добавить эффект», а их числа
+/// набирают в полях под ручками так, как их пишут люди: «4:1», «5,5 кГц», «1,5 с», «35 %». Каждое
+/// набранное число — один шаг истории со своим именем, и ручка над полем встаёт на него.
+#[test]
+fn the_new_effects_are_added_from_the_menu_and_typed_into_their_fields() {
+    let (mut harness, _) = window_with_recording("fx-new-effects", 2.0, vec![]);
+    click(&mut harness, "Эффекты дорожки 1");
+    for name in ["Компрессор", "Де-эссер", "Лимитер", "Ревербератор"] {
+        click(&mut harness, "Добавить эффект");
+        click(&mut harness, name);
+    }
+    assert_eq!(
+        effects(&harness),
+        [
+            EffectKind::Compressor(Compressor::default()),
+            EffectKind::DeEsser(DeEsser::default()),
+            EffectKind::Limiter(Limiter::default()),
+            EffectKind::Reverb(Reverb::default()),
+        ]
+    );
+    assert_eq!(
+        fx_button(&harness).0,
+        "Компрессор, Де-эссер, Лимитер, Ревербератор"
+    );
+    // добавленный последним выбран: видны его экраны
+    harness.get_by_label("График ревербератора");
+    harness.get_by_label("Полоса отзвука");
+
+    click(&mut harness, "1. Компрессор");
+    assert_eq!(said(&harness, "График компрессора"), "звук не идёт");
+    typed(&mut harness, "Порог компрессора", "-24", "Настройка компрессора");
+    typed(
+        &mut harness,
+        "Отношение компрессора",
+        "4:1",
+        "Настройка компрессора",
+    );
+    typed(&mut harness, "Атака компрессора", "30", "Настройка компрессора");
+    typed(
+        &mut harness,
+        "Усиление компрессора",
+        "+3",
+        "Настройка компрессора",
+    );
+    let EffectKind::Compressor(compressor) = effects(&harness)[0] else {
+        panic!("{:?}", effects(&harness))
+    };
+    assert_eq!(
+        compressor,
+        Compressor {
+            threshold_db: -24.0,
+            ratio: 4.0,
+            attack_ms: 30.0,
+            makeup_db: 3.0,
+            ..Compressor::default()
+        }
+    );
+    assert_eq!(said(&harness, "Отношение компрессора, ручка"), "4:1");
+    assert_eq!(said(&harness, "Порог компрессора, ручка"), "−24,0 дБ");
+    // дальше края не уходит
+    type_into(&mut harness, "Отношение компрессора", "50:1");
+    let EffectKind::Compressor(compressor) = effects(&harness)[0] else {
+        unreachable!()
+    };
+    assert_eq!(compressor.ratio, 20.0);
+
+    click(&mut harness, "2. Де-эссер");
+    typed(
+        &mut harness,
+        "Частота де-эссера",
+        "5,5 кГц",
+        "Настройка де-эссера",
+    );
+    typed(&mut harness, "Порог де-эссера", "-36", "Настройка де-эссера");
+    typed(&mut harness, "Глубина де-эссера", "6", "Настройка де-эссера");
+    assert_eq!(
+        effects(&harness)[1],
+        EffectKind::DeEsser(DeEsser {
+            freq: 5500.0,
+            threshold_db: -36.0,
+            range_db: 6.0,
+        })
+    );
+    assert_eq!(said(&harness, "Частота де-эссера, ручка"), "5,50 кГц");
+
+    click(&mut harness, "3. Лимитер");
+    typed(&mut harness, "Усиление лимитера", "6", "Настройка лимитера");
+    typed(&mut harness, "Потолок лимитера", "-0,5", "Настройка лимитера");
+    typed(
+        &mut harness,
+        "Восстановление лимитера",
+        "250",
+        "Настройка лимитера",
+    );
+    assert_eq!(
+        effects(&harness)[2],
+        EffectKind::Limiter(Limiter {
+            gain_db: 6.0,
+            ceiling_db: -0.5,
+            release_ms: 250.0,
+        })
+    );
+
+    click(&mut harness, "4. Ревербератор");
+    typed(
+        &mut harness,
+        "Время ревербератора",
+        "1,5 с",
+        "Настройка ревербератора",
+    );
+    typed(
+        &mut harness,
+        "Доля ревербератора",
+        "35 %",
+        "Настройка ревербератора",
+    );
+    typed(
+        &mut harness,
+        "Предзадержка ревербератора",
+        "40",
+        "Настройка ревербератора",
+    );
+    typed(
+        &mut harness,
+        "Срез низа ревербератора",
+        "200",
+        "Настройка ревербератора",
+    );
+    typed(
+        &mut harness,
+        "Затухание верхов ревербератора",
+        "4 кГц",
+        "Настройка ревербератора",
+    );
+    assert_eq!(
+        effects(&harness)[3],
+        EffectKind::Reverb(Reverb {
+            kind: ReverbKind::Hall,
+            decay_sec: 1.5,
+            predelay_ms: 40.0,
+            low_cut_hz: 200.0,
+            damping_hz: 4000.0,
+            mix: 0.35,
+        })
+    );
+    assert_eq!(said(&harness, "Доля ревербератора, ручка"), "35 %");
+
+    // другой вид — его обычные настройки, а доля отзвука остаётся; одним шагом
+    let steps = harness.state().editor.session().serial();
+    click(&mut harness, "Комната");
+    assert_eq!(
+        effects(&harness)[3],
+        EffectKind::Reverb(Reverb {
+            mix: 0.35,
+            ..ReverbKind::Room.usual()
+        })
+    );
+    assert_eq!(harness.state().editor.session().serial(), steps + 1);
+    assert_eq!(
+        harness.state().editor.session().undo_label(),
+        Some("Настройка ревербератора")
+    );
+    // выбранный вид ещё раз ничего не меняет
+    click(&mut harness, "Комната");
+    assert_eq!(harness.state().editor.session().serial(), steps + 1);
+
+    // эффект в обходе: настройки на месте, их можно менять
+    click(&mut harness, "Эффект 4 включён");
+    typed(
+        &mut harness,
+        "Время ревербератора",
+        "0,9",
+        "Настройка ревербератора",
+    );
+    assert_eq!(
+        fx_button(&harness).0,
+        "Компрессор, Де-эссер, Лимитер, Ревербератор (в обходе)"
+    );
+}
+
+/// Ручку тянут мышью вверх: число слышно сразу, а в проект оно ложится одним шагом, когда ручку
+/// отпустили. Escape бросает протяжку, двойной щелчок ставит обычное значение.
+#[test]
+fn a_knob_is_turned_by_dragging_and_set_back_by_a_double_click() {
+    // кадры как на экране: два щелчка подряд складываются в двойной
+    let (mut harness, _) = live_window(vec![]);
+    add_recording(&mut harness, "fx-knob", 2.0);
+    let track = track_of(&harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(track);
+    editor.add_effect(track, EffectType::Compressor).unwrap();
+    harness.run_steps(3);
+    let threshold = |project: &mixpilot_editor_core::Project| match &project.tracks[0].fx[0].kind {
+        EffectKind::Compressor(compressor) => compressor.threshold_db,
+        other => panic!("{other:?}"),
+    };
+    let steps = harness.state().editor.session().serial();
+    let knob = harness.get_by_label("Порог компрессора, ручка").rect().center();
+
+    // порог от −60 до 0 дБ на 160 точках хода: 32 точки вверх — на 12 дБ выше
+    down(&mut harness, knob, Modifiers::NONE);
+    move_to(&mut harness, knob - vec2(0.0, 16.0));
+    move_to(&mut harness, knob - vec2(0.0, 32.0));
+    assert_eq!(threshold(harness.state().editor.shown()), -6.0, "слышно сразу");
+    assert_eq!(
+        threshold(harness.state().editor.project()),
+        -18.0,
+        "пока ручку не отпустили, в истории прежнее"
+    );
+    up(&mut harness, knob - vec2(0.0, 32.0));
+    harness.run_steps(2);
+    assert_eq!(threshold(harness.state().editor.project()), -6.0);
+    assert_eq!(harness.state().editor.session().serial(), steps + 1);
+    assert_eq!(
+        harness.state().editor.session().undo_label(),
+        Some("Настройка компрессора")
+    );
+    assert_eq!(said(&harness, "Порог компрессора"), "−6,0 дБ");
+
+    // вправо — тоже вверх: 12 точек — на 4,5 дБ; Escape посреди протяжки бросает её
+    down(&mut harness, knob, Modifiers::NONE);
+    move_to(&mut harness, knob + vec2(6.0, 0.0));
+    move_to(&mut harness, knob + vec2(12.0, 0.0));
+    assert_eq!(threshold(harness.state().editor.shown()), -1.5);
+    send(
+        &mut harness,
+        egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+    );
+    move_to(&mut harness, knob + vec2(30.0, 0.0));
+    up(&mut harness, knob + vec2(30.0, 0.0));
+    harness.run_steps(2);
+    assert_eq!(threshold(harness.state().editor.project()), -6.0);
+    assert_eq!(harness.state().editor.session().serial(), steps + 1);
+    assert_eq!(harness.state().editor.shown(), harness.state().editor.project());
+
+    // с Shift ход в пять раз мельче и шаг 0,1 дБ: 16 точек вниз — на 1,2 дБ ниже
+    down(&mut harness, knob, Modifiers::SHIFT);
+    move_to(&mut harness, knob + vec2(0.0, 8.0));
+    move_to(&mut harness, knob + vec2(0.0, 16.0));
+    up(&mut harness, knob + vec2(0.0, 16.0));
+    harness.run_steps(2);
+    let fine = threshold(harness.state().editor.project());
+    assert!((fine + 7.2).abs() < 1e-4, "{fine}");
+
+    // двойной щелчок — обычное значение, тоже одним шагом
+    double_click(&mut harness, knob);
+    assert_eq!(
+        threshold(harness.state().editor.project()),
+        Compressor::default().threshold_db
+    );
+    assert_eq!(harness.state().editor.session().serial(), steps + 3);
+}
+
+/// Ручку де-эссера тянут на его экране: в сторону — частота, вверх и вниз — глубина.
+#[test]
+fn the_deesser_is_set_by_its_handle_on_the_screen() {
+    let (mut harness, _) = window_with_recording("fx-deesser", 2.0, vec![]);
+    let track = track_of(&harness);
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(track);
+    editor.add_effect(track, EffectType::DeEsser).unwrap();
+    harness.run_steps(3);
+    let screen = harness.get_by_label("График де-эссера").rect();
+    let plot = mixpilot_editor::effects::deesser_plot(screen);
+    let usual = DeEsser::default();
+    let handle = Pos2::new(plot.x(f64::from(usual.freq)), plot.y(-f64::from(usual.range_db)));
+    let steps = harness.state().editor.session().serial();
+
+    // мимо ручки протяжка ничего не берёт
+    let empty = Pos2::new(plot.x(500.0), plot.y(-3.0));
+    down(&mut harness, empty, Modifiers::NONE);
+    move_to(&mut harness, empty + vec2(20.0, 10.0));
+    move_to(&mut harness, empty + vec2(40.0, 20.0));
+    up(&mut harness, empty + vec2(40.0, 20.0));
+    assert_eq!(effects(&harness)[0], EffectKind::DeEsser(usual));
+
+    let to = Pos2::new(plot.x(8000.0), plot.y(-16.0));
+    down(&mut harness, handle, Modifiers::NONE);
+    move_to(&mut harness, handle + (to - handle) * 0.5);
+    move_to(&mut harness, to);
+    up(&mut harness, to);
+    harness.run_steps(2);
+    let EffectKind::DeEsser(moved) = effects(&harness)[0] else {
+        unreachable!()
+    };
+    assert!((moved.freq - 8000.0).abs() < 80.0, "{}", moved.freq);
+    assert!((moved.range_db - 16.0).abs() < 0.6, "{}", moved.range_db);
+    assert_eq!(moved.threshold_db, usual.threshold_db);
+    assert_eq!(harness.state().editor.session().serial(), steps + 1);
+}
+
+/// Пока идёт звук, у эффектов живые показания: на графике компрессора уровень на его входе и
+/// сжатие, метр сжатия — на сколько он убавляет, огонёк гейта — открыт ли он. Звук кончился —
+/// показаний нет.
+#[test]
+fn the_effects_show_what_they_do_while_the_sound_plays() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    // ровный тон с пиками на −6 дБFS: компрессор с порогом −18 дБ и отношением 3:1 убавляет его
+    // на 12 · (1 − 1/3) = 8 дБ
+    let wav = scratch("fx-live").join("тон.wav");
+    steady_tone(&wav, RATE, 3.0, 440.0, -6.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[wav]), 1);
+    let track = editor.project().tracks[0].id;
+    editor.open_effects(track);
+    let gate = editor.add_effect(track, EffectType::Gate).unwrap();
+    let compressor = editor.add_effect(track, EffectType::Compressor).unwrap();
+    let limiter = editor.add_effect(track, EffectType::Limiter).unwrap();
+    editor.choose_effect(compressor);
+    editor.clear_selection();
+    settle(&mut harness);
+    assert_eq!(said(&harness, "Компрессор: сжатие"), "0,0 дБ");
+
+    harness.state_mut().editor.set_cursor(secs(0.5));
+    harness.state_mut().editor.toggle_play();
+    card.wait_for_sound(harness.state().editor.player());
+    let quarter = RATE as usize / 4;
+    assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
+    harness.run_steps(1);
+
+    // «8,1 дБ» → 8.1
+    let decibels = |text: &str| -> f32 {
+        let number = text.strip_suffix(" дБ").unwrap_or_else(|| panic!("{text}"));
+        number.replace(',', ".").replace('−', "-").parse().unwrap()
+    };
+    let graph = said(&harness, "График компрессора");
+    let squeezed = graph
+        .strip_prefix("уровень −6 дБ, тише на ")
+        .unwrap_or_else(|| panic!("{graph}"));
+    assert!((decibels(squeezed) - 8.0).abs() <= 0.3, "{graph}");
+    let squeeze = decibels(&said(&harness, "Компрессор: сжатие"));
+    assert!((squeeze - 8.0).abs() <= 0.3, "{squeeze}");
+    // после компрессора звук на −14 дБ: лимитер его не трогает
+    harness.state_mut().editor.choose_effect(limiter);
+    harness.run_steps(2);
+    assert_eq!(said(&harness, "Лимитер: сжатие"), "0,0 дБ");
+    // показание уровня отпускает плавно: пока окно рисовало, оно чуть опустилось
+    let graph = said(&harness, "График лимитера");
+    let level = graph
+        .strip_prefix("уровень ")
+        .and_then(|rest| rest.strip_suffix(", тише на 0,0 дБ"))
+        .unwrap_or_else(|| panic!("{graph}"));
+    assert!((-16.0..=-13.5).contains(&decibels(level)), "{graph}");
+    // гейт открыт: тон громче порога
+    harness.state_mut().editor.choose_effect(gate);
+    harness.run_steps(2);
+    harness.get_by_label("открыт: звук идёт как есть");
+
+    // звук остановлен: гейт уже не показывает, что звук идёт
+    harness.state_mut().editor.toggle_play();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    harness.run_steps(2);
+    harness.get_by_label("звук не идёт");
+    assert_eq!(said(&harness, "График гейта"), "звук не идёт");
+    // а сжатие компрессора отпускает плавно и скоро сходит на нет
+    harness.state_mut().editor.choose_effect(compressor);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    harness.run_steps(2);
+    assert_eq!(said(&harness, "Компрессор: сжатие"), "0,0 дБ");
 }

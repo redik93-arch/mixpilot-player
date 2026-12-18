@@ -823,7 +823,8 @@ pub(crate) fn effects_button(
         chain.join(", ")
     };
     let response = ui.add(button).on_hover_text(format!(
-        "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт. Сейчас: {summary}"
+        "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт, компрессор, де-эссер, \
+         лимитер, ревербератор. Сейчас: {summary}"
     ));
     response.widget_info(|| {
         let mut info = WidgetInfo::selected(Role::Button, true, open, name.clone());

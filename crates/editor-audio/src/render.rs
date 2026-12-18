@@ -23,7 +23,8 @@ pub struct RenderSpec {
 }
 
 impl RenderSpec {
-    /// Весь проект от начала до конца последнего элемента, стерео 24 бита на частоте проекта.
+    /// Весь проект от начала до конца последнего элемента и хвоста ревербератора после него,
+    /// стерео 24 бита на частоте проекта.
     pub fn whole_project(project: &Project, path: PathBuf) -> RenderSpec {
         RenderSpec {
             path,
@@ -31,7 +32,7 @@ impl RenderSpec {
             channels: 2,
             format: SampleFormat::Pcm24,
             from: Time::ZERO,
-            to: project.end(),
+            to: project.sound_end(),
         }
     }
 }

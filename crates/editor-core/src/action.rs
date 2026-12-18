@@ -5,7 +5,7 @@
 //! и отвечает, что получилось. Поэтому одно и то же действие одинаково работает с мыши, с клавиши
 //! и из автотеста, попадает в журнал под своим именем и отменяется одним шагом.
 
-use crate::effect::{Band, Effect, EffectKind, Gate, NoiseProfile};
+use crate::effect::{Band, Compressor, DeEsser, Effect, EffectKind, Gate, Limiter, NoiseProfile, Reverb};
 use crate::model::{
     Channels, EffectId, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source, SourceId,
     Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
@@ -256,6 +256,26 @@ pub enum Action {
         effect: EffectId,
         gate: Gate,
     },
+    SetCompressor {
+        track: TrackId,
+        effect: EffectId,
+        compressor: Compressor,
+    },
+    SetDeEsser {
+        track: TrackId,
+        effect: EffectId,
+        deesser: DeEsser,
+    },
+    SetLimiter {
+        track: TrackId,
+        effect: EffectId,
+        limiter: Limiter,
+    },
+    SetReverb {
+        track: TrackId,
+        effect: EffectId,
+        reverb: Reverb,
+    },
 }
 
 impl Action {
@@ -307,6 +327,10 @@ impl Action {
             Action::SetDenoise { .. } => "denoise",
             Action::SetNoiseProfile { .. } => "noise-profile",
             Action::SetGate { .. } => "gate",
+            Action::SetCompressor { .. } => "compressor",
+            Action::SetDeEsser { .. } => "de-esser",
+            Action::SetLimiter { .. } => "limiter",
+            Action::SetReverb { .. } => "reverb",
         }
     }
 
@@ -364,6 +388,10 @@ impl Action {
             Action::SetNoiseProfile { profile: Some(_), .. } => "Снять отпечаток шума",
             Action::SetNoiseProfile { profile: None, .. } => "Сбросить отпечаток шума",
             Action::SetGate { .. } => "Настройка гейта",
+            Action::SetCompressor { .. } => "Настройка компрессора",
+            Action::SetDeEsser { .. } => "Настройка де-эссера",
+            Action::SetLimiter { .. } => "Настройка лимитера",
+            Action::SetReverb { .. } => "Настройка ревербератора",
         }
     }
 
@@ -1164,6 +1192,58 @@ impl Project {
                     return Err(invalid("это не гейт"));
                 }
                 target.kind = EffectKind::Gate(gate);
+            }
+
+            Action::SetCompressor {
+                track,
+                effect,
+                compressor,
+            } => {
+                let compressor = compressor.clamped().map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::Compressor(_)) {
+                    return Err(invalid("это не компрессор"));
+                }
+                target.kind = EffectKind::Compressor(compressor);
+            }
+
+            Action::SetDeEsser {
+                track,
+                effect,
+                deesser,
+            } => {
+                let deesser = deesser.clamped().map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::DeEsser(_)) {
+                    return Err(invalid("это не де-эссер"));
+                }
+                target.kind = EffectKind::DeEsser(deesser);
+            }
+
+            Action::SetLimiter {
+                track,
+                effect,
+                limiter,
+            } => {
+                let limiter = limiter.clamped().map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::Limiter(_)) {
+                    return Err(invalid("это не лимитер"));
+                }
+                target.kind = EffectKind::Limiter(limiter);
+            }
+
+            Action::SetReverb {
+                track,
+                effect,
+                reverb,
+            } => {
+                let reverb = reverb.clamped().map_err(invalid)?;
+                let target = self.effect_mut(*track, *effect)?;
+                if !matches!(target.kind, EffectKind::Reverb(_)) {
+                    return Err(invalid("это не ревербератор"));
+                }
+                target.kind = EffectKind::Reverb(reverb);
             }
         }
         Ok(outcome)

@@ -9,6 +9,7 @@
 //! Когда запись и выход на одной частоте, а элемент стоит на границе кадра, сэмплы записи идут в
 //! выход без пересчёта: при громкости 0 дБ это те же числа, что лежат в файле.
 
+use crate::dynamics::FxMeter;
 use crate::fx::Chain;
 use crate::resample::Kernel;
 use crate::wav::WavFile;
@@ -117,20 +118,29 @@ impl Library {
 /// Кадров за один проход разгона цепочки эффектов.
 const WARM_BLOCK: usize = 4096;
 
+/// Быстрый пуск: сколько секунд хвоста ревербераторов цепочка разгоняет самое большее.
+const QUICK_TAIL_SECS: f64 = 0.5;
+
 /// У скольких дорожек есть индикаторы уровня: у остальных индикатор стоит.
 pub const METER_TRACKS: usize = 64;
+
+/// У скольких эффектов сразу живут индикаторы (сжатие компрессора, де-эссера и лимитера,
+/// закрытие гейта): у остальных индикатор стоит.
+pub const METER_EFFECTS: usize = 32;
 
 /// Пики звука за отрезок воспроизведения: что дала каждая дорожка после своих эффектов,
 /// огибающей, громкости и панорамы (до мастера), и что вышло из мастера. Пик — наибольший по
 /// модулю сэмпл, по каналам: левый и правый. Дорожки, которые не звучали (заглушены, без соло,
-/// громкость в ноль), в пики не попадают. Размер постоянный: пики идут в обработчик звуковой
-/// карты и обратно без выделения памяти.
+/// громкость в ноль), в пики не попадают. Здесь же показания индикаторов эффектов этих дорожек.
+/// Размер постоянный: пики идут в обработчик звуковой карты и обратно без выделения памяти.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Levels {
     /// Пики мастера: то, что ушло в карту.
     pub master: [f32; 2],
     count: usize,
     tracks: [(TrackId, [f32; 2]); METER_TRACKS],
+    fx_count: usize,
+    fx: [(EffectId, FxMeter); METER_EFFECTS],
 }
 
 impl Default for Levels {
@@ -139,6 +149,14 @@ impl Default for Levels {
             master: [0.0; 2],
             count: 0,
             tracks: [(TrackId(0), [0.0; 2]); METER_TRACKS],
+            fx_count: 0,
+            fx: [(
+                EffectId(0),
+                FxMeter {
+                    level_db: crate::dynamics::METER_SILENT_DB,
+                    reduction_db: 0.0,
+                },
+            ); METER_EFFECTS],
         }
     }
 }
@@ -172,12 +190,42 @@ impl Levels {
         }
     }
 
+    /// Показания индикаторов эффектов, через которые шёл звук.
+    pub fn effects(&self) -> &[(EffectId, FxMeter)] {
+        &self.fx[..self.fx_count]
+    }
+
+    /// Показания индикатора эффекта `id`, если звук через него шёл.
+    pub fn effect(&self, id: EffectId) -> Option<FxMeter> {
+        self.effects()
+            .iter()
+            .find(|(effect, _)| *effect == id)
+            .map(|(_, meter)| *meter)
+    }
+
+    /// Добавить показания индикатора эффекта: остаётся наибольший уровень и наибольшее
+    /// ослабление. Сверх `METER_EFFECTS` эффектов показания не берутся.
+    pub fn add_effect(&mut self, id: EffectId, meter: FxMeter) {
+        if let Some((_, have)) = self.fx[..self.fx_count]
+            .iter_mut()
+            .find(|(effect, _)| *effect == id)
+        {
+            have.merge(&meter);
+        } else if self.fx_count < METER_EFFECTS {
+            self.fx[self.fx_count] = (id, meter);
+            self.fx_count += 1;
+        }
+    }
+
     /// Пики за оба отрезка: по каждой дорожке и каналу наибольшее.
     pub fn merge(&mut self, other: &Levels) {
         self.master[0] = self.master[0].max(other.master[0]);
         self.master[1] = self.master[1].max(other.master[1]);
         for (id, peak) in other.tracks() {
             self.add_track(*id, *peak);
+        }
+        for (id, meter) in other.effects() {
+            self.add_effect(*id, *meter);
         }
     }
 }
@@ -217,6 +265,8 @@ pub struct Mixer {
     track_buf: Vec<f32>,
     /// Звук перед блоком, на котором разгоняется цепочка, начатая заново.
     warm_buf: Vec<f32>,
+    /// Быстрый пуск: хвост ревербератора разгоняется не дольше `QUICK_TAIL_SECS` секунд.
+    quick_start: bool,
     /// Считать пики для индикаторов уровня.
     metering: bool,
     /// Пики с тех пор, как их забрали.
@@ -238,6 +288,7 @@ impl Mixer {
             chains: HashMap::new(),
             track_buf: Vec::new(),
             warm_buf: Vec::new(),
+            quick_start: false,
             metering: false,
             levels: Levels::default(),
             before: Vec::new(),
@@ -248,7 +299,23 @@ impl Mixer {
     /// Считать пики для индикаторов уровня (`take_levels`). Так считает воспроизведение; готовый
     /// файл пиков не считает. Звук от этого не меняется.
     pub fn set_metering(&mut self, on: bool) {
+        if on && !self.metering {
+            // что эффекты накопили, пока индикаторов не было, индикаторам не нужно
+            for chain in self.chains.values_mut() {
+                chain.take_meters(|_, _| {});
+            }
+        }
         self.metering = on;
+    }
+
+    /// Быстрый пуск. Обычно цепочка эффектов, начатая с нового места, разгоняется на всём звуке,
+    /// отзвук которого там ещё слышен: с любого места звучит то же, что при игре подряд. У долгого
+    /// ревербератора это секунды звука на каждую дорожку. С быстрым пуском хвост ревербератора
+    /// разгоняется не дольше полсекунды: пуск и перескок повтора не ждут, а отзвук того, что
+    /// звучало больше секунды назад, в первые мгновения не слышен. Так считает воспроизведение;
+    /// готовый файл считается без него.
+    pub fn set_quick_start(&mut self, on: bool) {
+        self.quick_start = on;
     }
 
     /// Пики всего, что сведено с прошлого раза.
@@ -380,12 +447,17 @@ impl Mixer {
         };
         chain.update(&track.fx);
         self.run_chain(track, bank, &mut chain, start, sound);
+        if self.metering {
+            let levels = &mut self.levels;
+            chain.take_meters(|id, meter| levels.add_effect(id, meter));
+        }
         self.chains.insert(track.id, chain);
     }
 
     /// Пропустить через `chain` записи дорожки на кадрах выхода с `start`; `sound` затирается.
-    /// Цепочка, которая ждёт другой блок, начинается заново и разгоняется на полсекунде звука
-    /// перед `start` и ещё на своей задержке. Записи читаются на задержку цепочки вперёд: звук
+    /// Цепочка, которая ждёт другой блок, начинается заново и разгоняется на звуке перед
+    /// `start`: на полсекунде, на хвостах своих ревербераторов (с быстрым пуском — не дольше
+    /// полсекунды) и ещё на своей задержке. Записи читаются на задержку цепочки вперёд: звук
     /// выходит на своём месте ленты.
     fn run_chain(
         &mut self,
@@ -405,7 +477,10 @@ impl Mixer {
             chain.restart();
             let mut warm = std::mem::take(&mut self.warm_buf);
             warm.resize(WARM_BLOCK * 2, 0.0);
-            let mut at = start - i64::from(self.rate / 2) - latency;
+            let tail_max = self
+                .quick_start
+                .then(|| (QUICK_TAIL_SECS * f64::from(self.rate)) as usize);
+            let mut at = start - chain.warm(tail_max) as i64 - latency;
             while at < start {
                 let n = (start - at).min(WARM_BLOCK as i64) as usize;
                 let part = &mut warm[..n * 2];
@@ -414,6 +489,8 @@ impl Mixer {
                 at += n as i64;
             }
             self.warm_buf = warm;
+            // индикаторы показывают то, что слышно, а не разгон
+            chain.take_meters(|_, _| {});
         }
         self.track_dry(track, bank, start + latency, sound);
         chain.process(sound);

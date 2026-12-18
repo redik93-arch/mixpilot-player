@@ -839,6 +839,86 @@ fn the_channel_panel() {
     // экран 1280×800 с масштабом 150 %
     let mut test = channel_panel(Vec2::new(853.0, 533.0), 1.5);
     shoot(&mut test, "52-панель-канала-150-процентов.png");
+
+    // экран 1920×1080, канал настроен: под кривой ручки всех четырёх полос
+    let mut test = tuned_panel(Vec2::new(1920.0, 1080.0));
+    shoot(&mut test, "52б-панель-канала-1920-eq.png");
+    test.click("Гейт");
+    shoot(&mut test, "52в-панель-канала-1920-гейт.png");
+    test.click("Компрессор");
+    shoot(&mut test, "52г-панель-канала-1920-компрессор.png");
+    test.click("Посылы");
+    shoot(&mut test, "52д-панель-канала-1920-посылы.png");
+
+    // узкое окно: график, под ним ручки в два ряда
+    let mut test = tuned_panel(Vec2::new(900.0, 800.0));
+    test.click("EQ");
+    shoot(&mut test, "52е-панель-канала-узкое-eq.png");
+    test.click("Компрессор");
+    shoot(&mut test, "52ж-панель-канала-узкое-компрессор.png");
+    test.click("Посылы");
+    shoot(&mut test, "52з-панель-канала-узкое-посылы.png");
+    test.click("EQ");
+}
+
+/// Панель канала, который уже настроили: полосы EQ подняты и убраны, гейт включён, компрессор
+/// сжимает, посыл на реверберацию открыт. Числа — как их считает программа.
+fn tuned_panel(size: Vec2) -> Test {
+    let mut test = window_sized(None, size, 1.0);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    mirror["channels"][0]["eq"] = json!(true);
+    mirror["channels"][0]["comp"] = json!(true);
+    mirror["channels"][0]["gate"] = json!(true);
+    mirror["channels"][0]["gr"] = json!(0.3);
+    mirror["channels"][0]["pre"] = json!(-11);
+    mirror["fx"][0]["fader"] = json!(-6);
+    mirror["fx"][0]["mute"] = json!(false);
+    mirror["fx"][0]["meter"] = json!(-24);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test.click("Голос: панель канала");
+    let mut detail = common::channel_detail(1);
+    let raw = [
+        ("eq.hpf.freq", 0.229),
+        ("eq.hpf.slope", 1.0),
+        ("eq.b1.freq", 0.329),
+        ("eq.b1.gain", 0.4),
+        ("eq.b1.q", 0.55),
+        ("eq.b2.freq", 0.43),
+        ("eq.b2.gain", 0.4125),
+        ("eq.b2.q", 0.6),
+        ("eq.b3.freq", 0.727),
+        ("eq.b3.gain", 0.6),
+        ("eq.b3.q", 0.5),
+        ("eq.b4.freq", 0.887),
+        ("eq.b4.gain", 0.575),
+        ("eq.b4.q", 0.4),
+        ("gate.bypass", 0.0),
+        ("gate.enabled", 1.0),
+        ("dyn.softknee", 1.0),
+        ("fx.0.value", 0.6),
+        ("pan", 0.4),
+    ];
+    for (key, value) in raw {
+        detail["raw"][format!("i.0.{key}")] = json!(value);
+    }
+    detail["units"]["eq"] = json!({
+        "on": true, "hpf": 100, "hpfSlope": 24, "lpf": 0, "lpfSlope": 12, "bands": [
+            { "hz": 200, "db": -4, "q": 1.15 }, { "hz": 407, "db": -3.5, "q": 1.53 },
+            { "hz": 3250, "db": 4, "q": 0.87 }, { "hz": 10000, "db": 3, "q": 0.49 } ],
+    });
+    detail["units"]["gate"] =
+        json!({ "on": true, "threshold": -46, "depth": -24, "attack": 2.6, "hold": 120, "release": 300 });
+    detail["units"]["comp"] = json!({
+        "on": true, "threshold": -20, "ratio": 3, "attack": 12, "release": 150, "out": 3, "soft": true,
+    });
+    detail["units"]["sends"] = json!([{ "fx": 1, "name": "Plate", "db": -12.5, "on": true, "post": true }]);
+    detail["units"]["pan"] = json!(-20);
+    test.message(detail);
+    test
 }
 
 #[test]
@@ -991,4 +1071,153 @@ fn a_lesson_on_thirteen_channels() {
     shoot(&mut test, "59-урок-13-каналов-853x533.png");
     test.click("Показать видео");
     shoot(&mut test, "60-урок-13-каналов-853x533-видео.png");
+}
+
+/// Экран входа: строки учеников и вход по коду — крупные кнопки. Один ученик в списке (дома так
+/// чаще всего), строка и кнопка под мышью, никого в списке, программа просит код, маленький экран.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_sign_in_buttons() {
+    let mut status = signed_status(None);
+    status["account"]["profiles"] = json!([
+        { "userId": "u-1", "displayName": "Аня Смирнова", "username": "anya", "linked": true,
+          "lastUsedAt": "2026-12-05T10:00:00Z" },
+    ]);
+    let mut test = window(None);
+    test.hello(status.clone(), Value::Null, Value::Null);
+    shoot(&mut test, "14а-вход-один-ученик.png");
+    test.window.get_by_label("Это я: Аня Смирнова").hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "14б-вход-ученик-под-мышью.png");
+    test.window
+        .get_by_label("Меня нет в списке — войти через MChat")
+        .hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "14в-вход-по-коду-под-мышью.png");
+
+    // никого в списке: вход по коду — главная кнопка экрана
+    status["account"]["profiles"] = json!([]);
+    let mut test = window(None);
+    test.hello(status, Value::Null, Value::Null);
+    shoot(&mut test, "14г-вход-никого-в-списке.png");
+    // пока программа просит код у MChat, вместо значка крутится колёсико
+    test.click("Войти через MChat");
+    shoot(&mut test, "14д-вход-прошу-код.png");
+
+    // ноутбук 1280×800 при 150 %
+    let mut test = window_sized(None, Vec2::new(853.0, 533.0), 1.5);
+    test.hello(signed_status(None), Value::Null, Value::Null);
+    shoot(&mut test, "14е-вход-853x533.png");
+}
+
+/// Урок дома, программа умеет панели мастера и эффектов; на мастере EQ и компрессор, он сжимает.
+fn master_fx_lesson(size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(json!({
+        "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true,
+        "mixerFx": true, "mixerMaster": true,
+    }));
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    mirror["master"]["eq"] = json!(true);
+    mirror["master"]["comp"] = json!(true);
+    mirror["master"]["gr"] = json!(0.15);
+    mirror["master"]["pre"] = json!(-8);
+    mirror["fx"][0]["mute"] = json!(false);
+    mirror["fx"][0]["fader"] = json!(-6);
+    mirror["fx"][0]["meter"] = json!(-26);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test
+}
+
+/// Мастер, который уже настроили: низ срезан, «улыбка» полосами, компрессор мягко сжимает. Числа —
+/// как их считает программа.
+fn tuned_master(linked: bool) -> Value {
+    let mut detail = common::master_detail(linked);
+    let curve = [
+        (5, 3.0),
+        (6, 2.0),
+        (8, 1.0),
+        (12, -2.5),
+        (13, -2.0),
+        (21, -1.5),
+        (26, 2.0),
+        (28, 3.5),
+        (29, 2.5),
+    ];
+    for side in 0..2 {
+        let s = ["l", "r"][side];
+        for (k, db) in curve {
+            let db = if side == 1 && !linked { db / 2.0 } else { db };
+            detail["units"]["eq"]["sides"][side]["bands"][k]["db"] = json!(db);
+            detail["raw"][format!("m.eq.peak.{s}.{k}")] = json!((db + 15.0) / 30.0);
+        }
+        detail["units"]["eq"]["sides"][side]["hpf"] = json!(30);
+        detail["units"]["eq"]["sides"][side]["bands"][17]["db"] = json!(0);
+        detail["raw"][format!("m.eq.peak.{s}.17")] = json!(0.5);
+    }
+    detail["units"]["comp"]["sides"][0] = json!({ "on": true, "threshold": -10, "ratio": 2.5, "attack": 25,
+        "release": 180, "out": 1.5, "soft": false });
+    detail
+}
+
+/// Панели мастера и эффектов: EQ на 31 полосу и компрессор мастера, стороны врозь, реверберация,
+/// дилей с темпом, список пресетов; ноутбук, большой экран, 150 %, узкое окно.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_master_and_effect_panels() {
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "61-панель-мастера-eq.png");
+    test.window.get_by_label("EQ мастера: 8 кГц").hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "61а-панель-мастера-полоса-под-мышью.png");
+    test.click("Компрессор");
+    shoot(&mut test, "61б-панель-мастера-компрессор.png");
+
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    test.click("R");
+    shoot(&mut test, "61в-панель-мастера-стороны-врозь.png");
+
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "62-панель-эффекта-реверб.png");
+    test.click("FX1: пресет");
+    shoot(&mut test, "62а-панель-эффекта-пресеты.png");
+    test.window.key_press(Key::Escape);
+    test.message(common::fx_detail(1, true));
+    shoot(&mut test, "62б-панель-эффекта-дилей.png");
+
+    // большой экран
+    let mut test = master_fx_lesson(Vec2::new(1920.0, 1080.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "63-панель-мастера-1920.png");
+    test.click("Компрессор");
+    shoot(&mut test, "63а-панель-мастера-1920-компрессор.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "63б-панель-эффекта-1920.png");
+
+    // экран 1280×800 с масштабом 150 %
+    let mut test = master_fx_lesson(Vec2::new(853.0, 533.0), 1.5);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "64-панель-мастера-853x533.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, true));
+    shoot(&mut test, "64а-панель-эффекта-853x533.png");
+
+    // узкое окно: экран эффекта, под ним ручки
+    let mut test = master_fx_lesson(Vec2::new(900.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    shoot(&mut test, "65-панель-мастера-узкое.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "65а-панель-эффекта-узкое.png");
 }
