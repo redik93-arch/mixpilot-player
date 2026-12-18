@@ -7,6 +7,7 @@
 //! Шкалы те же, что на странице: фейдер −60…+10 дБ (ниже −60 — −∞), метры −80…0 дБFS линейно по
 //! децибелам, как на пульте Ui24R.
 
+use crate::channel::Target;
 use crate::model::{ChannelStrip, FxStrip, MasterStrip, Mirror, SILENCE_DB};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -27,13 +28,15 @@ pub enum Knob {
     Gain { channel: u32, db: f64, last: bool },
     /// SOLO `key` (`i.0.solo`) включить или снять.
     Solo { key: String, on: bool },
-    /// Щёлкнули по имени канала `channel` (с единицы): открыть его панель, а если она открыта —
+    /// Щёлкнули по имени канала, эффекта или мастера: открыть его панель, а если она открыта —
     /// закрыть.
-    Open { channel: u32 },
-    /// Ручка панели канала `key` встала в положение `value` (0…1, как на пульте). `last` — её
-    /// отпустили.
+    Open(Target),
+    /// Ручка панели `key` встала в положение `value` (0…1, как на пульте). `last` — её отпустили.
     Set { key: String, value: f64, last: bool },
-    /// Панель канала закрыли.
+    /// Панель просит программу о другом: пресет, вид, доля такта или темп эффекта. Команда — как
+    /// её примет программа.
+    Command(serde_json::Value),
+    /// Панель закрыли.
     Close,
 }
 
@@ -50,8 +53,12 @@ pub struct Setup {
     pub gain_offset: f64,
     /// Программа присылает панель канала: щелчок по имени канала её открывает.
     pub panel: bool,
-    /// Канал (с единицы), чья панель открыта: его имя подсвечено.
-    pub open: Option<u32>,
+    /// Программа присылает панели эффектов: щелчок по имени эффекта открывает его панель.
+    pub fx_panel: bool,
+    /// Программа присылает панель мастера: щелчок по «Мастер» её открывает.
+    pub master_panel: bool,
+    /// Чья панель открыта: её имя подсвечено.
+    pub open: Option<Target>,
 }
 
 /// Полоса канала не уже этого: уже — пульт прокручивается вбок.
@@ -300,7 +307,7 @@ impl Columns {
 
 fn channel_strip(ui: &mut Ui, ch: &ChannelStrip, setup: Setup, width: f32, bars: f32, knobs: &mut Vec<Knob>) {
     let name = ch.label();
-    let open = setup.open == Some(ch.index);
+    let open = setup.open == Some(Target::Channel(ch.index));
     let rect = strip_rect(
         ui,
         width,
@@ -424,22 +431,37 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
         strip_title(ui.painter(), row, name, color);
         return;
     }
-    let open = setup.open == Some(ch.index);
+    let target = Target::Channel(ch.index);
+    let hint = "EQ, гейт, компрессор и посылы на эффекты";
+    if panel_name(ui, row, target, name, color, setup, "панель канала", hint) {
+        knobs.push(Knob::Open(target));
+    }
+}
+
+/// Имя полосы — кнопка со стрелкой, как поле выбора: открывает панель `target` (`what` — какую,
+/// для экранного диктора; `hint` — что в ней). Открытая подсвечена. Возвращает, что её нажали.
+#[allow(clippy::too_many_arguments)]
+fn panel_name(
+    ui: &mut Ui,
+    row: Rect,
+    target: Target,
+    name: &str,
+    color: Color32,
+    setup: Setup,
+    what: &str,
+    hint: &str,
+) -> bool {
+    let open = setup.open == Some(target);
     let rect = row.shrink2(vec2(2.0, 0.0));
     let response = ui.interact(
         rect,
-        ui.make_persistent_id(("channel-name", ch.index)),
+        ui.make_persistent_id(("panel-name", target)),
         Sense::click(),
     );
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, format!("{name}: панель канала")));
-    let response = response.on_hover_text(if open {
-        "Закрыть панель канала"
-    } else {
-        "EQ, гейт, компрессор и посылы на эффекты"
-    });
-    if response.clicked() {
-        knobs.push(Knob::Open { channel: ch.index });
-    }
+    let label = format!("{name}: {what}");
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, open, label.clone()));
+    let close = format!("Закрыть {what}");
+    let response = response.on_hover_text(if open { close.as_str() } else { hint });
     let fill = if open {
         theme::toggle_on()
     } else if response.hovered() {
@@ -457,7 +479,7 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
             StrokeKind::Inside,
         );
     }
-    // на бирюзовой плашке открытого канала — светлые буквы, как на кнопках-переключателях
+    // на бирюзовой плашке открытой панели — светлые буквы, как на кнопках-переключателях
     let color = if open { theme::on_accent() } else { color };
     // у узкой полосы стрелки нет: всё место — имени; и у широкой стрелка уступает место имени,
     // если без неё имя влезает целиком («Оркестр R», а не «Оркестр…»)
@@ -496,19 +518,33 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
             Stroke::NONE,
         ));
     }
+    response.clicked()
 }
 
 /// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, COMP (жёлтая,
 /// пока компрессор сжимает), GATE. Не влезли в строку — переносятся на вторую.
 fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
     let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate);
+    let list: Vec<(&str, bool, bool)> = names
+        .iter()
+        .map(|name| (*name, true, *name == "COMP" && ch.gr > 0.05))
+        .collect();
+    marks(painter, row, &list, muted);
+}
+
+/// Метки обработки в ряду: (имя, включено, сейчас сжимает — жёлтая). Выключенные не пишутся.
+fn marks(painter: &Painter, row: Rect, list: &[(&str, bool, bool)], muted: bool) {
+    let names: Vec<(&str, bool)> = list
+        .iter()
+        .filter(|(_, on, _)| *on)
+        .map(|(name, _, squeezing)| (*name, *squeezing))
+        .collect();
     if names.is_empty() {
         return;
     }
     let mut job = LayoutJob::default();
-    for (k, name) in names.iter().enumerate() {
-        let squeezing = *name == "COMP" && ch.gr > 0.05;
-        let color = if squeezing {
+    for (k, (name, squeezing)) in names.iter().enumerate() {
+        let color = if *squeezing {
             crate::channel::squeezing()
         } else {
             theme::text_dim()
@@ -545,10 +581,29 @@ fn fx_strip(ui: &mut Ui, fx: &FxStrip, setup: Setup, width: f32, bars: f32, knob
     } else {
         format!("FX{} · {}", fx.index, fx.preset)
     };
-    let rect = strip_rect(ui, width, bars, theme::fx_panel());
+    let open = setup.open == Some(Target::Fx(fx.index));
+    let rect = strip_rect(
+        ui,
+        width,
+        bars,
+        if open {
+            theme::panel_selected()
+        } else {
+            theme::fx_panel()
+        },
+    );
     let rows = Rows::of(rect, bars);
     let muted = fx.mute;
-    strip_title(ui.painter(), rows.name, &name, dim(theme::text(), muted));
+    let color = dim(theme::text(), muted);
+    if setup.control && setup.fx_panel {
+        let target = Target::Fx(fx.index);
+        let hint = "Вид эффекта, пресет, ручки и темп";
+        if panel_name(ui, rows.name, target, &name, color, setup, "панель эффекта", hint) {
+            knobs.push(Knob::Open(target));
+        }
+    } else {
+        strip_title(ui.painter(), rows.name, &name, color);
+    }
     let kind = if fx.kind.is_empty() {
         "эффект"
     } else {
@@ -610,9 +665,42 @@ fn master_strip(
     knobs: &mut Vec<Knob>,
 ) {
     let name = "Мастер";
-    let rect = strip_rect(ui, width, bars, theme::master_panel());
+    let open = setup.open == Some(Target::Master);
+    let rect = strip_rect(
+        ui,
+        width,
+        bars,
+        if open {
+            theme::panel_selected()
+        } else {
+            theme::master_panel()
+        },
+    );
     let rows = Rows::of(rect, bars);
-    strip_title(ui.painter(), rows.name, name, theme::text());
+    if setup.control && setup.master_panel {
+        let hint = "EQ на 31 полосу и компрессор мастера";
+        if panel_name(
+            ui,
+            rows.name,
+            Target::Master,
+            name,
+            theme::text(),
+            setup,
+            "панель мастера",
+            hint,
+        ) {
+            knobs.push(Knob::Open(Target::Master));
+        }
+    } else {
+        strip_title(ui.painter(), rows.name, name, theme::text());
+    }
+    // что включено на мастере: EQ и компрессор (жёлтый, пока сжимает)
+    marks(
+        ui.painter(),
+        rows.gain,
+        &[("EQ", master.eq, false), ("COMP", master.comp, master.gr > 0.05)],
+        false,
+    );
     text(
         ui.painter(),
         rows.peak,

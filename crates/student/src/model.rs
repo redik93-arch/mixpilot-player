@@ -71,6 +71,14 @@ pub struct Status {
     /// крутят в окне. У программы старше этого поля их крутят на странице `/mixer`.
     #[serde(deserialize_with = "or_default")]
     pub mixer_detail: bool,
+    /// Программа присылает панели эффектов FX 1–4 (`mixer-detail` с `fx`): тип, пресет, ручки,
+    /// темп. У программы старше этого поля эффекты крутят на странице `/mixer`.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_fx: bool,
+    /// Программа присылает панель мастера (`mixer-detail` с `master`): EQ на 31 полосу и
+    /// компрессор мастера. Есть, только когда мастер считает программа звука, которая это умеет.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_master: bool,
     /// Вход через MChat (MixPilot 0.9.0 и новее): кто вошёл, кто входил раньше, идёт ли вход по
     /// коду. У программы старше поля нет, и ученик называет себя сам.
     pub account: Option<Account>,
@@ -1212,6 +1220,18 @@ pub struct MasterStrip {
     pub peak: f64,
     #[serde(deserialize_with = "or_default")]
     pub clip: bool,
+    /// Уровень до EQ и компрессора мастера, дБFS.
+    #[serde(deserialize_with = "level")]
+    pub pre: f64,
+    /// Сжатие компрессора мастера сейчас, доля 0…1 (×20 дБ).
+    #[serde(deserialize_with = "or_default")]
+    pub gr: f64,
+    /// EQ мастера включён и что-то меняет.
+    #[serde(deserialize_with = "or_default")]
+    pub eq: bool,
+    /// Компрессор мастера включён.
+    #[serde(deserialize_with = "or_default")]
+    pub comp: bool,
 }
 
 impl Default for MasterStrip {
@@ -1222,6 +1242,10 @@ impl Default for MasterStrip {
             meter: SILENCE_DB,
             peak: SILENCE_DB,
             clip: false,
+            pre: SILENCE_DB,
+            gr: 0.0,
+            eq: false,
+            comp: false,
         }
     }
 }
@@ -1473,6 +1497,214 @@ pub struct SendUnits {
     pub post: bool,
 }
 
+/// Панель мастера виртуального пульта (дома): графический EQ на 31 полосу с HPF и LPF и
+/// компрессор, у каждой стороны свои ручки; стороны можно связать. Ручки ходят положениями 0…1
+/// (`raw`, ключи пульта `m.eq.peak.l.17`, `m.dyn.r.ratio`), единицы — от программы.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct MasterDetail {
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(deserialize_with = "or_default")]
+    pub raw: BTreeMap<String, f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub limits: BTreeMap<String, [f64; 2]>,
+    #[serde(deserialize_with = "or_default")]
+    pub units: MasterUnits,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct MasterUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub eq: MasterEq,
+    #[serde(deserialize_with = "or_default")]
+    pub comp: MasterComp,
+}
+
+/// EQ мастера: включён ли, связаны ли стороны, добротность полос, ход полосы ±`range` дБ и
+/// стороны L и R.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct MasterEq {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub linked: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub q: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub range: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub sides: Vec<GeqSide>,
+}
+
+/// Сторона EQ мастера: срезы HPF и LPF (Гц, 0 — выключен) и полосы.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct GeqSide {
+    #[serde(deserialize_with = "or_default")]
+    pub hpf: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub lpf: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub bands: Vec<GeqBand>,
+}
+
+/// Полоса графического EQ: частота и усиление.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct GeqBand {
+    #[serde(deserialize_with = "or_default")]
+    pub hz: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub db: f64,
+}
+
+/// Компрессор мастера: включён ли, связаны ли стороны, ручки сторон L и R.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct MasterComp {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub linked: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub sides: Vec<CompUnits>,
+}
+
+/// Панель эффекта FX 1–4 виртуального пульта (дома): тип, пресет, ручки и темп. Какие у эффекта
+/// ручки, как они подписаны и какие у него пресеты, говорит программа; окно крутит ручки
+/// положениями 0…1 (`raw`, ключи `f.<номер с нуля>.<part>`).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FxDetail {
+    /// Номер эффекта на пульте, с единицы.
+    #[serde(deserialize_with = "or_default")]
+    pub fx: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub kind: u32,
+    /// Вид эффекта словами: «реверб», «дилей»…
+    #[serde(deserialize_with = "or_default")]
+    pub kind_name: String,
+    /// Какие виды может играть этот эффект.
+    #[serde(deserialize_with = "or_default")]
+    pub kinds: Vec<FxKind>,
+    /// Пресет, как он назван на пульте; пустой — ручки после смены вида.
+    #[serde(deserialize_with = "or_default")]
+    pub preset: String,
+    /// Ручки пресета крутили.
+    #[serde(deserialize_with = "or_default")]
+    pub changed: bool,
+    /// Заводские пресеты этого вида.
+    #[serde(deserialize_with = "or_default")]
+    pub presets: Vec<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub raw: BTreeMap<String, f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub knobs: Vec<FxKnob>,
+    /// Эффект в единицах, как его играет программа звука: по нему рисуется экран эффекта.
+    #[serde(deserialize_with = "or_default")]
+    pub effect: FxEffect,
+    /// Темп и доли такта (у дилея).
+    pub tempo: Option<FxTempo>,
+    #[serde(deserialize_with = "or_default")]
+    pub note: String,
+    /// Ручки слышны: звук считает программа, которая играет эффекты с ручками.
+    #[serde(deserialize_with = "or_default")]
+    pub heard: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct FxKind {
+    #[serde(deserialize_with = "or_default")]
+    pub kind: u32,
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+}
+
+/// Ручка эффекта: какая (`par1`…), подпись, значение словами, что делает, положение по двойному
+/// щелчку.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct FxKnob {
+    #[serde(deserialize_with = "or_default")]
+    pub part: String,
+    #[serde(deserialize_with = "or_default")]
+    pub label: String,
+    #[serde(deserialize_with = "or_default")]
+    pub text: String,
+    #[serde(deserialize_with = "or_default")]
+    pub hint: String,
+    #[serde(deserialize_with = "or_default")]
+    pub reset: f64,
+}
+
+/// Эффект в единицах: реверб и room (`hall`, `room`) — время спада на серединах, низах и верхах
+/// (с), фильтры (Гц), предзадержка (с); дилей (`echo`) — время повтора (с) и обратная связь
+/// (1 — удержание); хорус (`chorus`) — детюн (центы) и плотность (0…1).
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FxEffect {
+    #[serde(deserialize_with = "or_default")]
+    pub kind: String,
+    #[serde(deserialize_with = "or_default")]
+    pub decay: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub low_decay: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub high_decay: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub lowpass: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub highpass: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub predelay: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub seconds: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub feedback: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub detune: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub density: f64,
+}
+
+/// Темп дилея: BPM, удар словами, идёт ли время от доли такта, доля и её время словами, доли
+/// такта на выбор.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct FxTempo {
+    #[serde(deserialize_with = "or_default")]
+    pub bpm: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub beat: String,
+    #[serde(deserialize_with = "or_default")]
+    pub div: bool,
+    pub ratio: Option<String>,
+    pub time: Option<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub ratios: Vec<FxRatio>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct FxRatio {
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+}
+
+/// Панель от программы: канала, мастера или эффекта.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Detail {
+    Channel(Box<ChannelDetail>),
+    Master(Box<MasterDetail>),
+    Fx(Box<FxDetail>),
+}
+
 /// Сообщение программы по WebSocket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
@@ -1509,8 +1741,9 @@ pub enum ServerMessage {
     Error(String),
     /// Показать окно поверх остальных: MixPilot запустили с ярлыка, а окно уже открыто.
     Front,
-    /// Панель канала, на которую окно подписалось; `None` — панели нет (не дома).
-    MixerDetail(Option<Box<ChannelDetail>>),
+    /// Панель, на которую окно подписалось (канала, мастера или эффекта); `None` — панели нет
+    /// (не дома).
+    MixerDetail(Option<Detail>),
     /// Сообщения для пульта, для страницы звука и прочее, что окну не нужно.
     Other,
 }
@@ -1552,10 +1785,18 @@ impl ServerMessage {
                 play,
             },
             Some("front") => ServerMessage::Front,
-            Some("mixer-detail") => ServerMessage::MixerDetail(if field("channel").is_null() {
-                None
+            Some("mixer-detail") => ServerMessage::MixerDetail(if value.get("master").is_some() {
+                (!field("master").is_null())
+                    .then(|| typed(value.clone(), "панель мастера").map(Detail::Master))
+                    .transpose()?
+            } else if value.get("fx").is_some() {
+                (!field("fx").is_null())
+                    .then(|| typed(value.clone(), "панель эффекта").map(Detail::Fx))
+                    .transpose()?
             } else {
-                Some(typed(value.clone(), "панель канала")?)
+                (!field("channel").is_null())
+                    .then(|| typed(value.clone(), "панель канала").map(Detail::Channel))
+                    .transpose()?
             }),
             Some("error") => ServerMessage::Error(
                 field("message")

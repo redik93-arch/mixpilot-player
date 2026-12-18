@@ -13,7 +13,7 @@
 
 use crate::mirror::{db_text, Knob};
 use crate::model::{
-    Band, ChannelDetail, CheckStatus, CompUnits, DetailUnits, EqUnits, FxStrip, GateUnits, SendUnits,
+    Band, ChannelDetail, CheckStatus, CompUnits, Detail, DetailUnits, EqUnits, FxStrip, GateUnits, SendUnits,
 };
 use crate::steps;
 use egui::{
@@ -22,25 +22,73 @@ use egui::{
 };
 use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
 use mixpilot_ui::{knob, theme};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, SQRT_2};
 
-/// Открытая панель канала.
+/// Чья панель: канала или эффекта FX (номера с единицы) или мастера.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    Channel(u32),
+    Master,
+    Fx(u32),
+}
+
+impl Target {
+    /// Подписаться на панель: что сказать программе.
+    pub fn request(self) -> Value {
+        match self {
+            Target::Channel(channel) => json!({ "type": "mixer-detail", "channel": channel }),
+            Target::Master => json!({ "type": "mixer-detail", "master": true }),
+            Target::Fx(fx) => json!({ "type": "mixer-detail", "fx": fx }),
+        }
+    }
+
+    /// Панель от программы — это панель этой цели.
+    pub fn matches(self, detail: &Detail) -> bool {
+        match (self, detail) {
+            (Target::Channel(n), Detail::Channel(d)) => d.channel == n,
+            (Target::Master, Detail::Master(_)) => true,
+            (Target::Fx(k), Detail::Fx(d)) => d.fx == k,
+            _ => false,
+        }
+    }
+}
+
+/// Открытая панель: канала, мастера или эффекта.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Panel {
-    /// Номер канала на пульте, с единицы.
-    pub channel: u32,
+    pub target: Target,
     /// Имя с полосы пульта: его видно, пока программа не прислала панель.
     pub name: String,
     /// Панель от программы; `None` — ещё не пришла.
-    pub detail: Option<ChannelDetail>,
+    pub detail: Option<Detail>,
 }
 
-/// Что сейчас происходит на пульте с открытым каналом: метры и возвраты эффектов.
+impl Panel {
+    pub fn new(target: Target, name: String) -> Panel {
+        Panel {
+            target,
+            name,
+            detail: None,
+        }
+    }
+
+    /// Номер канала, если это панель канала.
+    pub fn channel(&self) -> Option<u32> {
+        match self.target {
+            Target::Channel(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// Что сейчас происходит на пульте с открытой панелью: метры и возвраты эффектов.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Live<'a> {
-    /// Сжатие компрессора канала сейчас, доля 0…1 (×20 дБ).
+    /// Сжатие компрессора канала (у панели мастера — мастера) сейчас, доля 0…1 (×20 дБ).
     pub gr: f64,
-    /// Уровень на входе канала сейчас, дБFS; `None` — сигнала нет.
+    /// Уровень на входе канала (у мастера — до его обработки) сейчас, дБFS; `None` — сигнала нет.
     pub pre: Option<f64>,
     /// Возвраты эффектов пульта: по ним видно, слышен ли посыл.
     pub fx: &'a [FxStrip],
@@ -69,8 +117,8 @@ const LOW: f32 = 200.0;
 
 /// Края поля кривой EQ: ход ручки частоты (20 Гц…22 кГц) лежит по ширине поля, ход ручки
 /// усиления (±20 дБ) — по его высоте.
-const EQ_LOW_HZ: f64 = 20.0;
-const EQ_HIGH_HZ: f64 = 22_050.0;
+pub(crate) const EQ_LOW_HZ: f64 = 20.0;
+pub(crate) const EQ_HIGH_HZ: f64 = 22_050.0;
 const EQ_SPAN_DB: f64 = 20.0;
 /// Фильтр, ручку которого на кривой довели почти до края, выключается: ближе этой доли хода.
 const FILTER_SNAP: f64 = 0.012;
@@ -117,18 +165,13 @@ const POWER: Vec2 = vec2(62.0, 24.0);
 /// Место под полосу прокрутки справа, когда панель не помещается по высоте.
 const SCROLL_ROOM: f32 = 12.0;
 
-/// Нарисовать панель на месте шага урока. `live` — метры канала сейчас; `step` — шаг урока,
-/// который идёт сейчас, одной строкой и итоги его проверок ([`steps::brief`]), чтобы видеть,
-/// засчитано ли то, что крутишь. Ручки — на вкладках EQ, Гейт, Компрессор, Посылы: каждая
-/// помещается без прокрутки. Возвращает, что сделали с ручками; закрыли панель — [`Knob::Close`].
+/// Нарисовать панель на месте шага урока. `live` — метры канала (мастера) сейчас; `step` — шаг
+/// урока, который идёт сейчас, одной строкой и итоги его проверок ([`steps::brief`]), чтобы
+/// видеть, засчитано ли то, что крутишь. У канала ручки — на вкладках EQ, Гейт, Компрессор,
+/// Посылы, у мастера — EQ и Компрессор, у эффекта — одна страница: каждая помещается без
+/// прокрутки. Возвращает, что сделали с ручками; закрыли панель — [`Knob::Close`].
 pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<CheckStatus>)>) -> Vec<Knob> {
     let mut knobs = Vec::new();
-    let name = panel
-        .detail
-        .as_ref()
-        .map(|d| d.name.clone())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| panel.name.clone());
     let room = ui.available_height();
     // панель не поместилась в прошлом кадре — справа место под полосу прокрутки: иначе она ляжет
     // на ручки
@@ -137,8 +180,77 @@ pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<
     if !fits {
         ui.set_max_width((ui.available_width() - SCROLL_ROOM).max(0.0));
     }
+    let name = |detail_name: Option<&str>| {
+        detail_name
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| panel.name.clone())
+    };
+    let open = Open { step, fits };
+    match (panel.target, &panel.detail) {
+        (Target::Master, detail) => {
+            let detail = match detail {
+                Some(Detail::Master(d)) => Some(d.as_ref()),
+                _ => None,
+            };
+            crate::master::show(ui, detail, live, &open, &mut knobs);
+        }
+        (Target::Fx(_), detail) => {
+            let detail = match detail {
+                Some(Detail::Fx(d)) => Some(d.as_ref()),
+                _ => None,
+            };
+            crate::effect::show(ui, &panel.name, detail, live, &open, &mut knobs);
+        }
+        (Target::Channel(channel), detail) => {
+            let detail = match detail {
+                Some(Detail::Channel(d)) => Some(d.as_ref()),
+                _ => None,
+            };
+            let title = format!("Канал {channel} · {}", name(detail.map(|d| d.name.as_str())));
+            channel_panel(ui, &title, detail, live, &open, &mut knobs);
+        }
+    }
+    let fits = ui.min_rect().height() <= room + 0.5;
+    ui.data_mut(|d| d.insert_temp(fits_id, fits));
+    knobs
+}
+
+/// Что панели нужно знать о месте, где её рисуют.
+pub(crate) struct Open<'a> {
+    /// Шаг урока строкой и итоги его проверок.
+    pub step: Option<&'a (String, Vec<CheckStatus>)>,
+    /// Панель целиком помещалась в прошлом кадре: колесо мыши крутит ручки (иначе прокручивает).
+    pub fits: bool,
+}
+
+/// Шапка панели, как она встала.
+pub(crate) struct Head {
+    /// Панель шире [`WIDE`]: график и ручки рядом.
+    pub wide: bool,
+    /// Панель ниже [`LOW`]: шапка одной строкой.
+    pub low: bool,
+}
+
+/// Шапка панели: «← К шагам урока» и шаг урока строкой, под ними — заголовок и вкладки `tabs`
+/// (в низкой панели — всё одной строкой). Вкладка, выбранная под именем `id`, — в `tab`; нажали
+/// «назад» — в `knobs` [`Knob::Close`].
+pub(crate) fn head<T>(
+    ui: &mut Ui,
+    title: &str,
+    id: &str,
+    tabs: &[(T, &str)],
+    tab: &mut T,
+    open: &Open,
+    knobs: &mut Vec<Knob>,
+) -> Head
+where
+    T: Copy + PartialEq + Send + Sync + 'static,
+{
+    let room = ui.available_height();
     let wide = ui.available_width() >= WIDE;
     let low = wide && room < LOW;
+    let step = open.step;
     // ряд 1: назад к шагу и сам шаг одной строкой
     let mut back = false;
     if !low {
@@ -160,18 +272,19 @@ pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<
         );
         ui.add_space(8.0);
     }
-    // ряд 2: канал и вкладки
-    let id = ui.make_persistent_id("channel-tab");
-    let mut tab: Tab = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let title = RichText::new(format!("Канал {} · {}", panel.channel, name)).font(theme::strong(17.0));
-    let tabs = [
-        (Tab::Eq, "EQ"),
-        (Tab::Gate, "Гейт"),
-        (Tab::Comp, "Компрессор"),
-        (Tab::Sends, "Посылы"),
-    ];
+    // ряд 2: заголовок и вкладки
+    let id = ui.make_persistent_id(id);
+    if let Some(saved) = ui.data(|d| d.get_temp::<T>(id)) {
+        *tab = saved;
+    }
+    let title = RichText::new(title).font(theme::strong(17.0));
+    let segmented = |ui: &mut Ui, tab: &mut T| {
+        if !tabs.is_empty() {
+            crate::screens::segmented(ui, tab, tabs, true);
+        }
+    };
     if low {
-        // всё одной строкой: «← К шагам урока», канал, вкладки справа
+        // всё одной строкой: «← К шагам урока», заголовок, вкладки справа
         egui::containers::Sides::new()
             .height(32.0)
             .shrink_left()
@@ -187,7 +300,7 @@ pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<
                     back = button.clicked();
                     ui.add(egui::Label::new(title).truncate());
                 },
-                |ui| crate::screens::segmented(ui, &mut tab, &tabs, true),
+                |ui| segmented(ui, tab),
             );
     } else if wide {
         egui::containers::Sides::new()
@@ -197,69 +310,111 @@ pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<
             .show(
                 ui,
                 |ui| ui.add(egui::Label::new(title).truncate()),
-                |ui| crate::screens::segmented(ui, &mut tab, &tabs, true),
+                |ui| segmented(ui, tab),
             );
     } else {
         ui.label(title);
-        ui.add_space(4.0);
-        crate::screens::segmented(ui, &mut tab, &tabs, true);
+        if !tabs.is_empty() {
+            ui.add_space(4.0);
+            segmented(ui, tab);
+        }
     }
-    ui.data_mut(|d| d.insert_temp(id, tab));
+    ui.data_mut(|d| d.insert_temp(id, *tab));
     if back {
         knobs.push(Knob::Close);
     }
     ui.add_space(8.0);
-    let Some(detail) = &panel.detail else {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Жду панель канала от программы…");
-        });
-        return knobs;
+    Head { wide, low }
+}
+
+/// Панель ещё не пришла от программы: крутилка и слова.
+pub(crate) fn waiting(ui: &mut Ui, what: &str) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(format!("Жду {what} от программы…"));
+    });
+}
+
+/// Панель канала: шапка с вкладками и вкладка.
+fn channel_panel(
+    ui: &mut Ui,
+    title: &str,
+    detail: Option<&ChannelDetail>,
+    live: &Live,
+    open: &Open,
+    knobs: &mut Vec<Knob>,
+) {
+    let tabs = [
+        (Tab::Eq, "EQ"),
+        (Tab::Gate, "Гейт"),
+        (Tab::Comp, "Компрессор"),
+        (Tab::Sends, "Посылы"),
+    ];
+    let mut tab = Tab::default();
+    let Head { wide, low } = head(ui, title, "channel-tab", &tabs, &mut tab, open, knobs);
+    let Some(detail) = detail else {
+        waiting(ui, "панель канала");
+        return;
     };
     // колесо мыши крутит ручки, только пока панель помещается целиком: иначе оно её прокручивает
-    let mut knob = Knobs {
-        detail,
-        list: &mut knobs,
-        wheel: fits,
-    };
+    let prefix = format!("i.{}.", detail.channel.saturating_sub(1));
+    let mut knob = Knobs::new(&detail.raw, &detail.limits, prefix, knobs, open.fits);
+    let units = &detail.units;
     match tab {
-        Tab::Eq => eq(ui, &mut knob, low),
-        Tab::Gate => gate(ui, &mut knob, live, wide, low),
-        Tab::Comp => comp(ui, &mut knob, live, wide, low),
-        Tab::Sends => sends(ui, &mut knob, live, wide),
+        Tab::Eq => eq(ui, &mut knob, &units.eq, low),
+        Tab::Gate => gate(ui, &mut knob, &units.gate, live, wide, low),
+        Tab::Comp => comp(ui, &mut knob, &units.comp, "", live, wide, low),
+        Tab::Sends => sends(ui, &mut knob, units, live, wide),
     }
-    let fits = ui.min_rect().height() <= room + 0.5;
-    ui.data_mut(|d| d.insert_temp(fits_id, fits));
-    knobs
 }
 
-/// Панель и куда складывать, что крутили.
-struct Knobs<'a> {
-    detail: &'a ChannelDetail,
+/// Ручки панели и куда складывать, что крутили.
+pub(crate) struct Knobs<'a> {
+    /// Положения ручек 0…1 по ключам пульта.
+    raw: &'a BTreeMap<String, f64>,
+    /// Ручки, которые ходят не по всему 0…1.
+    limits: &'a BTreeMap<String, [f64; 2]>,
+    /// Начало ключа: `i.2.` у канала 3, `m.` у мастера, `f.1.` у FX 2.
+    prefix: String,
     list: &'a mut Vec<Knob>,
     /// Колесо мыши крутит ручки.
-    wheel: bool,
+    pub wheel: bool,
 }
 
-impl Knobs<'_> {
-    /// Ключ ручки канала: `eq.hpf.freq` → `i.2.eq.hpf.freq`.
-    fn key(&self, part: &str) -> String {
-        format!("i.{}.{part}", self.detail.channel.saturating_sub(1))
+impl<'a> Knobs<'a> {
+    pub fn new(
+        raw: &'a BTreeMap<String, f64>,
+        limits: &'a BTreeMap<String, [f64; 2]>,
+        prefix: String,
+        list: &'a mut Vec<Knob>,
+        wheel: bool,
+    ) -> Knobs<'a> {
+        Knobs {
+            raw,
+            limits,
+            prefix,
+            list,
+            wheel,
+        }
+    }
+
+    /// Ключ ручки: `eq.hpf.freq` → `i.2.eq.hpf.freq`.
+    pub fn key(&self, part: &str) -> String {
+        format!("{}{part}", self.prefix)
     }
 
     /// Имя ручки в окне: под ним же лежит её своё положение, пока её держат. Одно на всё окно:
     /// ручку полосы на кривой и ручку-крутилку под кривой держат одни и те же положения.
-    fn id(&self, part: &str) -> Id {
+    pub fn id(&self, part: &str) -> Id {
         Id::unique(("channel-knob", self.key(part)))
     }
 
-    fn raw(&self, part: &str) -> f64 {
-        self.detail.raw.get(&self.key(part)).copied().unwrap_or(0.0)
+    pub fn raw(&self, part: &str) -> f64 {
+        self.raw.get(&self.key(part)).copied().unwrap_or(0.0)
     }
 
-    fn limits(&self, part: &str) -> [f64; 2] {
-        self.detail
-            .limits
+    pub fn limits(&self, part: &str) -> [f64; 2] {
+        self.limits
             .get(&self.key(part))
             .copied()
             .filter(|[a, b]| a < b)
@@ -267,19 +422,19 @@ impl Knobs<'_> {
     }
 
     /// Своё положение ручки, пока её держат и чуть после.
-    fn held(&self, ui: &Ui, part: &str) -> Option<f64> {
+    pub fn held(&self, ui: &Ui, part: &str) -> Option<f64> {
         held(ui, self.id(part))
     }
 
     /// Положение ручки на экране: своё, пока её держат и чуть после, иначе — от программы.
-    fn shown(&self, ui: &Ui, part: &str) -> f64 {
+    pub fn shown(&self, ui: &Ui, part: &str) -> f64 {
         let [min, max] = self.limits(part);
         self.held(ui, part)
             .unwrap_or_else(|| self.raw(part))
             .clamp(min, max)
     }
 
-    fn set(&mut self, part: &str, value: f64, last: bool) {
+    pub fn set(&mut self, part: &str, value: f64, last: bool) {
         self.list.push(Knob::Set {
             key: self.key(part),
             value,
@@ -288,9 +443,14 @@ impl Knobs<'_> {
     }
 
     /// Ручку повернули: показать это у себя сразу и сказать программе.
-    fn turn(&mut self, ui: &Ui, part: &str, value: f64, last: bool) {
+    pub fn turn(&mut self, ui: &Ui, part: &str, value: f64, last: bool) {
         hold(ui, self.id(part), value, HOLD_SECONDS);
         self.set(part, value, last);
+    }
+
+    /// Сказать программе что-то, кроме положения ручки (пресет эффекта, темп).
+    pub fn command(&mut self, command: Value) {
+        self.list.push(Knob::Command(command));
     }
 }
 
@@ -310,7 +470,7 @@ fn hold(ui: &Ui, id: Id, value: f64, seconds: f64) {
 }
 
 /// Сколько шагов прошло колесо мыши в этом кадре: от себя — плюс.
-fn wheel_steps(ui: &Ui) -> f64 {
+pub(crate) fn wheel_steps(ui: &Ui) -> f64 {
     ui.input(|i| {
         i.events
             .iter()
@@ -334,7 +494,7 @@ fn label_tail(label: &str) -> &str {
 // ---------------------------------------------------------------- кнопки и ручки
 
 /// Выключатель раздела в `rect`: огонёк и «вкл» или «выкл». Возвращает, что его нажали.
-fn power_at(ui: &mut Ui, rect: Rect, label: &str, on: bool) -> bool {
+pub(crate) fn power_at(ui: &mut Ui, rect: Rect, label: &str, on: bool) -> bool {
     let response = ui.interact(rect, Id::unique(("channel-power", label)), Sense::click());
     let name = label.to_string();
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name.clone()));
@@ -376,13 +536,13 @@ fn power_at(ui: &mut Ui, rect: Rect, label: &str, on: bool) -> bool {
 }
 
 /// Выключатель раздела в ряду.
-fn power(ui: &mut Ui, label: &str, on: bool) -> bool {
+pub(crate) fn power(ui: &mut Ui, label: &str, on: bool) -> bool {
     let (_, rect) = ui.allocate_space(POWER);
     power_at(ui, rect, label, on)
 }
 
 /// Кнопка-переключатель: подсвечена, когда включена.
-fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
+pub(crate) fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
     toggle_sized(ui, text, label, on, enabled, vec2(36.0, 22.0))
 }
 
@@ -419,7 +579,7 @@ fn choice(ui: &mut Ui, knob: &mut Knobs, title: &str, part: &str, options: &[(&s
 }
 
 /// Ручка-крутилка пульта: что на ней написано и какой ручкой пульта она крутит.
-struct Dial<'a> {
+pub(crate) struct Dial<'a> {
     /// Имя для экранного диктора: «Полоса 1: частота». Над ручкой — то, что после двоеточия.
     label: &'a str,
     /// Ключ ручки канала: `eq.b1.freq`.
@@ -437,7 +597,13 @@ struct Dial<'a> {
 }
 
 impl<'a> Dial<'a> {
-    fn new(label: &'a str, part: &'a str, text: &'a str, hint: &'a str, enabled: bool) -> Dial<'a> {
+    pub(crate) fn new(
+        label: &'a str,
+        part: &'a str,
+        text: &'a str,
+        hint: &'a str,
+        enabled: bool,
+    ) -> Dial<'a> {
         Dial {
             label,
             part,
@@ -461,14 +627,20 @@ impl<'a> Dial<'a> {
         self.color = color;
         self
     }
+
+    /// Двойной щелчок ставит ручку в положение `value` (как после сброса).
+    pub(crate) fn back_to(mut self, value: f64) -> Self {
+        self.reset = Some(value);
+        self
+    }
 }
 
 /// Нарисовать ручку-крутилку диаметром `diameter` на месте шириной `width`.
-fn dial(ui: &mut Ui, knob: &mut Knobs, diameter: f32, width: f32, dial: &Dial) -> Response {
-    let how = if dial.reset.is_some() {
-        "Тяни вверх или вправо, с Shift — точнее. Двойной щелчок — в нуль."
-    } else {
-        "Тяни вверх или вправо, с Shift — точнее."
+pub(crate) fn dial(ui: &mut Ui, knob: &mut Knobs, diameter: f32, width: f32, dial: &Dial) -> Response {
+    let how = match (dial.reset, dial.origin) {
+        (Some(_), Some(_)) => "Тяни вверх или вправо, с Shift — точнее. Двойной щелчок — в нуль.",
+        (Some(_), None) => "Тяни вверх или вправо, с Shift — точнее. Двойной щелчок — как после сброса.",
+        _ => "Тяни вверх или вправо, с Shift — точнее.",
     };
     let hint = format!("{}\n{how}", dial.hint);
     let mut widget = knob::Knob::new(knob.id(dial.part), dial.label, knob.shown(ui, dial.part))
@@ -514,7 +686,7 @@ fn dial_size(lines: usize, cell: f32, room: f32) -> f32 {
 
 /// Ручки рядами, как они собраны в `rows` (уровни в одном ряду, времена в другом); все в один
 /// ряд, если каждой хватает места на подпись.
-fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
+pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
     let width = ui.available_width();
     let count: usize = rows.iter().map(|row| row.len()).sum();
     let longest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
@@ -695,8 +867,8 @@ fn filter_text(hz: f64) -> String {
 }
 
 /// Вкладка EQ: кривая с цветными полосами и ручками на ней, под кривой — ручки-крутилки.
-fn eq(ui: &mut Ui, knob: &mut Knobs, low: bool) {
-    let units = knob.detail.units.eq.clone();
+fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, low: bool) {
+    let units = units.clone();
     let width = ui.available_width();
     let band_id = Id::unique("channel-eq-band");
     let mut selected = ui
@@ -1374,7 +1546,7 @@ fn slope(ui: &mut Ui, knob: &mut Knobs, enabled: bool, dial: f32) {
 // ---------------------------------------------------------------- гейт и компрессор
 
 /// Сторона квадратного графика «вход и выход» на вкладке.
-fn level_side(ui: &Ui, wide: bool, low: bool) -> f32 {
+pub(crate) fn level_side(ui: &Ui, wide: bool, low: bool) -> f32 {
     if wide {
         let least = if low { 120.0 } else { 150.0 };
         ui.available_height()
@@ -1575,7 +1747,7 @@ fn reduction(ui: &mut Ui, height: f32, db: f64) {
 }
 
 /// Пояснение под ручками, если для него осталось место.
-fn note(ui: &mut Ui, text: &str) {
+pub(crate) fn note(ui: &mut Ui, text: &str) {
     if ui.available_height() >= 30.0 {
         ui.add_space(2.0);
         ui.label(RichText::new(text).color(theme::text_faint()).size(12.5));
@@ -1583,7 +1755,7 @@ fn note(ui: &mut Ui, text: &str) {
 }
 
 /// График слева, всё остальное (`rest`) справа; в узкой панели — график, под ним остальное.
-fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
+pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
     if !wide {
         ui.horizontal_top(graph);
         ui.add_space(6.0);
@@ -1604,8 +1776,8 @@ fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl
 }
 
 /// Вкладка «Гейт»: график «вход и выход» с порогом и глубиной, рядом выключатель и ручки.
-fn gate(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
-    let gate: GateUnits = knob.detail.units.gate.clone();
+fn gate(ui: &mut Ui, knob: &mut Knobs, gate: &GateUnits, live: &Live, wide: bool, low: bool) {
+    let gate: GateUnits = gate.clone();
     let on = gate.on;
     let side = level_side(ui, wide, low);
     let law = |input: f64| {
@@ -1697,8 +1869,17 @@ fn gate(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
 }
 
 /// Вкладка «Компрессор»: график «вход и выход», метр сжатия, рядом выключатель, колено и ручки.
-fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
-    let comp: CompUnits = knob.detail.units.comp.clone();
+/// `side` — сторона мастера в ключах ручек (`l.` в `m.dyn.l.ratio`); у канала — пусто.
+pub(crate) fn comp(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    comp: &CompUnits,
+    side: &str,
+    live: &Live,
+    wide: bool,
+    low: bool,
+) {
+    let comp: CompUnits = comp.clone();
     let on = comp.on;
     let squeeze = if on {
         (live.gr * 20.0).clamp(0.0, 20.0)
@@ -1706,10 +1887,10 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
         0.0
     };
     let knee = if comp.soft { SOFT_KNEE_DB } else { 0.0 };
-    let side = level_side(ui, wide, low);
+    let graph_side = level_side(ui, wide, low);
     let law = |input: f64| input + comp_gain(input, comp.threshold, comp.ratio, knee) + comp.out;
     // где сейчас уровень: когда компрессор сжимает — там, где кривая даёт такое сжатие; иначе —
-    // уровень на входе канала, но не выше начала сжатия
+    // уровень на входе, но не выше начала сжатия
     let level = comp_input(squeeze, comp.threshold, comp.ratio, knee)
         .filter(|_| squeeze > 0.2)
         .or_else(|| live.pre.map(|pre| pre.min(comp.threshold - knee / 2.0)));
@@ -1720,13 +1901,22 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
         ms(comp.attack),
         ms(comp.release),
     ];
+    let part = |name: &str| format!("dyn.{side}{name}");
+    let parts = [
+        part("threshold"),
+        part("ratio"),
+        part("outgain"),
+        part("attack"),
+        part("release"),
+        part("softknee"),
+    ];
     beside_graph(
         ui,
         wide,
         |ui| {
             transfer(
                 ui,
-                side,
+                graph_side,
                 &Transfer {
                     label: "График компрессора",
                     hint: "Правее порога кривая идёт положе: громкое становится тише. Точка — уровень \
@@ -1738,7 +1928,7 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
                     squeeze,
                 },
             );
-            reduction(ui, side, squeeze);
+            reduction(ui, graph_side, squeeze);
         },
         |ui| {
             ui.horizontal(|ui| {
@@ -1750,7 +1940,7 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
                     ui,
                     knob,
                     "колено",
-                    "dyn.softknee",
+                    &parts[5],
                     &[("жёсткое", 0.0), ("мягкое", 1.0)],
                     on,
                 );
@@ -1759,35 +1949,35 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
             let dials = [
                 Dial::new(
                     "Компрессор: порог",
-                    "dyn.threshold",
+                    &parts[0],
                     &texts[0],
                     "Порог: громче этого уровня компрессор начинает сжимать.",
                     on,
                 ),
                 Dial::new(
                     "Компрессор: ratio",
-                    "dyn.ratio",
+                    &parts[1],
                     &texts[1],
                     "Ratio: во сколько раз сжимать то, что громче порога.",
                     on,
                 ),
                 Dial::new(
                     "Компрессор: выход",
-                    "dyn.outgain",
+                    &parts[2],
                     &texts[2],
                     "Выход: вернуть громкость, которую компрессор отнял.",
                     on,
                 ),
                 Dial::new(
                     "Компрессор: атака",
-                    "dyn.attack",
+                    &parts[3],
                     &texts[3],
                     "Атака: как быстро компрессор начинает сжимать.",
                     on,
                 ),
                 Dial::new(
                     "Компрессор: восстановление",
-                    "dyn.release",
+                    &parts[4],
                     &texts[4],
                     "Восстановление: как быстро компрессор отпускает, когда стало тише.",
                     on,
@@ -1806,9 +1996,9 @@ fn comp(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool, low: bool) {
 // ---------------------------------------------------------------- посылы
 
 /// Вкладка «Посылы»: посылы на эффекты урока, рядом сам канал — панорама и фаза.
-fn sends(ui: &mut Ui, knob: &mut Knobs, live: &Live, wide: bool) {
-    let list = knob.detail.units.sends.clone();
-    let units = knob.detail.units.clone();
+fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: bool) {
+    let list = units.sends.clone();
+    let units = units.clone();
     if !wide {
         send_rows(ui, knob, &list, live);
         ui.add_space(8.0);
@@ -2068,9 +2258,9 @@ const SR: f64 = 48_000.0;
 
 /// Биквад: b0, b1, b2, a1, a2 (a0 = 1).
 #[derive(Debug, Clone, Copy)]
-struct Coef([f64; 5]);
+pub(crate) struct Coef([f64; 5]);
 
-fn high_pass(hz: f64, q: f64) -> Option<Coef> {
+pub(crate) fn high_pass(hz: f64, q: f64) -> Option<Coef> {
     if hz < 20.1 {
         return None;
     }
@@ -2086,7 +2276,7 @@ fn high_pass(hz: f64, q: f64) -> Option<Coef> {
     ]))
 }
 
-fn low_pass(hz: f64, q: f64) -> Option<Coef> {
+pub(crate) fn low_pass(hz: f64, q: f64) -> Option<Coef> {
     if hz > 22_049.9 {
         return None;
     }
@@ -2102,7 +2292,7 @@ fn low_pass(hz: f64, q: f64) -> Option<Coef> {
     ]))
 }
 
-fn peak(hz: f64, q: f64, gain_db: f64) -> Option<Coef> {
+pub(crate) fn peak(hz: f64, q: f64, gain_db: f64) -> Option<Coef> {
     if gain_db.abs() <= 0.001 {
         return None;
     }
@@ -2129,7 +2319,7 @@ fn mag2(Coef([b0, b1, b2, a1, a2]): Coef, w: f64) -> f64 {
 }
 
 /// Звено EQ: биквад и сколько раз он стоит подряд (срез 24 дБ на октаву — дважды).
-type Stage = (Coef, usize);
+pub(crate) type Stage = (Coef, usize);
 
 /// Звенья EQ по отдельности: по ним рисуются и общая кривая, и «колокол» каждой полосы.
 struct Stages {
@@ -2170,7 +2360,7 @@ impl Stages {
 }
 
 /// Уровень звеньев `stages` на частоте `hz`, дБ.
-fn level(stages: &[Stage], hz: f64) -> f64 {
+pub(crate) fn level(stages: &[Stage], hz: f64) -> f64 {
     let w = 2.0 * PI * hz / SR;
     let m2: f64 = stages.iter().map(|(c, n)| mag2(*c, w).powi(*n as i32)).product();
     10.0 * m2.max(1e-12).log10()

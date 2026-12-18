@@ -8,7 +8,7 @@ use crate::prefs::StartState;
 use crate::{account, courses, journal, media, rf, stand, tablet};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
-    Ui, UiBuilder, WidgetInfo,
+    Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use mixpilot_ui::theme;
 
@@ -545,6 +545,18 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
     options: &[(T, &str)],
     enabled: bool,
 ) -> bool {
+    segmented_sized(ui, value, options, enabled, vec2(64.0, 26.0))
+}
+
+/// То же, что [`segmented`], с кнопками не меньше `least`: для выбора из коротких слов, вроде «L» и
+/// «R», в тесном ряду.
+pub(crate) fn segmented_sized<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    enabled: bool,
+    least: Vec2,
+) -> bool {
     let mut changed = false;
     egui::Frame::NONE
         .fill(theme::field())
@@ -554,7 +566,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             // высота переключателя своя, а не строки, в которой он стоит
-            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().interact_size.y = least.y;
             ui.horizontal(|ui| {
                 // в правой части строки ряд идёт справа налево: варианты — с конца, чтобы на
                 // экране они стояли в своём порядке
@@ -575,7 +587,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
                         .fill(if on { theme::accent() } else { Color32::TRANSPARENT })
                         .stroke(Stroke::NONE)
                         .corner_radius(theme::RADIUS - 2)
-                        .min_size(vec2(64.0, 26.0));
+                        .min_size(least);
                     let response = ui.add_enabled(enabled, button);
                     response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, on, *text));
                     if response.clicked() && !on {

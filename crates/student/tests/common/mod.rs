@@ -523,6 +523,111 @@ pub fn channel_detail(channel: u32) -> Value {
     })
 }
 
+/// Частоты полос графического EQ мастера: терции от 20 Гц до 20 кГц.
+pub const GEQ_HZ: [f64; 31] = [
+    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
+    800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0,
+    16000.0, 20000.0,
+];
+
+/// Панель мастера, как её присылает программа (числа выдуманы для теста): у левой стороны полоса
+/// 1 кГц +6 дБ и HPF 40 Гц; у правой, если стороны врозь, — полоса 63 Гц −6 дБ и свой компрессор.
+pub fn master_detail(linked: bool) -> Value {
+    let mut raw = serde_json::Map::new();
+    let mut put = |key: String, value: f64| {
+        raw.insert(key, json!(value));
+    };
+    put("m.eq.bypass".into(), 0.0);
+    put("m.eq.linked".into(), if linked { 1.0 } else { 0.0 });
+    put("m.dyn.bypass".into(), 0.0);
+    put("m.dyn.linked".into(), if linked { 1.0 } else { 0.0 });
+    let mut sides = Vec::new();
+    for s in ["l", "r"] {
+        let right = s == "r" && !linked;
+        put(format!("m.eq.hpf.{s}"), if right { 0.0 } else { 0.1 });
+        put(format!("m.eq.lpf.{s}"), 1.0);
+        let mut bands = Vec::new();
+        for (k, hz) in GEQ_HZ.iter().enumerate() {
+            let db = match (right, k) {
+                (false, 17) => 6.0,
+                (true, 5) => -6.0,
+                _ => 0.0,
+            };
+            put(format!("m.eq.peak.{s}.{k}"), (db + 15.0) / 30.0);
+            bands.push(json!({ "hz": hz, "db": db }));
+        }
+        for (key, value) in [
+            ("threshold", 0.8),
+            ("ratio", 0.25),
+            ("attack", 0.3),
+            ("release", 0.4),
+            ("outgain", 0.36),
+            ("softknee", 0.0),
+        ] {
+            put(
+                format!("m.dyn.{s}.{key}"),
+                if right { value / 2.0 } else { value },
+            );
+        }
+        sides.push(json!({ "hpf": if right { 0 } else { 40 }, "lpf": 0, "bands": bands }));
+    }
+    let comp = |right: bool| {
+        json!({ "on": true, "threshold": if right { -12 } else { -6 }, "ratio": if right { 2 } else { 4 },
+                "attack": 10, "release": 100, "out": 0, "soft": false })
+    };
+    json!({
+        "type": "mixer-detail", "master": true, "name": "MASTER", "raw": raw,
+        "limits": { "m.eq.hpf.l": [0, 0.33], "m.eq.hpf.r": [0, 0.33], "m.eq.lpf.l": [0.33, 1], "m.eq.lpf.r": [0.33, 1] },
+        "units": {
+            "eq": { "on": true, "linked": linked, "q": 4.318, "range": 15, "sides": sides },
+            "comp": { "on": true, "linked": linked, "sides": [comp(false), comp(!linked)] },
+        },
+    })
+}
+
+/// Панель эффекта FX `fx`, как её присылает программа (имена пресетов и числа выдуманы для
+/// теста): реверберация или, если `delay`, дилей с темпом и долями такта.
+pub fn fx_detail(fx: u32, delay: bool) -> Value {
+    let p = format!("f.{}.", fx - 1);
+    let knob = |part: &str, label: &str, text: &str, reset: f64| json!({ "part": part, "label": label, "text": text, "hint": format!("Ручка «{label}»."), "reset": reset });
+    let raw = |pars: [f64; 6]| {
+        let mut raw = serde_json::Map::new();
+        for (i, v) in pars.iter().enumerate() {
+            raw.insert(format!("{p}par{}", i + 1), json!(v));
+        }
+        raw.insert(format!("{p}bpm"), json!(120));
+        raw
+    };
+    let kinds = json!([{ "kind": 0, "name": "реверб" }, { "kind": 1, "name": "дилей" }]);
+    if delay {
+        let ratios: Vec<Value> = ["2/1", "1/1", "3/4", "1/2", "1/4"]
+            .iter()
+            .map(|r| json!({ "name": r, "on": *r == "1/1" }))
+            .collect();
+        return json!({
+            "type": "mixer-detail", "fx": fx, "kind": 1, "kindName": "дилей", "kinds": kinds,
+            "preset": "Шлепок", "changed": true, "presets": ["Шлепок", "Эхо"],
+            "raw": raw([0.0, 0.5, 0.3, 1.0, 0.0, 0.0]),
+            "knobs": [knob("par1", "время", "доля такта", 0.0), knob("par3", "обратная связь", "30 %", 0.3),
+                      knob("par4", "LPF", "22 кГц", 1.0)],
+            "effect": { "kind": "echo", "seconds": 0.5, "feedback": 0.3, "lowpass": 22050 },
+            "tempo": { "bpm": 120, "beat": "500 мс", "div": true, "ratio": "1/1", "time": "500 мс", "ratios": ratios },
+            "note": "Дилей: повторы через время или долю такта.", "heard": true,
+        });
+    }
+    json!({
+        "type": "mixer-detail", "fx": fx, "kind": 0, "kindName": "реверб", "kinds": kinds,
+        "preset": "Зал", "changed": false, "presets": ["Зал", "Комната", "Собор"],
+        "raw": raw([0.6, 0.4, 0.5, 1.0, 0.0, 0.0]),
+        "knobs": [knob("par1", "время", "2,20 с", 0.5), knob("par2", "верха", "40 %", 0.4),
+                  knob("par3", "басы", "50 %", 0.5), knob("par4", "LPF", "18 кГц", 1.0),
+                  knob("par5", "HPF", "20 Гц", 0.0), knob("par6", "предзадержка", "0,0 мс", 0.0)],
+        "effect": { "kind": "hall", "decay": 2.2, "lowDecay": 2.2, "highDecay": 1.5, "lowpass": 18000,
+                    "highpass": 20, "predelay": 0 },
+        "tempo": null, "note": "Реверб: время спада, верха и басы хвоста.", "heard": true,
+    })
+}
+
 /// Сводка закончившегося урока, как её отдаёт программа (`/api/report/summary`): уровни по метрам и
 /// пульт в конце урока. Числа выдуманы; −∞ в JSON — `null`.
 pub fn report_summary() -> Value {

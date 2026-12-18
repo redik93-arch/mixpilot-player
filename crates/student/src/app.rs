@@ -596,8 +596,7 @@ impl StudentApp {
                 self.connected = up;
                 // программа после обрыва панель не помнит: подписаться заново
                 if let (true, Some(panel)) = (up, &self.channel_panel) {
-                    self.server
-                        .send(json!({ "type": "mixer-detail", "channel": panel.channel }));
+                    self.server.send(panel.target.request());
                 }
                 // сводка не пришла из-за обрыва — спросить ещё раз
                 if let (true, Some(report)) = (up, &mut self.report) {
@@ -925,8 +924,8 @@ impl StudentApp {
                 self.ctx.request_repaint();
             }
             ServerMessage::MixerDetail(detail) => match (detail, &mut self.channel_panel) {
-                (Some(detail), Some(panel)) if detail.channel == panel.channel => {
-                    panel.detail = Some(*detail);
+                (Some(detail), Some(panel)) if panel.target.matches(&detail) => {
+                    panel.detail = Some(detail);
                 }
                 // программа говорит, что панели нет (уже не дома)
                 (None, Some(_)) => self.channel_panel = None,
@@ -1258,25 +1257,20 @@ impl StudentApp {
     /// дорожки. Пока ручку тянут, значения уходят не чаще раза в 40 мс.
     fn knob(&mut self, knob: Knob) {
         let (key, command, last) = match knob {
-            Knob::Open { channel } => {
-                let again = self.channel_panel.as_ref().is_some_and(|p| p.channel == channel);
+            Knob::Open(target) => {
+                let again = self.channel_panel.as_ref().is_some_and(|p| p.target == target);
                 if again {
                     self.close_panel();
                 } else {
-                    let name = self
-                        .mirror
-                        .as_ref()
-                        .and_then(|m| m.channels.iter().find(|c| c.index == channel))
-                        .map(|c| c.label())
-                        .unwrap_or_else(|| format!("CH {channel}"));
-                    self.channel_panel = Some(channel::Panel {
-                        channel,
-                        name,
-                        detail: None,
-                    });
-                    self.server
-                        .send(json!({ "type": "mixer-detail", "channel": channel }));
+                    let name = self.panel_name(target);
+                    self.channel_panel = Some(channel::Panel::new(target, name));
+                    // подписка одна на окно: новая панель заменяет прежнюю и у программы
+                    self.server.send(target.request());
                 }
+                return;
+            }
+            Knob::Command(command) => {
+                self.server.send(command);
                 return;
             }
             Knob::Close => {
@@ -1332,6 +1326,23 @@ impl StudentApp {
         self.server.request(Request::Summary);
     }
 
+    /// Имя панели, пока программа её не прислала: с полосы пульта.
+    fn panel_name(&self, target: channel::Target) -> String {
+        let mirror = self.mirror.as_ref();
+        match target {
+            channel::Target::Channel(n) => mirror
+                .and_then(|m| m.channels.iter().find(|c| c.index == n))
+                .map(|c| c.label())
+                .unwrap_or_else(|| format!("CH {n}")),
+            channel::Target::Fx(k) => mirror
+                .and_then(|m| m.fx.iter().find(|f| f.index == k))
+                .filter(|f| !f.preset.is_empty())
+                .map(|f| format!("FX{k} · {}", f.preset))
+                .unwrap_or_else(|| format!("FX{k}")),
+            channel::Target::Master => "Мастер".into(),
+        }
+    }
+
     /// Закрыть панель канала и сказать программе, что она больше не нужна.
     fn close_panel(&mut self) {
         if self.channel_panel.take().is_some() {
@@ -1372,7 +1383,9 @@ impl StudentApp {
             faders: control && self.status.as_ref().is_some_and(|s| s.mixer_set_db),
             gain_offset: if control { 24.0 } else { 0.0 },
             panel: control && self.status.as_ref().is_some_and(|s| s.mixer_detail),
-            open: self.channel_panel.as_ref().map(|p| p.channel),
+            fx_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_fx),
+            master_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_master),
+            open: self.channel_panel.as_ref().map(|p| p.target),
         }
     }
 
@@ -1866,14 +1879,21 @@ impl StudentApp {
     /// Шаг урока, а пока открыта панель канала — она на его месте (шаг остаётся строкой).
     fn step_or_panel(&self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         if let Some(panel) = &self.channel_panel {
-            let strip = self
-                .mirror
-                .as_ref()
-                .and_then(|mirror| mirror.channels.iter().find(|c| c.index == panel.channel));
+            let mirror = self.mirror.as_ref();
+            let (gr, pre) = match panel.target {
+                channel::Target::Channel(n) => {
+                    let strip = mirror.and_then(|m| m.channels.iter().find(|c| c.index == n));
+                    (strip.map_or(0.0, |c| c.gr), strip.map(|c| c.pre))
+                }
+                channel::Target::Master => {
+                    (mirror.map_or(0.0, |m| m.master.gr), mirror.map(|m| m.master.pre))
+                }
+                channel::Target::Fx(_) => (0.0, None),
+            };
             let live = channel::Live {
-                gr: strip.map_or(0.0, |c| c.gr),
-                pre: strip.map(|c| c.pre).filter(|pre| *pre > -150.0),
-                fx: self.mirror.as_ref().map_or(&[], |mirror| mirror.fx.as_slice()),
+                gr,
+                pre: pre.filter(|pre| *pre > -150.0),
+                fx: mirror.map_or(&[], |m| m.fx.as_slice()),
             };
             let step = steps::brief(session);
             let knobs = channel::show(ui, panel, &live, step.as_ref());

@@ -1109,3 +1109,115 @@ fn the_sign_in_buttons() {
     test.hello(signed_status(None), Value::Null, Value::Null);
     shoot(&mut test, "14е-вход-853x533.png");
 }
+
+/// Урок дома, программа умеет панели мастера и эффектов; на мастере EQ и компрессор, он сжимает.
+fn master_fx_lesson(size: Vec2, scale: f32) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(json!({
+        "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true,
+        "mixerFx": true, "mixerMaster": true,
+    }));
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    mirror["master"]["eq"] = json!(true);
+    mirror["master"]["comp"] = json!(true);
+    mirror["master"]["gr"] = json!(0.15);
+    mirror["master"]["pre"] = json!(-8);
+    mirror["fx"][0]["mute"] = json!(false);
+    mirror["fx"][0]["fader"] = json!(-6);
+    mirror["fx"][0]["meter"] = json!(-26);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test
+}
+
+/// Мастер, который уже настроили: низ срезан, «улыбка» полосами, компрессор мягко сжимает. Числа —
+/// как их считает программа.
+fn tuned_master(linked: bool) -> Value {
+    let mut detail = common::master_detail(linked);
+    let curve = [
+        (5, 3.0),
+        (6, 2.0),
+        (8, 1.0),
+        (12, -2.5),
+        (13, -2.0),
+        (21, -1.5),
+        (26, 2.0),
+        (28, 3.5),
+        (29, 2.5),
+    ];
+    for side in 0..2 {
+        let s = ["l", "r"][side];
+        for (k, db) in curve {
+            let db = if side == 1 && !linked { db / 2.0 } else { db };
+            detail["units"]["eq"]["sides"][side]["bands"][k]["db"] = json!(db);
+            detail["raw"][format!("m.eq.peak.{s}.{k}")] = json!((db + 15.0) / 30.0);
+        }
+        detail["units"]["eq"]["sides"][side]["hpf"] = json!(30);
+        detail["units"]["eq"]["sides"][side]["bands"][17]["db"] = json!(0);
+        detail["raw"][format!("m.eq.peak.{s}.17")] = json!(0.5);
+    }
+    detail["units"]["comp"]["sides"][0] = json!({ "on": true, "threshold": -10, "ratio": 2.5, "attack": 25,
+        "release": 180, "out": 1.5, "soft": false });
+    detail
+}
+
+/// Панели мастера и эффектов: EQ на 31 полосу и компрессор мастера, стороны врозь, реверберация,
+/// дилей с темпом, список пресетов; ноутбук, большой экран, 150 %, узкое окно.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_master_and_effect_panels() {
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "61-панель-мастера-eq.png");
+    test.window.get_by_label("EQ мастера: 8 кГц").hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "61а-панель-мастера-полоса-под-мышью.png");
+    test.click("Компрессор");
+    shoot(&mut test, "61б-панель-мастера-компрессор.png");
+
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    test.click("R");
+    shoot(&mut test, "61в-панель-мастера-стороны-врозь.png");
+
+    let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "62-панель-эффекта-реверб.png");
+    test.click("FX1: пресет");
+    shoot(&mut test, "62а-панель-эффекта-пресеты.png");
+    test.window.key_press(Key::Escape);
+    test.message(common::fx_detail(1, true));
+    shoot(&mut test, "62б-панель-эффекта-дилей.png");
+
+    // большой экран
+    let mut test = master_fx_lesson(Vec2::new(1920.0, 1080.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "63-панель-мастера-1920.png");
+    test.click("Компрессор");
+    shoot(&mut test, "63а-панель-мастера-1920-компрессор.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "63б-панель-эффекта-1920.png");
+
+    // экран 1280×800 с масштабом 150 %
+    let mut test = master_fx_lesson(Vec2::new(853.0, 533.0), 1.5);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(true));
+    shoot(&mut test, "64-панель-мастера-853x533.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, true));
+    shoot(&mut test, "64а-панель-эффекта-853x533.png");
+
+    // узкое окно: экран эффекта, под ним ручки
+    let mut test = master_fx_lesson(Vec2::new(900.0, 800.0), 1.0);
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    shoot(&mut test, "65-панель-мастера-узкое.png");
+    test.click("FX1 · Plate: панель эффекта");
+    test.message(common::fx_detail(1, false));
+    shoot(&mut test, "65а-панель-эффекта-узкое.png");
+}
