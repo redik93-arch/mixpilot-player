@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+# Чужие библиотеки в готовых программах: список с лицензиями и тексты лицензий одним файлом.
+# Copyright (C) 2026 MixPilot authors. GPL-3.0-or-later, см. LICENSE.
+#
+# Запуск из корня репозитория:
+#   python tools/third_party.py dist/THIRD-PARTY.txt                    программы плеера
+#   python tools/third_party.py --editor dist-editor/THIRD-PARTY.txt    редактор
+#   python tools/third_party.py --student dist-student/THIRD-PARTY.txt  окно ученика
+# Берёт у cargo те библиотеки, которые попадают в программы при сборке для Windows (инструменты
+# сборки и тестов в программы не входят и в список не идут), и складывает их файлы лицензий.
+# Одинаковые тексты печатаются один раз.
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+TARGET = "x86_64-pc-windows-msvc"
+LICENSE_NAMES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
+# Папки внутри пакета, где лежат лицензии вложенных в него чужих файлов (например, шрифтов).
+LICENSE_FOLDERS = ("fonts", "licenses", "LICENSES")
+
+# Что собирается: программы, с какими возможностями, и что сказать о них в начале файла.
+# «extra» — то, что вошло в программу не библиотекой Rust: (название, лицензия, откуда, файл с текстом).
+SETS = {
+    "player": {
+        "programs": {"mixpilot-audio", "mixpilot-probe"},
+        "features": "mixpilot-audio/asio,mixpilot-probe/asio",
+        "title": "Чужие библиотеки в программах mixpilot-audio и mixpilot-probe",
+        "own": "Сами программы",
+        "listed": "библиотеки, которые вошли в программы",
+        "notes": [
+            "Сборка для Windows с ASIO включает код Steinberg ASIO SDK, использованный на условиях GPLv3.",
+            "ASIO is a trademark and software of Steinberg Media Technologies GmbH.",
+        ],
+        "extra": [],
+    },
+    "editor": {
+        "programs": {"mixpilot-editor"},
+        "features": "",
+        "title": "Чужие библиотеки и шрифты в программе mixpilot-editor",
+        "own": "Сама программа",
+        "listed": "шрифты и библиотеки, которые вошли в программу",
+        "notes": [
+            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
+            "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+        ],
+        "extra": [
+            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
+            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+        ],
+    },
+    "student": {
+        "programs": {"mixpilot-student"},
+        "features": "",
+        "title": "Чужие библиотеки и шрифты в программе mixpilot-student",
+        "own": "Сама программа",
+        "listed": "шрифты и библиотеки, которые вошли в программу",
+        "notes": [
+            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
+            "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+        ],
+        "extra": [
+            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
+            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+        ],
+    },
+}
+
+
+def license_files(folder: Path):
+    """Файлы лицензий пакета: в его корне и в папках с вложенными чужими файлами."""
+    found = [f for f in sorted(folder.iterdir()) if f.is_file() and f.name.lower().startswith(LICENSE_NAMES)]
+    for name in LICENSE_FOLDERS:
+        sub = folder / name
+        if sub.is_dir():
+            found += [f for f in sorted(sub.iterdir()) if f.is_file() and f.suffix.lower() in (".txt", ".md")]
+    return found
+
+
+def main() -> int:
+    # В окне сборки Windows кодировка вывода может не знать кириллицы.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = sys.argv[1:]
+    kind = "player"
+    if args and args[0] in ("--editor", "--student"):
+        kind = args[0][2:]
+        args = args[1:]
+    if len(args) != 1 or args[0].startswith("--"):
+        print("запуск: third_party.py [--editor | --student] <куда записать файл>", file=sys.stderr)
+        return 2
+    out = Path(args[0])
+    what = SETS[kind]
+    programs = what["programs"]
+    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET]
+    if what["features"]:
+        command += ["--features", what["features"]]
+    cargo = subprocess.run(command, check=True, stdout=subprocess.PIPE)
+    meta = json.loads(cargo.stdout.decode("utf-8"))
+    packages = {p["id"]: p for p in meta["packages"]}
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    ours = set(meta["workspace_members"])
+
+    # Обход от программ по обычным зависимостям: то, что линкуется в exe.
+    linked = set()
+    stack = [i for i in ours if packages[i]["name"] in programs]
+    if len(stack) != len(programs):
+        print("в рабочем пространстве нет одной из программ", file=sys.stderr)
+        return 1
+    while stack:
+        pkg = stack.pop()
+        if pkg in linked:
+            continue
+        linked.add(pkg)
+        for dep in nodes[pkg]["deps"]:
+            if any(kind["kind"] is None for kind in dep["dep_kinds"]):
+                stack.append(dep["pkg"])
+    foreign = sorted((packages[i] for i in linked - ours), key=lambda p: (p["name"], p["version"]))
+
+    texts = {}   # отпечаток текста -> (номер, имя файла, текст, [кто ссылается])
+
+    def cite(files, user):
+        """Учесть тексты лицензий и вернуть их номера."""
+        refs = []
+        for f in files:
+            text = f.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").strip()
+            if not text:
+                continue
+            key = hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
+            if key not in texts:
+                texts[key] = (len(texts) + 1, f.name, text, [])
+            number, _, _, users = texts[key]
+            # один и тот же текст у пакета дважды: два одинаковых файла, а в Windows ещё и папки
+            # licenses и LICENSES, которые там одна папка
+            if number not in refs:
+                users.append(user)
+                refs.append(number)
+        return refs
+
+    rows = []    # (название с версией, лицензия, откуда, [номера текстов])
+    without = []
+    for name, license_name, origin, file in what["extra"]:
+        refs = cite([Path(file)], name)
+        if not refs:
+            print(f"нет текста лицензии: {file}", file=sys.stderr)
+            return 1
+        rows.append((name, license_name, origin, refs))
+    for p in foreign:
+        refs = cite(license_files(Path(p["manifest_path"]).parent), f"{p['name']} {p['version']}")
+        if not refs:
+            without.append(p["name"])
+        rows.append((f"{p['name']} {p['version']}", p.get("license") or "лицензия не указана",
+                     p.get("repository") or "репозиторий не указан", refs))
+
+    lines = [
+        what["title"],
+        "=" * len(what["title"]),
+        "",
+        f"{what['own']}: GNU General Public License версии 3 или более поздней, текст в LICENSE.txt.",
+        "Исходный код: https://github.com/redik93-arch/mixpilot-player",
+        "",
+        *what["notes"],
+        "",
+        f"Ниже {what['listed']}, их лицензии и где взят текст лицензии",
+        "(номер в квадратных скобках, сами тексты в конце файла).",
+        "",
+    ]
+    for name, license_name, origin, refs in rows:
+        where = " ".join(f"[{n}]" for n in refs) if refs else "текст в пакет не вложен, см. репозиторий"
+        lines.append(f"{name} | {license_name} | {origin} | {where}")
+    lines += ["", "", "Тексты лицензий", "==============="]
+    for number, name, text, users in sorted(texts.values()):
+        lines += ["", "-" * 78, f"[{number}] {name}: {', '.join(users)}", "-" * 78, "", text]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Байтами: в Windows запись текста сама превратила бы каждый перевод строки в два.
+    # С меткой UTF-8 в начале, чтобы Блокнот старых Windows 10 не гадал кодировку.
+    text = "\r\n".join("\n".join(lines).split("\n")) + "\r\n"
+    out.write_bytes(text.encode("utf-8-sig"))
+    print(f"{out}: библиотек {len(rows)}, разных текстов лицензий {len(texts)}")
+    if without:
+        print("без вложенного текста лицензии: " + ", ".join(without))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

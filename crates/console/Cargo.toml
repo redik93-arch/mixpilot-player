@@ -1,0 +1,16 @@
+[package]
+name = "mixpilot-console"
+description = "Виртуальный пульт MixPilot для домашнего режима: обработка каналов, эффекты, мастер, метры и спектр. Без звуковых устройств"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+realfft = "3.5.1"
+rtrb = "0.4.1"
+serde = { workspace = true }
+
+[dev-dependencies]
+hound = "3.5"
+serde_json = { workspace = true }

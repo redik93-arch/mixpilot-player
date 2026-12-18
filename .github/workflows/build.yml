@@ -1,0 +1,305 @@
+# Сборка плеера и редактора MixPilot.
+#
+# - Проверки и тесты идут на Linux и на Windows: звуковое устройство им не нужно, плеер
+#   проверяется с картой «без звука» (хост null).
+# - Редактор: его окно проверяют тесты без экрана. Снимки окна на Linux рисует программная
+#   отрисовка и выкладывает артефактом mixpilot-editor-screens: на них можно посмотреть, не
+#   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
+#   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
+#   окна) и выкладывается артефактом mixpilot-editor-windows — с именем «MixPilot Studio» и значком
+#   в файле. В выпуск плеера редактор не идёт.
+# - Окно ученика: снимки его экранов выкладываются артефактом mixpilot-student-screens, готовый
+#   exe — с именем «MixPilot» и значком в файле — артефактом mixpilot-student-windows: его кладёт
+#   в комплект MixPilot. В выпуск плеера окно не идёт.
+# - Программы для стенда собираются на Windows с бэкендом ASIO. SDK Steinberg ASIO в репозитории
+#   не лежит: сборка скачивает с download.steinberg.net закреплённую версию 2.3.4 (GPLv3), сверяет
+#   SHA-256 архива, распаковывает во временную папку и называет её библиотеке cpal переменной
+#   CPAL_ASIO_DIR. Версия 2.3.5 (10.12.2026) переложила исходники, и asio-sys 0.4 её не собирает.
+# - Тег вида v1.2.3 создаёт выпуск с готовыми exe и контрольными суммами. Тег с дефисом
+#   (v0.1.0-beta.1) помечается как предварительный.
+name: Сборка
+
+# Ветки проверяются через свои запросы на слияние: отдельный запуск на каждый push в ветку дублировал бы их.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Сборка каждый раз идёт с нуля или из кэша целиком: частичная пересборка только раздувает кэш.
+  CARGO_INCREMENTAL: 0
+  # В тестовых сборках от отладочных сведений остаются номера строк: кэш и компоновка в разы легче.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  test:
+    name: Проверки и тесты (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      - name: Формат кода
+        run: cargo fmt --all -- --check
+
+      - name: Замечания компилятора (clippy)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Тесты
+        run: cargo test --workspace --locked
+
+      # Видеокарты на сборочной машине нет: окно редактора рисует программная отрисовка Vulkan
+      # (lavapipe), а настоящему окну экраном служит Xvfb.
+      - name: Программная отрисовка и виртуальный экран
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers xvfb xauth \
+            libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libx11-xcb1
+
+      # Окна рисуются по одному: программная отрисовка падала (SIGSEGV), когда несколько тестов
+      # рисовали свои окна одновременно.
+      - name: Снимки окна редактора
+        run: cargo test -p mixpilot-editor --test render --locked -- --ignored --test-threads=1
+
+      - name: Редактор запускается и проходит проверку
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" cargo run -p mixpilot-editor --locked -- --smoke
+
+      - name: Снимки окна ученика
+        run: cargo test -p mixpilot-student --test render --locked -- --ignored --test-threads=1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixpilot-editor-screens
+          path: target/tmp/editor/render/
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixpilot-student-screens
+          path: target/tmp/student/render/
+          if-no-files-found: warn
+
+  windows:
+    name: Тесты и программы для Windows (ASIO)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      # Те же тесты, что на Linux, но с настоящей программой для Windows (без ASIO: SDK им не нужен).
+      - name: Тесты
+        run: cargo test --workspace --locked
+
+      # Редактор собирается отдельно от программ плеера: ASIO ему не нужен, а собранный одной
+      # командой с ними он получил бы код SDK ASIO в свой exe.
+      - name: Сборка редактора
+        run: cargo build --release --locked -p mixpilot-editor
+
+      # У редактора нет окна консоли, поэтому PowerShell сам его не ждёт и вывода не видит:
+      # запускаем через Start-Process, вывод берём из файлов. Звуковой карты и видеокарты на
+      # сборочной машине нет: звук идёт в «карту без звука», окно рисует программный DirectX.
+      - name: Редактор запускается и проходит проверку
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target\release\mixpilot-editor.exe).Path
+          function Invoke-Editor([string]$key, [int]$seconds) {
+            $out = Join-Path $env:RUNNER_TEMP "editor$key.out.txt"
+            $err = Join-Path $env:RUNNER_TEMP "editor$key.err.txt"
+            $p = Start-Process -FilePath $exe -ArgumentList $key -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            $null = $p.Handle  # иначе PowerShell не узнает код завершения
+            $done = $p.WaitForExit($seconds * 1000)
+            if (-not $done) {
+              $p.Kill()
+              $p.WaitForExit()
+            }
+            # вывод показываем в любом случае: по последней строке видно, на чём программа застряла
+            Get-Content $out -Encoding utf8
+            Get-Content $err -Encoding utf8
+            if (-not $done) { throw "mixpilot-editor ${key} не закончил работу за $seconds с" }
+            if ($p.ExitCode -ne 0) { throw "mixpilot-editor ${key}, код завершения $($p.ExitCode)" }
+          }
+          Invoke-Editor '--version' 60
+          Invoke-Editor '--smoke' 240
+          # Имя в файле программы: по нему диспетчер задач называет редактор «MixPilot Studio»,
+          # а проводник показывает его значок (build.rs редактора).
+          $info = (Get-Item $exe).VersionInfo
+          "описание: $($info.FileDescription) · продукт: $($info.ProductName) · версия: $($info.ProductVersion) · файл: $($info.OriginalFilename)"
+          if ($info.FileDescription -ne 'MixPilot Studio' -or $info.ProductName -ne 'MixPilot Studio') {
+            throw "в mixpilot-editor.exe нет имени «MixPilot Studio»: диспетчер задач назовёт редактор по имени файла"
+          }
+
+      # Окно ученика без программы MixPilot только ждёт связи, поэтому здесь проверяется, что exe
+      # собрался и запускается. Окна консоли у него тоже нет: вывод берём из файла.
+      - name: Сборка окна ученика
+        run: cargo build --release --locked -p mixpilot-student
+
+      # Имя в файле программы: по нему диспетчер задач называет окно «MixPilot» (build.rs окна).
+      - name: Окно ученика запускается и называется «MixPilot»
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target\release\mixpilot-student.exe).Path
+          $out = Join-Path $env:RUNNER_TEMP 'student.out.txt'
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -PassThru -RedirectStandardOutput $out
+          $null = $p.Handle  # иначе PowerShell не узнает код завершения
+          if (-not $p.WaitForExit(60000)) {
+            $p.Kill()
+            throw "mixpilot-student --version не закончил работу за 60 с"
+          }
+          Get-Content $out -Encoding utf8
+          if ($p.ExitCode -ne 0) { throw "mixpilot-student --version, код завершения $($p.ExitCode)" }
+          $info = (Get-Item $exe).VersionInfo
+          "описание: $($info.FileDescription) · продукт: $($info.ProductName) · версия: $($info.ProductVersion) · файл: $($info.OriginalFilename)"
+          if ($info.FileDescription -ne 'MixPilot' -or $info.ProductName -ne 'MixPilot') {
+            throw "в mixpilot-student.exe нет имени «MixPilot»: диспетчер задач назовёт окно по имени файла"
+          }
+
+      - name: LLVM для генерации привязок к SDK ASIO
+        shell: pwsh
+        run: |
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvm\libclang.dll")) {
+            choco install llvm -y --no-progress
+          }
+          if (-not (Test-Path "$llvm\libclang.dll")) { throw "libclang.dll не найден в $llvm" }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # SDK скачиваем и распаковываем сами. Библиотека cpal умеет это и без нас, но распаковывает
+      # через Windows PowerShell 5.1, а тот, запущенный из PowerShell 7 (в нём GitHub выполняет шаги),
+      # подхватывает чужой модуль архивов и молча ничего не распаковывает: сборка падает на
+      # «Cannot open include file: 'asiodrivers.h'».
+      - name: SDK Steinberg ASIO
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'asiosdk.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'asiosdk'
+          # закреплённая версия, а не «последняя»: 2.3.5 переложила исходники, и asio-sys 0.4 её не собирает
+          $url = 'https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip'
+          $want = 'd5ebf0c20dd2c5f43771fd0c1418f4b361bf52434ee670097cfa6b3a335e2eca'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "архив SDK: $((Get-Item $zip).Length) байт, SHA-256 $got"
+          if ($got -ne $want) { throw "архив SDK не тот: ждали SHA-256 $want" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $header = Get-ChildItem $dir -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq 'common' } | Select-Object -First 1
+          if (-not $header) { throw "в архиве SDK нет common\asio.h" }
+          $root = $header.Directory.Parent.FullName
+          foreach ($need in 'common\asio.h', 'host\asiodrivers.h', 'host\pc\asiolist.h') {
+            if (-not (Test-Path (Join-Path $root $need))) { throw "в SDK нет $need" }
+          }
+          "SDK: $root"
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Сборка с ASIO
+        run: cargo build --release --locked -p mixpilot-probe -p mixpilot-audio --features mixpilot-probe/asio,mixpilot-audio/asio
+
+      - name: Программы запускаются
+        shell: pwsh
+        run: |
+          target\release\mixpilot-audio.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mixpilot-audio не запустился" }
+          $hello = ('{"id":1,"cmd":"hello"}' | target\release\mixpilot-audio.exe) -join "`n"
+          $hello
+          if ($hello -notmatch '"asio"') { throw "в сборке нет хоста asio" }
+          target\release\mixpilot-probe.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "mixpilot-probe не запустился" }
+          # Для сведения: что программы видят на сборочной машине (звуковых карт там обычно нет).
+          '{"id":1,"cmd":"devices"}' | target\release\mixpilot-audio.exe
+          target\release\mixpilot-probe.exe --list --no-wait
+          "код выхода пробы: $LASTEXITCODE"
+          exit 0
+
+      - name: Файлы и контрольные суммы
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, dist-editor, dist-student | Out-Null
+          Copy-Item target\release\mixpilot-probe.exe, target\release\mixpilot-audio.exe dist\
+          Copy-Item target\release\mixpilot-editor.exe dist-editor\
+          Copy-Item target\release\mixpilot-student.exe dist-student\
+          # Чужие библиотеки (а у окон и шрифты), вошедшие в программы, и тексты их лицензий.
+          python tools\third_party.py dist\THIRD-PARTY.txt
+          if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек плеера" }
+          python tools\third_party.py --editor dist-editor\THIRD-PARTY.txt
+          if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек редактора" }
+          python tools\third_party.py --student dist-student\THIRD-PARTY.txt
+          if ($LASTEXITCODE -ne 0) { throw "не удалось собрать список чужих библиотек окна ученика" }
+          foreach ($dir in 'dist', 'dist-editor', 'dist-student') {
+            Copy-Item LICENSE "$dir\LICENSE.txt"
+            Get-ChildItem $dir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+              "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+            } | Out-File "$dir\SHA256SUMS.txt" -Encoding ascii
+            "${dir}:"
+            Get-Content "$dir\SHA256SUMS.txt"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixpilot-player-windows
+          path: dist/
+          if-no-files-found: error
+
+      # Редактор лежит отдельно: в выпуск плеера он не входит.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixpilot-editor-windows
+          path: dist-editor/
+          if-no-files-found: error
+
+      # Окно ученика тоже отдельно и тоже не входит в выпуск плеера.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mixpilot-student-windows
+          path: dist-student/
+          if-no-files-found: error
+
+  release:
+    name: Выпуск
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mixpilot-player-windows
+          path: dist
+
+      - name: Создать выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes "${flags[@]}"

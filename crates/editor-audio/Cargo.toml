@@ -1,0 +1,14 @@
+[package]
+name = "mixpilot-editor-audio"
+description = "Звук редактора MixPilot: чтение записей с диска, волна, сведение проекта, готовый файл, воспроизведение"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mixpilot-editor-core = { path = "../editor-core" }
+rtrb = "0.4.1"
+
+[target.'cfg(windows)'.dependencies]
+cpal = { workspace = true }
