@@ -323,7 +323,7 @@ impl Player {
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": PROTOCOL,
                 "hosts": device::hosts(),
-                "features": ["console"],
+                "features": ["console", "fx-knobs", "master-fx"],
             })),
             Request::Devices => self.devices(),
             Request::Open(request) => self.open_device(request),

@@ -1,7 +1,7 @@
 //! Пульт целиком: каналы, посылы, шины эффектов, соло, мастер, метры, RTA.
 
 use mixpilot_console::{
-    new_console, Change, Console, ConsoleControl, EffectSpec, StripUpdate, CHANNELS, QUANTUM,
+    new_console, Change, Console, ConsoleControl, EffectSpec, SpaceSpec, StripUpdate, CHANNELS, QUANTUM,
 };
 
 const SR: u32 = 48_000;
@@ -145,7 +145,11 @@ fn post_send_feeds_the_echo_and_its_return_reaches_master() {
     mute_fx_returns(&mut control);
     control
         .apply(&Change {
-            effect: Some(EffectSpec::Echo { seconds: 0.1 }),
+            effect: Some(EffectSpec::Echo {
+                seconds: 0.1,
+                feedback: None,
+                lowpass: None,
+            }),
             fader: Some(1.0),
             mute: Some(false),
             ..bus(2)
@@ -176,7 +180,11 @@ fn post_send_feeds_the_echo_and_its_return_reaches_master() {
     mute_fx_returns(&mut control);
     control
         .apply(&Change {
-            effect: Some(EffectSpec::Echo { seconds: 0.1 }),
+            effect: Some(EffectSpec::Echo {
+                seconds: 0.1,
+                feedback: None,
+                lowpass: None,
+            }),
             fader: Some(1.0),
             mute: Some(false),
             ..bus(2)
@@ -206,14 +214,14 @@ fn switching_the_effect_returns_the_old_one_to_the_control_thread() {
     let (mut console, mut control) = new_console(SR);
     control
         .apply(&Change {
-            effect: Some(EffectSpec::Chorus),
+            effect: Some(EffectSpec::CHORUS),
             ..bus(0)
         })
         .unwrap();
     // тот же эффект ещё раз — ничего не строится
     control
         .apply(&Change {
-            effect: Some(EffectSpec::Chorus),
+            effect: Some(EffectSpec::CHORUS),
             ..bus(0)
         })
         .unwrap();
@@ -228,9 +236,13 @@ fn effect_swaps_wait_while_old_effects_are_not_collected() {
     // список старых эффектов (это была бы аллокация), лишние смены ждут в очереди
     for i in 0..40 {
         let e = if i % 2 == 0 {
-            EffectSpec::Chorus
+            EffectSpec::CHORUS
         } else {
-            EffectSpec::Echo { seconds: 0.1 }
+            EffectSpec::Echo {
+                seconds: 0.1,
+                feedback: None,
+                lowpass: None,
+            }
         };
         control
             .apply(&Change {
@@ -383,6 +395,21 @@ fn bad_changes_are_refused_whole() {
             rta: Some("x.1".into()),
             ..Default::default()
         },
+        Change {
+            effect: Some(EffectSpec::Echo {
+                seconds: 0.3,
+                feedback: Some(2.0),
+                lowpass: Some(9_000.0),
+            }),
+            ..bus(2)
+        },
+        Change {
+            effect: Some(EffectSpec::Hall(SpaceSpec {
+                decay: 50.0,
+                ..hall(2.4)
+            })),
+            ..bus(0)
+        },
         Change::default(),
     ];
     for c in bad {
@@ -411,8 +438,73 @@ fn changes_come_as_json() {
         })
     );
     let c: Change = serde_json::from_str(r#"{"fx":0,"effect":{"kind":"echo","seconds":0.375}}"#).unwrap();
-    assert_eq!(c.effect, Some(EffectSpec::Echo { seconds: 0.375 }));
+    assert_eq!(
+        c.effect,
+        Some(EffectSpec::Echo {
+            seconds: 0.375,
+            feedback: None,
+            lowpass: None
+        })
+    );
     assert!(serde_json::from_str::<Change>(r#"{"ch":1,"volume":3}"#).is_err());
+    // эффекты с ручками (0.1.0-beta.6)
+    let c: Change = serde_json::from_str(
+        r#"{"fx":0,"effect":{"kind":"hall","decay":2.4,"lowDecay":3,"highDecay":1.2,"lowpass":12000,"highpass":80,"predelay":0.02}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.effect,
+        Some(EffectSpec::Hall(SpaceSpec {
+            decay: 2.4,
+            low_decay: 3.0,
+            high_decay: 1.2,
+            lowpass: 12_000.0,
+            highpass: 80.0,
+            predelay: 0.02
+        }))
+    );
+    let c: Change = serde_json::from_str(
+        r#"{"fx":2,"effect":{"kind":"echo","seconds":0.5,"feedback":1,"lowpass":15000}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.effect,
+        Some(EffectSpec::Echo {
+            seconds: 0.5,
+            feedback: Some(1.0),
+            lowpass: Some(15_000.0)
+        })
+    );
+    let c: Change = serde_json::from_str(
+        r#"{"fx":2,"effect":{"kind":"chorus","detune":-20,"density":0.5,"lowpass":22050}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.effect,
+        Some(EffectSpec::Chorus {
+            detune: Some(-20.0),
+            density: Some(0.5),
+            lowpass: Some(22_050.0)
+        })
+    );
+    // у реверба с ручками все числа обязательны, лишних нет
+    assert!(serde_json::from_str::<Change>(r#"{"fx":0,"effect":{"kind":"room","decay":1}}"#).is_err());
+    assert!(serde_json::from_str::<Change>(
+        r#"{"fx":0,"effect":{"kind":"room","decay":1,"lowDecay":1,"highDecay":1,"lowpass":9000,"highpass":20,"predelay":0,"size":2}}"#
+    )
+    .is_err());
+    // прежний дилей и хорус уходят в JSON без новых полей: старое приложение их прочтёт
+    let old = serde_json::to_string(&EffectSpec::Echo {
+        seconds: 0.375,
+        feedback: None,
+        lowpass: None,
+    })
+    .unwrap();
+    assert_eq!(old, r#"{"kind":"echo","seconds":0.375}"#);
+    assert_eq!(
+        serde_json::to_string(&EffectSpec::CHORUS).unwrap(),
+        r#"{"kind":"chorus"}"#
+    );
 }
 
 const HALL: EffectSpec = EffectSpec::Reverb {
@@ -488,8 +580,22 @@ fn effect_change_lets_the_old_tail_ring_out() {
     // реверб), и другого (реверб → дилей, дилей → хорус: законы панорамы у моно и стерео разные)
     for (from, to) in [
         (HALL, PLATE),
-        (HALL, EffectSpec::Echo { seconds: 0.1 }),
-        (EffectSpec::Echo { seconds: 0.25 }, EffectSpec::Chorus),
+        (
+            HALL,
+            EffectSpec::Echo {
+                seconds: 0.1,
+                feedback: None,
+                lowpass: None,
+            },
+        ),
+        (
+            EffectSpec::Echo {
+                seconds: 0.25,
+                feedback: None,
+                lowpass: None,
+            },
+            EffectSpec::CHORUS,
+        ),
     ] {
         let (mut a, _ca) = fx_setup(from, 0.5);
         let (mut b, mut cb) = fx_setup(from, 0.5);
@@ -572,7 +678,15 @@ fn third_change_fades_the_oldest_tail_in_20_ms() {
 fn quick_changes_with_sound_wait_for_room_and_all_come_back() {
     let (mut console, mut control) = fx_setup(HALL, 0.0);
     run(&mut console, 4, &[3], noise);
-    let cycle = [EffectSpec::Chorus, EffectSpec::Echo { seconds: 0.1 }, PLATE];
+    let cycle = [
+        EffectSpec::CHORUS,
+        EffectSpec::Echo {
+            seconds: 0.1,
+            feedback: None,
+            lowpass: None,
+        },
+        PLATE,
+    ];
     let mut freed = 0;
     let mut loudest = 0.0f32;
     for i in 0..12 {
@@ -588,4 +702,189 @@ fn quick_changes_with_sound_wait_for_room_and_all_come_back() {
     }
     assert!(loudest.is_finite() && loudest < 4.0, "{loudest}");
     assert_eq!(freed, 12, "каждая смена вернула прежний эффект");
+}
+
+fn hall(decay: f64) -> SpaceSpec {
+    SpaceSpec {
+        decay,
+        low_decay: decay,
+        high_decay: decay,
+        lowpass: 22_050.0,
+        highpass: 20.0,
+        predelay: 0.02,
+    }
+}
+
+#[test]
+fn knobs_of_the_same_effect_turn_it_without_a_new_one() {
+    // зал 2,4 с; ручки времени (в пределах размера), верхов, LPF и предзадержки крутятся на ходу:
+    // новый эффект не строится, прежний не уходит в мусор, а звук меняется
+    let (mut a, mut ca) = fx_setup(EffectSpec::Hall(hall(2.4)), 0.0);
+    let (mut b, mut cb) = fx_setup(EffectSpec::Hall(hall(2.4)), 0.0);
+    run(&mut a, 60, &[3], noise);
+    run(&mut b, 60, &[3], noise);
+    assert_eq!(ca.collect_garbage(), 1, "эффект по умолчанию ушёл");
+    assert_eq!(cb.collect_garbage(), 1);
+    change(
+        &mut cb,
+        EffectSpec::Hall(SpaceSpec {
+            decay: 3.0,
+            high_decay: 1.0,
+            lowpass: 6_000.0,
+            predelay: 0.05,
+            ..hall(3.0)
+        }),
+    );
+    let (al, _) = run(&mut a, 200, &[3], noise);
+    let (bl, _) = run(&mut b, 200, &[3], noise);
+    assert_eq!(cb.collect_garbage(), 0, "ручки не строят новый эффект");
+    assert!(al != bl, "ручки слышны");
+    // время далеко от того, под которое зал построен, — новый зал, прежний доигрывает и уходит
+    change(&mut cb, EffectSpec::Hall(hall(0.4)));
+    for _ in 0..60 {
+        run(&mut b, 100, &[3], hush);
+    }
+    assert_eq!(cb.collect_garbage(), 1, "прежний зал вернулся после хвоста");
+}
+
+#[test]
+fn held_echo_leaves_at_once_when_the_effect_changes() {
+    // дилей держит повторы (обратная связь 1); смена эффекта: удержанный звук уходит за 20 мс, а
+    // не звучит вечно рядом с новым
+    let held = EffectSpec::Echo {
+        seconds: 0.1,
+        feedback: Some(1.0),
+        lowpass: Some(20_000.0),
+    };
+    let open = EffectSpec::Echo {
+        seconds: 0.1,
+        feedback: Some(0.5),
+        lowpass: Some(20_000.0),
+    };
+    let (mut console, mut control) = fx_setup(open, 0.0);
+    run(&mut console, 20, &[3], noise);
+    change(&mut control, held);
+    let (l, _) = run(&mut console, 400, &[3], hush);
+    let tail = &l[l.len() - 4800..];
+    assert!(tail.iter().any(|v| v.abs() > 1e-3), "повторы держатся");
+    change(&mut control, EffectSpec::CHORUS);
+    run(&mut console, 10, &[3], hush);
+    let (l, r) = run(&mut console, 10, &[3], hush);
+    assert!(
+        l.iter().chain(&r).all(|&v| v == 0.0),
+        "через 20 мс удержанного звука нет"
+    );
+    // дефолтный зал, когда его заменил дилей, и сам дилей вернулись управляющему потоку
+    assert_eq!(control.collect_garbage(), 2);
+}
+
+/// Синус `hz` амплитуды `amp` на канал 0, полный такт `quanta` раз; уровень правой стороны мастера
+/// по второй половине, дБ к тому, что дал бы мастер без обработки.
+fn master_level(control: &mut ConsoleControl, console: &mut Console, hz: f64, amp: f64) -> f64 {
+    // по 4 окна метров за раз: очередь метров на 8 кадров, лишние звуковой поток не кладёт
+    let mut r = Vec::new();
+    for part in 0..5 {
+        let offset = part * 76 * QUANTUM;
+        let (_, piece) = run(console, 76, &[0], |_, i| {
+            (amp * (2.0 * std::f64::consts::PI * hz * (i + offset) as f64 / 48_000.0).sin()) as f32
+        });
+        r.extend(piece);
+        control.meter_frame();
+    }
+    let half = r.len() / 2;
+    let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+    // канал по центру: −3 дБ на сторону
+    20.0 * (peak / (amp * std::f64::consts::FRAC_PI_4.cos())).log10()
+}
+
+#[test]
+fn master_strip_eq_and_compressor_from_json() {
+    let (mut console, mut control) = new_console(SR);
+    mute_fx_returns(&mut control);
+    open(&mut control, 0);
+    let mut geq = vec![0.0; mixpilot_console::GEQ_BANDS];
+    geq[17] = -9.0; // 1 кГц
+    let change: Change = serde_json::from_value(serde_json::json!({
+        "masterStrip": {
+            "eqOn": true,
+            "geq": [geq, geq],
+            "hpfHz": [0, 0],
+            "lpfHz": [0, 0],
+            "compOn": false,
+            "compLinked": true,
+            "comp": [
+                { "threshDb": -20, "ratio": 4, "attackMs": 5, "releaseMs": 100, "outGainDb": 0, "softKnee": false },
+                { "threshDb": -20, "ratio": 4, "attackMs": 5, "releaseMs": 100, "outGainDb": 0, "softKnee": false }
+            ]
+        }
+    }))
+    .unwrap();
+    control.apply(&change).unwrap();
+    let cut = master_level(&mut control, &mut console, 1000.0, 0.25);
+    assert!((cut + 9.0).abs() < 0.3, "полоса 1 кГц −9 дБ: {cut}");
+    let other = master_level(&mut control, &mut console, 250.0, 0.25);
+    assert!(other.abs() < 0.3, "250 Гц не тронут: {other}");
+    // компрессор: синус −6 дБFS на стороне — на 11 дБ выше порога −20 (после −3 дБ панорамы)
+    control
+        .apply(&serde_json::from_value(serde_json::json!({ "masterStrip": { "compOn": true } })).unwrap())
+        .unwrap();
+    let squeezed = master_level(
+        &mut control,
+        &mut console,
+        250.0,
+        0.5 / std::f64::consts::FRAC_PI_4.cos(),
+    );
+    // уровень на стороне 0,5 = −6 дБFS: на 14 дБ выше порога, ratio 4 — сжатие 10,5 дБ
+    assert!((squeezed + 10.5).abs() < 0.7, "{squeezed}");
+    let m = control.meters();
+    assert!(
+        (m.master[4] - 10.5 / 20.0).abs() < 0.05,
+        "сжатие мастера в метрах: {:?}",
+        m.master
+    );
+    // выключили EQ и компрессор: мастер снова как без обработки
+    control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "masterStrip": { "eqOn": false, "compOn": false } }))
+                .unwrap(),
+        )
+        .unwrap();
+    let plain = master_level(&mut control, &mut console, 1000.0, 0.25);
+    assert!(plain.abs() < 0.05, "{plain}");
+}
+
+#[test]
+fn master_strip_survives_a_new_card_and_bad_changes_are_refused() {
+    let (_console, mut control) = new_console(SR);
+    let mut geq = vec![0.0; mixpilot_console::GEQ_BANDS];
+    geq[17] = 12.0;
+    control
+        .apply(&serde_json::from_value(serde_json::json!({ "masterStrip": { "geq": [geq, geq] } })).unwrap())
+        .unwrap();
+    // новая карта (другая частота): мастер звучит так же
+    let mut console = control.rebuild(44_100);
+    open(&mut control, 0);
+    mute_fx_returns(&mut control);
+    let quanta = 345;
+    let (_, r) = run(&mut console, quanta, &[0], |_, i| {
+        (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin()) as f32
+    });
+    let half = r.len() / 2;
+    let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+    let gain = 20.0 * (peak / (0.25 * std::f64::consts::FRAC_PI_4.cos())).log10();
+    assert!((gain - 12.0).abs() < 0.3, "{gain}");
+    // плохие: не 31 полоса, мастер вместе с каналом, неизвестное поле
+    assert!(control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "masterStrip": { "geq": [[1, 2], [3]] } })).unwrap()
+        )
+        .is_err());
+    assert!(control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "ch": 0, "masterStrip": { "eqOn": true } })).unwrap()
+        )
+        .is_err());
+    assert!(
+        serde_json::from_value::<Change>(serde_json::json!({ "masterStrip": { "geqOn": true } })).is_err()
+    );
 }

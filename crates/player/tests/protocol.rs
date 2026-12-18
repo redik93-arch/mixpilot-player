@@ -957,6 +957,39 @@ fn home_console_keeps_its_knobs_when_the_device_is_reopened() {
 }
 
 #[test]
+fn home_console_master_has_its_own_eq_and_compressor() {
+    let dir = TempDir::new("console-master");
+    let file = dir.path("keys.wav");
+    write_sine(&file, 3 * RATE as usize, 0.5);
+
+    let mut p = Proc::start(&[]);
+    let hello = p.ok(json!({ "cmd": "hello" }));
+    assert!(hello["features"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("master-fx")));
+    open_console(&mut p);
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 1, &file)] }));
+    console_left(&mut p);
+    // компрессор мастера не сжимает (отношение 1), но выход у него −6 дБ
+    let comp = json!({ "threshDb": 0, "ratio": 1, "attackMs": 10, "releaseMs": 100, "outGainDb": -6.0206 });
+    p.ok(json!({ "cmd": "console", "set": [{ "masterStrip": { "compOn": true, "comp": [comp, comp] } }] }));
+    p.ok(json!({ "cmd": "play" }));
+    p.render(9_600);
+    let peak = p.render(9_600);
+    assert!((peak[0] - 0.25).abs() < 1e-3 && peak[1] < 1e-6, "{peak:?}");
+    let meters = p.ok(json!({ "cmd": "meters" }));
+    assert_eq!(meters["master"][4], json!(0.0), "не сжимает: {meters}");
+
+    // у полос мастера по 31 числу на сторону
+    let reply = p.fail(
+        json!({ "cmd": "console", "set": [{ "masterStrip": { "geq": [[0], [0]] } }] }),
+        "bad-request",
+    );
+    assert_eq!(reply["index"], json!(0));
+}
+
+#[test]
 fn home_console_with_a_clock_sends_meters_and_spectrum_events() {
     let dir = TempDir::new("console-clock");
     let file = dir.path("keys.wav");

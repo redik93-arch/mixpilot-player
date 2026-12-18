@@ -38,7 +38,7 @@ pub const SWITCH_SECONDS: f64 = 0.02;
 /// Окно детектора компрессора (средний квадрат), секунды.
 pub const COMP_DETECTOR_SECONDS: f64 = 0.005;
 /// Синус со средним квадратом p имеет пик 2p: детектор читает синус по пику, как ручка порога.
-const SINE_PEAK_DB: f64 = 3.010_299_956_639_812;
+pub(crate) const SINE_PEAK_DB: f64 = 3.010_299_956_639_812;
 
 /// Коэффициенты биквада, нормированные на a0.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,7 +167,7 @@ pub fn svf_peak(sr: f64, hz: f64, q: f64, gain_db: f64) -> Option<Svf> {
     })
 }
 
-fn db_to_lin(db: f64) -> f64 {
+pub(crate) fn db_to_lin(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
@@ -181,7 +181,7 @@ pub fn lin_to_db(v: f64) -> f64 {
 }
 
 /// Коэффициент сглаживания огибающей за `ms` миллисекунд.
-fn coef(sr: f64, ms: f64) -> f64 {
+pub(crate) fn coef(sr: f64, ms: f64) -> f64 {
     if ms <= 0.0 {
         0.0
     } else {
@@ -193,7 +193,7 @@ fn coef(sr: f64, ms: f64) -> f64 {
 /// Ход без изломов, поэтому даже частые шаги ручки не дают щелчков. Дошёл до цели (разница
 /// меньше миллиардной доли) — встаёт на неё ровно, дальше значение постоянное.
 #[derive(Debug, Clone, Copy)]
-struct Smooth {
+pub(crate) struct Smooth {
     a: f64,
     s1: f64,
     s2: f64,
@@ -201,7 +201,7 @@ struct Smooth {
 }
 
 impl Smooth {
-    fn new(value: f64, sr: f64) -> Smooth {
+    pub(crate) fn new(value: f64, sr: f64) -> Smooth {
         Smooth {
             a: (-1.0 / (KNOB_TAU * sr)).exp(),
             s1: value,
@@ -210,27 +210,27 @@ impl Smooth {
         }
     }
 
-    fn set(&mut self, target: f64) {
+    pub(crate) fn set(&mut self, target: f64) {
         self.target = target;
     }
 
     /// Сразу на значение, без хода.
-    fn jump(&mut self, value: f64) {
+    pub(crate) fn jump(&mut self, value: f64) {
         self.target = value;
         self.s1 = value;
         self.s2 = value;
     }
 
-    fn steady(&self) -> bool {
+    pub(crate) fn steady(&self) -> bool {
         self.s1 == self.target && self.s2 == self.target
     }
 
-    fn value(&self) -> f64 {
+    pub(crate) fn value(&self) -> f64 {
         self.s2
     }
 
     #[inline(always)]
-    fn next(&mut self) -> f64 {
+    pub(crate) fn next(&mut self) -> f64 {
         let t = self.target;
         self.s1 = t + self.a * (self.s1 - t);
         self.s2 = self.s1 + self.a * (self.s2 - self.s1);
@@ -238,7 +238,7 @@ impl Smooth {
     }
 
     /// После такта: если почти дошёл — встать на цель.
-    fn settle(&mut self) {
+    pub(crate) fn settle(&mut self) {
         let eps = 1e-9 * self.target.abs().max(1e-6);
         if (self.s1 - self.target).abs() <= eps && (self.s2 - self.target).abs() <= eps {
             self.s1 = self.target;
@@ -250,14 +250,14 @@ impl Smooth {
 /// Плавное включение (1) и выключение (0) за [`SWITCH_SECONDS`] по S-образной кривой
 /// `p²(3 − 2p)`: у начала и конца хода нет изломов, поэтому кнопка не щёлкает.
 #[derive(Debug, Clone, Copy)]
-struct Switch {
+pub(crate) struct Switch {
     p: f64,
     step: f64,
     target: f64,
 }
 
 impl Switch {
-    fn new(on: bool, sr: f64) -> Switch {
+    pub(crate) fn new(on: bool, sr: f64) -> Switch {
         let v = if on { 1.0 } else { 0.0 };
         Switch {
             p: v,
@@ -266,32 +266,32 @@ impl Switch {
         }
     }
 
-    fn set(&mut self, on: bool) {
+    pub(crate) fn set(&mut self, on: bool) {
         self.target = if on { 1.0 } else { 0.0 };
     }
 
-    fn jump(&mut self, on: bool) {
+    pub(crate) fn jump(&mut self, on: bool) {
         self.set(on);
         self.p = self.target;
     }
 
-    fn steady(&self) -> bool {
+    pub(crate) fn steady(&self) -> bool {
         self.p == self.target
     }
 
     /// Совсем выключен.
-    fn off(&self) -> bool {
+    pub(crate) fn off(&self) -> bool {
         self.p == 0.0 && self.target == 0.0
     }
 
     #[inline(always)]
-    fn value(&self) -> f64 {
+    pub(crate) fn value(&self) -> f64 {
         let p = self.p;
         p * p * (3.0 - 2.0 * p)
     }
 
     #[inline(always)]
-    fn next(&mut self) -> f64 {
+    pub(crate) fn next(&mut self) -> f64 {
         if self.p < self.target {
             self.p = (self.p + self.step).min(self.target);
         } else if self.p > self.target {
@@ -303,7 +303,7 @@ impl Switch {
 
 /// Какой фильтр стоит в гнезде.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
+pub(crate) enum Shape {
     Hp,
     Lp,
     Bell,
@@ -312,12 +312,12 @@ enum Shape {
 /// Гнездо фильтра: SVF с плавным ходом коэффициентов. HPF и LPF включаются и выключаются
 /// подмесом (`mix`), полоса EQ — своим усилением: полоса в 0 дБ — это провод.
 #[derive(Debug, Clone, Copy)]
-struct Filter {
+pub(crate) struct Filter {
     shape: Shape,
     /// Цель; `None` — фильтра нет.
     target: Option<Svf>,
     /// Фильтр считает: у него живое состояние.
-    active: bool,
+    pub(crate) active: bool,
     g: Smooth,
     k: Smooth,
     m1: Smooth,
@@ -327,7 +327,7 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(shape: Shape, sr: f64) -> Filter {
+    pub(crate) fn new(shape: Shape, sr: f64) -> Filter {
         Filter {
             shape,
             target: None,
@@ -341,7 +341,7 @@ impl Filter {
         }
     }
 
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.active = false;
         self.ic1 = 0.0;
         self.ic2 = 0.0;
@@ -350,7 +350,7 @@ impl Filter {
     }
 
     /// Новая цель. `snap` — звука нет: встать на цель сразу.
-    fn set(&mut self, target: Option<Svf>, snap: bool) {
+    pub(crate) fn set(&mut self, target: Option<Svf>, snap: bool) {
         self.target = target;
         match target {
             Some(t) if !self.active || snap => {
@@ -404,12 +404,12 @@ impl Filter {
         }
     }
 
-    fn steady(&self) -> bool {
+    pub(crate) fn steady(&self) -> bool {
         self.g.steady() && self.k.steady() && self.m1.steady() && self.mix.steady()
     }
 
     /// Пропустить такт через фильтр на месте.
-    fn run(&mut self, x: &mut [f64]) {
+    pub(crate) fn run(&mut self, x: &mut [f64]) {
         if !self.active {
             return;
         }
@@ -464,7 +464,7 @@ impl Filter {
     }
 
     /// Конец такта: сохранить состояние, а ушедший совсем фильтр остановить.
-    fn finish(&mut self, ic1: f64, ic2: f64) {
+    pub(crate) fn finish(&mut self, ic1: f64, ic2: f64) {
         // хвост ниже 1e-200 — уже ноль: иначе тишина уводит состояние в денормализованные числа
         self.ic1 = if ic1.abs() < 1e-200 { 0.0 } else { ic1 };
         self.ic2 = if ic2.abs() < 1e-200 { 0.0 } else { ic2 };
@@ -480,8 +480,13 @@ impl Filter {
         }
     }
 
+    /// Состояние фильтра — нули: он не звенит.
+    pub(crate) fn at_rest(&self) -> bool {
+        self.ic1 == 0.0 && self.ic2 == 0.0
+    }
+
     /// Звука нет: встать на цели сразу.
-    fn snap(&mut self) {
+    pub(crate) fn snap(&mut self) {
         let target = self.target;
         if self.active {
             self.set(target, true);
@@ -504,8 +509,8 @@ struct Stage {
 /// Все работающие фильтры стоят на месте: цепочкой на каждом отсчёте. От входа до выхода у
 /// каждого фильтра одно умножение со сложением (остальное считается заранее из прошлого
 /// состояния), поэтому процессор считает соседние фильтры одновременно.
-fn cascade_steady(filters: &mut [Filter; 8], x: &mut [f64]) {
-    let mut stages = [Stage::default(); 8];
+pub(crate) fn cascade_steady<const N: usize>(filters: &mut [Filter; N], x: &mut [f64]) {
+    let mut stages = [Stage::default(); N];
     let mut n = 0;
     for f in filters.iter().filter(|f| f.active) {
         let (g, k, m1, mix) = (f.g.value(), f.k.value(), f.m1.value(), f.mix.value());
@@ -944,7 +949,7 @@ struct Comp {
 
 /// Статическая кривая: сколько дБ убавить при уровне `x_db` (≤ 0).
 #[inline(always)]
-fn comp_curve(x_db: f64, thr: f64, slope: f64, knee: f64) -> f64 {
+pub(crate) fn comp_curve(x_db: f64, thr: f64, slope: f64, knee: f64) -> f64 {
     let over = x_db - thr;
     if knee > 0.0 && over > -knee / 2.0 && over < knee / 2.0 {
         let d = over + knee / 2.0;
