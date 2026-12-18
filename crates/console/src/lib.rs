@@ -4,7 +4,8 @@
 //! интерфейсе, как на настоящем. Раньше это делал браузер (Web Audio и AudioWorklet в странице
 //! ученика); этот крейт делает то же самое в своей программе. На каждый из 24 каналов: преамп →
 //! HPF → 4 полосы EQ → LPF → гейт → компрессор, затем фейдер, соло, панорама и посылы на 4 шины
-//! эффектов (реверб, дилей, хорус) с возвратами в мастер. Плюс метры и анализатор спектра.
+//! эффектов (реверб, дилей, хорус) с возвратами в мастер. У мастера с 0.1.0-beta.7 — 31-полосный
+//! графический EQ с HPF и LPF и компрессор, как у мастера Ui24R. Плюс метры и анализатор спектра.
 //!
 //! Сначала звук совпадал с браузерным: обработка канала была перенесена из `mixpilot-dsp.js` один
 //! в один, а связи между узлами повторяли Chromium. С 0.1.0-beta.5 пульт звучит чище браузера и
@@ -26,6 +27,7 @@ pub mod convolver;
 pub mod fx;
 pub mod glide;
 pub mod ir;
+pub mod master;
 pub mod pan;
 pub mod rta;
 pub mod space;
@@ -39,5 +41,6 @@ pub use console::{
     new_console, Change, ChangeError, Console, ConsoleControl, EngineMeters, MeterFrame, CHANNELS, FX_BUSES,
 };
 pub use fx::EffectSpec;
+pub use master::{MasterComp, MasterParams, MasterUpdate, GEQ_BANDS, GEQ_HZ, GEQ_Q, GEQ_RANGE_DB};
 pub use space::SpaceSpec;
 pub use strip::{Band, StripMeter, StripParams, StripUpdate};

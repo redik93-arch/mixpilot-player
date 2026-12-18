@@ -777,3 +777,114 @@ fn held_echo_leaves_at_once_when_the_effect_changes() {
     // дефолтный зал, когда его заменил дилей, и сам дилей вернулись управляющему потоку
     assert_eq!(control.collect_garbage(), 2);
 }
+
+/// Синус `hz` амплитуды `amp` на канал 0, полный такт `quanta` раз; уровень правой стороны мастера
+/// по второй половине, дБ к тому, что дал бы мастер без обработки.
+fn master_level(control: &mut ConsoleControl, console: &mut Console, hz: f64, amp: f64) -> f64 {
+    // по 4 окна метров за раз: очередь метров на 8 кадров, лишние звуковой поток не кладёт
+    let mut r = Vec::new();
+    for part in 0..5 {
+        let offset = part * 76 * QUANTUM;
+        let (_, piece) = run(console, 76, &[0], |_, i| {
+            (amp * (2.0 * std::f64::consts::PI * hz * (i + offset) as f64 / 48_000.0).sin()) as f32
+        });
+        r.extend(piece);
+        control.meter_frame();
+    }
+    let half = r.len() / 2;
+    let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+    // канал по центру: −3 дБ на сторону
+    20.0 * (peak / (amp * std::f64::consts::FRAC_PI_4.cos())).log10()
+}
+
+#[test]
+fn master_strip_eq_and_compressor_from_json() {
+    let (mut console, mut control) = new_console(SR);
+    mute_fx_returns(&mut control);
+    open(&mut control, 0);
+    let mut geq = vec![0.0; mixpilot_console::GEQ_BANDS];
+    geq[17] = -9.0; // 1 кГц
+    let change: Change = serde_json::from_value(serde_json::json!({
+        "masterStrip": {
+            "eqOn": true,
+            "geq": [geq, geq],
+            "hpfHz": [0, 0],
+            "lpfHz": [0, 0],
+            "compOn": false,
+            "compLinked": true,
+            "comp": [
+                { "threshDb": -20, "ratio": 4, "attackMs": 5, "releaseMs": 100, "outGainDb": 0, "softKnee": false },
+                { "threshDb": -20, "ratio": 4, "attackMs": 5, "releaseMs": 100, "outGainDb": 0, "softKnee": false }
+            ]
+        }
+    }))
+    .unwrap();
+    control.apply(&change).unwrap();
+    let cut = master_level(&mut control, &mut console, 1000.0, 0.25);
+    assert!((cut + 9.0).abs() < 0.3, "полоса 1 кГц −9 дБ: {cut}");
+    let other = master_level(&mut control, &mut console, 250.0, 0.25);
+    assert!(other.abs() < 0.3, "250 Гц не тронут: {other}");
+    // компрессор: синус −6 дБFS на стороне — на 11 дБ выше порога −20 (после −3 дБ панорамы)
+    control
+        .apply(&serde_json::from_value(serde_json::json!({ "masterStrip": { "compOn": true } })).unwrap())
+        .unwrap();
+    let squeezed = master_level(
+        &mut control,
+        &mut console,
+        250.0,
+        0.5 / std::f64::consts::FRAC_PI_4.cos(),
+    );
+    // уровень на стороне 0,5 = −6 дБFS: на 14 дБ выше порога, ratio 4 — сжатие 10,5 дБ
+    assert!((squeezed + 10.5).abs() < 0.7, "{squeezed}");
+    let m = control.meters();
+    assert!(
+        (m.master[4] - 10.5 / 20.0).abs() < 0.05,
+        "сжатие мастера в метрах: {:?}",
+        m.master
+    );
+    // выключили EQ и компрессор: мастер снова как без обработки
+    control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "masterStrip": { "eqOn": false, "compOn": false } }))
+                .unwrap(),
+        )
+        .unwrap();
+    let plain = master_level(&mut control, &mut console, 1000.0, 0.25);
+    assert!(plain.abs() < 0.05, "{plain}");
+}
+
+#[test]
+fn master_strip_survives_a_new_card_and_bad_changes_are_refused() {
+    let (_console, mut control) = new_console(SR);
+    let mut geq = vec![0.0; mixpilot_console::GEQ_BANDS];
+    geq[17] = 12.0;
+    control
+        .apply(&serde_json::from_value(serde_json::json!({ "masterStrip": { "geq": [geq, geq] } })).unwrap())
+        .unwrap();
+    // новая карта (другая частота): мастер звучит так же
+    let mut console = control.rebuild(44_100);
+    open(&mut control, 0);
+    mute_fx_returns(&mut control);
+    let quanta = 345;
+    let (_, r) = run(&mut console, quanta, &[0], |_, i| {
+        (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin()) as f32
+    });
+    let half = r.len() / 2;
+    let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
+    let gain = 20.0 * (peak / (0.25 * std::f64::consts::FRAC_PI_4.cos())).log10();
+    assert!((gain - 12.0).abs() < 0.3, "{gain}");
+    // плохие: не 31 полоса, мастер вместе с каналом, неизвестное поле
+    assert!(control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "masterStrip": { "geq": [[1, 2], [3]] } })).unwrap()
+        )
+        .is_err());
+    assert!(control
+        .apply(
+            &serde_json::from_value(serde_json::json!({ "ch": 0, "masterStrip": { "eqOn": true } })).unwrap()
+        )
+        .is_err());
+    assert!(
+        serde_json::from_value::<Change>(serde_json::json!({ "masterStrip": { "geqOn": true } })).is_err()
+    );
+}

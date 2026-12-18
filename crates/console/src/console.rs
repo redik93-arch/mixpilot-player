@@ -5,7 +5,7 @@
 //!                                   │                 └→ посыл после фейдера ─┐
 //!                                   └→ посыл до фейдера ──────────────────────┴→ шина FX
 //! шина FX → эффект → возврат × мьют → соло → панорама → мастер
-//! мастер → фейдер × мьют × dim → выход
+//! мастер → HPF, 31 полоса EQ, LPF → компрессор → фейдер × мьют × dim → выход
 //! ```
 //!
 //! [`Console`] живёт в звуковом потоке и считает такты по 128 кадров; [`ConsoleControl`] — в
@@ -17,9 +17,10 @@
 
 use crate::fx::{EffectSpec, FxProcessor};
 use crate::glide::Glide;
+use crate::master::{CompTargets, MasterParams, MasterStrip, MasterUpdate, SLOTS};
 use crate::pan;
 use crate::rta::{Analyser, BANDS};
-use crate::strip::{lin_to_db, Strip, StripMeter, StripParams, StripSettings, StripUpdate};
+use crate::strip::{lin_to_db, Strip, StripMeter, StripParams, StripSettings, StripUpdate, Svf};
 use crate::QUANTUM;
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
@@ -40,7 +41,8 @@ const SPILL_FADE: f64 = 0.02;
 const SILENCE: [f32; QUANTUM] = [0.0; QUANTUM];
 
 /// Одно изменение на пульте. Цель одна: канал `ch` (с `send` — его посыл на шину), шина эффекта
-/// `fx`, мастер или точка RTA. Чего нет — не меняется.
+/// `fx`, мастер (`master` — его фейдер, `masterStrip` — его EQ и компрессор) или точка RTA. Чего
+/// нет — не меняется.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Change {
@@ -78,6 +80,9 @@ pub struct Change {
     /// Мастер: итоговый линейный множитель (фейдер × мьют × dim).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub master: Option<f64>,
+    /// Обработка мастера: графический EQ, HPF, LPF и компрессор (с 0.1.0-beta.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub master_strip: Option<MasterUpdate>,
     /// Точка RTA: `"i.7"` — канал 8 после обработки, `"f.0"` — выход эффекта шины 1, `"m"` —
     /// мастер до фейдера, `""` — выключить.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +152,11 @@ enum Command {
     /// Новые ручки эффекта шины на ходу (тот же эффект, см. [`EffectSpec::tweakable`]).
     Tweak(usize, EffectSpec),
     Rta(Option<Tap>),
+    /// Гнездо фильтра мастера: сторона, гнездо (0 — HPF, 1…31 — полосы, 32 — LPF), цель.
+    MasterFilter(usize, usize, Option<Svf>),
+    /// EQ мастера работает (иначе обход).
+    MasterEq(bool),
+    MasterComp(CompTargets),
 }
 
 /// Метры всего пульта за последнее окно (около 50 мс).
@@ -155,8 +165,10 @@ pub struct MeterFrame {
     pub inputs: [StripMeter; CHANNELS],
     /// Шины эффектов: выход эффекта L, R и после возврата L, R, дБFS.
     pub fx: [[f64; 4]; FX_BUSES],
-    /// Мастер: до фейдера L, R и после L, R, дБFS.
+    /// Мастер: до обработки и фейдера L, R и после фейдера L, R, дБFS.
     pub master: [f64; 4],
+    /// Наибольшее сжатие компрессора мастера за окно, дБ (≥ 0).
+    pub master_gr: f64,
 }
 
 impl Default for MeterFrame {
@@ -165,6 +177,7 @@ impl Default for MeterFrame {
             inputs: [StripMeter::default(); CHANNELS],
             fx: [[-200.0; 4]; FX_BUSES],
             master: [-200.0; 4],
+            master_gr: 0.0,
         }
     }
 }
@@ -358,6 +371,8 @@ pub struct Console {
     chans: Vec<ChannelMix>,
     buses: Vec<FxBus>,
     master: Glide,
+    master_strip: MasterStrip,
+    master_gr: f64,
     master_pre: PeakMeter,
     master_post: PeakMeter,
     tap: Option<Tap>,
@@ -391,6 +406,11 @@ pub struct ConsoleControl {
     chans: Vec<ChannelState>,
     buses: Vec<BusState>,
     master: f64,
+    master_strip: MasterParams,
+    /// Последние отправленные цели фильтров мастера и его компрессора.
+    master_filters: [[Option<Svf>; SLOTS]; 2],
+    master_eq: bool,
+    master_comp: Option<CompTargets>,
     tap: Option<Tap>,
     /// Последняя отправленная цель каждого параметра.
     sent: std::collections::HashMap<Param, f32>,
@@ -466,6 +486,8 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
             })
             .collect(),
         master: glide(1.0),
+        master_strip: MasterStrip::new(rate),
+        master_gr: 0.0,
         master_pre: PeakMeter::new(every),
         master_post: PeakMeter::new(every),
         tap: None,
@@ -515,6 +537,10 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
             })
             .collect(),
         master: 1.0,
+        master_strip: MasterParams::default(),
+        master_filters: [[None; SLOTS]; 2],
+        master_eq: true,
+        master_comp: None,
         tap: None,
         sent: Default::default(),
         commands: command_tx,
@@ -638,6 +664,9 @@ impl Console {
                 }
                 Command::Tweak(k, spec) => self.buses[k].fx.tweak(spec),
                 Command::Rta(tap) => self.tap = tap,
+                Command::MasterFilter(side, slot, target) => self.master_strip.set_filter(side, slot, target),
+                Command::MasterEq(on) => self.master_strip.set_eq(on),
+                Command::MasterComp(t) => self.master_strip.set_comp(t),
             }
         }
     }
@@ -803,6 +832,8 @@ impl Console {
         }
 
         self.master_pre.feed(&self.mix_l, &self.mix_r);
+        let gr = self.master_strip.process(&mut self.mix_l, &mut self.mix_r);
+        self.master_gr = self.master_gr.max(gr);
         if self.tap == Some(Tap::Master) {
             let (l, r) = (self.mix_l, self.mix_r);
             self.tap_push(&l, Some(&r));
@@ -838,6 +869,8 @@ impl Console {
                 self.master_post.last[0],
                 self.master_post.last[1],
             ];
+            frame.master_gr = self.master_gr;
+            self.master_gr = 0.0;
             let _ = self.meters.push(frame);
         }
     }
@@ -851,8 +884,9 @@ pub struct EngineMeters {
     pub inputs: Vec<[f64; 7]>,
     /// На шину эффекта: выход эффекта L, R и после возврата L, R.
     pub fx: Vec<[f64; 4]>,
-    /// Мастер: до фейдера L, R и после L, R.
-    pub master: [f64; 4],
+    /// Мастер: до обработки и фейдера L, R и после фейдера L, R (дБFS), сжатие компрессора мастера
+    /// 0…1 (1 = 20 дБ, с 0.1.0-beta.7).
+    pub master: [f64; 5],
 }
 
 /// Округление как `Math.round` в JavaScript (половина — вверх).
@@ -914,6 +948,29 @@ impl ConsoleControl {
         self.send(Command::Param(p, v));
     }
 
+    /// Цели мастера звуковому потоку: только то, что сменилось.
+    fn send_master(&mut self) {
+        let p = self.master_strip;
+        for side in 0..2 {
+            let targets = p.filters(side, self.rate);
+            for (slot, t) in targets.into_iter().enumerate() {
+                if self.master_filters[side][slot] != t {
+                    self.master_filters[side][slot] = t;
+                    self.send(Command::MasterFilter(side, slot, t));
+                }
+            }
+        }
+        if self.master_eq != p.eq_on {
+            self.master_eq = p.eq_on;
+            self.send(Command::MasterEq(p.eq_on));
+        }
+        let comp = p.comp_targets(self.rate);
+        if self.master_comp != Some(comp) {
+            self.master_comp = Some(comp);
+            self.send(Command::MasterComp(comp));
+        }
+    }
+
     fn update_solo(&mut self) {
         let any = self.chans.iter().any(|c| c.solo) || self.buses.iter().any(|b| b.solo);
         for n in 0..CHANNELS {
@@ -932,10 +989,11 @@ impl ConsoleControl {
             c.ch.is_some(),
             c.fx.is_some() && c.ch.is_none(),
             c.master.is_some(),
+            c.master_strip.is_some(),
             c.rta.is_some(),
         ];
         if targets.iter().filter(|&&t| t).count() != 1 {
-            return err("в изменении должно быть что-то одно: ch, fx, master или rta");
+            return err("в изменении должно быть что-то одно: ch, fx, master, masterStrip или rta");
         }
         if let Some(n) = c.ch {
             if n >= CHANNELS {
@@ -1055,6 +1113,13 @@ impl ConsoleControl {
             self.param(Param::Master, g);
             return Ok(());
         }
+        if let Some(u) = &c.master_strip {
+            u.check().map_err(ChangeError)?;
+            if self.master_strip.update(u) {
+                self.send_master();
+            }
+            return Ok(());
+        }
         if let Some(target) = &c.rta {
             let tap = parse_tap(target)?;
             if tap != self.tap {
@@ -1122,10 +1187,17 @@ impl ConsoleControl {
             })
             .collect();
         let fx = f.fx.iter().map(|b| b.map(r1)).collect();
+        let [pl, pr, ol, or] = f.master.map(r1);
         EngineMeters {
             inputs,
             fx,
-            master: f.master.map(r1),
+            master: [
+                pl,
+                pr,
+                ol,
+                or,
+                (js_round(f.master_gr / 20.0 * 100.0) / 100.0).min(1.0),
+            ],
         }
     }
 
@@ -1154,6 +1226,7 @@ impl ConsoleControl {
         fresh.chans = std::mem::take(&mut self.chans);
         fresh.buses = std::mem::take(&mut self.buses);
         fresh.master = self.master;
+        fresh.master_strip = self.master_strip;
         let tap = self.tap;
         *self = fresh;
         for n in 0..CHANNELS {
@@ -1188,6 +1261,9 @@ impl ConsoleControl {
         }
         self.update_solo();
         self.param(Param::Master, self.master as f32);
+        if self.master_strip != MasterParams::default() {
+            self.send_master();
+        }
         if tap.is_some() {
             self.tap = tap;
             self.send(Command::Rta(tap));
