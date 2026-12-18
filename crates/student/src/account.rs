@@ -12,7 +12,10 @@ use crate::link::AccountCall;
 use crate::model::{Account, LessonResult, Outbox, Profile, Status};
 use crate::screens::{centered, muted, primary, small, tinted, title};
 use crate::{journal, qr};
-use egui::{vec2, Align, Button, Label, Layout, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
+use egui::{
+    pos2, vec2, Align, Button, Color32, Label, Layout, Rect, RichText, Role, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo,
+};
 use mixpilot_ui::theme;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -246,7 +249,7 @@ fn failure(account: &Account) -> Option<String> {
 /// Никто не вошёл: выбрать себя из списка или войти по коду.
 fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Vec<Action>) {
     let busy = !app.connected || app.sign_in.busy.is_some();
-    ui.label(RichText::new("Ученик: вход через MChat").font(theme::strong(15.0)));
+    ui.label(RichText::new("Ученик: вход через MChat").font(theme::strong(crate::screens::TILE_TITLE + 2.0)));
     let failed = failure(account);
     if let Some(failed) = &failed {
         tinted(ui, failed, theme::warning());
@@ -256,17 +259,19 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
     }
     let some = !account.profiles.is_empty();
     if some {
-        ui.add_space(4.0);
-        small(
+        ui.add_space(2.0);
+        muted(
             ui,
-            "Уже занимался на этом компьютере? Выбери себя — интернет для этого не нужен.",
+            "Уже занимался на этом компьютере? Нажми на своё имя — интернет не нужен.",
         );
+        ui.add_space(6.0);
         if account.profiles.len() > FIND_AFTER {
             ui.add(
                 egui::TextEdit::singleline(&mut app.sign_in.find)
                     .hint_text("Найти себя по имени")
                     .desired_width(f32::INFINITY),
             );
+            ui.add_space(4.0);
         }
         let find = app.sign_in.find.trim().to_lowercase();
         let shown: Vec<&Profile> = account
@@ -279,15 +284,23 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
                         .contains(&find)
             })
             .collect();
-        for profile in &shown {
-            profile_row(ui, profile, busy, account.enabled, actions);
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            for profile in &shown {
+                profile_row(ui, profile, busy, account.enabled, actions);
+            }
+        });
         if shown.is_empty() {
             small(ui, "никого с таким именем в списке нет");
         }
         ui.add_space(4.0);
+        or_line(ui);
+        ui.add_space(4.0);
+    } else {
+        ui.add_space(8.0);
     }
-    let text = if app.sign_in.busy == Some(AccountCall::Link) {
+    let asking = app.sign_in.busy == Some(AccountCall::Link);
+    let text = if asking {
         "Прошу код у MChat…"
     } else if failed.is_some() {
         "Получить новый код"
@@ -296,17 +309,16 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
     } else {
         "Войти через MChat"
     };
-    let button = if some && failed.is_none() {
-        Button::new(text)
+    // рядом со списком главное — своё имя, поэтому вход по коду там второй: с каймой, без заливки
+    let look = if some && failed.is_none() {
+        Look::Second
     } else {
-        primary(text)
+        Look::Main
     };
-    if ui
-        .add_enabled(account.enabled && !busy, button.min_size(vec2(0.0, 30.0)))
-        .clicked()
-    {
+    if wide_button(ui, text, look, account.enabled && !busy, asking).clicked() {
         actions.push(Action::Account(AccountCall::Link));
     }
+    ui.add_space(2.0);
     if account.enabled {
         let site = account
             .site
@@ -349,92 +361,376 @@ fn choose(app: &mut StudentApp, ui: &mut Ui, account: &Account, actions: &mut Ve
     errors(app, ui);
 }
 
+/// Высота строки ученика в списке «уже занимались на этом компьютере».
+const ROW_HEIGHT: f32 = 64.0;
+/// Промежуток между строками списка.
+const ROW_GAP: f32 = 8.0;
+/// Сторона кружка с первыми буквами имени.
+const AVATAR: f32 = 40.0;
+/// Высота плашки «Войти» справа в строке ученика.
+const PILL_HEIGHT: f32 = 36.0;
+/// Высота крупной кнопки «Войти через MChat».
+const WIDE_HEIGHT: f32 = 52.0;
+/// Поля внутри строки ученика и крупной кнопки.
+const PAD: f32 = 12.0;
+
 /// Строка списка «уже занимались на этом компьютере».
 fn profile_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actions: &mut Vec<Action>) {
-    let name = profile.display_name.clone();
     if profile.linked {
-        let response = ui
-            .add_enabled_ui(!busy, |ui| {
-                ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
-                    let hovered = ui.response().hovered();
-                    egui::Frame::NONE
-                        .fill(if hovered && !busy {
-                            theme::button_hover()
-                        } else {
-                            theme::button()
-                        })
-                        .stroke(Stroke::new(1.0, theme::field_edge()))
-                        .corner_radius(theme::RADIUS)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            // текст строки не выделяется: щелчок по имени выбирает ученика
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    Label::new(RichText::new(&name).font(theme::strong(14.0)))
-                                        .selectable(false),
-                                );
-                                if let Some(username) = &profile.username {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(format!("@{username}")).color(theme::text_dim()),
-                                        )
-                                        .selectable(false),
-                                    );
-                                }
-                            });
-                        });
-                })
-                .response
-            })
-            .inner;
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, !busy, format!("Это я: {name}")));
-        if !busy && response.clicked() {
+        if person_button(ui, profile, !busy).clicked() && !busy {
             actions.push(Action::Account(AccountCall::Select(profile.user_id.clone())));
         }
+    } else {
+        offline_row(ui, profile, busy, can_link, actions);
+    }
+}
+
+/// Ученик, к которому компьютер подключён: вся строка — крупная кнопка. Слева кружок с первыми
+/// буквами имени, имя и @ник, справа плашка «Войти →». Под мышью строка приподнимается и
+/// обводится цветом акцента, указатель — рука.
+fn person_button(ui: &mut Ui, profile: &Profile, enabled: bool) -> egui::Response {
+    let name = profile.display_name.as_str();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, format!("Это я: {name}")));
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let down = enabled && response.is_pointer_button_down_on();
+        let mut painter = ui.painter().clone();
+        if !enabled {
+            painter.multiply_opacity(0.55);
+        }
+        // под мышью строка приподнимается: тень глубже, рисунок на точку выше
+        let card = if hovered && !down {
+            rect.translate(vec2(0.0, -1.0))
+        } else {
+            rect
+        };
+        let shadow = if hovered {
+            theme::shadow_raised()
+        } else {
+            theme::shadow()
+        };
+        painter.add(shadow.as_shape(card, theme::RADIUS));
+        let (fill, edge) = if down {
+            (theme::accent_tint(), Stroke::new(1.5, theme::accent()))
+        } else if hovered {
+            (theme::button_hover(), Stroke::new(1.5, theme::accent()))
+        } else {
+            (theme::button(), Stroke::new(1.0, theme::field_edge()))
+        };
+        painter.rect(card, theme::RADIUS, fill, edge, StrokeKind::Inside);
+        let middle = card.center().y;
+        let avatar = Rect::from_center_size(
+            pos2(card.left() + PAD + AVATAR / 2.0, middle),
+            vec2(AVATAR, AVATAR),
+        );
+        paint_avatar(&painter, avatar, name, theme::accent_tint(), theme::accent());
+        // плашка «Войти →» справа: залита акцентом, как главные кнопки
+        let word = painter.layout_no_wrap("Войти  →".to_owned(), theme::strong(15.0), theme::on_accent());
+        let pill_width = (word.size().x + 32.0).max(104.0);
+        let pill = Rect::from_center_size(
+            pos2(card.right() - PAD - pill_width / 2.0, middle),
+            vec2(pill_width, PILL_HEIGHT),
+        );
+        let pill_fill = if hovered {
+            theme::accent().lerp_to_gamma(theme::text(), 0.12)
+        } else {
+            theme::accent()
+        };
+        painter.rect_filled(pill, PILL_HEIGHT / 2.0, pill_fill);
+        painter.galley(pill.center() - word.size() / 2.0, word, theme::on_accent());
+        // имя крупно, под ним @ник; длинное обрезается многоточием
+        let left = avatar.right() + 14.0;
+        let room = (pill.left() - 12.0 - left).max(40.0);
+        let title = one_line(&painter, name, theme::strong(18.0), theme::text(), room);
+        let nick = profile.username.as_deref().filter(|u| !u.is_empty()).map(|u| {
+            one_line(
+                &painter,
+                &format!("@{u}"),
+                egui::FontId::proportional(14.0),
+                theme::text_dim(),
+                room,
+            )
+        });
+        let height = title.size().y + nick.as_ref().map_or(0.0, |n| n.size().y + 1.0);
+        let mut y = middle - height / 2.0;
+        let title_height = title.size().y;
+        painter.galley(pos2(left, y), title, theme::text());
+        y += title_height + 1.0;
+        if let Some(nick) = nick {
+            painter.galley(pos2(left, y), nick, theme::text_dim());
+        }
+        if response.has_focus() {
+            focus_ring(&painter, card);
+        }
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Ученик, от которого компьютер отключили на сайте: строка не нажимается, справа — «Войти»
+/// (вход по коду заново) и крестик «убрать из списка».
+fn offline_row(ui: &mut Ui, profile: &Profile, busy: bool, can_link: bool, actions: &mut Vec<Action>) {
+    let name = profile.display_name.clone();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
+    ui.painter().rect(
+        rect,
+        theme::RADIUS,
+        theme::window(),
+        Stroke::new(1.0, theme::border()),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(vec2(PAD, 0.0));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = 14.0;
+    let (avatar, _) = row.allocate_exact_size(vec2(AVATAR, AVATAR), Sense::hover());
+    paint_avatar(row.painter(), avatar, &name, theme::rail(), theme::text_faint());
+    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let cross = cross_button(
+            ui,
+            !busy,
+            &format!("Убрать «{name}» из списка на этом компьютере"),
+        )
+        .on_hover_text("убрать из списка на этом компьютере");
+        if cross.clicked() {
+            actions.push(Action::AskForget {
+                user: profile.user_id.clone(),
+                name: name.clone(),
+            });
+        }
+        let enabled = !busy && can_link;
+        let again = ui.add_enabled(enabled, second_pill("Войти"));
+        again.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, format!("Войти заново: {name}")));
+        let again = if enabled {
+            again.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            again
+        };
+        if again.clicked() {
+            actions.push(Action::Account(AccountCall::Link));
+        }
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            // по высоте строки: имя и пометка — посередине
+            let height = 22.0 + 18.0;
+            ui.add_space(((ui.available_height() - height) / 2.0).max(0.0));
+            ui.add(
+                Label::new(
+                    RichText::new(&name)
+                        .font(theme::strong(16.0))
+                        .color(theme::text_dim()),
+                )
+                .truncate(),
+            );
+            small(ui, "нужно войти заново");
+        })
+        .response
+        .on_hover_text(
+            "этот компьютер отключили от ученика в MChat (или убрали токен): нужно войти по коду заново",
+        );
+    });
+}
+
+/// Кнопка с каймой и надписью цвета акцента, скруглённая, как плашка «Войти» в строке ученика.
+fn second_pill(text: &str) -> Button<'static> {
+    Button::new(
+        RichText::new(text)
+            .font(theme::strong(15.0))
+            .color(theme::accent()),
+    )
+    .fill(theme::tile())
+    .stroke(Stroke::new(1.5, theme::accent()))
+    .corner_radius(PILL_HEIGHT / 2.0)
+    .min_size(vec2(96.0, PILL_HEIGHT))
+}
+
+/// Текст в одну строку не шире `width`: что не влезло, заменяется многоточием.
+fn one_line(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    painter.layout_job(job)
+}
+
+/// Первые буквы имени и фамилии для кружка в строке ученика: «Аня Смирнова» — «АС», «Боря» — «Б».
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// Кружок с первыми буквами имени.
+fn paint_avatar(painter: &egui::Painter, rect: Rect, name: &str, fill: Color32, ink: Color32) {
+    painter.circle_filled(rect.center(), rect.width() / 2.0, fill);
+    let letters = initials(name);
+    if letters.is_empty() {
         return;
     }
-    egui::Frame::NONE
-        .fill(theme::window())
-        .stroke(Stroke::new(1.0, theme::border()))
-        .corner_radius(theme::RADIUS)
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&name).font(theme::strong(14.0)).color(theme::text_dim()));
-                    small(ui, "нужно войти заново");
-                })
-                .response
-                .on_hover_text(
-                    "этот компьютер отключили от ученика в MChat (или убрали токен): нужно войти по коду заново",
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let cross = cross_button(ui, !busy, &format!("Убрать «{name}» из списка на этом компьютере"))
-                        .on_hover_text("убрать из списка на этом компьютере");
-                    if cross.clicked() {
-                        actions.push(Action::AskForget {
-                            user: profile.user_id.clone(),
-                            name: name.clone(),
-                        });
-                    }
-                    let again = ui.add_enabled(!busy && can_link, Button::new("Войти"));
-                    again.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, !busy && can_link, format!("Войти заново: {name}"))
-                    });
-                    if again.clicked() {
-                        actions.push(Action::Account(AccountCall::Link));
-                    }
-                });
-            });
-        });
+    let galley = painter.layout_no_wrap(letters, theme::strong(16.0), ink);
+    painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
+}
+
+/// Черта с «или» посередине: выбрать себя из списка — или войти по коду.
+fn or_line(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(
+        "или".to_owned(),
+        egui::FontId::proportional(13.5),
+        theme::text_faint(),
+    );
+    let middle = rect.center();
+    let half = galley.size().x / 2.0 + 12.0;
+    let line = Stroke::new(1.0, theme::border());
+    painter.hline(rect.left()..=middle.x - half, middle.y, line);
+    painter.hline(middle.x + half..=rect.right(), middle.y, line);
+    painter.galley(middle - galley.size() / 2.0, galley, theme::text_faint());
+}
+
+/// Вид крупной кнопки входа.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// Залита акцентом: главное действие экрана.
+    Main,
+    /// Кайма и надпись цвета акцента: действие рядом с главным.
+    Second,
+}
+
+/// Крупная кнопка во всю ширину блока: значок QR-кода и надпись посередине. Пока программа просит
+/// код у MChat, вместо значка крутится колёсико.
+fn wide_button(ui: &mut Ui, text: &str, look: Look, enabled: bool, waiting: bool) -> egui::Response {
+    let width = ui.available_width();
+    let (icon, gap) = (22.0, 12.0);
+    // надпись переносится, только если не влезает в узкую колонку
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        theme::strong(16.0),
+        Color32::PLACEHOLDER,
+        (width - 2.0 * PAD - icon - gap).max(80.0),
+    );
+    let height = WIDE_HEIGHT.max(galley.size().y + 20.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let down = enabled && response.is_pointer_button_down_on();
+        let (fill, edge, ink) = match (look, enabled) {
+            (_, false) => (
+                theme::rail(),
+                Stroke::new(1.0, theme::border()),
+                theme::text_faint(),
+            ),
+            (Look::Main, true) => {
+                let fill = if down {
+                    theme::accent().lerp_to_gamma(theme::window(), 0.18)
+                } else if hovered {
+                    theme::accent().lerp_to_gamma(theme::text(), 0.12)
+                } else {
+                    theme::accent()
+                };
+                (fill, Stroke::NONE, theme::on_accent())
+            }
+            (Look::Second, true) => {
+                let fill = if down {
+                    theme::accent_tint().lerp_to_gamma(theme::accent(), 0.2)
+                } else if hovered {
+                    theme::accent_tint()
+                } else {
+                    theme::button()
+                };
+                let edge = Stroke::new(if hovered { 2.0 } else { 1.5 }, theme::accent());
+                (fill, edge, theme::accent())
+            }
+        };
+        let painter = ui.painter();
+        if enabled {
+            painter.add(theme::shadow().as_shape(rect, theme::RADIUS));
+        }
+        painter.rect(rect, theme::RADIUS, fill, edge, StrokeKind::Inside);
+        let total = icon + gap + galley.size().x;
+        let left = (rect.center().x - total / 2.0).max(rect.left() + PAD);
+        let mark = Rect::from_center_size(pos2(left + icon / 2.0, rect.center().y), vec2(icon, icon));
+        if waiting {
+            egui::Spinner::new().size(icon).color(ink).paint_at(ui, mark);
+        } else {
+            paint_qr_mark(painter, mark, ink);
+        }
+        let at = pos2(mark.right() + gap, rect.center().y - galley.size().y / 2.0);
+        painter.galley(at, galley, ink);
+        if response.has_focus() {
+            focus_ring(painter, rect);
+        }
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Рамка цвета акцента вокруг кнопки, до которой дошли клавишей Tab.
+fn focus_ring(painter: &egui::Painter, rect: Rect) {
+    painter.rect_stroke(
+        rect.expand(3.0),
+        theme::RADIUS + 3,
+        Stroke::new(2.0, theme::accent()),
+        StrokeKind::Outside,
+    );
+}
+
+/// Значок QR-кода: три квадрата с точкой по углам и клетки между ними. Рисуется линиями: такого
+/// знака в шрифтах окна нет. Рисунок задан в квадрате 22×22.
+fn paint_qr_mark(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let k = rect.width() / 22.0;
+    let at = |x: f32, y: f32| rect.min + vec2(x * k, y * k);
+    let corner = |x: f32, y: f32| {
+        painter.rect_stroke(
+            Rect::from_min_size(at(x, y), vec2(9.0 * k, 9.0 * k)),
+            1.0 * k,
+            Stroke::new(1.8 * k, color),
+            StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(at(x + 3.0, y + 3.0), vec2(3.0 * k, 3.0 * k)),
+            0.0,
+            color,
+        );
+    };
+    corner(0.0, 0.0);
+    corner(13.0, 0.0);
+    corner(0.0, 13.0);
+    for (x, y) in [
+        (13.0, 13.0),
+        (19.0, 13.0),
+        (16.0, 16.0),
+        (13.0, 19.0),
+        (19.0, 19.0),
+    ] {
+        painter.rect_filled(Rect::from_min_size(at(x, y), vec2(3.0 * k, 3.0 * k)), 0.0, color);
+    }
 }
 
 /// Кнопка-крестик: крестик нарисован линиями, в шрифтах окна такого знака нет.
 fn cross_button(ui: &mut Ui, enabled: bool, name: &str) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(vec2(26.0, 24.0), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(PILL_HEIGHT, PILL_HEIGHT), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
     let fill = if !enabled {
         theme::strip()
@@ -446,10 +742,16 @@ fn cross_button(ui: &mut Ui, enabled: bool, name: &str) -> egui::Response {
         theme::tool()
     };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, fill);
-    let (c, d) = (rect.center(), 4.0);
+    painter.rect(
+        rect,
+        PILL_HEIGHT / 2.0,
+        fill,
+        Stroke::new(1.0, theme::field_edge()),
+        StrokeKind::Inside,
+    );
+    let (c, d) = (rect.center(), 5.0);
     let stroke = Stroke::new(
-        1.5,
+        1.6,
         if enabled {
             theme::text()
         } else {
@@ -458,6 +760,9 @@ fn cross_button(ui: &mut Ui, enabled: bool, name: &str) -> egui::Response {
     );
     painter.line_segment([c + vec2(-d, -d), c + vec2(d, d)], stroke);
     painter.line_segment([c + vec2(-d, d), c + vec2(d, -d)], stroke);
+    if response.has_focus() {
+        focus_ring(ui.painter(), rect);
+    }
     response
 }
 
@@ -601,5 +906,14 @@ mod tests {
         assert_eq!(mss(600_000.0), "10:00");
         assert_eq!(mss(61_001.0), "1:02");
         assert_eq!(mss(-5.0), "0:00");
+    }
+
+    #[test]
+    fn letters_in_the_circle_of_a_student() {
+        assert_eq!(initials("Аня Смирнова"), "АС");
+        assert_eq!(initials("Боря"), "Б");
+        assert_eq!(initials("  вера   павлова  младшая "), "ВП");
+        assert_eq!(initials("«Лёва» Котов"), "ЛК");
+        assert_eq!(initials(""), "");
     }
 }

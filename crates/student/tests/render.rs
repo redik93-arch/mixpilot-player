@@ -1072,3 +1072,40 @@ fn a_lesson_on_thirteen_channels() {
     test.click("Показать видео");
     shoot(&mut test, "60-урок-13-каналов-853x533-видео.png");
 }
+
+/// Экран входа: строки учеников и вход по коду — крупные кнопки. Один ученик в списке (дома так
+/// чаще всего), строка и кнопка под мышью, никого в списке, программа просит код, маленький экран.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_sign_in_buttons() {
+    let mut status = signed_status(None);
+    status["account"]["profiles"] = json!([
+        { "userId": "u-1", "displayName": "Аня Смирнова", "username": "anya", "linked": true,
+          "lastUsedAt": "2026-12-05T10:00:00Z" },
+    ]);
+    let mut test = window(None);
+    test.hello(status.clone(), Value::Null, Value::Null);
+    shoot(&mut test, "14а-вход-один-ученик.png");
+    test.window.get_by_label("Это я: Аня Смирнова").hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "14б-вход-ученик-под-мышью.png");
+    test.window
+        .get_by_label("Меня нет в списке — войти через MChat")
+        .hover();
+    test.window.run_steps(3);
+    shoot(&mut test, "14в-вход-по-коду-под-мышью.png");
+
+    // никого в списке: вход по коду — главная кнопка экрана
+    status["account"]["profiles"] = json!([]);
+    let mut test = window(None);
+    test.hello(status, Value::Null, Value::Null);
+    shoot(&mut test, "14г-вход-никого-в-списке.png");
+    // пока программа просит код у MChat, вместо значка крутится колёсико
+    test.click("Войти через MChat");
+    shoot(&mut test, "14д-вход-прошу-код.png");
+
+    // ноутбук 1280×800 при 150 %
+    let mut test = window_sized(None, Vec2::new(853.0, 533.0), 1.5);
+    test.hello(signed_status(None), Value::Null, Value::Null);
+    shoot(&mut test, "14е-вход-853x533.png");
+}

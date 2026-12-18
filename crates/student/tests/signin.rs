@@ -72,6 +72,46 @@ fn nobody_signed_in_sees_only_the_sign_in() {
     );
 }
 
+/// Строки учеников и вход по коду — крупные кнопки во всю ширину блока, а не строки, похожие на поле
+/// ввода (снимок владельца 18.12.2026). Строку ученика нажимают и с клавиатуры.
+#[test]
+fn the_sign_in_buttons_are_big() {
+    let mut test = window(None);
+    test.hello(signed_status(None), Value::Null, Value::Null);
+    let row = test.window.get_by_label("Это я: Аня Смирнова").rect();
+    let code = test
+        .window
+        .get_by_label("Меня нет в списке — войти через MChat")
+        .rect();
+    let again = test.window.get_by_label("Войти заново: Боря").rect();
+    let cross = test
+        .window
+        .get_by_label("Убрать «Боря» из списка на этом компьютере")
+        .rect();
+    assert!(row.height() >= 60.0, "строка ученика — крупная кнопка: {row:?}");
+    assert!(code.height() >= 48.0, "вход по коду — крупная кнопка: {code:?}");
+    assert!(
+        row.width() > 500.0 && (code.width() - row.width()).abs() < 1.0,
+        "обе во всю ширину блока: {row:?}, {code:?}"
+    );
+    assert!(code.top() > row.bottom(), "вход по коду — под списком");
+    assert!(
+        again.height() >= 34.0 && cross.height() >= 34.0,
+        "кнопки в строке отключённого ученика не мелкие: {again:?}, {cross:?}"
+    );
+
+    // Tab дошёл до строки, Enter — выбрать себя
+    test.window.get_by_label("Это я: Аня Смирнова").focus();
+    test.window.run_steps(2);
+    test.key(egui::Modifiers::NONE, egui::Key::Enter);
+    assert_eq!(
+        test.requests(),
+        [Request::Account(AccountCall::Select("u-1".into()))]
+    );
+    // пока программа отвечает, строки не нажимаются
+    assert!(disabled(&test, "Это я: Аня Смирнова"));
+}
+
 #[test]
 fn a_new_student_signs_in_with_a_phone() {
     let mut test = window(None);
