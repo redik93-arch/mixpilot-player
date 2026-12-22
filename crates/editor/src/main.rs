@@ -157,6 +157,8 @@ fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
         "mixpilot-editor",
         options(if with_lesson { LESSON_SIZE } else { SIZE }, with_lesson),
         Box::new(move |cc| {
+            // имя дорожки набирают в окне: без фокуса клавиатуры Windows пищала бы на каждую букву
+            mixpilot_ui::keyboard::hold(cc);
             let dialogs = Box::new(SystemDialogs::new(cc));
             let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
             // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
@@ -210,6 +212,7 @@ fn run_smoke() -> Result<(), String> {
         "mixpilot-editor",
         options(LESSON_SIZE, false),
         Box::new(move |cc| {
+            mixpilot_ui::keyboard::hold(cc);
             let graphics = cc.wgpu_render_state.as_ref().map(|state| {
                 let info = state.adapter.get_info();
                 format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type)
