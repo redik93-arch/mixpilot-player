@@ -849,6 +849,13 @@ fn the_channel_panel() {
     shoot(&mut test, "52г-панель-канала-1920-компрессор.png");
     test.click("Посылы");
     shoot(&mut test, "52д-панель-канала-1920-посылы.png");
+    // EQ выключен: полосы погасли, а HPF режет, как на Ui24R
+    let mut detail = tuned_channel();
+    detail["raw"]["i.0.eq.bypass"] = json!(1.0);
+    detail["units"]["eq"]["on"] = json!(false);
+    test.message(detail);
+    test.click("EQ");
+    shoot(&mut test, "52и-панель-канала-1920-eq-выключен.png");
 
     // узкое окно: график, под ним ручки в два ряда
     let mut test = tuned_panel(Vec2::new(900.0, 800.0));
@@ -861,8 +868,7 @@ fn the_channel_panel() {
     test.click("EQ");
 }
 
-/// Панель канала, который уже настроили: полосы EQ подняты и убраны, гейт включён, компрессор
-/// сжимает, посыл на реверберацию открыт. Числа — как их считает программа.
+/// Панель канала, который уже настроили.
 fn tuned_panel(size: Vec2) -> Test {
     let mut test = window_sized(None, size, 1.0);
     let status = status_with(
@@ -880,6 +886,13 @@ fn tuned_panel(size: Vec2) -> Test {
     mirror["fx"][0]["meter"] = json!(-24);
     test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
     test.click("Голос: панель канала");
+    test.message(tuned_channel());
+    test
+}
+
+/// Канал, который уже настроили: полосы EQ подняты и убраны, гейт включён, компрессор сжимает,
+/// посыл на реверберацию открыт. Числа — как их считает программа.
+fn tuned_channel() -> Value {
     let mut detail = common::channel_detail(1);
     let raw = [
         ("eq.hpf.freq", 0.229),
@@ -917,8 +930,7 @@ fn tuned_panel(size: Vec2) -> Test {
     });
     detail["units"]["sends"] = json!([{ "fx": 1, "name": "Plate", "db": -12.5, "on": true, "post": true }]);
     detail["units"]["pan"] = json!(-20);
-    test.message(detail);
-    test
+    detail
 }
 
 #[test]
@@ -1175,6 +1187,13 @@ fn the_master_and_effect_panels() {
     shoot(&mut test, "61а-панель-мастера-полоса-под-мышью.png");
     test.click("Компрессор");
     shoot(&mut test, "61б-панель-мастера-компрессор.png");
+    // EQ мастера выключен: полосы погасли, HPF режет
+    let mut detail = tuned_master(true);
+    detail["raw"]["m.eq.bypass"] = json!(1.0);
+    detail["units"]["eq"]["on"] = json!(false);
+    test.message(detail);
+    test.click("EQ");
+    shoot(&mut test, "61г-панель-мастера-eq-выключен.png");
 
     let mut test = master_fx_lesson(Vec2::new(1280.0, 800.0), 1.0);
     test.click("Мастер: панель мастера");
@@ -1191,6 +1210,8 @@ fn the_master_and_effect_panels() {
     test.window.key_press(Key::Escape);
     test.message(common::fx_detail(1, true));
     shoot(&mut test, "62б-панель-эффекта-дилей.png");
+    test.message(common::chorus_detail(1));
+    shoot(&mut test, "62в-панель-эффекта-хорус.png");
 
     // большой экран
     let mut test = master_fx_lesson(Vec2::new(1920.0, 1080.0), 1.0);

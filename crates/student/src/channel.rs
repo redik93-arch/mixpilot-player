@@ -1106,6 +1106,8 @@ fn band_text(band: &Band) -> String {
 }
 
 /// Экран EQ: сетка, «колокол» каждой полосы её цветом, общая кривая, ручки полос и фильтров.
+/// Выключатель EQ, как у Ui24R, обходит только полосы: HPF и LPF режут и без них, поэтому у
+/// выключенного EQ поверх серой кривой остаётся их кривая.
 fn eq_screen(
     ui: &Ui,
     knob: &Knobs,
@@ -1139,12 +1141,12 @@ fn eq_screen(
         }
         points
     };
+    // срезы фильтров — серой тенью, «колокола» полос — их цветами
+    for stage in stages.cuts() {
+        let points = to_edges(plot.points(&freqs, |k| level(&[stage], freqs[k])));
+        graph::fill(&painter, &points, zero, theme::text_faint(), 0.2, 0.2);
+    }
     if eq.on {
-        // срезы фильтров — серой тенью, «колокола» полос — их цветами
-        for stage in [stages.hpf, stages.lpf].into_iter().flatten() {
-            let points = to_edges(plot.points(&freqs, |k| level(&[stage], freqs[k])));
-            graph::fill(&painter, &points, zero, theme::text_faint(), 0.2, 0.2);
-        }
         for (k, stage) in stages.bands.iter().enumerate() {
             let Some(stage) = stage else { continue };
             let levels: Vec<f64> = freqs.iter().map(|hz| level(&[*stage], *hz)).collect();
@@ -1164,14 +1166,23 @@ fn eq_screen(
             ));
         }
     }
-    let all = stages.all();
-    let points = to_edges(plot.points(&freqs, |k| level(&all, freqs[k])));
-    let line = if eq.on { theme::text() } else { theme::text_faint() };
-    painter.add(Shape::line(points, Stroke::new(2.0, line)));
+    let curve = |stages: &[Stage], color: Color32| {
+        let points = to_edges(plot.points(&freqs, |k| level(stages, freqs[k])));
+        painter.add(Shape::line(points, Stroke::new(2.0, color)));
+    };
+    if eq.on {
+        curve(&stages.all(), theme::text());
+    } else {
+        curve(&stages.all(), theme::text_faint());
+        let cuts = stages.cuts();
+        if !cuts.is_empty() {
+            curve(&cuts, theme::text());
+        }
+    }
     for grab in handle_order(&eq, selected) {
         let (color, mark, active) = match grab {
-            Grab::Hpf => (theme::text_dim(), Mark::HighPass, eq.on && eq.hpf > 0.0),
-            Grab::Lpf => (theme::text_dim(), Mark::LowPass, eq.on && eq.lpf > 0.0),
+            Grab::Hpf => (theme::text_dim(), Mark::HighPass, eq.hpf > 0.0),
+            Grab::Lpf => (theme::text_dim(), Mark::LowPass, eq.lpf > 0.0),
             Grab::Band(k) => (theme::band(k), Mark::Text(BAND_DIGITS[k.min(3)]), eq.on),
         };
         graph::handle(
@@ -1181,7 +1192,7 @@ fn eq_screen(
                 color,
                 mark,
                 selected: eq.on && grab == Grab::Band(selected),
-                hot: eq.on && hot == Some(grab),
+                hot: hot == Some(grab) && (eq.on || !matches!(grab, Grab::Band(_))),
                 active,
             },
         );
@@ -1322,12 +1333,13 @@ fn eq_part(
                     "EQ: HPF",
                     "eq.hpf.freq",
                     &text,
-                    "Срез низких частот: убирает всё, что ниже. Влево до упора — выключен.",
-                    on,
+                    "Срез низких частот: убирает всё, что ниже. Влево до упора — выключен. Работает и \
+                     при выключенном EQ.",
+                    true,
                 )
                 .color(theme::text_dim());
                 dial(ui, knob, d, cell, &spec);
-                slope(ui, knob, on, d);
+                slope(ui, knob, true, d);
             }
             Part::Lpf => {
                 let text = filter_text(units.lpf);
@@ -1335,8 +1347,9 @@ fn eq_part(
                     "EQ: LPF",
                     "eq.lpf.freq",
                     &text,
-                    "Срез высоких частот: убирает всё, что выше. Вправо до упора — выключен.",
-                    on,
+                    "Срез высоких частот: убирает всё, что выше. Вправо до упора — выключен. Работает \
+                     и при выключенном EQ.",
+                    true,
                 )
                 .color(theme::text_dim());
                 dial(ui, knob, d, cell, &spec);
@@ -1958,7 +1971,8 @@ pub(crate) fn comp(
                     "Компрессор: ratio",
                     &parts[1],
                     &texts[1],
-                    "Ratio: во сколько раз сжимать то, что громче порога.",
+                    "Ratio: во сколько раз сжимать то, что громче порога. Сильнее предела Ui24R не \
+                     сжимает: 2:1 — на 6 дБ, 4:1 — на 12 дБ.",
                     on,
                 ),
                 Dial::new(
@@ -2349,13 +2363,15 @@ impl Stages {
         }
     }
 
-    /// Все звенья подряд, как их проходит звук.
+    /// Все звенья: порядок на кривую не влияет.
     fn all(&self) -> Vec<Stage> {
-        self.hpf
-            .into_iter()
-            .chain(self.bands.iter().flatten().copied())
-            .chain(self.lpf)
-            .collect()
+        let bands = self.bands.iter().flatten().copied();
+        self.cuts().into_iter().chain(bands).collect()
+    }
+
+    /// Фильтры HPF и LPF: выключатель EQ их не трогает.
+    fn cuts(&self) -> Vec<Stage> {
+        self.hpf.into_iter().chain(self.lpf).collect()
     }
 }
 
@@ -2454,7 +2470,7 @@ mod tests {
         assert!(level(&[bell], 60.0).abs() < 0.2, "вдали от полосы — нуль");
         // общая кривая — сумма звеньев
         let all = stages.all();
-        assert_eq!(all.len(), 2);
+        assert_eq!((all.len(), stages.cuts().len()), (2, 1));
         let sum = level(&[stages.hpf.unwrap()], 300.0) + level(&[bell], 300.0);
         assert!((level(&all, 300.0) - sum).abs() < 1e-9);
     }
