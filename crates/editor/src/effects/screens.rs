@@ -28,6 +28,8 @@ fn small() -> FontId {
 
 /// Число децибел без знака для метра: «6 дБ», «0,5 дБ».
 fn plain_db(db: f32) -> String {
+    // эффект, который звук не тронул, отдаёт и −0: минус у нуля не пишется
+    let db = db.abs();
     if db >= 9.95 {
         format!("{db:.0} дБ")
     } else {
@@ -1030,6 +1032,8 @@ mod tests {
         assert_eq!(plain_db(6.04), "6,0 дБ");
         assert_eq!(plain_db(0.5), "0,5 дБ");
         assert_eq!(plain_db(12.3), "12 дБ");
+        assert_eq!(plain_db(0.0), "0,0 дБ");
+        assert_eq!(plain_db(-0.0), "0,0 дБ");
         assert_eq!(digit(0), "1");
         assert_eq!(digit(15), "16");
         assert_eq!(digit(16), "·");
