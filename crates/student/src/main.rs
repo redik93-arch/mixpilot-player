@@ -86,6 +86,8 @@ fn main() -> ExitCode {
         "mixpilot-student",
         options,
         Box::new(move |cc| {
+            // без фокуса клавиатуры Windows пищала бы на каждую букву имени или поиска
+            mixpilot_ui::keyboard::hold(cc);
             let wake = cc.egui_ctx.clone();
             let server = Remote::connect(Address::local(port), Arc::new(move || wake.request_repaint()));
             let env = |name: &str| std::env::var(name).ok();
