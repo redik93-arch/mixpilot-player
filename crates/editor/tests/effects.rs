@@ -1118,8 +1118,14 @@ fn the_effects_show_what_they_do_while_the_sound_plays() {
     harness.state_mut().editor.toggle_play();
     card.wait_for_sound(harness.state().editor.player());
     let quarter = RATE as usize / 4;
-    assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
-    harness.run_steps(1);
+    // показания отпускают по настоящим часам, пока окно рисует, и на медленной машине уходят
+    // далеко. Поэтому перед каждой проверкой звучит ещё четверть секунды: на кадре, который
+    // получил свежий звук, показания одинаковы на любой машине
+    let mut play = |harness: &mut Window| {
+        assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
+        harness.run_steps(1);
+    };
+    play(&mut harness);
 
     // «8,1 дБ» → 8.1
     let decibels = |text: &str| -> f32 {
@@ -1136,17 +1142,16 @@ fn the_effects_show_what_they_do_while_the_sound_plays() {
     // после компрессора звук на −14 дБ: лимитер его не трогает
     harness.state_mut().editor.choose_effect(limiter);
     harness.run_steps(2);
+    play(&mut harness);
     assert_eq!(said(&harness, "Лимитер: сжатие"), "0,0 дБ");
-    // показание уровня отпускает плавно: пока окно рисовало, оно чуть опустилось
-    let graph = said(&harness, "График лимитера");
-    let level = graph
-        .strip_prefix("уровень ")
-        .and_then(|rest| rest.strip_suffix(", тише на 0,0 дБ"))
-        .unwrap_or_else(|| panic!("{graph}"));
-    assert!((-16.0..=-13.5).contains(&decibels(level)), "{graph}");
+    assert_eq!(
+        said(&harness, "График лимитера"),
+        "уровень −14 дБ, тише на 0,0 дБ"
+    );
     // гейт открыт: тон громче порога
     harness.state_mut().editor.choose_effect(gate);
     harness.run_steps(2);
+    play(&mut harness);
     harness.get_by_label("открыт: звук идёт как есть");
 
     // звук остановлен: гейт уже не показывает, что звук идёт
