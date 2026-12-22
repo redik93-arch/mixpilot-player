@@ -5,6 +5,8 @@ use mixpilot_console::{
 };
 
 const SR: u32 = 48_000;
+/// Тактов, за которые фейдеры, панорама и посылы доходят до места: десять постоянных по 43 мс.
+const SETTLE: usize = 162;
 
 fn ch(n: usize) -> Change {
     Change {
@@ -69,20 +71,36 @@ fn mute_fx_returns(control: &mut ConsoleControl) {
 }
 
 #[test]
-fn unity_channel_center_pan_reaches_master_at_minus_3_db() {
+fn unity_channel_in_the_middle_reaches_both_sides_as_it_is() {
     let (mut console, mut control) = new_console(SR);
     open(&mut control, 0);
     mute_fx_returns(&mut control);
-    // переход фейдера: 100 мс, потом ровно 1
-    let (l, r) = run(&mut console, 60, &[0], |_, i| ((i % 100) as f32 / 100.0) - 0.5);
-    let g = std::f64::consts::FRAC_PI_4.cos();
-    for i in 4800..60 * QUANTUM {
-        let x = ((i % 100) as f32 / 100.0) - 0.5;
-        let want = (x as f64 * g) as f32;
-        assert_eq!(l[i], want, "кадр {i}");
-        assert_eq!(r[i], (x as f64 * std::f64::consts::FRAC_PI_4.sin()) as f32);
+    let input = |_: usize, i: usize| ((i % 100) as f32 / 100.0) - 0.5;
+    let (l, r) = run(&mut console, SETTLE + 20, &[0], input);
+    for i in SETTLE * QUANTUM..l.len() {
+        assert_eq!(l[i], input(0, i), "кадр {i}");
+        assert_eq!(r[i], input(0, i));
     }
     assert!(l[10].abs() < l[4810].abs(), "фейдер поднимался плавно");
+}
+
+#[test]
+fn pan_takes_away_only_the_far_side() {
+    let (mut console, mut control) = new_console(SR);
+    open(&mut control, 0);
+    mute_fx_returns(&mut control);
+    for (pan, far) in [(0.5, 0.5), (1.0, 0.0)] {
+        control
+            .apply(&Change {
+                pan: Some(pan),
+                ..ch(0)
+            })
+            .unwrap();
+        let (l, r) = run(&mut console, SETTLE + 1, &[0], |_, _| 0.5);
+        let last = SETTLE * QUANTUM;
+        assert!((l[last] - 0.5 * far).abs() < 1e-6, "{pan}: слева {}", l[last]);
+        assert_eq!(r[last], 0.5, "{pan}: справа как в центре");
+    }
 }
 
 #[test]
@@ -123,20 +141,21 @@ fn solo_in_place_leaves_only_soloed_channels() {
             ..ch(1)
         })
         .unwrap();
-    let (l, r) = run(&mut console, 80, &[0, 1], |_, _| 0.25);
+    let last = SETTLE * QUANTUM;
+    let (l, r) = run(&mut console, SETTLE + 10, &[0, 1], |_, _| 0.25);
     assert!(
-        l[5000..].iter().all(|v| v.abs() < 1e-7),
+        l[last..].iter().all(|&v| v == 0.0),
         "левый канал заглушён соло правого"
     );
-    assert!(r[5000..].iter().all(|&v| v == 0.25));
+    assert!(r[last..].iter().all(|&v| v == 0.25));
     control
         .apply(&Change {
             solo: Some(false),
             ..ch(1)
         })
         .unwrap();
-    let (l, _) = run(&mut console, 80, &[0, 1], |_, _| 0.25);
-    assert_eq!(l[QUANTUM * 79], 0.25);
+    let (l, _) = run(&mut console, SETTLE + 10, &[0, 1], |_, _| 0.25);
+    assert_eq!(l[last], 0.25);
 }
 
 #[test]
@@ -174,7 +193,10 @@ fn post_send_feeds_the_echo_and_its_return_reaches_master() {
     let (l, r) = run(&mut console, 100, &[3], |_, i| if i == 6000 { 1.0 } else { 0.0 });
     let echo = 6000 + 4800;
     assert!(l[..echo].iter().all(|&v| v == 0.0));
-    assert!(l[echo] > 0.0 && l[echo] == r[echo], "дилей моно, в центре");
+    assert!(
+        l[echo] > 0.0 && l[echo] == r[echo],
+        "прежний дилей моно, в центре"
+    );
     // посыл после фейдера при заглушённом канале молчит
     let (mut console, mut control) = new_console(SR);
     mute_fx_returns(&mut control);
@@ -207,6 +229,35 @@ fn post_send_feeds_the_echo_and_its_return_reaches_master() {
         .unwrap();
     let (l, _) = run(&mut console, 100, &[3], |_, i| if i == 6000 { 1.0 } else { 0.0 });
     assert!(l.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn effect_buses_are_stereo_after_the_pan() {
+    // канал уведён влево: повторы дилея тоже слева, а зал звучит с обеих сторон
+    let echo = EffectSpec::Echo {
+        seconds: 0.1,
+        feedback: Some(0.3),
+        lowpass: Some(22_050.0),
+    };
+    for (spec, sides) in [(echo, 1), (EffectSpec::Hall(hall(1.0)), 2)] {
+        let (mut console, mut control) = fx_setup(spec, 0.0);
+        control
+            .apply(&Change {
+                pan: Some(-1.0),
+                ..ch(3)
+            })
+            .unwrap();
+        run(&mut console, SETTLE, &[3], noise);
+        let (l, r) = run(&mut console, 200, &[3], noise);
+        assert!(l.iter().any(|v| v.abs() > 0.01), "{spec:?}");
+        let right = r.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        if sides == 1 {
+            // остаток — хвост того, что вошло, пока панорама шла
+            assert!(right < 1e-2, "{spec:?}: справа {right}");
+        } else {
+            assert!(right > 0.01, "{spec:?}");
+        }
+    }
 }
 
 #[test]
@@ -294,9 +345,9 @@ fn rebuilt_console_keeps_the_state_and_the_old_one_gets_nothing() {
     assert_eq!(control.flush(), 0);
     // открыли заново, частота другая: всё на своих местах, ручки доходят обычным ходом
     let mut console = control.rebuild(44_100);
-    let (l, r) = run(&mut console, 80, &[0], |_, _| 0.5);
+    let (l, r) = run(&mut console, SETTLE, &[0], |_, _| 0.5);
     let want = (0.5 * 10f64.powf(-6.0 / 20.0)) as f32;
-    let last = 79 * QUANTUM;
+    let last = (SETTLE - 1) * QUANTUM;
     assert!(
         l[last..].iter().all(|v| v.abs() < 1e-6),
         "панорама вправо сохранилась"
@@ -321,7 +372,7 @@ fn meters_in_engine_format() {
             ..ch(5)
         })
         .unwrap();
-    run(&mut console, 19 * 4, &[5], |_, _| 0.5);
+    run(&mut console, 19 * 10, &[5], |_, _| 0.5);
     let m = control.meters();
     assert_eq!(m.inputs.len(), CHANNELS);
     let c = m.inputs[5];
@@ -330,9 +381,9 @@ fn meters_in_engine_format() {
     assert_eq!(c[2], -12.0, "после фейдера 0 дБ");
     assert_eq!(&c[3..5], &[0.0, 0.0]);
     assert_eq!(m.inputs[0], [-200.0, -200.0, -200.0, 0.0, 0.0, -200.0, -200.0]);
-    // мастер: центр −3 дБ от −12
-    assert_eq!(m.master[0], -15.0);
-    assert_eq!(m.master[2], -15.0);
+    // канал в центре идёт в обе стороны как есть
+    assert_eq!(m.master[0], -12.0);
+    assert_eq!(m.master[2], -12.0);
     assert_eq!(m.fx[0], [-200.0; 4]);
 }
 
@@ -456,13 +507,23 @@ fn changes_come_as_json() {
         c.effect,
         Some(EffectSpec::Hall(SpaceSpec {
             decay: 2.4,
-            low_decay: 3.0,
+            low_decay: Some(3.0),
             high_decay: 1.2,
             lowpass: 12_000.0,
             highpass: 80.0,
-            predelay: 0.02
+            predelay: 0.02,
+            bass: None,
         }))
     );
+    // вместо времени на низах — их подъём (0.1.0-beta.8)
+    let c: Change = serde_json::from_str(
+        r#"{"fx":0,"effect":{"kind":"room","decay":0.8,"highDecay":0.4,"lowpass":96000,"highpass":0,"predelay":0,"bass":-1.5}}"#,
+    )
+    .unwrap();
+    let Some(EffectSpec::Room(room)) = c.effect else {
+        panic!("{c:?}")
+    };
+    assert_eq!((room.bass, room.low_decay), (Some(-1.5), None));
     let c: Change = serde_json::from_str(
         r#"{"fx":2,"effect":{"kind":"echo","seconds":0.5,"feedback":1,"lowpass":15000}}"#,
     )
@@ -487,7 +548,7 @@ fn changes_come_as_json() {
             lowpass: Some(22_050.0)
         })
     );
-    // у реверба с ручками все числа обязательны, лишних нет
+    // у реверба с ручками времена, срезы и предзадержка обязательны, лишних чисел нет
     assert!(serde_json::from_str::<Change>(r#"{"fx":0,"effect":{"kind":"room","decay":1}}"#).is_err());
     assert!(serde_json::from_str::<Change>(
         r#"{"fx":0,"effect":{"kind":"room","decay":1,"lowDecay":1,"highDecay":1,"lowpass":9000,"highpass":20,"predelay":0,"size":2}}"#
@@ -577,7 +638,7 @@ fn change(control: &mut ConsoleControl, spec: EffectSpec) {
 #[test]
 fn effect_change_lets_the_old_tail_ring_out() {
     // хвост прежнего эффекта звучит так же, как звучал бы без смены: и такого же вида (реверб →
-    // реверб), и другого (реверб → дилей, дилей → хорус: законы панорамы у моно и стерео разные)
+    // реверб), и другого (реверб → дилей, дилей → хорус)
     for (from, to) in [
         (HALL, PLATE),
         (
@@ -707,18 +768,19 @@ fn quick_changes_with_sound_wait_for_room_and_all_come_back() {
 fn hall(decay: f64) -> SpaceSpec {
     SpaceSpec {
         decay,
-        low_decay: decay,
         high_decay: decay,
         lowpass: 22_050.0,
         highpass: 20.0,
         predelay: 0.02,
+        bass: Some(0.0),
+        low_decay: None,
     }
 }
 
 #[test]
 fn knobs_of_the_same_effect_turn_it_without_a_new_one() {
-    // зал 2,4 с; ручки времени (в пределах размера), верхов, LPF и предзадержки крутятся на ходу:
-    // новый эффект не строится, прежний не уходит в мусор, а звук меняется
+    // зал 2,4 с; ручки времени, верхов, низов, LPF и предзадержки крутятся на ходу: новый эффект не
+    // строится, прежний не уходит в мусор, а звук меняется
     let (mut a, mut ca) = fx_setup(EffectSpec::Hall(hall(2.4)), 0.0);
     let (mut b, mut cb) = fx_setup(EffectSpec::Hall(hall(2.4)), 0.0);
     run(&mut a, 60, &[3], noise);
@@ -728,20 +790,21 @@ fn knobs_of_the_same_effect_turn_it_without_a_new_one() {
     change(
         &mut cb,
         EffectSpec::Hall(SpaceSpec {
-            decay: 3.0,
-            high_decay: 1.0,
+            decay: 0.4,
+            high_decay: 0.3,
             lowpass: 6_000.0,
             predelay: 0.05,
-            ..hall(3.0)
+            bass: Some(3.0),
+            ..hall(0.4)
         }),
     );
     let (al, _) = run(&mut a, 200, &[3], noise);
     let (bl, _) = run(&mut b, 200, &[3], noise);
     assert_eq!(cb.collect_garbage(), 0, "ручки не строят новый эффект");
     assert!(al != bl, "ручки слышны");
-    // время далеко от того, под которое зал построен, — новый зал, прежний доигрывает и уходит
-    change(&mut cb, EffectSpec::Hall(hall(0.4)));
-    for _ in 0..60 {
+    // а комната — это уже другой эффект: прежний зал доигрывает и уходит
+    change(&mut cb, EffectSpec::Room(hall(0.4)));
+    for _ in 0..20 {
         run(&mut b, 100, &[3], hush);
     }
     assert_eq!(cb.collect_garbage(), 1, "прежний зал вернулся после хвоста");
@@ -793,8 +856,7 @@ fn master_level(control: &mut ConsoleControl, console: &mut Console, hz: f64, am
     }
     let half = r.len() / 2;
     let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
-    // канал по центру: −3 дБ на сторону
-    20.0 * (peak / (amp * std::f64::consts::FRAC_PI_4.cos())).log10()
+    20.0 * (peak / amp).log10()
 }
 
 #[test]
@@ -824,21 +886,16 @@ fn master_strip_eq_and_compressor_from_json() {
     assert!((cut + 9.0).abs() < 0.3, "полоса 1 кГц −9 дБ: {cut}");
     let other = master_level(&mut control, &mut console, 250.0, 0.25);
     assert!(other.abs() < 0.3, "250 Гц не тронут: {other}");
-    // компрессор: синус −6 дБFS на стороне — на 11 дБ выше порога −20 (после −3 дБ панорамы)
+    // компрессор: синус −6 дБFS впятеро выше порога −20, множитель сжатия 1/4 + 3/4 : 5 — это
+    // −8 дБ; между пиками синуса компрессор чуть отпускает
     control
         .apply(&serde_json::from_value(serde_json::json!({ "masterStrip": { "compOn": true } })).unwrap())
         .unwrap();
-    let squeezed = master_level(
-        &mut control,
-        &mut console,
-        250.0,
-        0.5 / std::f64::consts::FRAC_PI_4.cos(),
-    );
-    // уровень на стороне 0,5 = −6 дБFS: на 14 дБ выше порога, ratio 4 — сжатие 10,5 дБ
-    assert!((squeezed + 10.5).abs() < 0.7, "{squeezed}");
+    let squeezed = master_level(&mut control, &mut console, 250.0, 0.5);
+    assert!((squeezed + 7.8).abs() < 0.3, "{squeezed}");
     let m = control.meters();
     assert!(
-        (m.master[4] - 10.5 / 20.0).abs() < 0.05,
+        (m.master[4] - 7.9 / 20.0).abs() < 0.02,
         "сжатие мастера в метрах: {:?}",
         m.master
     );
@@ -871,7 +928,7 @@ fn master_strip_survives_a_new_card_and_bad_changes_are_refused() {
     });
     let half = r.len() / 2;
     let peak = r[half..].iter().fold(0.0f64, |a, &v| a.max(v.abs() as f64));
-    let gain = 20.0 * (peak / (0.25 * std::f64::consts::FRAC_PI_4.cos())).log10();
+    let gain = 20.0 * (peak / 0.25).log10();
     assert!((gain - 12.0).abs() < 0.3, "{gain}");
     // плохие: не 31 полоса, мастер вместе с каналом, неизвестное поле
     assert!(control

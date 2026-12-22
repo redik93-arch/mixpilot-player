@@ -853,6 +853,9 @@ fn open_console(p: &mut Proc) -> Value {
     p.ok(json!({ "cmd": "open", "host": "null", "manual": true, "console": true, "buffer": 256 }))
 }
 
+/// За столько кадров ручки пульта доходят до места: десять постоянных по 43 мс.
+const CONSOLE_SETTLES: u64 = 20_800;
+
 /// Канал 1 открыт на 0 дБ и уведён влево, возвраты эффектов заглушены.
 fn console_left(p: &mut Proc) {
     let mut set = vec![json!({ "ch": 0, "fader": 1, "mute": false, "pan": -1 })];
@@ -884,7 +887,7 @@ fn home_console_mixes_stems_to_stereo_with_meters_and_spectrum() {
     console_left(&mut p);
     p.ok(json!({ "cmd": "console", "set": [{ "rta": "i.0" }] }));
     p.ok(json!({ "cmd": "play" }));
-    p.render(9_600); // фейдер доходит за 100 мс
+    p.render(CONSOLE_SETTLES);
     let peak = p.render(9_600);
     assert!(close_to(peak[0], 0.5) && peak[1] < 1e-6, "{peak:?}");
 
@@ -932,7 +935,7 @@ fn home_console_keeps_its_knobs_when_the_device_is_reopened() {
     p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 3, &file)] }));
     p.ok(json!({ "cmd": "console", "set": [{ "ch": 2, "fader": 0.5, "mute": false, "pan": 1 }] }));
     p.ok(json!({ "cmd": "play" }));
-    p.render(9_600);
+    p.render(CONSOLE_SETTLES);
     let peak = p.render(4_800);
     assert!(peak[0] < 1e-6 && close_to(peak[1], 0.25), "{peak:?}");
 
@@ -941,7 +944,7 @@ fn home_console_keeps_its_knobs_when_the_device_is_reopened() {
     p.ok(json!({ "cmd": "console", "set": [{ "ch": 2, "pan": -1 }] }));
     open_console(&mut p);
     p.ok(json!({ "cmd": "play" }));
-    p.render(9_600);
+    p.render(CONSOLE_SETTLES);
     let peak = p.render(4_800);
     assert!(close_to(peak[0], 0.25) && peak[1] < 1e-6, "{peak:?}");
 
@@ -951,7 +954,7 @@ fn home_console_keeps_its_knobs_when_the_device_is_reopened() {
         "bad-request",
     );
     assert_eq!(reply["index"], json!(1));
-    p.render(9_600);
+    p.render(CONSOLE_SETTLES);
     let peak = p.render(4_800);
     assert!(peak[0] < 1e-6 && close_to(peak[1], 0.25), "{peak:?}");
 }
@@ -975,7 +978,7 @@ fn home_console_master_has_its_own_eq_and_compressor() {
     let comp = json!({ "threshDb": 0, "ratio": 1, "attackMs": 10, "releaseMs": 100, "outGainDb": -6.0206 });
     p.ok(json!({ "cmd": "console", "set": [{ "masterStrip": { "compOn": true, "comp": [comp, comp] } }] }));
     p.ok(json!({ "cmd": "play" }));
-    p.render(9_600);
+    p.render(CONSOLE_SETTLES);
     let peak = p.render(9_600);
     assert!((peak[0] - 0.25).abs() < 1e-3 && peak[1] < 1e-6, "{peak:?}");
     let meters = p.ok(json!({ "cmd": "meters" }));
@@ -987,6 +990,43 @@ fn home_console_master_has_its_own_eq_and_compressor() {
         "bad-request",
     );
     assert_eq!(reply["index"], json!(0));
+}
+
+#[test]
+fn home_console_takes_reverb_bass_and_the_old_form_too() {
+    let dir = TempDir::new("console-reverb");
+    let file = dir.path("keys.wav");
+    write_sine(&file, 3 * RATE as usize, 0.5);
+
+    let mut p = Proc::start(&[]);
+    let hello = p.ok(json!({ "cmd": "hello" }));
+    assert!(hello["features"].as_array().unwrap().contains(&json!("fx-bass")));
+    open_console(&mut p);
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 1, &file)] }));
+    p.ok(json!({ "cmd": "console", "set": [
+        { "ch": 0, "mute": false }, { "ch": 0, "send": 0, "level": 1, "post": false },
+        { "fx": 0, "fader": 1, "mute": false },
+    ] }));
+    p.ok(json!({ "cmd": "play" }));
+    // с басами хвоста и в прежнем виде, где у низов своё время
+    let common = json!({ "kind": "hall", "decay": 1.0, "highDecay": 0.5, "lowpass": 22050, "highpass": 20, "predelay": 0 });
+    for (field, value) in [("bass", -3.0), ("lowDecay", 1.5)] {
+        let mut effect = common.clone();
+        effect[field] = json!(value);
+        p.ok(json!({ "cmd": "console", "set": [{ "fx": 0, "effect": effect }] }));
+        p.render(CONSOLE_SETTLES);
+        let peak = p.render(9_600);
+        assert!(
+            peak[0] > 0.05 && peak[1] > 0.05,
+            "{field}: зал слышен с обеих сторон, {peak:?}"
+        );
+    }
+    let mut wrong = common.clone();
+    wrong["bas"] = json!(1);
+    p.fail(
+        json!({ "cmd": "console", "set": [{ "fx": 0, "effect": wrong }] }),
+        "bad-request",
+    );
 }
 
 #[test]

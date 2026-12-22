@@ -1,52 +1,52 @@
-//! Реверб по алгоритму, а не свёрткой с шумом: ранние отражения, диффузор и сеть задержек с
-//! обратной связью (FDN), хвост которой гаснет со своим временем на низах, серединах и верхах.
+//! Реверб: сеть из 16 линий задержки с обратной связью (FDN), зал и комната.
 //!
 //! ```text
-//! вход → предзадержка ─┬→ ранние отражения: редкие отводы, свои у левого и правого ───────┐
-//!                      └→ диффузор: 16 каналов, 4 ступени (задержки, знаки, матрица Адамара) │
-//!                           → сеть из 16 линий с обратной связью через матрицу Адамара;     │
-//!                             на каждой линии своё затухание с полками на низах и верхах   │
-//!                           → 16 каналов в два: чётные — влево, нечётные — вправо ─────────┴→ HPF → LPF → выход
+//! вход → предзадержка → путь до первых отражений → диффузор: 16 каналов, 2 ступени
+//!      → 16 линий, замкнутых через матрицу Адамара; проход по линии стоит громкости и верхов
+//!      → отводы внутри линий, свои у левого и правого → BASS → HPF → LPF → выход
 //! ```
 //!
-//! Ручки (время на серединах, на низах и на верхах, LPF, HPF, предзадержка) меняются на ходу, без
-//! перестройки: хвост, который уже звучит, начинает гаснуть по-новому. Размер помещения (длины
-//! линий, разброс отражений) выбирается при постройке по времени реверберации; когда время уходит
-//! далеко от того, под которое реверб построен, приложение строит новый (см.
-//! [`SpaceSpec::same_size`]), а прежний доигрывает хвост.
+//! Сеть без потерь хранит энергию: всё, что вошло, остаётся в линиях и ходит по кругу. Отводы
+//! разбросаны по памяти линий ровно, поэтому без потерь выход звучал бы одинаково громко с первых
+//! миллисекунд и навсегда. Весь спад — это плата за путь: каждая секунда стоит `60/decay` дБ на
+//! всех частотах, а верхам — ещё столько, чтобы 8 кГц гасли за `highDecay`.
 //!
-//! Уровень подобран так, что зал 2,4 с и комната 0,7 с звучат так же громко, как прежние
-//! реверб-свёртки той же длины: возвраты эффектов не становятся громче или тише. Энергия хвоста
-//! растёт со временем реверберации, как у настоящего помещения.
+//! Сеть своя, а слышно её, как процессор настоящего Ui24R (замер 22.12.2026): та же громкость
+//! против прямого звука при любом времени, тот же спад на всех частотах, то же начало. У
+//! настоящего так же нет качания (ровный тон остаётся ровным), вход моно, а стороны звучат
+//! по-разному.
+//!
+//! Ручки меняются на ходу, без перестройки: хвост, который уже звучит, начинает гаснуть по-новому.
 
-use crate::QUANTUM;
+use crate::tone::Tone;
+use crate::{Stereo, QUANTUM};
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 
 /// Каналов диффузора и линий сети.
 const N: usize = 16;
 /// Ступеней диффузора.
-const STEPS: usize = 4;
-/// Отводов ранних отражений на сторону.
-const ER_TAPS: usize = 12;
+const STEPS: usize = 2;
+/// Звеньев НЧ, через которые звук проходит в конце линии: на них гаснут верха.
+const STAGES: usize = 4;
+/// Отводов на сторону.
+const TAPS: usize = 40;
+/// Путь по линии, за который у отводов прибавляется ещё одно звено НЧ, секунды.
+const WALL: f64 = 0.02;
+/// Звеньев НЧ у отводов: столько [`WALL`] в самой длинной линии.
+const WALLS: usize = 7;
+/// Частота, на которой считается время верхов, Гц.
+const HIGH_HZ: f64 = 8000.0;
 /// Наибольшая предзадержка, секунды.
 pub const MAX_PREDELAY: f64 = 1.0;
 /// Переход на новую предзадержку, кадров (при 48 кГц около 21 мс).
 const PRE_FADE: usize = 1024;
-/// Полка низов затухания, Гц: ниже неё время — «на низах».
-const LOW_SHELF_HZ: f64 = 250.0;
-/// Полка верхов затухания, Гц: выше неё время — «на верхах».
-const HIGH_SHELF_HZ: f64 = 3500.0;
-/// Глубина качания длин линий, секунды: убирает металлический звон длинного хвоста.
-const MOD_DEPTH: f64 = 0.000_17;
-/// Длины линий сети при размере 1, мс (между ними — геометрическая прогрессия).
-const LINE_MS: (f64, f64) = (20.0, 110.0);
-/// Энергия хвоста на секунду времени реверберации в одном канале (белый шум единичной мощности
-/// на входе): зал и комната вместе с ранними отражениями звучат так же громко, как прежние
-/// реверб-свёртки той же длины (зал 2,4 с и комната 0,7 с).
-const LATE_ENERGY_PER_SECOND: [f64; 2] = [0.09, 0.064];
-/// Постоянная сглаживания частот выходных фильтров, секунды.
-const FILTER_TAU: f64 = 0.01;
+/// Середина BASS, Гц, и его добротность.
+const BASS: (f64, f64) = (150.0, 0.33);
+/// Добротность LPF и HPF: срез пологий, начинается за две октавы.
+const CUT_Q: f64 = 0.2;
+/// Постоянная сглаживания времени, секунды.
+const TAU: f64 = 0.02;
 /// Тише этого выход — тишина.
 const FLOOR: f32 = 1e-7;
 
@@ -54,38 +54,32 @@ const FLOOR: f32 = 1e-7;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpaceSpec {
-    /// Время реверберации на серединах (спад на 60 дБ), секунды.
+    /// Время реверберации (спад на 60 дБ) на низах и серединах, секунды.
     pub decay: f64,
-    /// Время реверберации на низах (ниже ~250 Гц), секунды.
-    pub low_decay: f64,
-    /// Время реверберации на верхах (выше ~3,5 кГц), секунды.
+    /// Время реверберации на 8 кГц, секунды. Дольше `decay` верха не живут.
     pub high_decay: f64,
-    /// LPF на выходе, Гц; выше 0,49 частоты дискретизации фильтр прозрачен.
+    /// LPF на выходе, Гц; от 22 050 выключен.
     pub lowpass: f64,
-    /// HPF на выходе, Гц.
+    /// HPF на выходе, Гц; до 20 выключен.
     pub highpass: f64,
     /// Предзадержка, секунды, до [`MAX_PREDELAY`].
     pub predelay: f64,
+    /// Подъём низов (полоса на 150 Гц), дБ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bass: Option<f64>,
+    /// Прежнее приложение вместо `bass` шлёт время на низах, секунды: вдвое дольше — это на 3 дБ
+    /// громче.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_decay: Option<f64>,
 }
 
 impl SpaceSpec {
-    /// Числа в пределах, которые реверб умеет.
-    pub fn clamped(self) -> SpaceSpec {
-        let t = |v: f64, lo: f64, hi: f64, def: f64| if v.is_finite() { v.clamp(lo, hi) } else { def };
-        SpaceSpec {
-            decay: t(self.decay, 0.05, 20.0, 2.0),
-            low_decay: t(self.low_decay, 0.05, 40.0, 2.0),
-            high_decay: t(self.high_decay, 0.05, 40.0, 2.0),
-            lowpass: t(self.lowpass, 20.0, 96_000.0, 22_050.0),
-            highpass: t(self.highpass, 0.0, 20_000.0, 20.0),
-            predelay: t(self.predelay, 0.0, MAX_PREDELAY, 0.0),
-        }
-    }
-
     /// Проверка чисел, которые прислало приложение.
     pub fn check(&self) -> Result<(), String> {
         let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
-        if !ok(self.decay, 0.05, 20.0) || !ok(self.low_decay, 0.05, 40.0) || !ok(self.high_decay, 0.05, 40.0)
+        if !ok(self.decay, 0.05, 20.0)
+            || !ok(self.high_decay, 0.05, 40.0)
+            || self.low_decay.is_some_and(|v| !ok(v, 0.05, 40.0))
         {
             return Err("реверб: decay 0,05…20 с, lowDecay и highDecay 0,05…40 с".into());
         }
@@ -95,38 +89,92 @@ impl SpaceSpec {
         if !ok(self.predelay, 0.0, MAX_PREDELAY) {
             return Err(format!("реверб: predelay 0…{MAX_PREDELAY} с"));
         }
+        if self.bass.is_some_and(|v| !ok(v, -24.0, 24.0)) {
+            return Err("реверб: bass −24…24 дБ".into());
+        }
         Ok(())
     }
 
-    /// Размер помещения под это время: длины линий и разброс отражений.
-    pub fn size(&self) -> f64 {
-        size_for(self.clamped().decay)
+    fn bass_db(&self) -> f64 {
+        match (self.bass, self.low_decay) {
+            (Some(db), _) => db,
+            (None, Some(low)) => (10.0 * (low / self.decay).log10()).clamp(-24.0, 24.0),
+            (None, None) => 0.0,
+        }
     }
 
-    /// Реверб, построенный под `self`, годится и для `other` — менять ручки на ходу.
-    pub fn same_size(&self, other: &SpaceSpec) -> bool {
-        let r = other.size() / self.size();
-        (0.75..=1.34).contains(&r)
+    /// Во что обходится секунда пути, дБ: всем частотам и сверх того 8 кГц.
+    fn loss(&self) -> [f64; 2] {
+        let all = 60.0 / self.decay;
+        [all, (60.0 / self.high_decay - all).max(0.0)]
     }
 }
 
-fn size_for(decay: f64) -> f64 {
-    (decay / 2.4).sqrt().clamp(0.2, 1.2)
-}
-
-/// Зал или комната: у комнаты ранние отражения ближе и громче, диффузор короче.
+/// Зал или комната.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpaceKind {
     Hall,
     Room,
 }
 
-/// Простой генератор псевдослучайных чисел: узоры отражений и задержек всегда одни и те же.
+/// Чем зал отличается от комнаты.
+struct Shape {
+    /// Зерно узоров: длин линий, задержек диффузора, мест отводов и знаков.
+    seed: u64,
+    /// Самая короткая и самая длинная линия, секунды.
+    lines: (f64, f64),
+    /// Размах задержек диффузора, секунды.
+    spread: f64,
+    /// Первый отвод не ближе, секунды.
+    first: f64,
+    /// Громкость реверба против прямого звука, дБ, пока время долгое.
+    level: f64,
+    /// Путь до первых отражений, секунды: за него платят громкость и верха.
+    before: [f64; 2],
+    /// Сколько соседней стороны слышно в каждой: у комнаты стороны похожи.
+    blend: f32,
+}
+
+impl Shape {
+    const fn of(kind: SpaceKind) -> Shape {
+        match kind {
+            SpaceKind::Hall => Shape {
+                seed: 670,
+                lines: (0.035, 0.125),
+                spread: 0.008,
+                first: 0.0,
+                level: 0.7,
+                before: [0.0068, 0.026],
+                blend: 0.0,
+            },
+            SpaceKind::Room => Shape {
+                seed: 1313,
+                lines: (0.02, 0.075),
+                spread: 0.007,
+                first: 0.0014,
+                level: 1.0,
+                before: [0.013, 0.02],
+                blend: 0.1,
+            },
+        }
+    }
+}
+
+/// Простой генератор псевдослучайных чисел (xorshift64*): узоры всегда одни и те же.
 struct Rng(u64);
 
 impl Rng {
+    fn new(seed: u64) -> Rng {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        // первые числа у близких зёрен похожи
+        for _ in 0..8 {
+            rng.next();
+        }
+        rng
+    }
+
+    /// Число от 0 до 1.
     fn next(&mut self) -> f64 {
-        // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -139,6 +187,13 @@ impl Rng {
             -1.0
         } else {
             1.0
+        }
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = (self.next() * (i + 1) as f64) as usize;
+            items.swap(i, j.min(i));
         }
     }
 }
@@ -157,197 +212,155 @@ fn is_prime(n: usize) -> bool {
     true
 }
 
-/// Полка первого порядка: `(b0, b1, a1)` для `y = b0·x + b1·x₁ − a1·y₁`. `low` — усиление `g` на
-/// нуле и 1 на Найквисте, иначе наоборот; середина перехода (среднее геометрическое) — на `k =
-/// tan(π f/fs)`.
-fn shelf(k: f64, g: f64, low: bool) -> [f32; 3] {
-    let s = g.sqrt();
-    let (n0, n1, d0, d1) = if low {
-        (1.0 + k * s, k * s - 1.0, 1.0 + k / s, k / s - 1.0)
+fn db_to_gain(db: f64) -> f32 {
+    10f64.powf(db / 20.0) as f32
+}
+
+/// Полюс звена НЧ `y = x + p·(y₁ − x)`, которое на 8 кГц убирает `db` децибел.
+fn pole(db: f64, rate: f64) -> f32 {
+    // |H|² = 1 / (1 + 2q·(1 − cos ω)), где q = p / (1 − p)²
+    let turn = 1.0 - (2.0 * PI * HIGH_HZ.min(0.45 * rate) / rate).cos();
+    let q = (10f64.powf(db / 10.0) - 1.0) / (2.0 * turn);
+    if q < 1e-9 {
+        0.0
     } else {
-        (s + k, k - s, 1.0 / s + k, k - 1.0 / s)
-    };
-    [(n0 / d0) as f32, (n1 / d0) as f32, (d1 / d0) as f32]
-}
-
-/// Затухание на одной линии сети: усиление середин и две полки. Числа `[g, b0, b1, a1 нижней
-/// полки, b0, b1, a1 верхней]`; новые ручки приходят целью, к ней числа идут плавно (иначе
-/// скачок усиления на ровном звуке щёлкает).
-#[derive(Clone, Copy, Default)]
-struct Absorb {
-    c: [f32; 7],
-    target: [f32; 7],
-    lo_x: f32,
-    lo_y: f32,
-    hi_x: f32,
-    hi_y: f32,
-}
-
-impl Absorb {
-    /// Такт линии `x` на месте; числа за такт проходят долю `step` пути к цели, линейно по кадрам.
-    fn run(&mut self, x: &mut [f32], step: f32) {
-        let n = x.len();
-        let mut c = self.c;
-        let mut d = [0.0f32; 7];
-        let moving = c != self.target;
-        if moving {
-            for k in 0..7 {
-                let end = if (self.target[k] - c[k]).abs() < 1e-7 {
-                    self.target[k]
-                } else {
-                    c[k] + (self.target[k] - c[k]) * step
-                };
-                d[k] = (end - c[k]) / n as f32;
-            }
-        }
-        let (mut lx, mut ly, mut hx, mut hy) = (self.lo_x, self.lo_y, self.hi_x, self.hi_y);
-        for v in x.iter_mut() {
-            if moving {
-                for k in 0..7 {
-                    c[k] += d[k];
-                }
-            }
-            let a = c[1] * *v + c[2] * lx - c[3] * ly;
-            lx = *v;
-            ly = a;
-            let b = c[4] * a + c[5] * hx - c[6] * hy;
-            hx = a;
-            hy = b;
-            *v = c[0] * b;
-        }
-        if moving {
-            // остаток пути меньше шага — сразу в цель, без вечного приближения
-            for (c, &t) in c.iter_mut().zip(&self.target) {
-                if (t - *c).abs() < 1e-7 {
-                    *c = t;
-                }
-            }
-        }
-        self.c = c;
-        (self.lo_x, self.lo_y, self.hi_x, self.hi_y) = (lx, ly, hx, hy);
-    }
-
-    fn clear(&mut self) {
-        self.c = self.target;
-        self.lo_x = 0.0;
-        self.lo_y = 0.0;
-        self.hi_x = 0.0;
-        self.hi_y = 0.0;
+        ((2.0 * q + 1.0 - (4.0 * q + 1.0).sqrt()) / (2.0 * q)) as f32
     }
 }
 
-/// Выходной фильтр (SVF Simper, Баттерворт) с плавным ходом частоты.
-#[derive(Clone, Copy)]
-struct OutFilter {
-    high: bool,
-    g: f64,
-    target: f64,
-    a: f64,
-    ic1: [f64; 2],
-    ic2: [f64; 2],
+/// Кольцо задержки: пишется и читается тактами. Начало повторено за концом, поэтому такт с любого
+/// места лежит одним куском.
+struct Ring {
+    buf: Vec<f32>,
+    len: usize,
 }
 
-impl OutFilter {
-    fn new(high: bool, sr: f64, hz: f64) -> OutFilter {
-        let g = Self::g_for(sr, hz);
-        OutFilter {
-            high,
-            g,
-            target: g,
-            a: (-1.0 / (sr * FILTER_TAU)).exp(),
-            ic1: [0.0; 2],
-            ic2: [0.0; 2],
+impl Ring {
+    /// Кольцо, из которого можно прочитать такт с задержкой до `longest` кадров.
+    fn new(longest: usize) -> Ring {
+        let len = (longest + QUANTUM).next_power_of_two();
+        Ring {
+            buf: vec![0.0; len + QUANTUM],
+            len,
         }
     }
 
-    fn g_for(sr: f64, hz: f64) -> f64 {
-        (PI * hz.clamp(1.0, 0.49 * sr) / sr).tan()
-    }
-
-    fn set(&mut self, sr: f64, hz: f64) {
-        self.target = Self::g_for(sr, hz);
-    }
-
-    fn clear(&mut self) {
-        self.ic1 = [0.0; 2];
-        self.ic2 = [0.0; 2];
-        self.g = self.target;
-    }
-
-    fn run(&mut self, l: &mut [f32], r: &mut [f32]) {
-        const K: f64 = std::f64::consts::SQRT_2;
-        let steady = (self.g - self.target).abs() <= 1e-9 * self.target;
-        if steady {
-            self.g = self.target;
+    /// Такт `x` на место `w` (кратно такту).
+    #[inline]
+    fn write(&mut self, w: usize, x: &[f32; QUANTUM]) {
+        let at = w & (self.len - 1);
+        self.buf[at..at + QUANTUM].copy_from_slice(x);
+        if at == 0 {
+            self.buf[self.len..].copy_from_slice(x);
         }
-        let mut g = self.g;
-        for i in 0..l.len() {
-            if !steady {
-                g = self.target + (g - self.target) * self.a;
-            }
-            let a1 = 1.0 / (1.0 + g * (g + K));
-            let a2 = g * a1;
-            let a3 = g * a2;
-            for (c, x) in [&mut l[i], &mut r[i]].into_iter().enumerate() {
-                let v0 = *x as f64;
-                let v3 = v0 - self.ic2[c];
-                let v1 = a1 * self.ic1[c] + a2 * v3;
-                let v2 = self.ic2[c] + a2 * self.ic1[c] + a3 * v3;
-                self.ic1[c] = 2.0 * v1 - self.ic1[c];
-                self.ic2[c] = 2.0 * v2 - self.ic2[c];
-                *x = if self.high { v0 - K * v1 - v2 } else { v2 } as f32;
-            }
-        }
-        self.g = g;
     }
+
+    /// Такт, который начался на `delay` кадров раньше места `w`.
+    #[inline]
+    fn read(&self, w: usize, delay: usize) -> &[f32; QUANTUM] {
+        let at = w.wrapping_sub(delay) & (self.len - 1);
+        self.buf[at..at + QUANTUM].try_into().expect("такт")
+    }
+}
+
+/// Прибавить `x` с усилением, которое за такт проходит от `from` до `to`.
+#[inline]
+fn add(out: &mut [f32; QUANTUM], x: &[f32; QUANTUM], from: f32, to: f32) {
+    if from == to {
+        for (y, x) in out.iter_mut().zip(x) {
+            *y += to * x;
+        }
+    } else {
+        let step = (to - from) / QUANTUM as f32;
+        for (i, (y, x)) in out.iter_mut().zip(x).enumerate() {
+            *y += (from + step * i as f32) * x;
+        }
+    }
+}
+
+/// Такт через звено НЧ, полюс которого за такт проходит от `from` до `to`.
+#[inline]
+fn dull(x: &mut [f32; QUANTUM], last: &mut f32, from: f32, to: f32) {
+    if from == 0.0 && to == 0.0 {
+        *last = x[QUANTUM - 1];
+        return;
+    }
+    let step = (to - from) / QUANTUM as f32;
+    let (mut p, mut y) = (from, *last);
+    for v in x.iter_mut() {
+        y = *v + p * (y - *v);
+        *v = y;
+        p += step;
+    }
+    *last = y;
 }
 
 /// Ступень диффузора: у каждого канала своя задержка и свой знак, потом матрица Адамара.
 struct Step {
-    /// Кольца каналов подряд, по `len` отсчётов.
-    rings: Vec<f32>,
-    len: usize,
+    rings: [Ring; N],
     delay: [usize; N],
+    /// Знак вместе с нормировкой Адамара 1/4.
     flip: [f32; N],
+}
+
+/// Отвод: место в линии, с которого звук идёт на выход.
+#[derive(Clone, Copy, Default)]
+struct Tap {
+    line: usize,
+    /// Сколько кадров звук уже прошёл по линии.
+    age: usize,
+    sign: f32,
+    /// Сколько звеньев НЧ у него на пути.
+    walls: usize,
+}
+
+/// Плата за путь: числа сети под время реверберации.
+#[derive(Clone, Copy, PartialEq)]
+struct Toll {
+    /// Громкость на входе и полюс верхов: путь до первых отражений.
+    level: f32,
+    dull: f32,
+    /// Проход по линии: усиление вместе с нормировкой Адамара 1/4 и полюс каждого звена.
+    pass: [f32; N],
+    pole: [f32; N],
+    /// Усиление отводов: звук платит и за путь внутри линии.
+    taps: [[f32; TAPS]; 2],
+    /// Полюс звена у отводов.
+    wall: f32,
 }
 
 /// Реверб.
 pub struct Space {
     rate: f64,
     kind: SpaceKind,
+    shape: Shape,
     spec: SpaceSpec,
-    /// Кольцо входа: из него читают предзадержка и ранние отражения.
-    ring: Vec<f32>,
-    /// Позиция записи следующего отсчёта во все кольца (кольца — степени двойки).
+    /// Место записи следующего такта во все кольца.
     w: usize,
+    input: Ring,
     pre: usize,
     /// Новая предзадержка и сколько кадров перехода к ней прошло.
     pre_next: Option<(usize, usize)>,
     /// Последняя цель предзадержки (если пришла во время перехода).
     pre_target: usize,
-    er: [[(usize, f32); ER_TAPS]; 2],
-    /// Громкость ранних отражений сейчас и цель (при коротком времени отражения тише: иначе
-    /// редкие отводы забивают короткий хвост).
-    er_gain: f32,
-    er_target: f32,
-    steps: Vec<Step>,
-    /// Сеть: линии подряд по `line_len` отсчётов.
-    lines: Vec<f32>,
-    line_len: usize,
+    steps: [Step; STEPS],
+    lines: [Ring; N],
     delay: [usize; N],
-    absorb: [Absorb; N],
-    /// Какую долю пути к новым числам затухания проходит один такт (≈ 10 мс на всё).
-    coef_step: f32,
-    /// Качание длин: фаза, шаг фазы за кадр, глубина в отсчётах.
-    lfo_phase: [f64; N],
-    lfo_step: [f64; N],
-    lfo_depth: f64,
-    out_sign: [f32; N],
-    late_gain: f32,
-    /// Сколько выхода диффузора идёт на выход мимо сети: начало хвоста без всплеска.
-    direct: f32,
-    lp: OutFilter,
-    hp: OutFilter,
+    /// Отводы сторон, от самых далёких к ближним.
+    taps: [[Tap; TAPS]; 2],
+    /// Потери на секунду пути сейчас и цель (см. [`SpaceSpec::loss`]).
+    loss: [f64; 2],
+    loss_target: [f64; 2],
+    toll: Toll,
+    /// Какая доля пути к новым потерям остаётся после такта.
+    a: f64,
+    /// Состояние звеньев НЧ: на входе, в конце линий и у отводов.
+    before: f32,
+    stages: [[f32; N]; STAGES],
+    walls: [[f32; WALLS]; 2],
+    bass: Tone,
+    hp: Tone,
+    lp: Tone,
     /// Сколько кадров подряд на входе точный ноль.
     quiet: usize,
     /// Состояние обнулено, считать нечего, пока не придёт звук.
@@ -356,143 +369,112 @@ pub struct Space {
 
 impl Space {
     pub fn new(kind: SpaceKind, spec: SpaceSpec, rate: f64) -> Space {
-        let spec = spec.clamped();
-        let size = size_for(spec.decay);
-        let mut rng = Rng(match kind {
-            SpaceKind::Hall => 0x5EED_0001,
-            SpaceKind::Room => 0x5EED_0002,
-        });
+        Space::build(kind, Shape::of(kind), spec, rate)
+    }
 
-        // ранние отражения: у комнаты ближе и громче
-        let (er_from, er_to) = match kind {
-            SpaceKind::Hall => (0.006, 0.075),
-            SpaceKind::Room => (0.002, 0.035),
-        };
-        let mut er = [[(0usize, 0.0f32); ER_TAPS]; 2];
-        let mut er_max = 0;
-        for side in &mut er {
-            let mut energy = 0.0f32;
-            for (k, tap) in side.iter_mut().enumerate() {
-                let u = (k as f64 + 0.15 + 0.7 * rng.next()) / ER_TAPS as f64;
-                let t = (er_from + (er_to - er_from) * u.powf(1.6)) * size.max(0.35);
-                let at = (t * rate).round().max(1.0) as usize;
-                let g = rng.sign() * 0.85f32.powi(k as i32) * (0.8 + 0.4 * rng.next() as f32);
-                energy += g * g;
-                *tap = (at, g);
-                er_max = er_max.max(at);
-            }
-            let norm = 1.0 / energy.sqrt();
-            for tap in side.iter_mut() {
-                tap.1 *= norm;
-            }
-        }
-        let pre_max = (MAX_PREDELAY * rate).ceil() as usize;
-        let ring = vec![0.0; (pre_max + er_max + QUANTUM + 4).next_power_of_two()];
+    fn build(kind: SpaceKind, shape: Shape, spec: SpaceSpec, rate: f64) -> Space {
+        let mut rng = Rng::new(shape.seed);
 
-        // диффузор: разброс задержек ступеней растёт вдвое от ступени к ступени
-        let diffusion = match kind {
-            SpaceKind::Hall => 0.05,
-            SpaceKind::Room => 0.03,
-        } * size;
-        let mut steps = Vec::with_capacity(STEPS);
-        for s in 0..STEPS {
-            let range = diffusion * (1 << s) as f64 / ((1 << STEPS) - 1) as f64;
-            let mut delay = [0usize; N];
-            let mut flip = [1.0f32; N];
-            for c in 0..N {
-                delay[c] = ((c as f64 + rng.next()) / N as f64 * range * rate).round() as usize;
-                flip[c] = rng.sign();
-            }
-            // каналы — в случайном порядке задержек, иначе первый канал всегда самый быстрый
-            for c in (1..N).rev() {
-                let j = (rng.next() * (c + 1) as f64) as usize;
-                delay.swap(c, j.min(c));
-            }
-            let longest = delay.iter().copied().max().unwrap_or(0);
-            let len = (longest + QUANTUM + 1).next_power_of_two();
-            steps.push(Step {
-                rings: vec![0.0; len * N],
-                len,
-                delay,
-                flip,
-            });
-        }
-
-        // сеть: длины — простые числа отсчётов по геометрической прогрессии; каждая линия длиннее
-        // такта с качанием и точками интерполяции (такт читает из линий только записанное до него)
-        let lfo_depth = MOD_DEPTH * rate;
-        let shortest = QUANTUM + lfo_depth.ceil() as usize + 3;
+        // линии: разные простые числа отсчётов, поровну коротких и длинных
         let mut delay = [0usize; N];
-        let ratio = (LINE_MS.1 / LINE_MS.0).powf(1.0 / (N - 1) as f64);
         for c in 0..N {
-            let ms = LINE_MS.0 * ratio.powi(c as i32) * size;
-            let mut d = ((ms / 1000.0 * rate).round() as usize).max(shortest);
+            let u = (c as f64 + 0.2 + 0.6 * rng.next()) / N as f64;
+            let (from, to) = shape.lines;
+            let even = from + (to - from) * u;
+            let geometric = from * (to / from).powf(u);
+            let mut d = (0.5 * (even + geometric) * rate) as usize;
+            // такт читает из линий только то, что записано до него
+            d = d.max(QUANTUM);
             while !is_prime(d) || delay[..c].contains(&d) {
                 d += 1;
             }
             delay[c] = d;
         }
-        // перемешать: соседние каналы диффузора не должны попадать в соседние по длине линии
-        for c in (1..N).rev() {
-            let j = (rng.next() * (c + 1) as f64) as usize;
-            delay.swap(c, j.min(c));
-        }
-        let longest = delay.iter().copied().max().unwrap_or(0);
-        let line_len = (longest + lfo_depth.ceil() as usize + 4).next_power_of_two();
-        let mean = delay.iter().sum::<usize>() as f64 / N as f64 / rate;
-        // энергия хвоста при единичном шуме: вход делится на 16 каналов без потерь, за проход по
-        // линии средней длины теряется доля 13,8·d/T; в каждом выходе половина каналов
-        let late = LATE_ENERGY_PER_SECOND[(kind == SpaceKind::Room) as usize];
-        let late_gain = (2.0 * late * 13.8 * mean).sqrt() as f32;
-        let mut lfo_phase = [0.0f64; N];
-        let mut lfo_step = [0.0f64; N];
-        for c in 0..N {
-            lfo_phase[c] = 2.0 * PI * rng.next();
-            let hz = 0.15 + 0.8 * (c as f64 + rng.next()) / N as f64;
-            lfo_step[c] = 2.0 * PI * hz / rate;
-        }
-        let mut out_sign = [1.0f32; N];
-        for s in out_sign.iter_mut() {
-            *s = rng.sign();
-        }
+        // соседние каналы диффузора не должны попадать в соседние по длине линии
+        rng.shuffle(&mut delay);
 
+        // диффузор: вторая ступень вдвое шире первой
+        let steps = std::array::from_fn(|s| {
+            let range = shape.spread * (1 << s) as f64 / ((1 << STEPS) - 1) as f64 * rate;
+            let mut delay = [0usize; N];
+            let mut flip = [0.25f32; N];
+            for c in 0..N {
+                delay[c] = ((c as f64 + rng.next()) / N as f64 * range) as usize;
+                flip[c] *= rng.sign();
+            }
+            // иначе первый канал всегда самый быстрый
+            rng.shuffle(&mut delay);
+            Step {
+                rings: std::array::from_fn(|c| Ring::new(delay[c])),
+                delay,
+                flip,
+            }
+        });
+
+        // отводы: ровно по всей памяти линий, по одному на каждую сороковую часть
+        let memory: usize = delay.iter().sum();
+        let first = (shape.first * rate).ceil() as usize;
+        let taps = std::array::from_fn(|_| {
+            let mut order: [usize; N] = std::array::from_fn(|c| c);
+            rng.shuffle(&mut order);
+            let mut taps: [Tap; TAPS] = std::array::from_fn(|k| {
+                let mut age = ((k as f64 + rng.next()) / TAPS as f64 * memory as f64) as usize;
+                let mut line = order[0];
+                for &c in &order {
+                    line = c;
+                    if age < delay[c] {
+                        break;
+                    }
+                    age -= delay[c];
+                }
+                let age = age.max(first).min(delay[line] - 1);
+                Tap {
+                    line,
+                    age,
+                    sign: rng.sign(),
+                    walls: ((age as f64 / rate / WALL) as usize).min(WALLS - 1),
+                }
+            });
+            taps.sort_by_key(|t| std::cmp::Reverse(t.walls));
+            taps
+        });
+
+        let pre = (spec.predelay * rate).round() as usize;
         let mut space = Space {
             rate,
             kind,
+            shape,
             spec,
-            ring,
             w: 0,
-            pre: (spec.predelay * rate).round() as usize,
+            input: Ring::new((MAX_PREDELAY * rate).ceil() as usize),
+            pre,
             pre_next: None,
-            pre_target: (spec.predelay * rate).round() as usize,
-            er,
-            er_gain: 0.0,
-            er_target: 0.0,
+            pre_target: pre,
             steps,
-            lines: vec![0.0; line_len * N],
-            line_len,
+            lines: std::array::from_fn(|c| Ring::new(delay[c])),
             delay,
-            absorb: [Absorb::default(); N],
-            coef_step: (1.0 - (-(QUANTUM as f64) / (rate * FILTER_TAU)).exp()) as f32,
-            lfo_phase,
-            lfo_step,
-            lfo_depth,
-            out_sign,
-            late_gain,
-            direct: match kind {
-                SpaceKind::Hall => 0.5,
-                SpaceKind::Room => 0.8,
+            taps,
+            loss: spec.loss(),
+            loss_target: spec.loss(),
+            toll: Toll {
+                level: 0.0,
+                dull: 0.0,
+                pass: [0.0; N],
+                pole: [0.0; N],
+                taps: [[0.0; TAPS]; 2],
+                wall: 0.0,
             },
-            lp: OutFilter::new(false, rate, spec.lowpass),
-            hp: OutFilter::new(true, rate, spec.highpass),
+            a: (-(QUANTUM as f64) / (rate * TAU)).exp(),
+            before: 0.0,
+            stages: [[0.0; N]; STAGES],
+            walls: [[0.0; WALLS]; 2],
+            bass: Tone::bell(BASS.1, rate, BASS.0, spec.bass_db()),
+            hp: Tone::high(CUT_Q, rate, spec.highpass),
+            lp: Tone::low(CUT_Q, rate, spec.lowpass),
             quiet: usize::MAX / 2,
-            asleep: false,
+            asleep: true,
         };
-        space.set_decay();
-        for a in &mut space.absorb {
-            a.c = a.target;
-        }
-        space.er_gain = space.er_target;
+        space.toll = space.charge();
         space
     }
 
@@ -511,183 +493,182 @@ impl Space {
             .pre
             .max(self.pre_target)
             .max(self.pre_next.map_or(0, |n| n.0));
-        let diff: usize = self
-            .steps
-            .iter()
-            .map(|s| s.delay.iter().copied().max().unwrap_or(0))
-            .sum();
-        let er = self.er.iter().flatten().map(|t| t.0).max().unwrap_or(0);
-        pre + diff.max(er) + self.delay.iter().copied().max().unwrap_or(0) + 2 * QUANTUM
+        let longest = |d: &[usize; N]| d.iter().copied().max().unwrap_or(0);
+        let spread: usize = self.steps.iter().map(|s| longest(&s.delay)).sum();
+        pre + spread + longest(&self.delay) + 2 * QUANTUM
     }
 
     /// Новые ручки на ходу: хвост, который звучит, гаснет по-новому.
     pub fn tweak(&mut self, spec: SpaceSpec) {
-        let spec = spec.clamped();
-        let old = self.spec;
         self.spec = spec;
-        if spec.decay != old.decay || spec.low_decay != old.low_decay || spec.high_decay != old.high_decay {
-            self.set_decay();
-        }
-        self.lp.set(self.rate, spec.lowpass);
-        self.hp.set(self.rate, spec.highpass);
+        self.loss_target = spec.loss();
+        self.bass.set(spec.bass_db());
+        self.hp.set(spec.highpass);
+        self.lp.set(spec.lowpass);
         let pre = (spec.predelay * self.rate).round() as usize;
         self.pre_target = pre;
         if self.asleep {
-            // звука нет: встать на новую предзадержку сразу
-            self.pre = pre;
-            self.pre_next = None;
+            self.settle();
         } else if self.pre_next.is_none() && pre != self.pre {
             self.pre_next = Some((pre, 0));
         }
     }
 
-    /// Усиления и полки линий под времена реверберации. В усиление линии входит и нормировка
-    /// Адамара 1/4: сеть считает преобразование без неё.
-    fn set_decay(&mut self) {
-        let s = self.spec;
-        let (er, full) = match self.kind {
-            SpaceKind::Hall => (0.15, 1.0),
-            SpaceKind::Room => (0.178, 0.5),
-        };
-        self.er_target = (er * (s.decay / full).sqrt().min(1.0)) as f32;
-        let k_lo = (PI * LOW_SHELF_HZ / self.rate).tan();
-        let k_hi = (PI * HIGH_SHELF_HZ.min(0.45 * self.rate) / self.rate).tan();
-        for c in 0..N {
-            let d = self.delay[c] as f64 / self.rate;
-            // за проход по линии длины d при времени T звук теряет 60·d/T дБ
-            let gain = |t: f64| 10f64.powf(-3.0 * d / t);
-            let mid = gain(s.decay);
-            let lo = shelf(k_lo, gain(s.low_decay) / mid, true);
-            let hi = shelf(k_hi, gain(s.high_decay) / mid, false);
-            self.absorb[c].target = [(0.25 * mid) as f32, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]];
+    /// Звука нет: встать на новые ручки сразу.
+    fn settle(&mut self) {
+        self.pre = self.pre_target;
+        self.pre_next = None;
+        self.loss = self.loss_target;
+        self.toll = self.charge();
+        self.bass.reset();
+        self.hp.reset();
+        self.lp.reset();
+    }
+
+    /// Числа сети при нынешних потерях.
+    fn charge(&self) -> Toll {
+        let [all, high] = self.loss;
+        let seconds = |frames: usize| frames as f64 / self.rate;
+        let memory: usize = self.delay.iter().sum();
+        // энергия хвоста при единичной на входе: в линиях её столько, сколько вошло, за секунду она
+        // теряет `all` дБ, а каждый отвод слышит свою долю памяти
+        let energy = all * LN_10 / 10.0 * seconds(memory) / TAPS as f64;
+        let [before, before_high] = self.shape.before;
+        Toll {
+            level: (energy.sqrt() as f32) * db_to_gain(self.shape.level - all * before),
+            dull: pole(high * before_high, self.rate),
+            pass: self.delay.map(|d| 0.25 * db_to_gain(-all * seconds(d))),
+            pole: self
+                .delay
+                .map(|d| pole(high * seconds(d) / STAGES as f64, self.rate)),
+            taps: std::array::from_fn(|side| {
+                self.taps[side].map(|t| t.sign * db_to_gain(-all * seconds(t.age)))
+            }),
+            wall: pole(high * WALL, self.rate),
         }
     }
 
     fn clear(&mut self) {
-        self.ring.fill(0.0);
-        for s in &mut self.steps {
-            s.rings.fill(0.0);
+        let steps = self.steps.iter_mut().flat_map(|s| &mut s.rings);
+        for ring in steps.chain(&mut self.lines).chain([&mut self.input]) {
+            ring.buf.fill(0.0);
         }
-        self.lines.fill(0.0);
-        for a in &mut self.absorb {
-            a.clear();
-        }
-        self.lp.clear();
-        self.hp.clear();
-        self.er_gain = self.er_target;
-        if let Some((p, _)) = self.pre_next.take() {
-            self.pre = p;
-        }
-        self.pre = self.pre_target;
+        self.before = 0.0;
+        self.stages = [[0.0; N]; STAGES];
+        self.walls = [[0.0; WALLS]; 2];
+        self.settle();
     }
 
-    /// Один такт: моно-вход, стерео-выход. Считается блоками по каналам: линии сети длиннее
-    /// такта, поэтому всё, что такт читает из линий, записано до него.
-    pub fn process(&mut self, input: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
-        let n = input.len();
-        debug_assert!(n <= QUANTUM);
+    /// Один такт: моно-вход, стерео-выход.
+    pub fn process(&mut self, input: &[f32; QUANTUM], out: &mut Stereo) {
         if input.iter().all(|&v| v == 0.0) {
-            self.quiet = self.quiet.saturating_add(n);
+            self.quiet = self.quiet.saturating_add(QUANTUM);
         } else {
             self.quiet = 0;
             self.asleep = false;
         }
+        *out = [[0.0; QUANTUM]; 2];
         if self.asleep {
-            out_l.fill(0.0);
-            out_r.fill(0.0);
             return;
         }
-
-        // вход — в кольцо; предзадержанный сигнал и ранние отражения — из кольца
-        let rmask = self.ring.len() - 1;
-        for (i, &x) in input.iter().enumerate() {
-            self.ring[(self.w + i) & rmask] = x;
-        }
-        let mut pre = [0.0f32; QUANTUM];
-        let mut er_l = [0.0f32; QUANTUM];
-        let mut er_r = [0.0f32; QUANTUM];
-        self.read_pre(n, &mut pre[..n], &mut er_l[..n], &mut er_r[..n]);
-
-        // диффузор: каждый канал получает вход, дальше ступени (задержка и знак канала, Адамар);
-        // нормировка Адамара 1/4 на ступень — в знаке канала
-        let mut v = [[0.0f32; QUANTUM]; N];
-        for ch in v.iter_mut() {
-            for (y, &x) in ch[..n].iter_mut().zip(&pre[..n]) {
-                *y = 0.25 * x;
+        let from = self.toll;
+        if self.loss != self.loss_target {
+            for (v, t) in self.loss.iter_mut().zip(self.loss_target) {
+                *v = t + (*v - t) * self.a;
+                if (*v - t).abs() < 1e-6 * t.max(1.0) {
+                    *v = t;
+                }
             }
+            self.toll = self.charge();
         }
+        let to = self.toll;
+
+        // путь до первых отражений
+        self.input.write(self.w, input);
+        let mut x = [0.0f32; QUANTUM];
+        self.read_input(&mut x, from.level, to.level);
+        dull(&mut x, &mut self.before, from.dull, to.dull);
+
+        // диффузор: вход делится на 16 каналов поровну
+        let mut v = [x.map(|x| 0.25 * x); N];
         for step in &mut self.steps {
-            let mask = step.len - 1;
             for (c, ch) in v.iter_mut().enumerate() {
-                let ring = &mut step.rings[c * step.len..(c + 1) * step.len];
-                for (i, &x) in ch[..n].iter().enumerate() {
-                    ring[(self.w + i) & mask] = x;
+                let ring = &mut step.rings[c];
+                ring.write(self.w, ch);
+                *ch = ring.read(self.w, step.delay[c]).map(|x| step.flip[c] * x);
+            }
+            hadamard(&mut v);
+        }
+
+        // линии: прочитать концы, взять плату за проход, смешать и записать вместе со входом
+        let mut y = [[0.0f32; N]; QUANTUM];
+        for (c, line) in self.lines.iter().enumerate() {
+            for (frame, x) in y.iter_mut().zip(line.read(self.w, self.delay[c])) {
+                frame[c] = *x;
+            }
+        }
+        let share = 1.0 / QUANTUM as f32;
+        let (mut p, mut g) = (from.pole, from.pass);
+        let dp: [f32; N] = std::array::from_fn(|c| (to.pole[c] - from.pole[c]) * share);
+        let dg: [f32; N] = std::array::from_fn(|c| (to.pass[c] - from.pass[c]) * share);
+        for frame in y.iter_mut() {
+            for last in &mut self.stages {
+                for c in 0..N {
+                    last[c] = frame[c] + p[c] * (last[c] - frame[c]);
                 }
-                let back = self.w.wrapping_sub(step.delay[c]);
-                let k = 0.25 * step.flip[c];
-                for (i, y) in ch[..n].iter_mut().enumerate() {
-                    *y = ring[back.wrapping_add(i) & mask] * k;
+                *frame = *last;
+            }
+            for c in 0..N {
+                frame[c] *= g[c];
+                p[c] += dp[c];
+                g[c] += dg[c];
+            }
+        }
+        let mut back = [[0.0f32; QUANTUM]; N];
+        for (c, ch) in back.iter_mut().enumerate() {
+            for (x, frame) in ch.iter_mut().zip(&y) {
+                *x = frame[c];
+            }
+        }
+        hadamard(&mut back);
+        for ((line, ch), v) in self.lines.iter_mut().zip(&mut back).zip(&v) {
+            for (y, x) in ch.iter_mut().zip(v) {
+                *y += x;
+            }
+            line.write(self.w, ch);
+        }
+
+        // отводы: чем дальше отвод, тем больше звеньев НЧ у него на пути
+        for (side, out) in out.iter_mut().enumerate() {
+            let mut depth = WALLS - 1;
+            for (k, tap) in self.taps[side].iter().enumerate() {
+                while depth > tap.walls {
+                    dull(out, &mut self.walls[side][depth], from.wall, to.wall);
+                    depth -= 1;
                 }
+                let sound = self.lines[tap.line].read(self.w, tap.age);
+                add(out, sound, from.taps[side][k], to.taps[side][k]);
             }
-            hadamard_block(&mut v, n);
+            while depth > 0 {
+                dull(out, &mut self.walls[side][depth], from.wall, to.wall);
+                depth -= 1;
+            }
         }
+        self.w = self.w.wrapping_add(QUANTUM);
 
-        // сеть: читаем линии (с качанием длины), затухание, Адамар, плюс вход, пишем обратно
-        let lmask = self.line_len - 1;
-        let mut y = [[0.0f32; QUANTUM]; N];
-        for (c, yc) in y.iter_mut().enumerate() {
-            let m0 = self.lfo_depth * self.lfo_phase[c].sin();
-            self.lfo_phase[c] = (self.lfo_phase[c] + self.lfo_step[c] * n as f64) % (2.0 * PI);
-            let dm = (self.lfo_depth * self.lfo_phase[c].sin() - m0) / n as f64;
-            let line = &self.lines[c * self.line_len..(c + 1) * self.line_len];
-            // задержка — целая часть линии плюс качание: дробь считается от малого числа
-            let (m0, dm) = (m0 as f32, dm as f32);
-            let back = (self.w).wrapping_sub(self.delay[c]);
-            for (i, out) in yc[..n].iter_mut().enumerate() {
-                let m = m0 + dm * i as f32;
-                let whole = m.floor();
-                let t = m - whole;
-                // отсчёты возраста a−1, a, a+1, a+2: кубическая интерполяция Эрмита
-                let at = back.wrapping_add(i).wrapping_sub(whole as isize as usize);
-                let p = |k: usize| line[at.wrapping_sub(k).wrapping_add(1) & lmask];
-                let (xm1, x0, x1, x2) = (p(0), p(1), p(2), p(3));
-                let c1 = 0.5 * (x1 - xm1);
-                let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
-                let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
-                *out = ((c3 * t + c2) * t + c1) * t + x0;
-            }
-            self.absorb[c].run(&mut yc[..n], self.coef_step);
-        }
-        hadamard_block(&mut y, n);
-        out_l.fill(0.0);
-        out_r.fill(0.0);
-        for c in 0..N {
-            let line = &mut self.lines[c * self.line_len..(c + 1) * self.line_len];
-            let (yc, vc) = (&y[c][..n], &v[c][..n]);
-            for i in 0..n {
-                line[(self.w + i) & lmask] = yc[i] + vc[i];
-            }
-            let sign = self.out_sign[c] * self.late_gain;
-            let dsign = sign * self.direct;
-            let out = if c % 2 == 0 { &mut *out_l } else { &mut *out_r };
-            for i in 0..n {
-                out[i] += sign * yc[i] + dsign * vc[i];
+        let near = self.shape.blend;
+        if near > 0.0 {
+            let own = (1.0 - near * near).sqrt();
+            let [l, r] = out;
+            for (l, r) in l.iter_mut().zip(r) {
+                (*l, *r) = (own * *l + near * *r, own * *r + near * *l);
             }
         }
-        let er0 = self.er_gain;
-        let der = (self.er_target - er0) / n as f32;
-        for i in 0..n {
-            let er = er0 + der * i as f32;
-            out_l[i] += er * er_l[i];
-            out_r[i] += er * er_r[i];
-        }
-        self.er_gain = self.er_target;
-        self.w = self.w.wrapping_add(n);
+        self.bass.run(out);
+        self.hp.run(out);
+        self.lp.run(out);
 
-        self.hp.run(out_l, out_r);
-        self.lp.run(out_l, out_r);
-
-        let loud = out_l.iter().chain(out_r.iter()).any(|v| v.abs() > FLOOR);
+        let loud = out.iter().flatten().any(|v| v.abs() > FLOOR);
         if !loud && self.quiet > self.tail_hold() {
             // хвост кончился: обнулить всё и спать до нового звука
             self.clear();
@@ -695,88 +676,42 @@ impl Space {
         }
     }
 
-    /// Предзадержанный сигнал и ранние отражения; во время перехода к новой предзадержке —
-    /// смесь старой и новой по плавной ступеньке.
-    fn read_pre(&mut self, n: usize, pre: &mut [f32], er_l: &mut [f32], er_r: &mut [f32]) {
-        match self.pre_next {
-            None => self.tap(self.pre, None, pre, er_l, er_r),
-            Some((next, done)) => {
-                let mut ramp = [0.0f32; QUANTUM];
-                for (i, r) in ramp[..n].iter_mut().enumerate() {
-                    let p = ((done + i) as f32 / PRE_FADE as f32).min(1.0);
-                    *r = p * p * (3.0 - 2.0 * p);
-                }
-                let mut keep = [0.0f32; QUANTUM];
-                for (k, r) in keep[..n].iter_mut().zip(&ramp[..n]) {
-                    *k = 1.0 - r;
-                }
-                self.tap(self.pre, Some(&keep[..n]), pre, er_l, er_r);
-                self.tap(next, Some(&ramp[..n]), pre, er_l, er_r);
-                let done = done + n;
-                if done >= PRE_FADE {
-                    self.pre = next;
-                    self.pre_next = (self.pre_target != next).then_some((self.pre_target, 0));
-                } else {
-                    self.pre_next = Some((next, done));
-                }
-            }
-        }
-    }
-
-    /// Прибавить вход с задержкой `delay` и ранние отражения от него, с весом по кадрам.
-    fn tap(&self, delay: usize, weight: Option<&[f32]>, pre: &mut [f32], l: &mut [f32], r: &mut [f32]) {
-        let rmask = self.ring.len() - 1;
-        let back = self.w.wrapping_sub(delay);
-        let mut x = [0.0f32; QUANTUM];
-        let x = &mut x[..pre.len()];
-        for (i, v) in x.iter_mut().enumerate() {
-            *v = self.ring[back.wrapping_add(i) & rmask];
-        }
-        if let Some(w) = weight {
-            for (v, k) in x.iter_mut().zip(w) {
-                *v *= k;
-            }
-        }
-        for (p, v) in pre.iter_mut().zip(x.iter()) {
-            *p += v;
-        }
-        for (side, out) in [(0, l), (1, r)] {
-            for &(d, g) in &self.er[side] {
-                let from = back.wrapping_sub(d);
-                match weight {
-                    None => {
-                        for (i, o) in out.iter_mut().enumerate() {
-                            *o += g * self.ring[from.wrapping_add(i) & rmask];
-                        }
-                    }
-                    Some(w) => {
-                        for (i, o) in out.iter_mut().enumerate() {
-                            *o += g * w[i] * self.ring[from.wrapping_add(i) & rmask];
-                        }
-                    }
-                }
-            }
+    /// Вход с предзадержкой и усилением, которое за такт проходит от `from` до `to`. Во время
+    /// перехода к новой предзадержке — смесь прежней и новой по плавной ступеньке.
+    fn read_input(&mut self, x: &mut [f32; QUANTUM], from: f32, to: f32) {
+        let old = self.input.read(self.w, self.pre);
+        let Some((next, done)) = self.pre_next else {
+            add(x, old, from, to);
+            return;
+        };
+        let new = self.input.read(self.w, next);
+        let mixed: [f32; QUANTUM] = std::array::from_fn(|i| {
+            let p = ((done + i) as f32 / PRE_FADE as f32).min(1.0);
+            old[i] + p * p * (3.0 - 2.0 * p) * (new[i] - old[i])
+        });
+        add(x, &mixed, from, to);
+        let done = done + QUANTUM;
+        if done >= PRE_FADE {
+            self.pre = next;
+            self.pre_next = (self.pre_target != next).then_some((self.pre_target, 0));
+        } else {
+            self.pre_next = Some((next, done));
         }
     }
 }
 
-/// Адамар на 16 каналах блока, без нормировки (её несут усиления до него).
+/// Адамар на 16 каналах такта, без нормировки: её несут усиления до него.
 #[inline]
-fn hadamard_block(v: &mut [[f32; QUANTUM]; N], n: usize) {
+fn hadamard(v: &mut [[f32; QUANTUM]; N]) {
     let mut h = 1;
     while h < N {
-        let mut i = 0;
-        while i < N {
+        for i in (0..N).step_by(2 * h) {
             for j in i..i + h {
                 let (lo, hi) = v.split_at_mut(j + h);
-                let (a, b) = (&mut lo[j][..n], &mut hi[0][..n]);
-                for (x, y) in a.iter_mut().zip(b.iter_mut()) {
-                    let (p, q) = (*x, *y);
-                    *x = p + q;
-                    *y = p - q;
+                for (x, y) in lo[j].iter_mut().zip(&mut hi[0]) {
+                    (*x, *y) = (*x + *y, *x - *y);
                 }
             }
-            i += 2 * h;
         }
         h *= 2;
     }
@@ -786,133 +721,116 @@ fn hadamard_block(v: &mut [[f32; QUANTUM]; N], n: usize) {
 mod tests {
     use super::*;
 
+    const SR: f64 = 48_000.0;
+
     fn spec(decay: f64) -> SpaceSpec {
         SpaceSpec {
             decay,
-            low_decay: decay,
             high_decay: decay,
             lowpass: 22_050.0,
-            highpass: 20.0,
+            highpass: 0.0,
             predelay: 0.0,
+            bass: None,
+            low_decay: None,
         }
     }
 
-    #[test]
-    fn hadamard_keeps_energy_up_to_its_scale() {
-        // без нормировки: энергия ×16 (нормировку 1/4 несут усиления до преобразования)
-        let mut v = [[0.0f32; QUANTUM]; N];
-        for (c, ch) in v.iter_mut().enumerate() {
-            for (i, x) in ch.iter_mut().enumerate() {
-                *x = ((c * 7 + i) as f32 * 0.37).sin();
-            }
-        }
-        let energy = |v: &[[f32; QUANTUM]; N], i: usize| v.iter().map(|ch| ch[i] * ch[i]).sum::<f32>();
-        let before: Vec<f32> = (0..QUANTUM).map(|i| energy(&v, i)).collect();
-        hadamard_block(&mut v, QUANTUM);
-        for (i, b) in before.iter().enumerate() {
-            assert!((energy(&v, i) - 16.0 * b).abs() < 1e-4 * b, "кадр {i}");
-        }
-    }
-
-    #[test]
-    fn shelves_hit_their_gains() {
-        let k = (PI * 300.0 / 48_000.0).tan();
-        let resp = |c: [f32; 3], z: f64| {
-            // z = ±1: нуль и Найквист
-            (c[0] as f64 + c[1] as f64 * z) / (1.0 + c[2] as f64 * z)
-        };
-        let lo = shelf(k, 0.5, true);
-        assert!((resp(lo, 1.0) - 0.5).abs() < 1e-6 && (resp(lo, -1.0) - 1.0).abs() < 1e-6);
-        let hi = shelf(k, 0.25, false);
-        assert!((resp(hi, 1.0) - 1.0).abs() < 1e-6 && (resp(hi, -1.0) - 0.25).abs() < 1e-6);
-    }
-
-    #[test]
-    fn lines_are_distinct_primes_and_long_enough() {
-        for decay in [0.1, 0.3, 1.0, 2.4, 8.0] {
-            let s = Space::new(SpaceKind::Hall, spec(decay), 48_000.0);
-            for (c, &d) in s.delay.iter().enumerate() {
-                assert!(is_prime(d));
-                assert!(!s.delay[..c].contains(&d));
-                // линия длиннее такта и качания: блок читает только то, что записано раньше
-                assert!(d as f64 - s.lfo_depth - 2.0 > QUANTUM as f64, "{decay}: {d}");
-            }
-        }
-    }
-
-    #[test]
-    fn same_size_allows_small_moves_only() {
-        let a = spec(2.4);
-        assert!(a.same_size(&spec(3.0)));
-        assert!(a.same_size(&spec(1.6)));
-        assert!(!a.same_size(&spec(0.5)));
-        // размер дальше 1,2 не растёт: длинные залы строятся одним размером
-        assert!(a.same_size(&spec(8.0)));
-        assert!(spec(8.0).same_size(&spec(20.0)));
-    }
-
-    const SR: f64 = 48_000.0;
-
-    /// Выход реверба на сигнал `x` (дополняется тишиной до `seconds`).
-    fn render(kind: SpaceKind, spec: SpaceSpec, x: &[f32], seconds: f64) -> (Vec<f32>, Vec<f32>) {
+    /// Выход реверба на сигнал `x` (дальше тишина) длиной `seconds`.
+    fn render(kind: SpaceKind, spec: SpaceSpec, x: &[f32], seconds: f64) -> [Vec<f32>; 2] {
         let mut s = Space::new(kind, spec, SR);
-        let frames = (seconds * SR) as usize;
-        let (mut l, mut r) = (Vec::with_capacity(frames), Vec::with_capacity(frames));
-        let (mut a, mut b) = ([0.0f32; QUANTUM], [0.0f32; QUANTUM]);
-        let mut block = [0.0f32; QUANTUM];
-        while l.len() < frames {
-            let at = l.len();
-            for (i, v) in block.iter_mut().enumerate() {
-                *v = x.get(at + i).copied().unwrap_or(0.0);
+        let mut y = [Vec::new(), Vec::new()];
+        let mut out = [[0.0; QUANTUM]; 2];
+        while y[0].len() < (seconds * SR) as usize {
+            let at = y[0].len();
+            let block = std::array::from_fn(|i| x.get(at + i).copied().unwrap_or(0.0));
+            s.process(&block, &mut out);
+            for (y, out) in y.iter_mut().zip(&out) {
+                y.extend(out);
             }
-            s.process(&block, &mut a, &mut b);
-            l.extend_from_slice(&a);
-            r.extend_from_slice(&b);
         }
-        (l, r)
+        y
     }
 
-    fn impulse(kind: SpaceKind, spec: SpaceSpec, seconds: f64) -> (Vec<f32>, Vec<f32>) {
-        render(kind, spec, &[1.0], seconds)
-    }
-
-    /// Полоса в октаву вокруг `hz`: полосовой биквад (RBJ, Q 1,41).
+    /// Полоса в октаву вокруг `hz`: два полосовых биквада (RBJ) подряд.
     fn band(y: &[f32], hz: f64) -> Vec<f32> {
         let w = 2.0 * PI * hz / SR;
-        let alpha = w.sin() / (2.0 * 1.41);
+        let alpha = w.sin() / (2.0 * 1.2);
         let (b0, a0, a1, a2) = (alpha, 1.0 + alpha, -2.0 * w.cos(), 1.0 - alpha);
-        let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        y.iter()
-            .map(|&x| {
-                let x = x as f64;
+        let mut y = y.to_vec();
+        for _ in 0..2 {
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for v in &mut y {
+                let x = *v as f64;
                 let o = (b0 * x - b0 * x2 - a1 * y1 - a2 * y2) / a0;
                 (x2, x1, y2, y1) = (x1, x, y1, o);
-                o as f32
-            })
-            .collect()
+                *v = o as f32;
+            }
+        }
+        y
+    }
+
+    fn energy(y: &[f32]) -> f64 {
+        y.iter().map(|&v| (v as f64).powi(2)).sum()
+    }
+
+    /// Громкость отклика против самого импульса в октаве `hz`, дБ, по обеим сторонам.
+    fn level(y: &[Vec<f32>; 2], hz: f64) -> f64 {
+        let mut dry = vec![0.0; 48_000];
+        dry[0] = 1.0;
+        let both = energy(&band(&y[0], hz)) + energy(&band(&y[1], hz));
+        10.0 * (both / 2.0 / energy(&band(&dry, hz))).log10()
     }
 
     /// Время спада на 60 дБ по кривой Шрёдера: прямая по участку −5…−25 дБ, секунды.
     fn t20(y: &[f32]) -> f64 {
-        let mut edc = vec![0.0f64; y.len() + 1];
+        let mut left = vec![0.0f64; y.len() + 1];
         for i in (0..y.len()).rev() {
-            edc[i] = edc[i + 1] + (y[i] as f64).powi(2);
+            left[i] = left[i + 1] + (y[i] as f64).powi(2);
         }
         let at = |db: f64| {
-            let level = edc[0] * 10f64.powf(db / 10.0);
-            (0..y.len()).find(|&i| edc[i] <= level).expect("спад есть") as f64 / SR
+            let level = left[0] * 10f64.powf(db / 10.0);
+            (0..y.len()).find(|&i| left[i] <= level).expect("спад есть") as f64 / SR
         };
         3.0 * (at(-25.0) - at(-5.0))
     }
 
-    fn power(y: &[f32]) -> f64 {
-        y.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / y.len() as f64
+    fn noise(frames: usize) -> Vec<f32> {
+        let mut rng = Rng::new(77);
+        (0..frames).map(|_| (rng.next() * 2.0 - 1.0) as f32).collect()
     }
 
-    /// Равномерный шум мощности 1/3 с постоянным зерном.
-    fn noise(frames: usize) -> Vec<f32> {
-        let mut rng = Rng(77);
-        (0..frames).map(|_| (rng.next() * 2.0 - 1.0) as f32).collect()
+    /// Время на 8 кГц, когда секунда пути стоит им `extra` дБ сверх общего спада.
+    fn dulled(decay: f64, extra: f64) -> SpaceSpec {
+        SpaceSpec {
+            high_decay: 60.0 / (60.0 / decay + extra),
+            ..spec(decay)
+        }
+    }
+
+    #[test]
+    fn sounds_like_the_real_mixer() {
+        // настоящий Ui24R: громкость реверба против прямого звука по октавам 500 Гц … 8 кГц, дБ.
+        // Зал при TIME 0, 0,5 и 1 и при HF 0, 0,4 и 1; комната при TIME 0,5 и HF 0,4 и 1
+        type Row = (SpaceKind, f64, f64, [f64; 5]);
+        let rows: [Row; 7] = [
+            (SpaceKind::Hall, 0.3, 72.0, [0.5, -0.7, -0.9, -1.5, -3.1]),
+            (SpaceKind::Hall, 1.55, 0.0, [1.0, 0.8, 0.7, 0.8, 0.8]),
+            (SpaceKind::Hall, 1.55, 72.0, [0.9, 0.4, -0.4, -2.1, -5.2]),
+            (SpaceKind::Hall, 1.55, 220.0, [0.2, -1.4, -3.9, -7.7, -12.4]),
+            (SpaceKind::Hall, 8.0, 72.0, [0.8, -0.1, -2.3, -5.9, -10.5]),
+            (SpaceKind::Room, 0.506, 0.0, [-0.4, 0.0, 0.1, 0.1, 0.0]),
+            (SpaceKind::Room, 0.506, 124.0, [-0.4, -0.2, -0.6, -2.1, -5.0]),
+        ];
+        for (kind, decay, extra, want) in rows {
+            let y = render(kind, dulled(decay, extra), &[1.0], (1.1 * decay).min(4.0));
+            for (hz, want) in [500.0, 1000.0, 2000.0, 4000.0, 8000.0].into_iter().zip(want) {
+                let got = level(&y, hz);
+                assert!(
+                    (got - want).abs() < 1.7,
+                    "{kind:?} {decay} с +{extra} дБ/с, {hz} Гц: {got:.1} дБ вместо {want}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -922,84 +840,90 @@ mod tests {
             (SpaceKind::Hall, 2.0),
             (SpaceKind::Room, 0.5),
         ] {
-            let (l, r) = impulse(kind, spec(decay), decay + 0.4);
-            for y in [l, r] {
-                let t = t20(&band(&y, 1000.0));
-                assert!(
-                    (t / decay - 1.0).abs() < 0.06,
-                    "{kind:?} {decay} с: на 1 кГц {t:.3} с"
-                );
+            for y in render(kind, spec(decay), &[1.0], decay + 0.4) {
+                // внизу в октаве мало резонансов, и спад там неровный
+                for (hz, near) in [(125.0, 0.15), (1000.0, 0.1), (8000.0, 0.1)] {
+                    let t = t20(&band(&y, hz));
+                    assert!(
+                        (t / decay - 1.0).abs() < near,
+                        "{kind:?} {decay} с: на {hz} Гц {t:.3} с"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn bass_and_treble_ring_their_own_time() {
-        // полки первого порядка: на 125 Гц и 8 кГц время доходит до ручки не целиком
+    fn treble_dies_by_its_own_time() {
         let s = SpaceSpec {
-            low_decay: 2.4,
             high_decay: 0.6,
-            ..spec(1.2)
+            ..spec(1.5)
         };
-        let (l, _) = impulse(SpaceKind::Hall, s, 2.8);
-        let (lo, mid, hi) = (
-            t20(&band(&l, 125.0)),
-            t20(&band(&l, 1000.0)),
-            t20(&band(&l, 8000.0)),
+        let [l, _] = render(SpaceKind::Hall, s, &[1.0], 2.0);
+        let (mid, high) = (t20(&band(&l, 500.0)), t20(&band(&l, 8000.0)));
+        assert!((mid / 1.5 - 1.0).abs() < 0.08, "500 Гц: {mid:.3} с");
+        // в октаву вокруг 8 кГц попадают и 5,7 кГц, которые живут дольше
+        assert!((0.95..1.25).contains(&(high / 0.6)), "8 кГц: {high:.3} с");
+        // дольше середин верха не живут
+        let long = SpaceSpec {
+            high_decay: 9.0,
+            ..spec(1.5)
+        };
+        assert_eq!(
+            render(SpaceKind::Hall, long, &[1.0], 0.5),
+            render(SpaceKind::Hall, spec(1.5), &[1.0], 0.5)
         );
-        assert!((1.75..=2.5).contains(&lo), "125 Гц: {lo:.3} с при ручке 2,4");
-        assert!((mid / 1.2 - 1.0).abs() < 0.08, "1 кГц: {mid:.3} с при ручке 1,2");
-        assert!((0.5..=0.7).contains(&hi), "8 кГц: {hi:.3} с при ручке 0,6");
     }
 
     #[test]
-    fn as_loud_as_the_old_hall_and_room() {
-        use crate::fx::{EffectSpec, FxProcessor};
-        let x = noise(3 * SR as usize);
-        // громкость в октаве 1 кГц, где у прежних почти нет потерь на верхах
-        let steady = |l: &[f32], r: &[f32]| {
-            let from = 2 * SR as usize;
-            let (l, r) = (band(l, 1000.0), band(r, 1000.0));
-            10.0 * ((power(&l[from..]) + power(&r[from..])) / 2.0).log10()
-        };
-        for (kind, decay, old) in [
-            (SpaceKind::Hall, 2.4, EffectSpec::DEFAULT),
-            (
-                SpaceKind::Room,
-                0.7,
-                EffectSpec::Reverb {
-                    seconds: 0.7,
-                    damp: 0.9,
-                    predelay: 0.012,
-                    dense: false,
-                },
-            ),
-        ] {
-            let (l, r) = render(kind, spec(decay), &x, 3.0);
-            let mut fx = FxProcessor::new(old, SR);
-            let (mut ol, mut or) = (vec![0.0f32; x.len()], vec![0.0f32; x.len()]);
-            for ((xb, lb), rb) in x
-                .chunks(QUANTUM)
-                .zip(ol.chunks_mut(QUANTUM))
-                .zip(or.chunks_mut(QUANTUM))
-            {
-                fx.process(xb, lb, rb);
-            }
-            let (new, was) = (steady(&l, &r), steady(&ol, &or));
-            assert!(
-                (new - was).abs() < 1.0,
-                "{kind:?}: {new:.2} дБ против прежних {was:.2}"
-            );
+    fn steady_tone_stays_steady() {
+        // качания нет: ровный тон в хвосте ровный
+        let x: Vec<f32> = (0..3 * SR as usize)
+            .map(|i| (0.3 * (2.0 * PI * 750.0 * i as f64 / SR).sin()) as f32)
+            .collect();
+        let [l, _] = render(SpaceKind::Hall, spec(0.5), &x, 3.0);
+        let parts: Vec<f64> = l[2 * SR as usize..].chunks(4800).map(energy).collect();
+        let (lo, hi) = parts
+            .iter()
+            .fold((f64::MAX, 0.0f64), |(a, b), &v| (a.min(v), b.max(v)));
+        assert!(10.0 * (hi / lo).log10() < 0.01, "{lo} … {hi}");
+    }
+
+    #[test]
+    fn sides_differ_in_the_hall_and_resemble_in_the_room() {
+        for (kind, from, to) in [(SpaceKind::Hall, -0.1, 0.1), (SpaceKind::Room, 0.1, 0.35)] {
+            let [l, r] = render(kind, spec(0.8), &[1.0], 1.0);
+            let dot: f64 = l.iter().zip(&r).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let alike = dot / (energy(&l) * energy(&r)).sqrt();
+            assert!((from..to).contains(&alike), "{kind:?}: связь сторон {alike:.3}");
+            let tilt = 10.0 * (energy(&l) / energy(&r)).log10();
+            assert!(tilt.abs() < 0.5, "{kind:?}: левая громче правой на {tilt:.2} дБ");
         }
     }
 
     #[test]
-    fn left_and_right_tails_differ() {
-        let (l, r) = impulse(SpaceKind::Hall, spec(1.5), 1.1);
-        let (a, b) = (&l[2400..], &r[2400..]);
-        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
-        let corr = dot / (power(a) * power(b)).sqrt() / a.len() as f64;
-        assert!(corr.abs() < 0.1, "корреляция левого и правого {corr:.3}");
+    fn bass_lifts_the_lows_only() {
+        let lifted = |s: SpaceSpec| {
+            let (a, b) = (
+                render(SpaceKind::Hall, s, &[1.0], 1.5),
+                render(SpaceKind::Hall, spec(1.5), &[1.0], 1.5),
+            );
+            [125.0, 4000.0].map(|hz| level(&a, hz) - level(&b, hz))
+        };
+        for bass in [6.0, -6.0] {
+            let [low, high] = lifted(SpaceSpec {
+                bass: Some(bass),
+                ..spec(1.5)
+            });
+            assert!((low - bass).abs() < 0.5, "125 Гц: {low}");
+            assert!(high.abs() < 0.3, "4 кГц: {high}");
+        }
+        // прежнее приложение шлёт время на низах: вдвое дольше — на 3 дБ громче
+        let [low, _] = lifted(SpaceSpec {
+            low_decay: Some(3.0),
+            ..spec(1.5)
+        });
+        assert!((low - 3.0).abs() < 0.3, "{low}");
     }
 
     #[test]
@@ -1008,46 +932,86 @@ mod tests {
             predelay: 0.05,
             ..spec(1.0)
         };
-        let (l, r) = impulse(SpaceKind::Hall, s, 0.2);
+        let y = render(SpaceKind::Hall, s, &[1.0], 0.2);
         let start = (0.05 * SR) as usize;
         assert!(
-            l[..start].iter().chain(&r[..start]).all(|&v| v == 0.0),
-            "до предзадержки тишина"
+            y.iter().all(|y| y[..start].iter().all(|&v| v == 0.0)),
+            "до неё тишина"
         );
         assert!(
-            power(&l[start..start + 480]) > 1e-9,
-            "через 10 мс после предзадержки звук есть"
+            energy(&y[0][start..start + 480]) > 1e-6,
+            "через 10 мс после неё звук есть"
         );
     }
 
     #[test]
+    fn lines_are_distinct_primes_and_long_enough() {
+        for kind in [SpaceKind::Hall, SpaceKind::Room] {
+            for rate in [8_000.0, 44_100.0, 48_000.0, 96_000.0] {
+                let s = Space::new(kind, spec(1.0), rate);
+                for (c, &d) in s.delay.iter().enumerate() {
+                    assert!(is_prime(d) && !s.delay[..c].contains(&d));
+                    // такт читает из линии только то, что записано до него
+                    assert!(d > QUANTUM, "{kind:?} {rate}: {d}");
+                    assert!(s.taps.iter().flatten().all(|t| t.age < s.delay[t.line]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hadamard_keeps_energy_up_to_its_scale() {
+        // без нормировки: энергия ×16 (нормировку 1/4 несут усиления до преобразования)
+        let mut v: [[f32; QUANTUM]; N] =
+            std::array::from_fn(|c| std::array::from_fn(|i| ((c * 7 + i) as f32 * 0.37).sin()));
+        let sum = |v: &[[f32; QUANTUM]; N], i: usize| v.iter().map(|ch| ch[i] * ch[i]).sum::<f32>();
+        let before: Vec<f32> = (0..QUANTUM).map(|i| sum(&v, i)).collect();
+        hadamard(&mut v);
+        for (i, b) in before.iter().enumerate() {
+            assert!((sum(&v, i) - 16.0 * b).abs() < 1e-4 * b, "кадр {i}");
+        }
+    }
+
+    #[test]
+    fn ring_reads_any_place_in_one_piece() {
+        let mut ring = Ring::new(500);
+        for q in 0..20 {
+            ring.write(q * QUANTUM, &std::array::from_fn(|i| (q * QUANTUM + i) as f32));
+        }
+        let w = 19 * QUANTUM;
+        for delay in [0, 1, 127, 128, 333, 500] {
+            let from = (w - delay) as f32;
+            let want: [f32; QUANTUM] = std::array::from_fn(|i| from + i as f32);
+            assert_eq!(ring.read(w, delay), &want, "{delay}");
+        }
+    }
+
+    #[test]
     fn knobs_turn_without_clicks() {
-        // ровный тон 220 Гц; на секунде 1 крутим время, верха, LPF и предзадержку. Щелчок — это
-        // скачок второй разности выхода (у чистого тона она мала: (2π·220/48000)² от размаха)
+        // ровный тон 220 Гц; на секунде 1 крутим все ручки. Щелчок — это скачок второй разности
+        // выхода (у чистого тона она мала: (2π·220/48000)² от размаха)
         let mut s = Space::new(SpaceKind::Hall, spec(1.5), SR);
-        let tone: Vec<f32> = (0..(1.4 * SR) as usize)
-            .map(|i| 0.5 * (2.0 * PI * 220.0 * i as f64 / SR).sin() as f32)
-            .collect();
+        let turn = 375 * QUANTUM;
         let (mut l, mut r) = (Vec::new(), Vec::new());
-        let (mut a, mut b) = ([0.0f32; QUANTUM], [0.0f32; QUANTUM]);
-        for (q, x) in tone.chunks(QUANTUM).enumerate() {
-            if q * QUANTUM == 375 * QUANTUM {
+        let mut out = [[0.0f32; QUANTUM]; 2];
+        for at in (0..525 * QUANTUM).step_by(QUANTUM) {
+            if at == turn {
                 s.tweak(SpaceSpec {
                     decay: 2.2,
-                    low_decay: 2.2,
                     high_decay: 0.8,
                     lowpass: 6000.0,
                     highpass: 120.0,
                     predelay: 0.04,
+                    bass: Some(4.0),
+                    low_decay: None,
                 });
             }
-            let n = x.len();
-            s.process(x, &mut a[..n], &mut b[..n]);
-            l.extend_from_slice(&a[..n]);
-            r.extend_from_slice(&b[..n]);
+            let x = std::array::from_fn(|i| 0.5 * (2.0 * PI * 220.0 * (at + i) as f64 / SR).sin() as f32);
+            s.process(&x, &mut out);
+            l.extend_from_slice(&out[0]);
+            r.extend_from_slice(&out[1]);
         }
-        // вторая разность к размаху в окнах по 50 мс: у тона 220 Гц около (2π·220/48000)² ≈ 8e-4;
-        // щелчок дал бы скачок отношения
+        // вторая разность к размаху в окнах по 50 мс: щелчок дал бы скачок отношения
         let jerk = |y: &[f32], from: usize| {
             let w = &y[from - 2..from + 2400];
             let d2 = w
@@ -1056,7 +1020,6 @@ mod tests {
                 .fold(0.0f32, f32::max);
             d2 / w.iter().fold(0.0f32, |m, v| m.max(v.abs()))
         };
-        let turn = 375 * QUANTUM;
         for y in [&l, &r] {
             let before = (1..=10).map(|k| jerk(y, turn - k * 2400)).fold(0.0f32, f32::max);
             for k in 0..6 {
@@ -1070,50 +1033,64 @@ mod tests {
     }
 
     #[test]
+    fn time_turned_down_shortens_the_ringing_tail() {
+        let mut s = Space::new(SpaceKind::Hall, spec(8.0), SR);
+        let mut out = [[0.0f32; QUANTUM]; 2];
+        let mut x = [0.0f32; QUANTUM];
+        x[0] = 1.0;
+        let mut levels = Vec::new();
+        for q in 0..375 {
+            if q == 188 {
+                s.tweak(spec(0.3));
+            }
+            s.process(&x, &mut out);
+            x[0] = 0.0;
+            levels.push(energy(&out[0]) + energy(&out[1]));
+        }
+        let near = |q: usize| levels[q - 20..q].iter().sum::<f64>();
+        let drop = 10.0 * (near(188) / near(375)).log10();
+        // за полсекунды при времени 0,3 с — около 90 дБ
+        assert!((70.0..110.0).contains(&drop), "{drop}");
+    }
+
+    #[test]
     fn extreme_knobs_stay_stable() {
         // самые долгие и самые разные времена: хвост гаснет, чисел не теряем
-        for (decay, low, high) in [
-            (20.0, 40.0, 40.0),
-            (0.05, 40.0, 40.0),
-            (20.0, 0.05, 0.05),
-            (0.05, 0.05, 0.05),
-        ] {
+        for (decay, high) in [(20.0, 40.0), (0.05, 40.0), (20.0, 0.05), (0.05, 0.05)] {
             let s = SpaceSpec {
-                low_decay: low,
                 high_decay: high,
+                bass: Some(24.0),
                 ..spec(decay)
             };
-            let x = noise(SR as usize / 2);
-            let (l, _) = render(SpaceKind::Hall, s, &x, 3.0);
-            assert!(
-                l.iter().all(|v| v.is_finite() && v.abs() < 8.0),
-                "{decay} {low} {high}"
-            );
-            let early = power(&l[SR as usize..(1.5 * SR) as usize]);
-            let late = power(&l[(2.5 * SR) as usize..]);
-            assert!(late <= early, "{decay} {low} {high}: хвост не растёт");
+            for kind in [SpaceKind::Hall, SpaceKind::Room] {
+                let [l, _] = render(kind, s, &noise(SR as usize / 2), 3.0);
+                assert!(l.iter().all(|v| v.is_finite() && v.abs() < 8.0), "{decay} {high}");
+                let early = energy(&l[SR as usize..(1.5 * SR) as usize]);
+                let late = energy(&l[(2.5 * SR) as usize..]);
+                assert!(late <= early, "{decay} {high}: хвост не растёт");
+            }
         }
     }
 
     #[test]
     fn falls_asleep_after_the_tail_and_wakes_up() {
-        let mut s = Space::new(SpaceKind::Room, spec(0.3), 48_000.0);
+        let mut s = Space::new(SpaceKind::Room, spec(0.3), SR);
         let mut x = [0.0f32; QUANTUM];
         x[0] = 1.0;
-        let (mut l, mut r) = ([0.0f32; QUANTUM], [0.0f32; QUANTUM]);
-        s.process(&x, &mut l, &mut r);
+        let mut out = [[0.0f32; QUANTUM]; 2];
+        s.process(&x, &mut out);
         let silence = [0.0f32; QUANTUM];
         let mut blocks = 0;
         while !s.asleep {
-            s.process(&silence, &mut l, &mut r);
+            s.process(&silence, &mut out);
             blocks += 1;
             assert!(blocks < 48_000 * 3 / QUANTUM, "хвост 0,3 с не кончился за 3 с");
         }
         // уснул на такте тише −140 дБ; дальше — точный ноль
-        assert!(l.iter().chain(r.iter()).all(|&v| v.abs() <= FLOOR));
-        s.process(&silence, &mut l, &mut r);
-        assert!(l.iter().chain(r.iter()).all(|&v| v == 0.0));
-        s.process(&x, &mut l, &mut r);
+        assert!(out.iter().flatten().all(|&v| v.abs() <= FLOOR));
+        s.process(&silence, &mut out);
+        assert_eq!(out, [[0.0; QUANTUM]; 2]);
+        s.process(&x, &mut out);
         assert!(!s.asleep);
     }
 }

@@ -5,9 +5,9 @@
 //! ```
 //!
 //! Вход: `impulse` (единичный импульс в первом кадре), `noise` (белый шум мощности 1 всё время,
-//! генератор с постоянным зерном) или путь к моно WAV. На выходе — сырые float32 подряд: левый и
-//! правый канал по кадрам. В stdout — сколько времени заняла обработка и во сколько раз быстрее
-//! реального времени.
+//! генератор с постоянным зерном) или путь к WAV. Импульс, шум и моно WAV идут в обе стороны, как
+//! канал в центре. На выходе — сырые float32 подряд: левый и правый канал по кадрам. В stdout —
+//! сколько времени заняла обработка и во сколько раз быстрее реального времени.
 
 use mixpilot_console::fx::{EffectSpec, FxProcessor};
 use mixpilot_console::QUANTUM;
@@ -24,19 +24,15 @@ fn main() {
     let seconds: f64 = args[3].parse().expect("секунды");
     let rate: f64 = args.get(5).map_or(48_000.0, |r| r.parse().expect("частота"));
     let frames = (seconds * rate).round() as usize;
-    let input: Vec<f32> = match args[2].as_str() {
-        "impulse" => {
-            let mut x = vec![0.0; frames];
-            x[0] = 1.0;
-            x
-        }
+    let mut input: Vec<[f32; 2]> = match args[2].as_str() {
+        "impulse" => vec![[1.0; 2]],
         "noise" => {
             // равномерный шум ±√3: мощность 1
             let mut seed: u32 = 2024;
             (0..frames)
                 .map(|_| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    ((seed as f64 / 4_294_967_296.0 * 2.0 - 1.0) * 3f64.sqrt()) as f32
+                    [((seed as f64 / 4_294_967_296.0 * 2.0 - 1.0) * 3f64.sqrt()) as f32; 2]
                 })
                 .collect()
         }
@@ -51,25 +47,19 @@ fn main() {
                     r.samples::<i32>().map(|v| v.unwrap() as f32 * k).collect()
                 }
             };
-            let mut x: Vec<f32> = all.chunks(ch).map(|c| c[0]).collect();
-            x.resize(frames, 0.0);
-            x
+            all.chunks(ch).map(|c| [c[0], c[1 % ch]]).collect()
         }
     };
+    input.resize(frames, [0.0; 2]);
     let mut fx = FxProcessor::new(spec, rate);
     let mut out = Vec::with_capacity(frames * 2);
-    let (mut l, mut r) = ([0.0f32; QUANTUM], [0.0f32; QUANTUM]);
+    let mut y = [[0.0f32; QUANTUM]; 2];
     let t = Instant::now();
     for block in input.chunks(QUANTUM) {
-        let n = block.len();
-        fx.process(block, &mut l[..n], &mut r[..n]);
-        if !fx.stereo() {
-            r[..n].copy_from_slice(&l[..n]);
-        }
-        for i in 0..n {
-            out.push(l[i]);
-            out.push(r[i]);
-        }
+        let frame = |i: usize| block.get(i).copied().unwrap_or([0.0; 2]);
+        let x = std::array::from_fn(|side| std::array::from_fn(|i| frame(i)[side]));
+        fx.process(&x, &mut y);
+        out.extend((0..block.len()).flat_map(|i| [y[0][i], y[1][i]]));
     }
     let spent = t.elapsed().as_secs_f64();
     let mut f = std::fs::File::create(&args[4]).expect("выход");

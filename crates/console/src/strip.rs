@@ -1,19 +1,22 @@
-//! Обработка входного канала: преамп → HPF → 4 полосы EQ → LPF → гейт → компрессор.
+//! Обработка входного канала: преамп → HPF и LPF → гейт → компрессор → 4 полосы EQ.
 //!
-//! Сначала это был перенос `ChannelProcessor` из `mixpilot-dsp.js` (страница ученика, AudioWorklet)
-//! один в один. Формы фильтров остались те же, что рисует интерфейс Ui24R (`designHP`, `designLP`,
-//! `designPeak`), а всё, что щёлкало и сжимало не так, переделано:
+//! Порядок и поведение — как у канала настоящего Ui24R (замер 22.12.2026):
 //!
-//! - ручки идут плавно: гейн, частоты, добротности и усиления полос, пороги, отношение, колено,
-//!   входное и выходное усиление компрессора — двумя ступенями сглаживания по 5 мс на каждом
-//!   отсчёте, без ступенек;
+//! - срезы стоят до динамики, полосы EQ — после неё: подъём полосы компрессор не слышит. Обход EQ
+//!   касается только полос, HPF и LPF работают всегда;
+//! - формы фильтров — те, что рисует интерфейс пульта (`designHP`, `designLP`, `designPeak`);
+//! - компрессор — [`crate::comp`]: пик по блокам в 4 отсчёта и кривая в линейной шкале;
+//! - гейт открывает каждый отсчёт выше порога; удержание и спад — у огибающей, а атака сглаживает
+//!   и открытие, и закрытие. Глубина 0 — полная тишина.
+//!
+//! Своё, не как у пульта, — ходы ручек и кнопок без щелчков:
+//!
+//! - гейн, частоты, добротности и усиления полос, пороги, отношение, входное и выходное усиление
+//!   компрессора идут двумя ступенями сглаживания по 5 мс на каждом отсчёте, без ступенек;
 //! - кнопки включаются и выключаются за 20 мс по S-образной кривой: обход EQ, HPF и LPF, гейт,
 //!   компрессор, переворот фазы (гейн проходит через ноль);
 //! - фильтры посчитаны как SVF (Simper, «trapezoidal integrated SVF»): передаточная функция та
-//!   же, что у биквада с формулами Ui24R, но коэффициенты можно менять на каждом отсчёте;
-//! - компрессор смотрит на средний квадрат сигнала за 5 мс (синус читается по пику), а атака и
-//!   восстановление сглаживают само сжатие. Поэтому на ровном сигнале он сжимает по кривой при
-//!   любых атаке и восстановлении, а басы искажает меньше.
+//!   же, что у биквада с формулами Ui24R, но коэффициенты можно менять на каждом отсчёте.
 //!
 //! Счёт идёт в `f64`, на выход канала уходит `f32`. Канал без обработки отдаёт вход бит в бит.
 //!
@@ -21,6 +24,7 @@
 //! можно посчитать заранее (цели коэффициентов фильтров, постоянные огибающих), считается в
 //! управляющем потоке ([`StripParams::settings`]); звуковой поток только идёт к целям.
 
+use crate::comp::{follow, pace, squeeze_db, Law, BLOCK};
 use crate::QUANTUM;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_10, PI};
@@ -35,10 +39,8 @@ fn max_gain_lin() -> f64 {
 pub const KNOB_TAU: f64 = 0.005;
 /// Длина плавного включения и выключения, секунды.
 pub const SWITCH_SECONDS: f64 = 0.02;
-/// Окно детектора компрессора (средний квадрат), секунды.
-pub const COMP_DETECTOR_SECONDS: f64 = 0.005;
-/// Синус со средним квадратом p имеет пик 2p: детектор читает синус по пику, как ручка порога.
-pub(crate) const SINE_PEAK_DB: f64 = 3.010_299_956_639_812;
+/// Глубина гейта, с которой закрытый гейт — уже тишина, дБ.
+const GATE_SILENCE_DB: f64 = -120.0;
 
 /// Коэффициенты биквада, нормированные на a0.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -554,6 +556,17 @@ pub(crate) fn cascade_steady<const N: usize>(filters: &mut [Filter; N], x: &mut 
     }
 }
 
+/// Пропустить такт через ряд фильтров: стоят на месте — цепочкой, иначе каждый своим ходом.
+pub(crate) fn run_filters<const N: usize>(filters: &mut [Filter; N], x: &mut [f64]) {
+    if filters.iter().all(|f| !f.active || f.steady()) {
+        cascade_steady(filters, x);
+    } else {
+        for f in filters.iter_mut() {
+            f.run(x);
+        }
+    }
+}
+
 /// Полоса EQ в единицах.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -762,17 +775,22 @@ impl StripParams {
             eq_on: !self.eq_bypass,
             gate_on: self.gate_on,
             gate_thr: db_to_lin(self.gate_thresh_db),
-            gate_depth: db_to_lin(self.gate_depth_db.min(0.0)),
-            gate_att: coef(sr, self.gate_attack_ms),
-            gate_rel: coef(sr, self.gate_release_ms),
+            gate_floor: if self.gate_depth_db <= GATE_SILENCE_DB {
+                0.0
+            } else {
+                db_to_lin(self.gate_depth_db.min(0.0))
+            },
+            // ручки времени показывают 90 % пути, постоянная экспоненты — в ln 10 раз короче
+            gate_att: 1.0 - coef(sr, self.gate_attack_ms / LN_10),
+            gate_rel: coef(sr, self.gate_release_ms / LN_10),
             gate_hold: (sr * self.gate_hold_ms / 1000.0).round().max(0.0) as u64,
             comp_on: self.comp_on,
             comp_thr_db: self.comp_thresh_db,
-            comp_slope: 1.0 / ratio - 1.0,
-            comp_att: coef(sr, self.comp_attack_ms),
-            comp_rel: coef(sr, self.comp_release_ms),
+            comp_r: 1.0 / ratio,
+            comp_att: pace(sr, self.comp_attack_ms),
+            comp_rel: pace(sr, self.comp_release_ms),
             comp_out: db_to_lin(self.comp_out_gain_db),
-            comp_knee: if self.comp_soft_knee { 12.0 } else { 0.0 },
+            comp_soft: if self.comp_soft_knee { 1.0 } else { 0.0 },
             comp_in: db_to_lin(self.comp_in_gain_db),
         }
     }
@@ -789,18 +807,21 @@ pub struct StripSettings {
     eq_on: bool,
     gate_on: bool,
     gate_thr: f64,
-    gate_depth: f64,
+    /// Множитель закрытого гейта.
+    gate_floor: f64,
+    /// Доля пути к огибающей за отсчёт.
     gate_att: f64,
+    /// Во сколько раз огибающая спадает за отсчёт.
     gate_rel: f64,
     gate_hold: u64,
     comp_on: bool,
     comp_thr_db: f64,
-    /// `1/ratio − 1`: сколько дБ убавить на каждый дБ выше порога (≤ 0).
-    comp_slope: f64,
+    /// Единица, делённая на отношение.
+    comp_r: f64,
     comp_att: f64,
     comp_rel: f64,
     comp_out: f64,
-    comp_knee: f64,
+    comp_soft: f64,
     comp_in: f64,
 }
 
@@ -811,9 +832,9 @@ pub struct StripMeter {
     pub pre: f64,
     /// Пик на выходе канала (до фейдера), дБFS.
     pub post: f64,
-    /// Пик на входе динамики (после EQ), дБFS.
+    /// Пик на входе динамики (после HPF и LPF), дБFS.
     pub din: f64,
-    /// Пик на выходе динамики, дБFS.
+    /// Пик на выходе динамики (до полос EQ), дБFS.
     pub dout: f64,
     /// Наибольшее сжатие компрессора за окно, дБ (≥ 0).
     pub gr: f64,
@@ -834,16 +855,16 @@ impl Default for StripMeter {
     }
 }
 
-/// Гейт: детектор огибающей → порог с удержанием → плавное открытие и закрытие. Кнопка включает
-/// и выключает его за 20 мс.
+/// Гейт. Кнопка включает и выключает его за 20 мс.
 #[derive(Debug, Clone, Copy)]
 struct Gate {
     on: Switch,
     active: bool,
+    /// 1, пока звук выше порога и идёт удержание; потом спадает с ручкой Release.
     env: f64,
-    env_att: f64,
-    env_rel: f64,
-    gain: f64,
+    /// Насколько гейт открыт, 0…1: догоняет огибающую с ручкой Attack в обе стороны.
+    open: f64,
+    floor: Smooth,
     hold_left: u64,
     closed: bool,
 }
@@ -853,35 +874,41 @@ impl Gate {
         Gate {
             on: Switch::new(false, sr),
             active: false,
-            env: 0.0,
-            env_att: coef(sr, 0.2),
-            env_rel: coef(sr, 30.0),
-            gain: 1.0,
+            env: 1.0,
+            open: 1.0,
+            floor: Smooth::new(1.0, sr),
             hold_left: 0,
             closed: false,
         }
     }
 
+    /// Гейт открыт: с этого он начинает, чтобы включение не съело звук.
     fn reset(&mut self) {
-        self.env = 0.0;
-        self.gain = 1.0;
+        self.env = 1.0;
+        self.open = 1.0;
         self.hold_left = 0;
         self.closed = false;
     }
 
-    fn set(&mut self, on: bool, snap: bool) {
-        if on && !self.active {
+    fn set(&mut self, s: &StripSettings, snap: bool) {
+        let starting = s.gate_on && !self.active;
+        if starting {
             self.reset();
             self.active = true;
         }
+        if snap || starting {
+            self.floor.jump(s.gate_floor);
+        } else {
+            self.floor.set(s.gate_floor);
+        }
         if snap {
-            self.on.jump(on);
-            if !on {
+            self.on.jump(s.gate_on);
+            if !s.gate_on {
                 self.active = false;
                 self.reset();
             }
         } else {
-            self.on.set(on);
+            self.on.set(s.gate_on);
         }
     }
 
@@ -889,36 +916,34 @@ impl Gate {
         if !self.active {
             return;
         }
-        let steady = self.on.steady();
-        let m_steady = self.on.value();
+        let steady = self.on.steady() && self.floor.steady();
+        let (mut m, mut floor) = (self.on.value(), self.floor.value());
         for v in x.iter_mut() {
-            let a = v.abs();
-            self.env = if a > self.env {
-                a + self.env_att * (self.env - a)
-            } else {
-                a + self.env_rel * (self.env - a)
-            };
-            let target = if self.env >= s.gate_thr {
+            if v.abs() > s.gate_thr {
+                self.env = 1.0;
                 self.hold_left = s.gate_hold;
-                1.0
             } else if self.hold_left > 0 {
                 self.hold_left -= 1;
-                1.0
             } else {
-                s.gate_depth
-            };
-            let c = if target > self.gain {
-                s.gate_att
-            } else {
-                s.gate_rel
-            };
-            self.gain = target + c * (self.gain - target);
-            self.closed = target < 1.0;
-            let m = if steady { m_steady } else { self.on.next() };
-            *v *= 1.0 + m * (self.gain - 1.0);
+                self.env *= s.gate_rel;
+            }
+            self.open += (self.env - self.open) * s.gate_att;
+            if !steady {
+                m = self.on.next();
+                floor = self.floor.next();
+            }
+            *v *= 1.0 - m * (1.0 - floor) * (1.0 - self.open);
         }
-        if self.env < 1e-200 {
+        self.closed = self.env < 1.0;
+        self.floor.settle();
+        // дошёл до конца хода — встал: дальше ни денормализованных чисел, ни множителя 0,999…
+        if !self.closed && self.open > 1.0 - 1e-12 {
+            self.open = 1.0;
+        } else if self.env < 1e-12 {
             self.env = 0.0;
+            if self.open < 1e-12 {
+                self.open = 0.0;
+            }
         }
         if self.on.off() {
             self.active = false;
@@ -927,38 +952,19 @@ impl Gate {
     }
 }
 
-/// Компрессор: детектор — средний квадрат за 5 мс (синус читается по пику), статическая кривая с
-/// коленом, атака и восстановление — на самом сжатии в дБ. Порог, отношение, колено, входное и
-/// выходное усиление идут плавно; кнопка включает и выключает его за 20 мс.
+/// Компрессор канала ([`crate::comp`]). Порог, отношение, колено, входное и выходное усиление
+/// идут плавно; кнопка включает и выключает его за 20 мс.
 #[derive(Debug, Clone, Copy)]
 struct Comp {
     on: Switch,
     active: bool,
-    /// Средний квадрат сигнала.
-    ms: f64,
-    /// Коэффициент детектора.
-    k_ms: f64,
-    /// Сжатие сейчас, дБ (≤ 0).
-    gr: f64,
+    /// Множитель сжатия в конце прошлого блока: 1 — не сжимает.
+    gain: f64,
     input: Smooth,
     output: Smooth,
     thr: Smooth,
-    slope: Smooth,
-    knee: Smooth,
-}
-
-/// Статическая кривая: сколько дБ убавить при уровне `x_db` (≤ 0).
-#[inline(always)]
-pub(crate) fn comp_curve(x_db: f64, thr: f64, slope: f64, knee: f64) -> f64 {
-    let over = x_db - thr;
-    if knee > 0.0 && over > -knee / 2.0 && over < knee / 2.0 {
-        let d = over + knee / 2.0;
-        return slope * d * d / (2.0 * knee);
-    }
-    if over <= 0.0 {
-        return 0.0;
-    }
-    slope * over
+    r: Smooth,
+    soft: Smooth,
 }
 
 impl Comp {
@@ -966,36 +972,33 @@ impl Comp {
         Comp {
             on: Switch::new(false, sr),
             active: false,
-            ms: 0.0,
-            k_ms: (-1.0 / (COMP_DETECTOR_SECONDS * sr)).exp(),
-            gr: 0.0,
+            gain: 1.0,
             input: Smooth::new(1.0, sr),
             output: Smooth::new(1.0, sr),
             thr: Smooth::new(0.0, sr),
-            slope: Smooth::new(0.0, sr),
-            knee: Smooth::new(0.0, sr),
+            r: Smooth::new(1.0, sr),
+            soft: Smooth::new(0.0, sr),
         }
     }
 
     fn set(&mut self, s: &StripSettings, snap: bool) {
         let starting = s.comp_on && !self.active;
         if starting {
-            self.ms = 0.0;
-            self.gr = 0.0;
+            self.gain = 1.0;
             self.active = true;
         }
-        if snap || starting {
-            self.input.jump(s.comp_in);
-            self.output.jump(s.comp_out);
-            self.thr.jump(s.comp_thr_db);
-            self.slope.jump(s.comp_slope);
-            self.knee.jump(s.comp_knee);
-        } else {
-            self.input.set(s.comp_in);
-            self.output.set(s.comp_out);
-            self.thr.set(s.comp_thr_db);
-            self.slope.set(s.comp_slope);
-            self.knee.set(s.comp_knee);
+        for (knob, to) in [
+            (&mut self.input, s.comp_in),
+            (&mut self.output, s.comp_out),
+            (&mut self.thr, s.comp_thr_db),
+            (&mut self.r, s.comp_r),
+            (&mut self.soft, s.comp_soft),
+        ] {
+            if snap || starting {
+                knob.jump(to);
+            } else {
+                knob.set(to);
+            }
         }
         if snap {
             self.on.jump(s.comp_on);
@@ -1007,116 +1010,86 @@ impl Comp {
         }
     }
 
+    fn law(&self) -> Law {
+        Law::new(self.thr.value(), self.r.value(), self.soft.value())
+    }
+
     /// Возвращает наибольшее сжатие за такт, дБ (≥ 0).
     fn run(&mut self, s: &StripSettings, x: &mut [f64]) -> f64 {
         if !self.active {
             return 0.0;
         }
-        let gr_max = if self.input.steady()
-            && self.output.steady()
-            && self.thr.steady()
-            && self.slope.steady()
-            && self.knee.steady()
-            && self.on.steady()
-        {
+        let steady = [&self.input, &self.output, &self.thr, &self.r, &self.soft]
+            .iter()
+            .all(|k| k.steady());
+        let least = if steady && self.on.steady() {
             self.run_steady(s, x)
         } else {
             self.run_moving(s, x)
         };
-        if self.ms < 1e-30 {
-            self.ms = 0.0;
-        }
-        // меньше миллионной доли дБ — уже не сжатие (шаг к нулю тише −139 дБ)
-        if self.gr.abs() < 1e-6 {
-            self.gr = 0.0;
-        }
         if self.on.off() {
             self.active = false;
         }
-        gr_max
+        squeeze_db(least)
     }
 
-    /// Ручки стоят: те же формулы с постоянными. Пока средний квадрат ниже начала кривой, сжатия
-    /// не будет, и логарифм не нужен.
+    /// Ручки стоят. Возвращает наименьший множитель сжатия за такт.
     fn run_steady(&mut self, s: &StripSettings, x: &mut [f64]) -> f64 {
-        let (gi, thr, slope, knee) = (
-            self.input.value(),
-            self.thr.value(),
-            self.slope.value(),
-            self.knee.value(),
-        );
+        let gi = self.input.value();
         let g0 = gi * self.output.value();
         let m = self.on.value();
-        let start = if knee > 0.0 { thr - knee / 2.0 } else { thr };
-        let ms_quiet = 10f64.powf((start - SINE_PEAK_DB) / 10.0);
-        let mut gr_max = 0.0f64;
-        let (k_ms, att, rel) = (self.k_ms, s.comp_att, s.comp_rel);
-        for v in x.iter_mut() {
-            let xi = *v * gi;
-            let sq = xi * xi;
-            self.ms = sq + k_ms * (self.ms - sq);
-            let want = if self.ms <= ms_quiet {
-                0.0
-            } else {
-                comp_curve(10.0 / LN_10 * self.ms.ln() + SINE_PEAK_DB, thr, slope, knee)
-            };
-            let c = if want < self.gr { att } else { rel };
-            self.gr = want + c * (self.gr - want);
-            if -self.gr > gr_max {
-                gr_max = -self.gr;
+        let law = self.law();
+        let start = law.start();
+        let mut least = 1.0f64;
+        for block in x.chunks_mut(BLOCK) {
+            let peak = gi * block.iter().fold(0.0f64, |p, v| p.max(v.abs()));
+            let want = if peak <= start { 1.0 } else { law.gain(peak) };
+            let mut g = self.gain;
+            self.gain = follow(g, want, s.comp_att, s.comp_rel);
+            least = least.min(self.gain);
+            let step = (self.gain - g) / BLOCK as f64;
+            for v in block {
+                g += step;
+                *v *= 1.0 + m * (g0 * g - 1.0);
             }
-            let g = if self.gr == 0.0 {
-                g0
-            } else {
-                g0 * (self.gr * (LN_10 / 20.0)).exp()
-            };
-            *v *= 1.0 + m * (g - 1.0);
         }
-        gr_max
+        least
     }
 
-    /// Ручки или кнопка в ходу: всё своё на каждом отсчёте.
+    /// Ручки или кнопка в ходу: усиления и подмес — свои на каждом отсчёте, кривая — на блоке.
     fn run_moving(&mut self, s: &StripSettings, x: &mut [f64]) -> f64 {
-        let mut gr_max = 0.0f64;
-        let (k_ms, att, rel) = (self.k_ms, s.comp_att, s.comp_rel);
-        for v in x.iter_mut() {
-            let gi = self.input.next();
-            let go = self.output.next();
-            let thr = self.thr.next();
-            let slope = self.slope.next();
-            let knee = self.knee.next();
-            let xi = *v * gi;
-            let sq = xi * xi;
-            self.ms = sq + k_ms * (self.ms - sq);
-            let level = if self.ms > 1e-30 {
-                10.0 / LN_10 * self.ms.ln() + SINE_PEAK_DB
-            } else {
-                -300.0
-            };
-            let want = comp_curve(level, thr, slope, knee);
-            let c = if want < self.gr { att } else { rel };
-            self.gr = want + c * (self.gr - want);
-            if -self.gr > gr_max {
-                gr_max = -self.gr;
+        let mut least = 1.0f64;
+        for block in x.chunks_mut(BLOCK) {
+            let mut peak = 0.0f64;
+            let mut g0 = [1.0; BLOCK];
+            for (v, g0) in block.iter().zip(&mut g0) {
+                let gi = self.input.next();
+                *g0 = gi * self.output.next();
+                peak = peak.max((v * gi).abs());
+                self.thr.next();
+                self.r.next();
+                self.soft.next();
             }
-            let g = if self.gr == 0.0 {
-                gi * go
-            } else {
-                gi * go * (self.gr * (LN_10 / 20.0)).exp()
-            };
-            let m = self.on.next();
-            *v *= 1.0 + m * (g - 1.0);
+            let want = self.law().gain(peak);
+            let mut g = self.gain;
+            self.gain = follow(g, want, s.comp_att, s.comp_rel);
+            least = least.min(self.gain);
+            let step = (self.gain - g) / BLOCK as f64;
+            for (v, g0) in block.iter_mut().zip(g0) {
+                g += step;
+                *v *= 1.0 + self.on.next() * (g0 * g - 1.0);
+            }
         }
-        for p in [
+        for knob in [
             &mut self.input,
             &mut self.output,
             &mut self.thr,
-            &mut self.slope,
-            &mut self.knee,
+            &mut self.r,
+            &mut self.soft,
         ] {
-            p.settle();
+            knob.settle();
         }
-        gr_max
+        least
     }
 
     fn snap(&mut self, s: &StripSettings) {
@@ -1126,6 +1099,11 @@ impl Comp {
     }
 }
 
+/// Наибольший модуль такта и того, что было до него.
+fn peak_of(x: &[f64], before: f64) -> f64 {
+    x.iter().fold(before, |p, v| p.max(v.abs()))
+}
+
 /// Канал пульта в звуковом потоке.
 #[derive(Debug, Clone)]
 pub struct Strip {
@@ -1133,8 +1111,10 @@ pub struct Strip {
     /// Звука ещё не было (или не было с прошлой тишины): новые настройки ставятся сразу.
     fresh: bool,
     gain: Smooth,
-    /// HPF, HPF, 4 полосы, LPF, LPF.
-    filters: [Filter; 8],
+    /// HPF, HPF, LPF, LPF: до динамики, работают и при обходе EQ.
+    cuts: [Filter; 4],
+    /// Полосы EQ: после динамики.
+    bells: [Filter; 4],
     eq_on: Switch,
     gate: Gate,
     comp: Comp,
@@ -1153,22 +1133,12 @@ impl Strip {
     pub fn new(sr: f64) -> Strip {
         let meter_every = ((sr / 20.0).round() as i64).max(128);
         let s = StripParams::default().settings(sr);
-        let filters = [
-            Shape::Hp,
-            Shape::Hp,
-            Shape::Bell,
-            Shape::Bell,
-            Shape::Bell,
-            Shape::Bell,
-            Shape::Lp,
-            Shape::Lp,
-        ]
-        .map(|shape| Filter::new(shape, sr));
         let mut strip = Strip {
             s,
             fresh: true,
             gain: Smooth::new(s.gain, sr),
-            filters,
+            cuts: [Shape::Hp, Shape::Hp, Shape::Lp, Shape::Lp].map(|shape| Filter::new(shape, sr)),
+            bells: [Shape::Bell; 4].map(|shape| Filter::new(shape, sr)),
             eq_on: Switch::new(s.eq_on, sr),
             gate: Gate::new(sr),
             comp: Comp::new(sr),
@@ -1198,13 +1168,13 @@ impl Strip {
             self.gain.set(s.gain);
             self.eq_on.set(s.eq_on);
         }
-        let targets = [
-            s.hp[0], s.hp[1], s.eq[0], s.eq[1], s.eq[2], s.eq[3], s.lp[0], s.lp[1],
-        ];
-        for (f, t) in self.filters.iter_mut().zip(targets) {
+        for (f, t) in self.cuts.iter_mut().zip([s.hp[0], s.hp[1], s.lp[0], s.lp[1]]) {
             f.set(t, snap);
         }
-        self.gate.set(s.gate_on, snap);
+        for (f, t) in self.bells.iter_mut().zip(s.eq) {
+            f.set(t, snap);
+        }
+        self.gate.set(s, snap);
         self.comp.set(s, snap);
     }
 
@@ -1212,11 +1182,11 @@ impl Strip {
     fn snap(&mut self) {
         self.gain.jump(self.s.gain);
         self.eq_on.jump(self.s.eq_on);
-        for f in &mut self.filters {
+        for f in self.cuts.iter_mut().chain(&mut self.bells) {
             f.snap();
         }
-        self.gate.set(self.s.gate_on, true);
         let s = self.s;
+        self.gate.set(&s, true);
         self.comp.snap(&s);
         self.fresh = true;
     }
@@ -1261,63 +1231,41 @@ impl Strip {
             }
             self.gain.settle();
         }
-        let mut pk_pre = self.pk_pre;
-        for v in x.iter() {
-            pk_pre = pk_pre.max(v.abs());
-        }
-        self.pk_pre = pk_pre;
-        // HPF → полосы → LPF; обход EQ — подмесом, фильтры при этом считают (и не остывают)
-        if self.filters.iter().any(|f| f.active) {
-            let bypass_moves = !(self.eq_on.steady() && self.eq_on.value() == 1.0);
-            let all_steady = self.filters.iter().all(|f| !f.active || f.steady());
-            let run = |filters: &mut [Filter; 8], x: &mut [f64]| {
-                if all_steady {
-                    cascade_steady(filters, x);
-                } else {
-                    for f in filters.iter_mut() {
-                        f.run(x);
-                    }
-                }
-            };
-            if !bypass_moves {
-                run(&mut self.filters, x);
-            } else {
-                let mut dry = [0.0f64; QUANTUM];
-                let dry = &mut dry[..n];
-                dry.copy_from_slice(x);
-                run(&mut self.filters, x);
-                if self.eq_on.off() {
-                    x.copy_from_slice(dry);
-                } else {
-                    for (v, &d) in x.iter_mut().zip(dry.iter()) {
-                        let m = self.eq_on.next();
-                        *v = d + m * (*v - d);
-                    }
-                }
-            }
-        } else {
-            // фильтров нет: обход ничего не меняет
-            self.eq_on.jump(s.eq_on);
-        }
-        let mut pk_din = self.pk_din;
-        for v in x.iter() {
-            pk_din = pk_din.max(v.abs());
-        }
-        self.pk_din = pk_din;
+        self.pk_pre = peak_of(x, self.pk_pre);
+        run_filters(&mut self.cuts, x);
+        self.pk_din = peak_of(x, self.pk_din);
         self.gate.run(&s, x);
         let gr = self.comp.run(&s, x);
         if s.comp_on && gr > self.gr_max {
             self.gr_max = gr;
         }
-        let mut pk_out = 0.0f64;
+        self.pk_dout = peak_of(x, self.pk_dout);
+        // полосы EQ; обход — подмесом, полосы при этом считают (и не остывают)
+        if self.bells.iter().all(|f| !f.active) {
+            // полос нет: обход ничего не меняет
+            self.eq_on.jump(s.eq_on);
+        } else if self.eq_on.steady() && self.eq_on.value() == 1.0 {
+            run_filters(&mut self.bells, x);
+        } else {
+            let mut dry = [0.0f64; QUANTUM];
+            let dry = &mut dry[..n];
+            dry.copy_from_slice(x);
+            run_filters(&mut self.bells, x);
+            if self.eq_on.off() {
+                x.copy_from_slice(dry);
+            } else {
+                for (v, &d) in x.iter_mut().zip(dry.iter()) {
+                    let m = self.eq_on.next();
+                    *v = d + m * (*v - d);
+                }
+            }
+        }
+        self.pk_post = peak_of(x, self.pk_post);
         let mut any = false;
         for (y, &v) in out.iter_mut().zip(x.iter()) {
-            pk_out = pk_out.max(v.abs());
             *y = v as f32;
             any |= *y != 0.0;
         }
-        self.pk_post = self.pk_post.max(pk_out);
-        self.pk_dout = self.pk_dout.max(pk_out);
         if s.gate_on && self.gate.active && self.gate.closed {
             self.gate_was_closed = true;
         }
@@ -1457,9 +1405,10 @@ mod tests {
         let mut ya = x.clone();
         let mut yb = x.clone();
         for (ca, cb) in ya.chunks_mut(QUANTUM).zip(yb.chunks_mut(QUANTUM)) {
-            assert!(a.filters.iter().all(|f| !f.active || f.steady()));
-            cascade_steady(&mut a.filters, ca);
-            for f in &mut b.filters {
+            assert!(a.cuts.iter().chain(&a.bells).all(|f| !f.active || f.steady()));
+            cascade_steady(&mut a.cuts, ca);
+            cascade_steady(&mut a.bells, ca);
+            for f in b.cuts.iter_mut().chain(&mut b.bells) {
                 f.run(cb);
             }
         }
@@ -1612,27 +1561,90 @@ mod tests {
         assert!((peak(&out[24_000..]) - 0.5).abs() < 0.01);
     }
 
-    fn comp_gr(attack: f64, release: f64) -> f64 {
+    #[test]
+    fn closed_gate_at_full_depth_is_silence() {
+        // ручка глубины в нуле приходит как −200 дБ
         let (_, mut strip) = with(StripUpdate {
+            gate_on: Some(true),
+            gate_thresh_db: Some(-30.0),
+            gate_depth_db: Some(-200.0),
+            gate_hold_ms: Some(0.0),
+            gate_release_ms: Some(5.0),
+            ..Default::default()
+        });
+        let out = run(&mut strip, &sine(1000.0, 0.01, 48_000));
+        assert!(out[24_000..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn gate_holds_then_closes_by_its_release() {
+        let (_, mut strip) = with(StripUpdate {
+            gate_on: Some(true),
+            gate_thresh_db: Some(-30.0),
+            gate_depth_db: Some(-200.0),
+            gate_attack_ms: Some(0.0),
+            gate_hold_ms: Some(50.0),
+            gate_release_ms: Some(100.0),
+            ..Default::default()
+        });
+        run(&mut strip, &[0.5; 9600]);
+        let out = run(&mut strip, &[0.01; 9600]);
+        let gain = |ms: usize| out[ms * 48] as f64 / 0.01;
+        assert!((gain(49) - 1.0).abs() < 1e-6, "удержание: {}", gain(49));
+        // ручка Release показывает время до 90 % пути
+        assert!((gain(150) - 0.1).abs() < 0.001, "спад: {}", gain(150));
+    }
+
+    #[test]
+    fn gate_attack_smooths_both_ways() {
+        let (_, mut strip) = with(StripUpdate {
+            gate_on: Some(true),
+            gate_thresh_db: Some(-30.0),
+            gate_depth_db: Some(-200.0),
+            gate_attack_ms: Some(20.0),
+            gate_hold_ms: Some(0.0),
+            gate_release_ms: Some(1.0),
+            ..Default::default()
+        });
+        run(&mut strip, &[0.01; 19_200]);
+        // открытие: за 20 мс — 90 % пути
+        let open = run(&mut strip, &[0.5; 9600]);
+        assert!((open[960] as f64 / 0.5 - 0.9).abs() < 0.001, "{}", open[960]);
+        // закрытие не быстрее атаки, хотя спад короткий
+        let shut = run(&mut strip, &[0.01; 9600]);
+        let left = shut[960] as f64 / 0.01;
+        assert!((0.1..0.12).contains(&left), "через 20 мс осталось {left}");
+    }
+
+    /// Меандр: модуль звука всё время один.
+    fn square(amp: f64, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| if i / 240 % 2 == 0 { amp } else { -amp } as f32)
+            .collect()
+    }
+
+    fn comp(attack: f64, release: f64) -> StripUpdate {
+        StripUpdate {
             comp_on: Some(true),
             comp_thresh_db: Some(-20.0),
             comp_ratio: Some(4.0),
             comp_attack_ms: Some(attack),
             comp_release_ms: Some(release),
             ..Default::default()
-        });
-        // синус с пиком −4 дБ: на 16 дБ выше порога, по кривой сжатие 16·(1 − 1/4) = 12 дБ
-        let amp = 10f64.powf(-4.0 / 20.0);
-        let out = run(&mut strip, &sine(1000.0, amp, 192_000));
-        -4.0 - 20.0 * peak(&out[144_000..]).log10()
+        }
     }
+
+    /// Сжатие уровня −4 дБFS при пороге −20 и 4:1: множитель 1/4 + 3/4 · порог/уровень.
+    const SQUEEZE: f64 = 8.66;
 
     #[test]
     fn compressor_squeezes_by_its_curve_whatever_attack_and_release() {
         for (att, rel) in [(1.0, 50.0), (20.0, 200.0), (100.0, 100.0), (400.0, 10.0)] {
-            let gr = comp_gr(att, rel);
+            let (_, mut strip) = with(comp(att, rel));
+            let out = run(&mut strip, &square(10f64.powf(-4.0 / 20.0), 192_000));
+            let gr = -4.0 - 20.0 * peak(&out[144_000..]).log10();
             assert!(
-                (gr - 12.0).abs() < 0.1,
+                (gr - SQUEEZE).abs() < 0.01,
                 "атака {att}, восстановление {rel}: сжатие {gr}"
             );
         }
@@ -1640,16 +1652,62 @@ mod tests {
 
     #[test]
     fn compressor_meter_shows_its_reduction() {
+        let (_, mut strip) = with(comp(1.0, 50.0));
+        run(&mut strip, &square(10f64.powf(-4.0 / 20.0), 48_000));
+        assert!((strip.meter().gr - SQUEEZE).abs() < 0.01, "{}", strip.meter().gr);
+        // вход и выход динамики — вокруг компрессора
+        let m = strip.meter();
+        assert!(
+            (m.din + 4.0).abs() < 0.01 && (m.dout + 4.0 + SQUEEZE).abs() < 0.01,
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn dynamics_hear_the_cuts_but_not_the_bands() {
+        let lift = |hz: f64| {
+            Some(vec![Some(Band {
+                hz,
+                q: 1.0,
+                gain_db: 12.0,
+            })])
+        };
+        // тон на 6 дБ ниже порога; полоса поднимает его уже после компрессора
         let (_, mut strip) = with(StripUpdate {
-            comp_on: Some(true),
-            comp_thresh_db: Some(-20.0),
-            comp_ratio: Some(4.0),
-            comp_attack_ms: Some(1.0),
-            comp_release_ms: Some(50.0),
+            bands: lift(1000.0),
+            ..comp(1.0, 50.0)
+        });
+        let amp = 10f64.powf(-26.0 / 20.0);
+        let out = run(&mut strip, &sine(1000.0, amp, 48_000));
+        assert_eq!(strip.meter().gr, 0.0);
+        assert!((20.0 * peak(&out[24_000..]).log10() + 14.0).abs() < 0.05);
+        // а громкий низ, который срезал HPF, компрессор не слышит
+        let (_, mut strip) = with(StripUpdate {
+            hpf_hz: Some(400.0),
+            hpf_stages: Some(2),
+            ..comp(1.0, 50.0)
+        });
+        run(&mut strip, &sine(50.0, 0.7, 48_000));
+        assert_eq!(strip.meter().gr, 0.0);
+    }
+
+    #[test]
+    fn eq_bypass_leaves_the_cuts_working() {
+        let (_, mut strip) = with(StripUpdate {
+            hpf_hz: Some(200.0),
+            hpf_stages: Some(2),
+            bands: Some(vec![Some(Band {
+                hz: 1000.0,
+                q: 1.0,
+                gain_db: 12.0,
+            })]),
+            eq_bypass: Some(true),
             ..Default::default()
         });
-        run(&mut strip, &sine(1000.0, 10f64.powf(-4.0 / 20.0), 48_000));
-        assert!((strip.meter().gr - 12.0).abs() < 0.2, "{}", strip.meter().gr);
+        let low = run(&mut strip, &sine(40.0, 0.5, 48_000));
+        assert!(peak(&low[24_000..]) < 0.005, "HPF работает и при обходе EQ");
+        let mid = run(&mut strip, &sine(1000.0, 0.25, 48_000));
+        assert!((peak(&mid[24_000..]) - 0.25).abs() < 0.002, "а полоса — нет");
     }
 
     #[test]
@@ -1769,17 +1827,17 @@ mod tests {
             ..Default::default()
         });
         run(&mut strip, &sine(50.0, 1.0, 4800));
-        assert!(strip.filters[0].active && strip.filters[0].ic1 != 0.0);
+        assert!(strip.cuts[0].active && strip.cuts[0].ic1 != 0.0);
         p.hpf_hz = 120.0;
         strip.configure(&p.settings(SR));
-        assert!(strip.filters[0].ic1 != 0.0, "смена частоты состояние не трогает");
+        assert!(strip.cuts[0].ic1 != 0.0, "смена частоты состояние не трогает");
         p.hpf_hz = 0.0;
         strip.configure(&p.settings(SR));
         run(&mut strip, &sine(50.0, 1.0, 480));
-        assert!(strip.filters[0].active, "уходит плавно, 20 мс");
+        assert!(strip.cuts[0].active, "уходит плавно, 20 мс");
         run(&mut strip, &sine(50.0, 1.0, 1280));
-        assert!(!strip.filters[0].active);
-        assert_eq!((strip.filters[0].ic1, strip.filters[0].ic2), (0.0, 0.0));
+        assert!(!strip.cuts[0].active);
+        assert_eq!((strip.cuts[0].ic1, strip.cuts[0].ic2), (0.0, 0.0));
     }
 
     #[test]
