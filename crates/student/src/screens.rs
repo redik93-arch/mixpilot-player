@@ -977,7 +977,8 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                 } else if status.mode.as_deref() == Some("stand") {
                     // строки стенда — только у настоящего стенда, не в пробном режиме
                     tile(ui, "Стенд", |ui| {
-                        stand::mixer_address(app, ui, status, actions)
+                        stand::mixer_address(app, ui, status, actions);
+                        stand::sound_card(ui, status);
                     });
                 }
                 media_tile(app, ui, actions);

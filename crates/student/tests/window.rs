@@ -416,6 +416,10 @@ fn a_program_error_stops_waiting() {
     test.message(json!({ "type": "error", "message": "урок не открылся: нет записи" }));
     assert!(test.shows("урок не открылся: нет записи"));
     assert!(test.shows("Начать урок"), "можно попробовать ещё раз");
+    // новая попытка — без старого сообщения
+    test.click("Начать урок");
+    assert!(test.shows("Открываем урок…"));
+    assert!(!test.shows("урок не открылся: нет записи"));
 }
 
 #[test]

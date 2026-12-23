@@ -1239,6 +1239,8 @@ impl StudentApp {
             let _ = prefs.save(file);
         }
         self.busy = true;
+        // прошлая попытка больше не в счёт: её сообщение не должно висеть над уроком
+        self.error = None;
         self.server.send(json!({
             "type": "start",
             "lessonId": self.form.lesson,
