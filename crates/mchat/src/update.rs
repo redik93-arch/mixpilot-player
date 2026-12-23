@@ -21,6 +21,8 @@ use tokio::io::AsyncWriteExt;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 /// Чаще не проверяем: окно открывают и закрывают.
 const CHECK_PAUSE_MS: i64 = 60_000;
+/// Как часто смотреть, не кончилась ли проверка, которую ждёт скачивание.
+const CHECK_WAIT: Duration = Duration::from_millis(100);
 /// Как часто проверять, пока программа открыта.
 pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Соединение, из которого столько ничего не приходит, зависло.
@@ -31,6 +33,8 @@ const LATEST_MAX: usize = 256 * 1024;
 const SETUP_NAME: &str = "MixPilot-Studio-Setup-";
 /// Лог последней установки: его прикладывает «Сообщить о проблеме».
 pub const INSTALL_LOG: &str = "install.log";
+/// Отметка о начатой установке: по ней следующий запуск узнаёт, чем она кончилась.
+const STARTED: &str = "started.json";
 
 /// Что происходит с обновлением.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +68,8 @@ pub struct Update {
     pub phase: Phase,
     /// Сколько установщика уже скачано, от 0 до 1.
     pub progress: f32,
+    /// Эта версия только что встала вместо прежней: первый запуск после обновления.
+    pub installed: bool,
     /// Почему не вышло проверить. Не мешает работать.
     pub check_error: String,
     /// Почему не вышло обновиться.
@@ -115,7 +121,7 @@ pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Версия годится для имени файла и для экрана.
-fn is_version(text: &str) -> bool {
+pub fn is_version(text: &str) -> bool {
     (1..=40).contains(&text.len())
         && text
             .bytes()
@@ -187,7 +193,7 @@ impl Updater {
                 let _ = std::fs::remove_file(dir.join(name));
             }
         }
-        Arc::new(Updater {
+        let updater = Updater {
             client,
             dir,
             log,
@@ -203,7 +209,50 @@ impl Updater {
                 setup: None,
             }),
             address,
-        })
+        };
+        updater.look_back();
+        Arc::new(updater)
+    }
+
+    /// Чем кончилась установка, которую начал прошлый запуск программы.
+    fn look_back(&self) {
+        let file = self.dir.join(STARTED);
+        let started = files::read_json(&file).ok().flatten();
+        let _ = std::fs::remove_file(&file);
+        let Some(started) = started else {
+            return;
+        };
+        let version = |name: &str| {
+            let text = started.get(name).and_then(Value::as_str)?;
+            is_version(text).then(|| text.to_string())
+        };
+        let Some(wanted) = version("version") else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let current = state.view.current.clone();
+        if compare(&current, &wanted).is_lt() {
+            self.failed(
+                &wanted,
+                &format!("установщик отработал, а версия осталась {current}"),
+            );
+            state.view.error = format!(
+                "Обновление до {wanted} не установилось, работает прежняя версия {current}. Попробуйте ещё раз \
+                 или скачайте установщик со страницы загрузки."
+            );
+        } else {
+            let from = version("from").unwrap_or_default();
+            self.log
+                .say(&format!("обновление: {from} → {current} установлено"));
+            self.journal
+                .event("update.installed", json!({ "from": from, "latest": wanted }));
+            state.view.installed = true;
+        }
+    }
+
+    /// Человек увидел, что программа обновилась.
+    pub fn forget_installed(&self) {
+        self.set(|state| state.view.installed = false);
     }
 
     pub fn view(&self) -> Update {
@@ -298,8 +347,17 @@ impl Updater {
             .unwrap_or_else(|_| Err("сайт не ответил".into()))
     }
 
+    /// Забыть, почему не вышло обновиться в прошлый раз: человек пробует снова.
+    pub fn forget_error(&self) {
+        self.set(|state| state.view.error.clear());
+    }
+
     /// Скачать установщик новой версии. Ход и ошибка — в [`Updater::view`].
     pub async fn download(&self) {
+        // нажали посреди проверки: она недолгая, скачивание начнётся сразу за ней
+        while lock(&self.state).view.phase == Phase::Checking {
+            tokio::time::sleep(CHECK_WAIT).await;
+        }
         let latest = {
             let mut state = lock(&self.state);
             if state.view.phase != Phase::Idle || !state.view.available {
@@ -402,14 +460,9 @@ impl Updater {
         Ok(setup)
     }
 
-    /// Запустить скачанный установщик. Программа сразу после этого закрывается: установщик ждёт
-    /// этого, ставит новую версию тихо и открывает программу снова.
-    pub fn install(&self) -> Result<(), String> {
-        self.install_with(launch)
-    }
-
-    /// То же со своим запуском: проверкам не нужна Windows.
-    pub fn install_with(&self, launch: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+    /// Запустить скачанный установщик через `launch`. Программа сразу после этого закрывается:
+    /// установщик ждёт этого, ставит новую версию тихо и открывает программу снова.
+    pub fn install(&self, launch: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
         let (setup, version) = {
             let state = lock(&self.state);
             match (&state.setup, state.view.phase) {
@@ -418,6 +471,10 @@ impl Updater {
             }
         };
         self.log.say(&format!("обновление: запускаю {}", setup.display()));
+        // не записалась — следующий запуск только не скажет, что программа обновилась
+        let started = self.dir.join(STARTED);
+        let from = lock(&self.state).view.current.clone();
+        let _ = files::write_json(&started, &json!({ "version": version, "from": from }));
         match launch(&setup, &self.dir.join(INSTALL_LOG)) {
             Ok(()) => {
                 self.journal
@@ -426,6 +483,7 @@ impl Updater {
                 Ok(())
             }
             Err(why) => {
+                let _ = std::fs::remove_file(&started);
                 let why = format!("установщик не запустился: {why}");
                 self.failed(&version, &why);
                 self.set(|state| {
@@ -449,8 +507,9 @@ fn setup_line(log: &Path) -> String {
     )
 }
 
+/// Запустить установщик `setup`; свой лог он пишет в `log`.
 #[cfg(windows)]
-fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
+pub fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     /// Установщик живёт сам по себе: программа закроется раньше него.
     const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -461,8 +520,9 @@ fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
+/// Запустить установщик: он сделан для Windows.
 #[cfg(not(windows))]
-fn launch(_setup: &Path, _log: &Path) -> std::io::Result<()> {
+pub fn launch(_setup: &Path, _log: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "обновление ставится только на Windows",

@@ -46,6 +46,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("update.check_failed", "warn"),
     ("update.download_start", "info"),
     ("update.install_start", "info"),
+    ("update.installed", "info"),
     ("update.failed", "error"),
     ("media.missing", "info"),
     ("media.check_failed", "warn"),
@@ -238,15 +239,13 @@ impl Journal {
 
     /// «Я жив»: по этой отметке следующий запуск узнает, когда программу убили.
     pub fn beat(&self) {
-        let mark = {
-            let mut state = lock(&self.state);
-            if state.mark.exited {
-                return;
-            }
-            state.mark.seen_at = files::iso(files::now_ms());
-            state.mark.clone()
-        };
-        mark.write(&self.dir, None);
+        let mut state = lock(&self.state);
+        if state.mark.exited {
+            return;
+        }
+        state.mark.seen_at = files::iso(files::now_ms());
+        // под замком: иначе эта запись могла бы лечь поверх записи о выходе
+        state.mark.write(&self.dir, None);
     }
 
     /// Программа выходит сама.
@@ -278,9 +277,7 @@ impl Journal {
         );
         state.mark.seen_at = files::iso(files::now_ms());
         state.mark.exited = true;
-        let mark = state.mark.clone();
-        drop(state);
-        mark.write(&self.dir, Some(0));
+        state.mark.write(&self.dir, Some(0));
     }
 
     fn write(&self, state: &mut State, code: &str, data: Value) {
@@ -510,6 +507,30 @@ mod tests {
         );
         assert_eq!(list.last().unwrap()["code"], "app.exit");
         assert_eq!(list.last().unwrap()["data"]["why"], "window_closed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sign_of_life_never_covers_the_exit() {
+        let dir = files::scratch("journal-beat");
+        for _ in 0..40 {
+            let journal = open(&dir, "0.2.0");
+            std::thread::scope(|threads| {
+                for _ in 0..3 {
+                    threads.spawn(|| (0..10).for_each(|_| journal.beat()));
+                }
+                threads.spawn(|| journal.close("window_closed"));
+            });
+        }
+        open(&dir, "0.2.0");
+        let codes: Vec<String> = events(&dir)
+            .iter()
+            .map(|event| event["code"].to_string())
+            .collect();
+        assert!(
+            !codes.iter().any(|code| code.contains("no_exit_record")),
+            "{codes:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

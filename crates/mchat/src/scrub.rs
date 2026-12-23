@@ -69,13 +69,13 @@ const STOP: &str = "\"<>|:*?\r\n";
 /// Обычные слова не прячутся, даже если так названа учётная запись: они никого не называют.
 const GENERIC: &str = "administrator admin user users root guest owner default public home test student \
     teacher operator editor sound audio music media school class server system local windows desktop laptop \
-    computer pc ok mixpilot reaper stand studio mixer localhost temp tmp пользователь администратор админ \
+    computer pc ok mixpilot stand studio mixer localhost temp tmp пользователь администратор админ \
     гость ученик учитель преподаватель оператор звукооператор редактор звук студия школа класс стенд пульт \
     компьютер пк ноутбук дом сеть путь файл проект урок";
 const EXTENSIONS: &str =
     "json jsonl log txt md yaml yml xml csv ini cfg toml lock html wav wave mp3 flac ogg \
     aif aiff m4a mid mp4 mov avi mkv png jpg jpeg gif svg ico bmp pdf zip 7z rar exe dll msi cmd bat ps1 lnk \
-    tmp part bak rpp mixproj autosave rs token";
+    tmp part bak mixproj autosave rs token";
 /// Длиннее этого подряд без пробелов бывают ключи и отпечатки, а не слова.
 const KEY_LEN: usize = 32;
 

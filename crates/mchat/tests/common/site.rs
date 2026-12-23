@@ -150,6 +150,17 @@ impl Site {
             .collect()
     }
 
+    /// Все запросы, в адресе которых есть `part`: `results/`.
+    pub fn asked_with(&self, part: &str) -> Vec<Asked> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|asked| asked.path.contains(part))
+            .cloned()
+            .collect()
+    }
+
     pub fn count(&self) -> usize {
         self.asked.lock().unwrap().len()
     }
@@ -238,6 +249,18 @@ pub fn wait_for(what: &str, ready: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("не дождались: {what}");
+}
+
+/// Убрать папку проверки. Поток, который ещё договаривал с сайтом, мог как раз писать в неё.
+pub fn clean(dir: impl AsRef<std::path::Path>) {
+    let dir = dir.as_ref();
+    for _ in 0..200 {
+        if std::fs::remove_dir_all(dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Папка для проверки: своя, пустая.

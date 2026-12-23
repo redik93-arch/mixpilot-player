@@ -9,7 +9,7 @@ use mixpilot_mchat::log::Log;
 use mixpilot_mchat::signin::{Link, SignIn, Timing, Verify};
 use mixpilot_mchat::{Event, Events};
 use serde_json::{json, Value};
-use site::{scratch, Answer, Asked, Site};
+use site::{clean, scratch, Answer, Asked, Site};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,7 +148,7 @@ async fn a_person_signs_in_with_a_code() {
         }
         other => panic!("{other:?}"),
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }
 
 #[tokio::test]
@@ -186,7 +186,7 @@ async fn refusals_and_failures_are_told_apart() {
         Link::Failed(why) => assert!(why.starts_with("Нет связи с MChat"), "{why}"),
         other => panic!("{other:?}"),
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }
 
 #[tokio::test]
@@ -246,7 +246,7 @@ async fn a_lost_connection_does_not_lose_the_code() {
     assert_eq!(unlinked.len(), 1);
     assert_eq!(unlinked[0].token(), TOKEN);
     assert!(setup.store.lock().unwrap().known().is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }
 
 #[tokio::test]
@@ -294,5 +294,5 @@ async fn a_token_is_checked_and_forgotten() {
     site.set_down(true);
     assert!(!setup.sign_in.forget("u-1").await);
     assert_eq!(setup.store.lock().unwrap().token("u-1"), None);
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }

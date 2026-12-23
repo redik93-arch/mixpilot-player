@@ -9,7 +9,7 @@ use mixpilot_mchat::scrub::Scrubber;
 use mixpilot_mchat::update::{Phase, Updater, INSTALL_LOG};
 use mixpilot_mchat::{api, files};
 use serde_json::json;
-use site::{scratch, Answer, Asked, Site};
+use site::{clean, scratch, Answer, Asked, Site};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,7 +88,7 @@ async fn a_new_version_is_downloaded_checked_and_started() {
     let site = Site::new(storage("0.3.0", files::sha256_of(SETUP)));
     let t = setup(&site.url, "update");
     assert!(t.updater.view().enabled);
-    assert!(t.updater.install().is_err(), "ещё нечего ставить");
+    assert!(t.updater.install(|_, _| panic!("ещё нечего ставить")).is_err());
     t.updater.check(false).await;
     let view = t.updater.view();
     assert!(view.available, "{view:?}");
@@ -110,7 +110,7 @@ async fn a_new_version_is_downloaded_checked_and_started() {
     assert_eq!((view.phase, view.error.as_str()), (Phase::Ready, ""), "{view:?}");
     let started = RefCell::new(None);
     t.updater
-        .install_with(|setup, log| {
+        .install(|setup, log| {
             *started.borrow_mut() = Some((setup.to_path_buf(), log.to_path_buf()));
             Ok(())
         })
@@ -131,19 +131,50 @@ async fn a_new_version_is_downloaded_checked_and_started() {
 
     // при следующем запуске скачанный установщик убирается, лог остаётся
     std::fs::write(&log, "лог").unwrap();
-    let again = setup_in(&site.url, &t);
-    assert_eq!(again.view().phase, Phase::Idle);
+    let again = setup_in(&site.url, &t, "0.3.0");
     assert!(!exe.exists());
     assert!(log.exists());
-    std::fs::remove_dir_all(t.dir).unwrap();
+    // новая версия встала: об этом говорится один раз
+    let view = again.view();
+    assert_eq!((view.phase, view.installed), (Phase::Idle, true), "{view:?}");
+    assert_eq!(view.error, "");
+    again.forget_installed();
+    assert!(!again.view().installed);
+    assert_eq!(t.events().last().map(String::as_str), Some("update.installed"));
+    assert!(!setup_in(&site.url, &t, "0.3.0").view().installed);
+    clean(t.dir);
 }
 
-/// Та же папка, новый запуск программы.
-fn setup_in(site: &str, t: &Setup) -> Arc<Updater> {
+#[tokio::test]
+async fn an_installer_that_changed_nothing_is_noticed_at_the_next_start() {
+    let site = Site::new(storage("0.3.0", files::sha256_of(SETUP)));
+    let t = setup(&site.url, "update-stuck");
+    t.updater.check(false).await;
+    t.updater.download().await;
+    t.updater.install(|_, _| Ok(())).unwrap();
+
+    let again = setup_in(&site.url, &t, "0.2.0");
+    let view = again.view();
+    assert!(!view.installed);
+    assert!(view.error.contains("0.3.0 не установилось"), "{view:?}");
+    assert_eq!(t.events().last().map(String::as_str), Some("update.failed"));
+    // попробовать ещё раз можно сразу
+    again.forget_error();
+    again.check(false).await;
+    again.download().await;
+    let view = again.view();
+    assert_eq!((view.phase, view.error.as_str()), (Phase::Ready, ""), "{view:?}");
+    // об одной неудаче сказано один раз
+    assert_eq!(setup_in(&site.url, &t, "0.2.0").view().error, "");
+    clean(t.dir);
+}
+
+/// Та же папка, новый запуск программы версии `version`.
+fn setup_in(site: &str, t: &Setup, version: &str) -> Arc<Updater> {
     Updater::new(
         api::client(),
         Some(&format!("{site}/downloads/mixpilot-studio/latest.json")),
-        "0.3.0",
+        version,
         t.dir.join("update"),
         Arc::new(Log::nowhere()),
         t.journal.clone(),
@@ -161,7 +192,7 @@ async fn a_spoiled_installer_is_never_started() {
     assert_eq!(view.phase, Phase::Idle);
     assert!(view.error.contains("контрольная сумма"), "{view:?}");
     assert!(files::names(&t.dir.join("update")).is_empty());
-    assert!(t.updater.install_with(|_, _| panic!("нельзя")).is_err());
+    assert!(t.updater.install(|_, _| panic!("нельзя")).is_err());
 
     // сайт исправили — та же кнопка работает
     site.answer(storage("0.3.0", files::sha256_of(SETUP)));
@@ -173,12 +204,12 @@ async fn a_spoiled_installer_is_never_started() {
     let refused = RefCell::new(Some(refused));
     let why = t
         .updater
-        .install_with(|_, _| Err(refused.borrow_mut().take().unwrap()))
+        .install(|_, _| Err(refused.borrow_mut().take().unwrap()))
         .unwrap_err();
     assert!(why.contains("занят антивирусом"), "{why}");
     let view = t.updater.view();
     assert_eq!((view.phase, view.error.as_str()), (Phase::Idle, why.as_str()));
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }
 
 #[tokio::test]
@@ -195,5 +226,5 @@ async fn no_news_and_no_connection_do_not_bother() {
     assert!(view.check_error.contains("Не удалось проверить"), "{view:?}");
     assert_eq!((view.phase, view.error.as_str()), (Phase::Idle, ""));
     assert_eq!(t.events(), ["update.check_failed"]);
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }

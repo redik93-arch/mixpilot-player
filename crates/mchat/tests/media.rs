@@ -9,7 +9,7 @@ use mixpilot_mchat::media::{self, MediaSync, Missing, Phase, Timing};
 use mixpilot_mchat::scrub::Scrubber;
 use mixpilot_mchat::{api, files};
 use serde_json::json;
-use site::{scratch, Answer, Asked, Site};
+use site::{clean, scratch, Answer, Asked, Site};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -176,7 +176,7 @@ async fn a_lesson_gets_its_recording() {
         assert!(events.contains(code), "{code}: {events}");
     }
     assert!(!events.contains("Проповедь"), "{events}");
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }
 
 #[tokio::test]
@@ -204,7 +204,7 @@ async fn a_broken_download_goes_on_from_the_same_place() {
         .collect();
     assert_eq!(ranges, ["", "bytes=100000-", "bytes=200000-"]);
     assert!(t.events().contains("media.retry"));
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }
 
 #[tokio::test]
@@ -242,7 +242,7 @@ async fn a_missing_file_does_not_stop_the_others() {
             .count(),
         1
     );
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }
 
 #[tokio::test]
@@ -280,7 +280,7 @@ async fn a_stopped_download_goes_on_later() {
     t.done().await;
     assert_eq!(t.file("Проповедь/raw.wav"), vec![7u8; 300_000]);
     assert!(!part.exists());
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }
 
 #[tokio::test]
@@ -298,5 +298,5 @@ async fn without_the_list_nothing_is_downloaded() {
     t.media.check().await;
     let view = t.media.view();
     assert_eq!((view.known, view.check_error.as_str()), (true, ""));
-    std::fs::remove_dir_all(t.dir).unwrap();
+    clean(t.dir);
 }

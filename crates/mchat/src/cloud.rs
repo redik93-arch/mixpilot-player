@@ -440,13 +440,20 @@ impl Cloud {
         self.spawn(|inner| async move { inner.updater.check(true).await });
     }
 
+    /// Человек увидел, что программа обновилась.
+    pub fn update_seen(&self) {
+        self.inner.updater.forget_installed();
+    }
+
     pub fn download_update(&self) {
+        self.inner.updater.forget_error();
         self.spawn(|inner| async move { inner.updater.download().await });
     }
 
-    /// Запустить скачанный установщик. Удалось — программу нужно сразу закрыть.
-    pub fn install_update(&self) -> Result<(), String> {
-        self.inner.updater.install()
+    /// Запустить скачанный установщик. Удалось — программу нужно сразу закрыть. `launch` запускает
+    /// файл установщика и говорит ему, куда писать свой лог; обычно это [`crate::update::launch`].
+    pub fn install_update(&self, launch: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+        self.inner.updater.install(launch)
     }
 
     // --- записи ------------------------------------------------------------------------------

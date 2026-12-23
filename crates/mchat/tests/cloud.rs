@@ -11,7 +11,7 @@ use mixpilot_mchat::signin::Link;
 use mixpilot_mchat::update::Phase;
 use mixpilot_mchat::{ask, files, media, outbox, signin};
 use serde_json::{json, Map, Value};
-use site::{scratch, wait_for, Answer, Asked, Site};
+use site::{clean, scratch, wait_for, Answer, Asked, Site};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -228,7 +228,7 @@ fn a_person_signs_in_and_the_result_reaches_the_course() {
     assert!(!site.asked("unlink").is_empty());
     assert!(!journal(&data).contains("app.no_exit_record"));
     drop(again);
-    std::fs::remove_dir_all(data).unwrap();
+    clean(data);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn what_is_ready_leaves_at_the_exit() {
     cloud.close("window_closed");
     assert_eq!(site.asked(RESULT).len(), 1);
     assert!(data.join(format!("outbox/sent/{RESULT}.json")).exists());
-    std::fs::remove_dir_all(data).unwrap();
+    clean(data);
 }
 
 #[test]
@@ -273,7 +273,7 @@ fn a_problem_is_reported_even_without_a_sign_in() {
     let folder: PathBuf = cloud.save_issue(&id, &data.join("стол")).unwrap();
     assert!(folder.join("обращение.txt").exists());
     drop(cloud);
-    std::fs::remove_dir_all(data).unwrap();
+    clean(data);
 }
 
 #[test]
@@ -320,7 +320,7 @@ fn a_revoked_or_a_closed_person_is_noticed() {
     cloud.clear_link();
     assert_eq!(cloud.link(), Link::Idle);
     drop(cloud);
-    std::fs::remove_dir_all(data).unwrap();
+    clean(data);
 }
 
 #[test]
@@ -353,5 +353,5 @@ fn without_the_internet_the_program_works_and_closes_at_once() {
         matches!(cloud.delivery(RESULT), Some(Status::Sent { .. }))
     });
     drop(cloud);
-    std::fs::remove_dir_all(data).unwrap();
+    clean(data);
 }

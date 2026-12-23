@@ -9,7 +9,7 @@ use mixpilot_mchat::log::Log;
 use mixpilot_mchat::scrub::Scrubber;
 use mixpilot_mchat::upload::Upload;
 use serde_json::{json, Value};
-use site::{scratch, Answer, Asked, Site};
+use site::{clean, scratch, Answer, Asked, Site};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -86,7 +86,7 @@ async fn events_leave_once_and_only_when_accepted() {
     journal.event("lesson.start", json!({ "lesson": "edit-trim-01" }));
     second.pass().await;
     assert_eq!(codes(site.asked("events").last().unwrap()), ["lesson.start"]);
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }
 
 #[tokio::test]
@@ -118,8 +118,8 @@ async fn the_switch_stops_everything() {
     let other = scratch("journal-switch-2");
     let journal = self::journal(&other);
     assert!(!upload(&site.url, &other, &journal, Some(false)).view().on);
-    std::fs::remove_dir_all(dir).unwrap();
-    std::fs::remove_dir_all(other).unwrap();
+    clean(dir);
+    clean(other);
 }
 
 #[tokio::test]
@@ -153,5 +153,5 @@ async fn a_refused_batch_waits_and_big_ones_are_split() {
     assert_eq!(sizes, [500, 500, 200]);
     sender.pass().await;
     assert_eq!(site.count(), 4);
-    std::fs::remove_dir_all(dir).unwrap();
+    clean(dir);
 }

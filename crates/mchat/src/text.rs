@@ -1,5 +1,6 @@
 //! Строки: чистка того, что прислал сайт, адреса, числа словами.
 
+use chrono::{DateTime, Local};
 use serde_json::Value;
 
 /// Первые `max` знаков.
@@ -71,6 +72,25 @@ pub fn wait(ms: i64) -> String {
     }
 }
 
+/// Когда это было по часам этого компьютера: «сегодня в 14:05», «21.12.2026 в 9:30». Время — в
+/// миллисекундах от 1970 года.
+pub fn when(ms: i64) -> String {
+    when_seen(ms, Local::now())
+}
+
+fn when_seen(ms: i64, now: DateTime<Local>) -> String {
+    let Some(then) = DateTime::from_timestamp_millis(ms) else {
+        return String::new();
+    };
+    let then = then.with_timezone(&Local);
+    let clock = then.format("%-H:%M");
+    if then.date_naive() == now.date_naive() {
+        format!("сегодня в {clock}")
+    } else {
+        format!("{} в {clock}", then.format("%d.%m.%Y"))
+    }
+}
+
 /// Размер файла: «740 КБ», «312 МБ», «1,6 ГБ».
 pub fn size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -119,6 +139,21 @@ mod tests {
         assert_eq!(address("не адрес"), None);
         assert_eq!(address(&format!("https://a.b/{}", "x".repeat(500))), None);
         assert_eq!(web_address(None), None);
+    }
+
+    #[test]
+    fn moments_are_told_by_the_clock_of_this_computer() {
+        use chrono::TimeZone;
+        let at = |day: u32, hour: u32, minute: u32| {
+            Local.with_ymd_and_hms(2026, 12, day, hour, minute, 0).unwrap()
+        };
+        let now = at(23, 18, 0);
+        assert_eq!(when_seen(at(23, 9, 5).timestamp_millis(), now), "сегодня в 9:05");
+        assert_eq!(
+            when_seen(at(21, 14, 30).timestamp_millis(), now),
+            "21.12.2026 в 14:30"
+        );
+        assert_eq!(when_seen(i64::MAX, now), "");
     }
 
     #[test]

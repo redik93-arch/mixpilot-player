@@ -9,7 +9,7 @@ use mixpilot_mchat::log::Log;
 use mixpilot_mchat::outbox::{self, Attachment, Item, Outbox, Status, Timing};
 use mixpilot_mchat::Event;
 use serde_json::{json, Value};
-use site::{scratch, Answer, Asked, Site};
+use site::{clean, scratch, Answer, Asked, Site};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -156,7 +156,7 @@ async fn an_item_goes_with_its_attachments() {
     }
     assert_eq!(setup.outbox.queue().pending, 0);
     assert!(setup.outbox.queue().last_sent_at.is_some());
-    std::fs::remove_dir_all(&setup.dir).unwrap();
+    clean(&setup.dir);
 }
 
 #[tokio::test]
@@ -207,7 +207,7 @@ async fn an_item_waits_for_its_person() {
             matches!(setup.status(&item.id), Some(Status::Sent { .. }))
         })
         .await;
-    std::fs::remove_dir_all(&setup.dir).unwrap();
+    clean(&setup.dir);
 }
 
 #[tokio::test]
@@ -245,7 +245,7 @@ async fn refused_and_broken_items_are_put_aside() {
         .join("failed")
         .join(format!("{}.json", item.id));
     assert!(!failed.exists());
-    std::fs::remove_dir_all(&setup.dir).unwrap();
+    clean(&setup.dir);
 }
 
 #[tokio::test]
@@ -275,7 +275,7 @@ async fn the_queue_waits_for_the_connection() {
         .await;
     assert_eq!(tries.load(Ordering::SeqCst), 3);
     assert_eq!(setup.outbox.queue().offline, "");
-    std::fs::remove_dir_all(&setup.dir).unwrap();
+    clean(&setup.dir);
 }
 
 #[tokio::test]
@@ -323,6 +323,6 @@ async fn a_restart_does_not_send_twice() {
         })
         .await;
     assert_eq!(site.asked("results/r-1").len(), 0, "тело второй раз не уходит");
-    std::fs::remove_dir_all(&first.dir).unwrap();
-    std::fs::remove_dir_all(&second.dir).unwrap();
+    clean(&first.dir);
+    clean(&second.dir);
 }
