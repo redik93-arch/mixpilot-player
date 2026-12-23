@@ -221,7 +221,7 @@ fn items_are_compared_with_the_teachers() {
     let verdict =
         desk.verdict("type: item, track: 1, item: first, prop: srcStart, near: ref, tolerance: 0.3");
     assert_eq!((verdict.ok, verdict.value.as_str()), (Some(true), "0:02,2"));
-    assert_eq!(verdict.detail, "±300 мс от эталона (0:02,0)");
+    assert_eq!(verdict.detail, "±300 мс от решения преподавателя (0:02,0)");
     desk.apply(Action::TrimStart { item, to: secs(2.5) });
     assert_eq!(
         desk.see("type: item, track: 1, item: first, prop: srcStart, near: ref, tolerance: 0.3"),
@@ -407,7 +407,7 @@ fn markers_and_regions_are_found_by_name() {
     });
     let verdict = desk.verdict("type: marker, name: начало, prop: pos, near: ref, tolerance: 0.5");
     assert_eq!((verdict.ok, verdict.value.as_str()), (Some(false), "0:02,4"));
-    assert_eq!(verdict.detail, "±500 мс от эталона (0:01,7)");
+    assert_eq!(verdict.detail, "±500 мс от решения преподавателя (0:01,7)");
     assert_eq!(desk.see("type: marker, near: ref, tolerance: 0.5"), yes("2"));
 }
 
@@ -760,7 +760,7 @@ fn the_finished_file_is_there_or_not() {
     );
     assert_eq!(
         before.detail,
-        "нажми «Проверить»: редактор соберёт готовый файл и измерит его"
+        "нажми «Проверить»: Studio соберёт готовый файл и измерит его"
     );
     assert_eq!(
         desk.see("type: result, prop: lufs, near: -16, tolerance: 1"),
@@ -1033,13 +1033,13 @@ fn the_finished_file_is_compared_with_the_recording_and_the_teacher() {
     let length = desk.verdict("type: result, prop: duration, vs: ref, near: 0, tolerance: 1");
     assert_eq!(
         (length.ok, length.value.as_str()),
-        (Some(true), "−500 мс к эталону (10,50 с → 10,00 с)")
+        (Some(true), "−500 мс к решению преподавателя (10,50 с → 10,00 с)")
     );
-    assert_eq!(length.detail, "разница с эталоном: ±1,00 с от 0 мс");
+    assert_eq!(length.detail, "разница с решением преподавателя: ±1,00 с от 0 мс");
     let near = desk.verdict("type: result, prop: lufs, near: ref, tolerance: 0.5");
     assert_eq!(
         (near.ok, near.detail.as_str()),
-        (Some(true), "±0,5 LU от эталона (−16,0 LUFS)")
+        (Some(true), "±0,5 LU от решения преподавателя (−16,0 LUFS)")
     );
 
     // в записи была тишина (минус бесконечность): разницу не посчитать
@@ -1167,7 +1167,7 @@ fn what_sounds_from_the_recording_is_tracked() {
     pupil.reference = Some(mixpilot_editor_core::Project::new(48_000));
     assert_eq!(
         pupil.verdict("type: source, track: 1").detail,
-        "в эталоне на дорожке 1 нет элементов с записью"
+        "в решении преподавателя на дорожке 1 нет элементов с записью"
     );
 
     // куски переставлены: порядок записи нарушен
@@ -1360,7 +1360,11 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
         .verdict("type: fx, track: 1, name: Gate, prop: param, param: Threshold, near: ref, tolerance: 3");
     assert_eq!(
         (near.ok, near.value.as_str(), near.detail.as_str()),
-        (Some(false), "Порог: −40,0 дБ", "±3,0 дБ от эталона (−45,0 дБ)")
+        (
+            Some(false),
+            "Порог: −40,0 дБ",
+            "±3,0 дБ от решения преподавателя (−45,0 дБ)"
+        )
     );
     // параметр-переключатель: «вкл» или нет
     let flag = desk.verdict("type: fx, track: 1, name: denoise, prop: param, param: Mode, equals: true");
@@ -1378,13 +1382,13 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
     let deesser = add_effect(&mut desk, EffectType::DeEsser);
     let reverb = add_effect(&mut desk, EffectType::Reverb);
     let limiter = add_effect(&mut desk, EffectType::Limiter);
-    // по именам из REAPER и по своим
+    // по русским именам и по английским
     for (name, title) in [
-        ("ReaComp", "Компрессор"),
+        ("Compressor", "Компрессор"),
         ("компрессор", "Компрессор"),
         ("De-esser", "Де-эссер"),
-        ("ReaVerbate", "Ревербератор"),
-        ("ReaLimit", "Лимитер"),
+        ("Reverb", "Ревербератор"),
+        ("Limiter", "Лимитер"),
     ] {
         assert_eq!(
             desk.see(&format!("type: fx, track: 1, name: {name}")),
@@ -1393,7 +1397,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         );
     }
     assert_eq!(
-        desk.see("type: fx, track: 1, name: ReaComp, prop: position, before: ReaLimit"),
+        desk.see("type: fx, track: 1, name: Compressor, prop: position, before: Limiter"),
         yes("Компрессор 1-й, Лимитер 4-й")
     );
     assert_eq!(
@@ -1403,12 +1407,13 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
 
     // параметры пишутся со своими единицами: дБ, отношение числом, мс, Гц, секунды, проценты
     let threshold =
-        desk.verdict("type: fx, track: 1, name: ReaComp, prop: param, param: Thresh, min: -24, max: -12");
+        desk.verdict("type: fx, track: 1, name: Compressor, prop: param, param: Thresh, min: -24, max: -12");
     assert_eq!(
         (threshold.ok, threshold.value.as_str(), threshold.detail.as_str()),
         (Some(true), "Порог: −18,0 дБ", "от −24,0 дБ до −12,0 дБ")
     );
-    let ratio = desk.verdict("type: fx, track: 1, name: ReaComp, prop: param, param: Ratio, min: 2, max: 4");
+    let ratio =
+        desk.verdict("type: fx, track: 1, name: Compressor, prop: param, param: Ratio, min: 2, max: 4");
     assert_eq!(
         (ratio.ok, ratio.value.as_str(), ratio.detail.as_str()),
         (Some(true), "Отношение: 3:1", "от 2 до 4")
@@ -1423,7 +1428,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         },
     });
     assert_eq!(
-        desk.see("type: fx, track: 1, name: ReaComp, prop: param, param: Ratio, min: 2, max: 4"),
+        desk.see("type: fx, track: 1, name: Compressor, prop: param, param: Ratio, min: 2, max: 4"),
         no("Отношение: 8:1")
     );
     let attack = desk.verdict("type: fx, track: 1, name: компрессор, prop: param, param: Атака, max: 5");
@@ -1449,7 +1454,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         desk.see("type: fx, track: 1, name: де-эссер, prop: param, param: Глубина, min: 6"),
         no("Глубина: +4,0 дБ")
     );
-    let ceiling = desk.verdict("type: fx, track: 1, name: ReaLimit, prop: param, param: Ceiling, max: -1");
+    let ceiling = desk.verdict("type: fx, track: 1, name: Limiter, prop: param, param: Ceiling, max: -1");
     assert_eq!(
         (ceiling.ok, ceiling.value.as_str(), ceiling.detail.as_str()),
         (Some(true), "Потолок: −1,0 дБ", "не больше −1,0 дБ")
@@ -1502,13 +1507,17 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         desk.verdict("type: fx, track: 1, name: Reverb, prop: param, param: Mix, near: ref, tolerance: 10");
     assert_eq!(
         (near.ok, near.value.as_str(), near.detail.as_str()),
-        (Some(false), "Доля: 40 %", "±10 % от эталона (20 %)")
+        (Some(false), "Доля: 40 %", "±10 % от решения преподавателя (20 %)")
     );
     let near = desk
         .verdict("type: fx, track: 1, name: Reverb, prop: param, param: Время, near: ref, tolerance: 0.5");
     assert_eq!(
         (near.ok, near.value.as_str(), near.detail.as_str()),
-        (Some(false), "Время: 3,5 с", "±500 мс от эталона (2,20 с)")
+        (
+            Some(false),
+            "Время: 3,5 с",
+            "±500 мс от решения преподавателя (2,20 с)"
+        )
     );
     assert_eq!(
         desk.see("type: fx, track: 1, name: Reverb, prop: param, param: Вид, equals: Пластина"),
@@ -1548,10 +1557,6 @@ fn bands_of_the_equalizer_are_found_by_kind() {
     assert_eq!(desk.see(&format!("{filter}, equals: true")), yes("ФВЧ включена"));
     assert_eq!(
         desk.see("type: fx, track: 1, name: EQ, prop: band, band: hpf, field: freq, min: 60, max: 150"),
-        yes("ФВЧ: 100 Гц")
-    );
-    assert_eq!(
-        desk.see("type: fx, track: 1, name: EQ, prop: band, band: 0, field: freq, min: 60"),
         yes("ФВЧ: 100 Гц")
     );
     // полос нескольких видов: берётся та, что подходит, даже выключенная
@@ -1600,7 +1605,11 @@ fn bands_of_the_equalizer_are_found_by_kind() {
     );
     assert_eq!(
         (near.ok, near.value.as_str(), near.detail.as_str()),
-        (Some(false), "ФВЧ: 160 Гц", "±30 Гц от эталона (100 Гц)")
+        (
+            Some(false),
+            "ФВЧ: 160 Гц",
+            "±30 Гц от решения преподавателя (100 Гц)"
+        )
     );
     // полоса есть, но выключена: она не работает
     desk.apply(Action::SetEqualizer {
@@ -1625,9 +1634,8 @@ fn checks_the_editor_cannot_count_say_so() {
         "type: fx, track: 1, name: Хорус",
         "type: fx, track: master, name: Эквалайзер",
         "type: fx, track: 1, name: Эквалайзер, prop: position, before: Хорус",
-        "type: fx, track: 1, name: ReaVerbate, prop: param, param: Room size",
+        "type: fx, track: 1, name: Reverb, prop: param, param: Room size",
         "type: fx, track: 1, name: Гейт, prop: param, param: Ratio",
-        "type: fx, track: 1, name: Гейт, prop: param, param: 3",
         "type: fx, track: 1, name: Гейт, prop: band, band: hpf",
         "type: track, track: master, prop: fxCount, equals: 0",
         "type: envelope, track: 1, name: Pan",
@@ -1640,7 +1648,7 @@ fn checks_the_editor_cannot_count_say_so() {
         let verdict = desk.verdict(fields);
         assert_eq!(verdict.ok, None, "{fields}");
         assert!(
-            verdict.detail.starts_with("редактор пока не проверяет: "),
+            verdict.detail.starts_with("Studio пока не проверяет: "),
             "{fields}: {}",
             verdict.detail
         );
@@ -1758,7 +1766,7 @@ fn the_master_has_its_volume_and_mute_button() {
     desk.apply(Action::SetMasterGain { gain_db: -4.0 });
     let verdict = desk.verdict(near);
     assert_eq!((verdict.ok, verdict.value.as_str()), (Some(true), "−4,0 дБ"));
-    assert_eq!(verdict.detail, "±1,5 дБ от эталона (−3,0 дБ)");
+    assert_eq!(verdict.detail, "±1,5 дБ от решения преподавателя (−3,0 дБ)");
     desk.apply(Action::SetMasterGain { gain_db: -6.0 });
     assert_eq!(desk.see(near), no("−6,0 дБ"));
 
@@ -1772,7 +1780,7 @@ fn the_master_has_its_volume_and_mute_button() {
             (verdict.ok, verdict.detail.as_str()),
             (
                 None,
-                "редактор пока не проверяет: у мастера в редакторе только громкость и заглушение"
+                "Studio пока не проверяет: у мастера в Studio только громкость и заглушение"
             ),
             "{fields}"
         );
@@ -1831,39 +1839,22 @@ fn the_recordings_of_the_items_lie_in_the_project_folder() {
 }
 
 #[test]
-fn a_lesson_for_reaper_knows_the_editors_project_by_its_name() {
+fn the_project_is_known_by_its_file_name() {
     let mut desk = Desk::new();
-    desk.session
-        .mark_saved(PathBuf::from("/students/ivan/урок/Беседа.mixproj"));
-    // урок для REAPER ждёт «.rpp», у редактора тот же проект — «.mixproj»
-    assert_eq!(
-        desk.see(r"type: project, prop: file, matches: '^беседа.*\.rpp$'"),
-        yes("Беседа.mixproj")
-    );
-    assert_eq!(
-        desk.see("type: project, prop: file, equals: беседа.rpp"),
-        yes("Беседа.mixproj")
-    );
-    assert_eq!(
-        desk.see("type: project, prop: file, equals: другое.rpp"),
-        no("Беседа.mixproj")
-    );
-    desk.session
-        .mark_saved(PathBuf::from("/students/ivan/урок/Беседа.MIXPROJ"));
-    assert_eq!(
-        desk.see("type: project, prop: file, equals: беседа.rpp"),
-        yes("Беседа.MIXPROJ")
-    );
-    // любое имя сверяется и само по себе, какими бы буквами оно ни было написано
-    for name in ["аааа.wav1", "x"] {
+    for name in ["Беседа.mixproj", "Беседа.MIXPROJ"] {
         desk.session
             .mark_saved(PathBuf::from(format!("/students/ivan/урок/{name}")));
+        // большие и маленькие буквы не различаются
         assert_eq!(
-            desk.see(&format!("type: project, prop: file, equals: '{name}'")),
+            desk.see(r"type: project, prop: file, matches: '^беседа.*\.mixproj$'"),
             yes(name)
         );
         assert_eq!(
-            desk.see("type: project, prop: file, equals: беседа.rpp"),
+            desk.see("type: project, prop: file, equals: беседа.mixproj"),
+            yes(name)
+        );
+        assert_eq!(
+            desk.see("type: project, prop: file, equals: другое.mixproj"),
             no(name)
         );
     }
@@ -1967,7 +1958,7 @@ fn the_volume_envelope_is_checked_by_points_values_and_range() {
     desk.keep_as_reference();
     desk.apply(Action::ClearEnvelope { track });
     assert_eq!(desk.see(near), no("0 точек"));
-    assert_eq!(desk.verdict(near).detail, "±1 от эталона (4)");
+    assert_eq!(desk.verdict(near).detail, "±1 от решения преподавателя (4)");
     desk.apply(Action::AddEnvelopePoint {
         track,
         pos: secs(1.0),
@@ -1984,7 +1975,7 @@ fn the_volume_envelope_is_checked_by_points_values_and_range() {
     // с окном и у решения считаются только точки в нём: у преподавателя их там две
     let late = "type: envelope, track: 1, prop: count, from: 10.5, near: ref, tolerance: 2";
     assert_eq!(desk.see(late), yes("0 точек в окне 0:10,5–конец"));
-    assert_eq!(desk.verdict(late).detail, "±2 от эталона (2)");
+    assert_eq!(desk.verdict(late).detail, "±2 от решения преподавателя (2)");
 
     // чего нет, о том и сказано
     assert_eq!(

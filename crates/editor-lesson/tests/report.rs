@@ -172,7 +172,7 @@ fn the_summary_has_what_mchat_reads() {
         summary["unchecked"][0],
         json!({
             "id": "export-6", "step": "export", "message": "Посылов с дорожки нет",
-            "why": "посылов в редакторе пока нет",
+            "why": "посылов в Studio пока нет",
         })
     );
     assert_eq!(summary["unchecked"].as_array().unwrap().len(), 3);
@@ -360,7 +360,7 @@ fn the_page_shows_what_to_go_over() {
     assert!(html.contains("<div class=\"muted\">дорожка 1, элемент 2 · мягкая</div>"));
     // чего редактор не считает
     assert!(html.contains(
-        "<tr class=\"skipped\"><td>–</td><td>Дорожка готова к записи</td><td><div class=\"muted\">редактор пока не проверяет: записи со входов в редакторе пока нет</div></td><td></td></tr>"
+        "<tr class=\"skipped\"><td>–</td><td>Дорожка готова к записи</td><td><div class=\"muted\">Studio пока не проверяет: записи со входов в Studio пока нет</div></td><td></td></tr>"
     ));
     // тест после урока: неверный ответ с верным вариантом
     assert!(html.contains("<h2>Тест <span class=\"muted\">1 из 2</span></h2>"));

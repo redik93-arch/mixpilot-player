@@ -1,17 +1,18 @@
 //! Урок: что написано в `lesson.yaml`.
 //!
-//! Формат тот же, что читает приложение MixPilot (формат v2, `kind: editor`): пока курс
-//! переезжает из REAPER в редактор, один и тот же урок открывают обе программы. Два поля урока
-//! называют файлы REAPER, и редактор читает их по-своему:
+//! Формат тот же, что у остальных уроков MixPilot (формат v2), а курс назван полем
+//! `kind: editor`. Два поля урока называют проекты Studio:
 //!
-//! - `template: template.rpp` — стартовый проект ученика. Редактор берёт файл с тем же именем и
-//!   расширением `.mixproj`, а если его нет, кладёт запись урока целиком на одну дорожку;
-//! - `reference: reference.rpp` — решение преподавателя. Редактор держит своё рядом:
-//!   `reference.mixproj` и готовый файл `reference.wav`.
+//! - `template: template.mixproj` — стартовый проект ученика. Поле есть, а файла нет — запись
+//!   урока целиком ложится на одну дорожку;
+//! - `reference: reference.mixproj` — решение преподавателя. Рядом с ним лежит измерение его готового
+//!   файла, `reference.json`, а на компьютере преподавателя и сам файл, `reference.wav`.
 //!
 //! Чтение строгое: незнакомое поле или значение не того вида — ошибка с местом, а не тихий
 //! пропуск. Урок с опечаткой должен сломаться у автора, а не у ученика.
 
+use crate::reference::ReferenceFiles;
+use mixpilot_editor_core::file::EXTENSION;
 use mixpilot_editor_core::{BandKind, EffectType, Param};
 use regex::{Regex, RegexBuilder};
 use std::path::{Component, Path, PathBuf};
@@ -247,8 +248,7 @@ named!(
 );
 
 named!(
-    /// Поле полосы эквалайзера: включена ли, частота, усиление и ширина (`q`, в октавах, как
-    /// ширина полосы у эквалайзера REAPER).
+    /// Поле полосы эквалайзера: включена ли, частота, усиление и ширина (`q`, в октавах).
     BandField {
         Enabled = "enabled",
         Freq = "freq",
@@ -257,16 +257,7 @@ named!(
     }
 );
 
-/// Параметр эффекта в проверке: по названию или по номеру у эффекта REAPER.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ParamRef {
-    Name(String),
-    Number(i64),
-}
-
-/// Какие полосы эквалайзера ищет проверка: виды через «|» (`notch|peak` — любая из них) или
-/// номер вида, как у эквалайзера REAPER: 0 — ФВЧ, 1 — низкая полка, 2 — полоса, 3 — вырез,
-/// 4 — высокая полка, 5 — ФНЧ.
+/// Какие полосы эквалайзера ищет проверка: виды через «|» (`notch|peak` — любая из них).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BandSel {
     pub kinds: Vec<BandKind>,
@@ -283,12 +274,12 @@ impl BandSel {
     }
 }
 
-/// Эффект редактора, который проверка ищет по имени. Уроки называют эффекты по-своему, часто
-/// именами эффектов REAPER: эквалайзер узнаётся по «eq» и «эквал», шумоподавление — по «fir»,
-/// «denois», «noise» и «шум», гейт — по «gate» и «гейт», де-эссер — по «de-ess», «deess» и
-/// «де-эсс», компрессор — по «comp» и «компрес», лимитер — по «limit» и «лимит», ревербератор —
-/// по «verb» и «реверб», а любой эффект — по части своего названия в редакторе, русского или
-/// английского. `None` — такого эффекта в редакторе нет.
+/// Эффект редактора, который проверка ищет по имени. Уроки называют эффекты по-разному:
+/// эквалайзер узнаётся по «eq» и «эквал», шумоподавление — по «fir», «denois», «noise» и «шум»,
+/// гейт — по «gate» и «гейт», де-эссер — по «de-ess», «deess» и «де-эсс», компрессор — по «comp» и
+/// «компрес», лимитер — по «limit» и «лимит», ревербератор — по «verb» и «реверб», а любой
+/// эффект — по части своего названия в редакторе, русского или английского. `None` — такого
+/// эффекта в редакторе нет.
 pub fn effect_type_of(name: &str) -> Option<EffectType> {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
@@ -570,7 +561,8 @@ pub enum CheckKind {
         track: TrackRef,
         name: String,
         prop: FxProp,
-        param: Option<ParamRef>,
+        /// Название параметра.
+        param: Option<String>,
         band: Option<BandSel>,
         field: BandField,
         before: Option<String>,
@@ -684,14 +676,14 @@ impl Check {
     pub fn unsupported(&self) -> Option<String> {
         let master = |track: &TrackRef| {
             (*track == TrackRef::Master)
-                .then(|| "у мастера в редакторе только громкость и заглушение".to_string())
+                .then(|| "у мастера в Studio только громкость и заглушение".to_string())
         };
         match &self.kind {
             CheckKind::Item { track, prop, .. } => master(track).or_else(|| match prop {
                 ItemProp::FadeInShape | ItemProp::FadeOutShape => {
-                    Some("формы фейдов в редакторе названы иначе, чем в REAPER".to_string())
+                    Some("форму фейда Studio в уроке не проверяет".to_string())
                 }
-                ItemProp::TakeVol => Some("у элемента в редакторе одна громкость (vol)".to_string()),
+                ItemProp::TakeVol => Some("у элемента в Studio одна громкость (vol)".to_string()),
                 _ => None,
             }),
             CheckKind::Gap { track, .. } | CheckKind::Source { track, .. } => master(track),
@@ -704,29 +696,23 @@ impl Check {
                 ..
             } => {
                 if *track == TrackRef::Master {
-                    return Some("эффектов у мастера в редакторе нет".to_string());
+                    return Some("эффектов у мастера в Studio нет".to_string());
                 }
                 let Some(kind) = effect_type_of(name) else {
-                    return Some(format!("эффекта «{name}» в редакторе нет: {EFFECTS_THERE}"));
+                    return Some(format!("эффекта «{name}» в Studio нет: {EFFECTS_THERE}"));
                 };
                 if let Some(before) = before.as_ref().filter(|before| effect_type_of(before).is_none()) {
-                    return Some(format!("эффекта «{before}» в редакторе нет: {EFFECTS_THERE}"));
+                    return Some(format!("эффекта «{before}» в Studio нет: {EFFECTS_THERE}"));
                 }
                 match (prop, param) {
-                    (FxProp::Param, Some(ParamRef::Number(_))) => Some(
-                        "параметр назван номером у эффекта REAPER, а в редакторе параметры ищутся по названию"
-                            .to_string(),
-                    ),
-                    (FxProp::Param, Some(ParamRef::Name(param)))
-                        if find_param(&kind.fresh().params(), param).is_none() =>
-                    {
+                    (FxProp::Param, Some(param)) if find_param(&kind.fresh().params(), param).is_none() => {
                         Some(format!(
-                            "у эффекта «{}» в редакторе нет параметра «{param}»",
+                            "у эффекта «{}» в Studio нет параметра «{param}»",
                             kind.title()
                         ))
                     }
                     (FxProp::Band, _) if kind != EffectType::Equalizer => Some(format!(
-                        "полосы в редакторе есть только у эквалайзера, а «{name}» здесь — {}",
+                        "полосы в Studio есть только у эквалайзера, а «{name}» здесь — {}",
                         kind.title().to_lowercase()
                     )),
                     _ => None,
@@ -734,33 +720,33 @@ impl Check {
             }
             CheckKind::Envelope { track, name, .. } => master(track).or_else(|| {
                 (!is_volume_envelope(name))
-                    .then(|| "в редакторе у дорожки есть только огибающая громкости (Volume)".to_string())
+                    .then(|| "в Studio у дорожки есть только огибающая громкости (Volume)".to_string())
             }),
             CheckKind::Marker { .. } | CheckKind::Action { .. } => None,
             CheckKind::Track { track, prop, .. } => match prop {
                 TrackProp::Armed | TrackProp::RecInput | TrackProp::RecMon => {
-                    Some("записи со входов в редакторе пока нет".to_string())
+                    Some("записи со входов в Studio пока нет".to_string())
                 }
-                TrackProp::FolderDepth => Some("папок дорожек в редакторе пока нет".to_string()),
-                TrackProp::Sends | TrackProp::SendTo => Some("посылов в редакторе пока нет".to_string()),
+                TrackProp::FolderDepth => Some("папок дорожек в Studio пока нет".to_string()),
+                TrackProp::Sends | TrackProp::SendTo => Some("посылов в Studio пока нет".to_string()),
                 TrackProp::FxCount => track
                     .as_ref()
                     .filter(|track| **track == TrackRef::Master)
-                    .map(|_| "эффектов у мастера в редакторе нет".to_string()),
+                    .map(|_| "эффектов у мастера в Studio нет".to_string()),
                 TrackProp::Exists | TrackProp::Vol | TrackProp::Mute => None,
                 _ => track.as_ref().and_then(master),
             },
             CheckKind::Project { prop } => match prop {
-                ProjectProp::Tabs => Some("в редакторе открыт один проект, вкладок нет".to_string()),
+                ProjectProp::Tabs => Some("в Studio открыт один проект, вкладок нет".to_string()),
                 _ => None,
             },
             CheckKind::Seen { what, track } => match what {
-                SeenWhat::Paused => Some("паузы в редакторе нет: стоп оставляет курсор на месте".to_string()),
+                SeenWhat::Paused => Some("паузы в Studio нет: стоп оставляет курсор на месте".to_string()),
                 SeenWhat::Mute | SeenWhat::Vol => None,
                 _ => track.as_ref().and_then(master),
             },
             CheckKind::Render { prop } => (*prop != RenderProp::Exists).then(|| {
-                "настроек готового файла в редакторе нет: он всегда WAV, стерео, 24 бита, весь проект"
+                "настроек готового файла в Studio нет: он всегда WAV, стерео, 24 бита, весь проект"
                     .to_string()
             }),
             CheckKind::Result { .. } => None,
@@ -836,6 +822,11 @@ pub struct AudioFormat {
 
 /// Что читающий урок спрашивает у диска. Тесты подставляют свой диск.
 pub trait Disk {
+    /// Где на самом деле лежит запись, которую урок называет путём от своей папки. Обычно там, где
+    /// он сказал; у самостоятельной Studio записи — в папке данных, а уроки — рядом с программой.
+    fn find(&self, named: PathBuf) -> PathBuf {
+        named
+    }
     fn exists(&self, path: &Path) -> bool;
     /// Формат записи WAV или причина, по которой она не читается.
     fn audio_format(&self, path: &Path) -> Result<AudioFormat, String>;
@@ -858,15 +849,6 @@ impl Disk for RealDisk {
             bits: info.bits(),
         })
     }
-}
-
-/// Где лежит решение преподавателя. Пути названы всегда, записано решение или нет.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReferenceFiles {
-    /// Проект преподавателя.
-    pub project: PathBuf,
-    /// Его готовый файл.
-    pub wav: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -904,25 +886,27 @@ pub struct Lesson {
 
 /// Файл урока в его папке.
 pub const FILE: &str = "lesson.yaml";
-/// Файл того же урока для этого редактора. Пока курс идёт и в REAPER, и в редакторе, у урока
-/// бывают два текста: `lesson.yaml` рассказывает про REAPER, этот — про окно редактора. Папка,
-/// id и зачёт в курсе у них общие, а редактор, если этот файл есть, берёт его.
-pub const NATIVE_FILE: &str = "lesson.native.yaml";
 
 impl Lesson {
-    /// Какой файл урока в папке `dir` читает редактор: свой, если он есть, иначе общий.
-    pub fn file_in(dir: &Path) -> PathBuf {
-        let native = dir.join(NATIVE_FILE);
-        if native.is_file() {
-            native
-        } else {
-            dir.join(FILE)
-        }
+    /// Курс урока в папке `dir`: поле `kind` его файла. Без этого поля урок — на пульте,
+    /// `operator`. `None` — это не папка урока или файл не читается: почему, скажет
+    /// [`Lesson::load`].
+    pub fn kind_in(dir: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(dir.join(FILE)).ok()?;
+        let docs = YamlLoader::load_from_str(&text).ok()?;
+        let lesson = docs.first()?;
+        lesson.as_hash()?;
+        Some(lesson["kind"].as_str().unwrap_or("operator").to_string())
     }
 
     /// Прочитать урок из папки.
     pub fn load(dir: &Path) -> Result<Lesson, LessonError> {
-        let file = Lesson::file_in(dir);
+        Lesson::load_from(dir, &RealDisk)
+    }
+
+    /// Прочитать урок из папки, спрашивая о записях и других файлах диск `disk`.
+    pub fn load_from(dir: &Path, disk: &dyn Disk) -> Result<Lesson, LessonError> {
+        let file = dir.join(FILE);
         let bytes = match std::fs::read(&file) {
             Ok(bytes) => bytes,
             Err(e) => return fail(format!("файл урока {} не читается: {e}", file.display())),
@@ -934,15 +918,7 @@ impl Lesson {
             ));
         };
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let native = file.file_name().is_some_and(|name| name == NATIVE_FILE);
-        let mut lesson = Lesson::parse(&dir, &text, &RealDisk).map_err(|e| {
-            if !native {
-                return e;
-            }
-            // ошибка своего файла урока: автор должен знать, что править надо его, а не lesson.yaml
-            let why = e.0.strip_prefix("lesson.yaml ").unwrap_or(&e.0);
-            LessonError(format!("{NATIVE_FILE}: {why}"))
-        })?;
+        let mut lesson = Lesson::parse(&dir, &text, disk)?;
         lesson.rev = crate::stamp::revision(&bytes);
         Ok(lesson)
     }
@@ -1014,20 +990,18 @@ impl Lesson {
         if let Some(render) = &self.render {
             if render.format != RenderFormat::Wav {
                 list.push(format!(
-                    "готовый файл урока — {}, а редактор пока пишет только WAV",
+                    "готовый файл урока — {}, а Studio пока пишет только WAV",
                     render.format.name()
                 ));
             }
             if render.bounds != RenderBounds::Project {
-                list.push("готовый файл урока — выделение времени, а редактор пишет весь проект".to_string());
+                list.push("готовый файл урока — выделение времени, а Studio пишет весь проект".to_string());
             }
             if render.channels.is_some_and(|channels| channels != 2) {
-                list.push("готовый файл урока — моно, а редактор пишет стерео".to_string());
+                list.push("готовый файл урока — моно, а Studio пишет стерео".to_string());
             }
             if render.srate.is_some() {
-                list.push(
-                    "у готового файла урока задана частота, а редактор пишет на частоте проекта".into(),
-                );
+                list.push("у готового файла урока задана частота, а Studio пишет на частоте проекта".into());
             }
         }
         for step in &self.steps {
@@ -1058,11 +1032,6 @@ pub fn normalized(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-/// Путь рядом с названным, с другим расширением: `reference.rpp` → `reference.mixproj`.
-fn sibling(path: &Path, extension: &str) -> PathBuf {
-    path.with_extension(extension)
 }
 
 const ID_HINT: &str = "строчные латинские буквы, цифры и дефис, например edit-trim-01";
@@ -1240,7 +1209,7 @@ impl<'a> Fields<'a> {
     }
 }
 
-/// Полосы, которые ищет проверка: `band` словами через «|» или номером вида.
+/// Полосы, которые ищет проверка: слова поля `band` через «|».
 fn band_sel(value: &Yaml, place: &str) -> Result<BandSel, LessonError> {
     let words = || {
         BandKind::ALL
@@ -1266,15 +1235,7 @@ fn band_sel(value: &Yaml, place: &str) -> Result<BandSel, LessonError> {
             }
             Ok(BandSel { kinds })
         }
-        other => match as_whole(other) {
-            Some(number) if (0..BandKind::ALL.len() as i64).contains(&number) => Ok(BandSel {
-                kinds: vec![BandKind::ALL[number as usize]],
-            }),
-            _ => fail(format!(
-                "{place}: в поле band нужен вид полосы ({}) или его номер от 0 до 5",
-                words()
-            )),
-        },
+        _ => fail(format!("{place}: в поле band нужен вид полосы: {}", words())),
     }
 }
 
@@ -1338,6 +1299,20 @@ struct Shared {
 impl Reader<'_> {
     fn resolve(&self, relative: &str) -> PathBuf {
         normalized(&self.dir.join(relative))
+    }
+
+    /// Проект Studio, который назван в поле `field`.
+    fn project(&self, field: &str, named: &str) -> Result<PathBuf, LessonError> {
+        let path = self.resolve(named);
+        if path
+            .extension()
+            .is_some_and(|end| end.eq_ignore_ascii_case(EXTENSION))
+        {
+            return Ok(path);
+        }
+        fail(format!(
+            "урок: в поле {field} стоит «{named}», а нужен проект Studio: {field}.{EXTENSION}"
+        ))
     }
 
     fn material_format(&mut self, shared: &Shared, why: &str) -> Result<AudioFormat, LessonError> {
@@ -1415,7 +1390,7 @@ impl Reader<'_> {
             Yaml::Integer(2) => {}
             other => {
                 return fail(format!(
-                    "урок: редактор читает формат урока 2, а в поле version стоит {}",
+                    "урок: Studio читает формат урока 2, а в поле version стоит {}",
                     shown(other)
                 ))
             }
@@ -1448,7 +1423,9 @@ impl Reader<'_> {
         let module = f.text("module")?.unwrap_or_default();
         let order = f.number("order")?.unwrap_or(0.0);
 
-        let material = f.words("material")?.map(|path| self.resolve(&path));
+        let material = f
+            .words("material")?
+            .map(|path| self.disk.find(self.resolve(&path)));
         if let Some(path) = &material {
             if !self.disk.exists(path) {
                 return fail(format!(
@@ -1457,18 +1434,24 @@ impl Reader<'_> {
                 ));
             }
         }
-        let template_field = f.words("template")?;
-        let own_project = template_field.is_some();
-        let template = template_field
-            .map(|path| sibling(&self.resolve(&path), mixpilot_editor_core::file::EXTENSION))
-            .filter(|path| self.disk.exists(path));
+        let template = f
+            .words("template")?
+            .map(|path| self.project("template", &path))
+            .transpose()?;
+        let own_project = template.is_some();
+        let template = template.filter(|path| self.disk.exists(path));
         if own_project && template.is_none() && material.is_none() {
             return fail(
                 "урок: проекту ученика не из чего собраться: нет ни шаблона .mixproj, ни записи (поле material)",
             );
         }
-        let reference_base = self.resolve(&f.words("reference")?.unwrap_or_else(|| "reference.rpp".into()));
-        let screencast = f.words("screencast")?.map(|path| self.resolve(&path));
+        let reference = match f.words("reference")? {
+            Some(path) => ReferenceFiles::beside(self.project("reference", &path)?),
+            None => ReferenceFiles::in_dir(self.dir),
+        };
+        let screencast = f
+            .words("screencast")?
+            .map(|path| self.disk.find(self.resolve(&path)));
         if let Some(path) = &screencast {
             if !self.disk.exists(path) {
                 return fail(format!("нет скринкаста: {}", path.display()));
@@ -1522,10 +1505,7 @@ impl Reader<'_> {
             material: shared.material,
             own_project,
             template,
-            reference: ReferenceFiles {
-                project: sibling(&reference_base, mixpilot_editor_core::file::EXTENSION),
-                wav: sibling(&reference_base, "wav"),
-            },
+            reference,
             screencast,
             render,
             solution_after,
@@ -1833,18 +1813,7 @@ impl Reader<'_> {
                 let prop = f
                     .choice("prop", FxProp::parse, FxProp::choices)?
                     .unwrap_or(FxProp::Exists);
-                let param = match f.get("param")? {
-                    None => None,
-                    Some(Yaml::String(text)) if !text.trim().is_empty() => Some(ParamRef::Name(text.clone())),
-                    Some(value) => match as_whole(value) {
-                        Some(number) if number >= 0 => Some(ParamRef::Number(number)),
-                        _ => {
-                            return fail(format!(
-                                "{place}: в поле param нужно название параметра или его номер"
-                            ))
-                        }
-                    },
-                };
+                let param = f.words("param")?;
                 let band = match f.get("band")? {
                     None => None,
                     Some(value) => Some(band_sel(value, &place)?),

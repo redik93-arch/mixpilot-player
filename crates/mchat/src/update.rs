@@ -1,0 +1,593 @@
+//! Новая версия программы: проверить, скачать, запустить установщик.
+//!
+//! На сайте лежит `latest.json`: версия, имя установщика, его размер и сумма SHA-256, что нового.
+//! Программа смотрит туда при запуске и потом раз в шесть часов. Новая версия — экран предлагает
+//! обновиться; по кнопке установщик качается, пока человек работает дальше, и сверяется с суммой.
+//! Устанавливается он, когда программа закрывается: проект к этому времени уже сохранён или
+//! закрыт самим человеком. Установщик ставит новую версию тихо и открывает программу снова.
+//!
+//! Права администратора не нужны: программа стоит в папке пользователя.
+
+use crate::journal::Journal;
+use crate::log::Log;
+use crate::{api, files, lock, text, Wake};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+/// Сколько ждать `latest.json`.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Чаще не проверяем: окно открывают и закрывают.
+const CHECK_PAUSE_MS: i64 = 60_000;
+/// Как часто смотреть, не кончилась ли проверка, которую ждёт скачивание.
+const CHECK_WAIT: Duration = Duration::from_millis(100);
+/// Как часто проверять, пока программа открыта.
+pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Соединение, из которого столько ничего не приходит, зависло.
+const STALL: Duration = Duration::from_secs(60);
+/// `latest.json` с разделом «что нового» — единицы килобайт.
+const LATEST_MAX: usize = 256 * 1024;
+/// Файл установщика: `MixPilot-Studio-Setup-0.2.0.exe`.
+const SETUP_NAME: &str = "MixPilot-Studio-Setup-";
+/// Лог последней установки: его прикладывает «Сообщить о проблеме».
+pub const INSTALL_LOG: &str = "install.log";
+/// Отметка о начатой установке: по ней следующий запуск узнаёт, чем она кончилась.
+const STARTED: &str = "started.json";
+
+/// Что происходит с обновлением.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    /// Установщик скачан и проверен: осталось закрыть программу.
+    Ready,
+    /// Установщик запущен: программа сейчас закроется.
+    Installing,
+}
+
+/// Что показывает экран.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Update {
+    /// Адрес обновлений есть в настройках.
+    pub enabled: bool,
+    pub current: String,
+    /// Последняя версия на сайте. Пусто — ещё не узнали.
+    pub latest: String,
+    /// Она новее нашей.
+    pub available: bool,
+    /// Что нового, текстом.
+    pub notes: String,
+    /// Страница загрузки.
+    pub page: Option<String>,
+    pub size: u64,
+    pub checked_at: Option<i64>,
+    pub phase: Phase,
+    /// Сколько установщика уже скачано, от 0 до 1.
+    pub progress: f32,
+    /// Эта версия только что встала вместо прежней: первый запуск после обновления.
+    pub installed: bool,
+    /// Почему не вышло проверить. Не мешает работать.
+    pub check_error: String,
+    /// Почему не вышло обновиться.
+    pub error: String,
+}
+
+/// `latest.json`, разобранный.
+#[derive(Debug, Clone, PartialEq)]
+struct Latest {
+    version: String,
+    url: reqwest::Url,
+    sha256: String,
+    size: u64,
+    notes: String,
+    page: Option<String>,
+}
+
+struct State {
+    view: Update,
+    latest: Option<Latest>,
+    /// Скачанный и проверенный установщик.
+    setup: Option<PathBuf>,
+}
+
+pub struct Updater {
+    client: reqwest::Client,
+    address: Option<reqwest::Url>,
+    dir: PathBuf,
+    log: Arc<Log>,
+    journal: Arc<Journal>,
+    wake: Wake,
+    state: Mutex<State>,
+}
+
+/// Сравнить версии вида `x.y.z`: больше нуля — первая новее. Хвост вроде `-beta` не считается.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |version: &str| -> Vec<u64> {
+        let version = version.trim().trim_start_matches(['v', 'V']);
+        let numbers = version.split(['-', '+']).next().unwrap_or_default();
+        let mut parts: Vec<u64> = numbers
+            .split('.')
+            .take(3)
+            .map(|part| part.parse().unwrap_or(0))
+            .collect();
+        parts.resize(3, 0);
+        parts
+    };
+    parts(a).cmp(&parts(b))
+}
+
+/// Версия годится для имени файла и для экрана.
+pub fn is_version(text: &str) -> bool {
+    (1..=40).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && text
+            .trim_start_matches(['v', 'V'])
+            .starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn read_latest(bytes: &[u8], address: &reqwest::Url) -> Result<Latest, String> {
+    let raw: Value = serde_json::from_slice(bytes).map_err(|_| "в latest.json не JSON".to_string())?;
+    let word = |name: &str| raw.get(name).and_then(Value::as_str).unwrap_or("").trim();
+    let version = word("version");
+    if !is_version(version) {
+        return Err("в latest.json нет версии".into());
+    }
+    let url = Some(word("url"))
+        .filter(|url| !url.is_empty())
+        .and_then(|url| address.join(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or("в latest.json нет адреса установщика")?;
+    // с шифрованного адреса — только шифрованный: иначе подменят и файл, и сумму
+    if address.scheme() == "https" && url.scheme() != "https" {
+        return Err("установщик лежит по незащищённому адресу".into());
+    }
+    let sha256 = word("sha256").to_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("в latest.json нет контрольной суммы установщика".into());
+    }
+    let page = match word("page") {
+        "" => "./",
+        page => page,
+    };
+    Ok(Latest {
+        version: version.to_string(),
+        url,
+        sha256,
+        size: raw.get("size").and_then(Value::as_u64).unwrap_or(0),
+        notes: text::cut(
+            raw.get("notes").and_then(Value::as_str).unwrap_or("").trim(),
+            20_000,
+        )
+        .to_string(),
+        page: address
+            .join(page)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|url| url.to_string()),
+    })
+}
+
+impl Updater {
+    /// `address` — где лежит `latest.json`, `dir` — папка для установщика и лога установки.
+    pub fn new(
+        client: reqwest::Client,
+        address: Option<&str>,
+        current: &str,
+        dir: PathBuf,
+        log: Arc<Log>,
+        journal: Arc<Journal>,
+        wake: Wake,
+    ) -> Arc<Updater> {
+        let address = address
+            .and_then(|address| reqwest::Url::parse(address.trim()).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        // установщики прошлых обновлений больше не нужны
+        for name in files::names(&dir) {
+            if name.starts_with(SETUP_NAME) {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
+        let updater = Updater {
+            client,
+            dir,
+            log,
+            journal,
+            wake,
+            state: Mutex::new(State {
+                view: Update {
+                    enabled: address.is_some(),
+                    current: current.to_string(),
+                    ..Update::default()
+                },
+                latest: None,
+                setup: None,
+            }),
+            address,
+        };
+        updater.look_back();
+        Arc::new(updater)
+    }
+
+    /// Чем кончилась установка, которую начал прошлый запуск программы.
+    fn look_back(&self) {
+        let file = self.dir.join(STARTED);
+        let started = files::read_json(&file).ok().flatten();
+        let _ = std::fs::remove_file(&file);
+        let Some(started) = started else {
+            return;
+        };
+        let version = |name: &str| {
+            let text = started.get(name).and_then(Value::as_str)?;
+            is_version(text).then(|| text.to_string())
+        };
+        let Some(wanted) = version("version") else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        let current = state.view.current.clone();
+        if compare(&current, &wanted).is_lt() {
+            self.failed(
+                &wanted,
+                &format!("установщик отработал, а версия осталась {current}"),
+            );
+            state.view.error = format!(
+                "Обновление до {wanted} не установилось, работает прежняя версия {current}. Попробуйте ещё раз \
+                 или скачайте установщик со страницы загрузки."
+            );
+        } else {
+            let from = version("from").unwrap_or_default();
+            self.log
+                .say(&format!("обновление: {from} → {current} установлено"));
+            self.journal
+                .event("update.installed", json!({ "from": from, "latest": wanted }));
+            state.view.installed = true;
+        }
+    }
+
+    /// Человек увидел, что программа обновилась.
+    pub fn forget_installed(&self) {
+        self.set(|state| state.view.installed = false);
+    }
+
+    pub fn view(&self) -> Update {
+        lock(&self.state).view.clone()
+    }
+
+    fn set(&self, change: impl FnOnce(&mut State)) {
+        change(&mut lock(&self.state));
+        (self.wake)();
+    }
+
+    /// Проверить, есть ли новая версия. `by_hand` — попросил человек: тогда без паузы.
+    pub async fn check(&self, by_hand: bool) {
+        let Some(address) = self.address.clone() else {
+            return;
+        };
+        {
+            let mut state = lock(&self.state);
+            let view = &mut state.view;
+            let fresh = view
+                .checked_at
+                .is_some_and(|at| (0..CHECK_PAUSE_MS).contains(&(files::now_ms() - at)));
+            if view.phase != Phase::Idle || (fresh && !by_hand) {
+                return;
+            }
+            view.phase = Phase::Checking;
+            view.check_error.clear();
+        }
+        (self.wake)();
+        let found = self.ask(&address).await;
+        self.set(|state| {
+            state.view.phase = Phase::Idle;
+            state.view.checked_at = Some(files::now_ms());
+            match found {
+                Ok(latest) => {
+                    let newer = compare(&latest.version, &state.view.current).is_gt();
+                    self.log.say(&format!(
+                        "обновления: у нас {}, на сайте {}{}",
+                        state.view.current,
+                        latest.version,
+                        if newer {
+                            " — есть новая версия"
+                        } else {
+                            ""
+                        }
+                    ));
+                    if newer && state.view.latest != latest.version {
+                        self.journal
+                            .event("update.available", json!({ "latest": latest.version }));
+                    }
+                    state.view.latest = latest.version.clone();
+                    state.view.available = newer;
+                    state.view.notes = latest.notes.clone();
+                    state.view.page = latest.page.clone();
+                    state.view.size = latest.size;
+                    state.latest = Some(latest);
+                }
+                Err(why) => {
+                    // нет связи — не беда: программа работает как работала
+                    self.log.say(&format!("обновления: не удалось проверить — {why}"));
+                    self.journal
+                        .event("update.check_failed", json!({ "message": why }));
+                    state.view.check_error = format!("Не удалось проверить обновления: {why}");
+                }
+            }
+        });
+    }
+
+    async fn ask(&self, address: &reqwest::Url) -> Result<Latest, String> {
+        let work = async {
+            let mut answer = self
+                .client
+                .get(address.clone())
+                .header("Cache-Control", "no-cache")
+                .send()
+                .await
+                .map_err(|e| api::net_error(&e))?;
+            if !answer.status().is_success() {
+                return Err(format!("HTTP {}", answer.status().as_u16()));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = answer.chunk().await.map_err(|e| api::net_error(&e))? {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > LATEST_MAX {
+                    return Err("latest.json слишком велик".into());
+                }
+            }
+            read_latest(&bytes, address)
+        };
+        tokio::time::timeout(CHECK_TIMEOUT, work)
+            .await
+            .unwrap_or_else(|_| Err("сайт не ответил".into()))
+    }
+
+    /// Забыть, почему не вышло обновиться в прошлый раз: человек пробует снова.
+    pub fn forget_error(&self) {
+        self.set(|state| state.view.error.clear());
+    }
+
+    /// Скачать установщик новой версии. Ход и ошибка — в [`Updater::view`].
+    pub async fn download(&self) {
+        // нажали посреди проверки: она недолгая, скачивание начнётся сразу за ней
+        while lock(&self.state).view.phase == Phase::Checking {
+            tokio::time::sleep(CHECK_WAIT).await;
+        }
+        let latest = {
+            let mut state = lock(&self.state);
+            if state.view.phase != Phase::Idle || !state.view.available {
+                return;
+            }
+            let Some(latest) = state.latest.clone() else {
+                return;
+            };
+            state.view.phase = Phase::Downloading;
+            state.view.progress = 0.0;
+            state.view.error.clear();
+            latest
+        };
+        (self.wake)();
+        self.log
+            .say(&format!("обновление: качаю {} ({})", latest.version, latest.url));
+        self.journal.event(
+            "update.download_start",
+            json!({ "latest": latest.version, "size": latest.size }),
+        );
+        let done = self.fetch(&latest).await;
+        self.set(|state| match done {
+            Ok(setup) => {
+                self.log
+                    .say(&format!("обновление: {} скачано и проверено", latest.version));
+                state.view.phase = Phase::Ready;
+                state.view.progress = 1.0;
+                state.setup = Some(setup);
+            }
+            Err(why) => {
+                self.failed(&latest.version, &why);
+                state.view.phase = Phase::Idle;
+                state.view.error = why;
+            }
+        });
+    }
+
+    fn failed(&self, version: &str, why: &str) {
+        self.log.say(&format!("обновление: не вышло — {why}"));
+        self.journal
+            .event("update.failed", json!({ "latest": version, "message": why }));
+    }
+
+    async fn fetch(&self, latest: &Latest) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("не создаётся папка обновления: {e}"))?;
+        let setup = self.dir.join(format!("{SETUP_NAME}{}.exe", latest.version));
+        let partial = self.dir.join(format!("{SETUP_NAME}{}.part", latest.version));
+        let sum = |file: PathBuf| async move {
+            tokio::task::spawn_blocking(move || files::sha256(&file))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        };
+        // уже скачан, а программу закрыли раньше, чем он понадобился
+        if setup.exists() && sum(setup.clone()).await == latest.sha256 {
+            return Ok(setup);
+        }
+        let stalled = |_| "сайт перестал отвечать — попробуйте ещё раз".to_string();
+        let mut answer = tokio::time::timeout(STALL, self.client.get(latest.url.clone()).send())
+            .await
+            .map_err(stalled)?
+            .map_err(|e| format!("не удалось скачать установщик: {}", api::net_error(&e)))?;
+        if !answer.status().is_success() {
+            return Err(format!(
+                "не удалось скачать установщик: HTTP {}",
+                answer.status().as_u16()
+            ));
+        }
+        let total = answer
+            .content_length()
+            .filter(|total| *total > 0)
+            .unwrap_or(latest.size);
+        let on_disk = |e: std::io::Error| format!("установщик не записывается на диск: {e}");
+        let mut out = tokio::fs::File::create(&partial).await.map_err(on_disk)?;
+        let mut got = 0u64;
+        let mut told = std::time::Instant::now();
+        loop {
+            let chunk = tokio::time::timeout(STALL, answer.chunk())
+                .await
+                .map_err(stalled)?
+                .map_err(|e| format!("не удалось скачать установщик: {}", api::net_error(&e)))?;
+            let Some(chunk) = chunk else { break };
+            got += chunk.len() as u64;
+            out.write_all(&chunk).await.map_err(on_disk)?;
+            if total > 0 && told.elapsed() > Duration::from_millis(200) {
+                told = std::time::Instant::now();
+                self.set(|state| state.view.progress = (got as f32 / total as f32).min(0.99));
+            }
+        }
+        out.flush().await.map_err(on_disk)?;
+        drop(out);
+        if sum(partial.clone()).await != latest.sha256 {
+            let _ = std::fs::remove_file(&partial);
+            return Err(
+                "установщик скачался с ошибкой: не сходится контрольная сумма. Попробуйте ещё раз".into(),
+            );
+        }
+        files::rename(&partial, &setup).map_err(on_disk)?;
+        Ok(setup)
+    }
+
+    /// Запустить скачанный установщик через `launch`. Программа сразу после этого закрывается:
+    /// установщик ждёт этого, ставит новую версию тихо и открывает программу снова.
+    pub fn install(&self, launch: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), String> {
+        let (setup, version) = {
+            let state = lock(&self.state);
+            match (&state.setup, state.view.phase) {
+                (Some(setup), Phase::Ready) => (setup.clone(), state.view.latest.clone()),
+                _ => return Err("установщик ещё не скачан".into()),
+            }
+        };
+        self.log.say(&format!("обновление: запускаю {}", setup.display()));
+        // не записалась — следующий запуск только не скажет, что программа обновилась
+        let started = self.dir.join(STARTED);
+        let from = lock(&self.state).view.current.clone();
+        let _ = files::write_json(&started, &json!({ "version": version, "from": from }));
+        match launch(&setup, &self.dir.join(INSTALL_LOG)) {
+            Ok(()) => {
+                self.journal
+                    .event("update.install_start", json!({ "latest": version }));
+                self.set(|state| state.view.phase = Phase::Installing);
+                Ok(())
+            }
+            Err(why) => {
+                let _ = std::fs::remove_file(&started);
+                let why = format!("установщик не запустился: {why}");
+                self.failed(&version, &why);
+                self.set(|state| {
+                    // файл мог исчезнуть или его держит антивирус: пусть скачается заново
+                    state.view.phase = Phase::Idle;
+                    state.setup = None;
+                    state.view.error.clone_from(&why);
+                });
+                Err(why)
+            }
+        }
+    }
+}
+
+/// Параметры установщика: тихо, без вопросов и перезагрузки, с логом, и открыть программу снова.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn setup_line(log: &Path) -> String {
+    format!(
+        "/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1 /LOG=\"{}\"",
+        log.display()
+    )
+}
+
+/// Запустить установщик `setup`; свой лог он пишет в `log`.
+#[cfg(windows)]
+pub fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    /// Установщик живёт сам по себе: программа закроется раньше него.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    std::process::Command::new(setup)
+        .raw_arg(setup_line(log))
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Запустить установщик: он сделан для Windows.
+#[cfg(not(windows))]
+pub fn launch(_setup: &Path, _log: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "обновление ставится только на Windows",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn versions_are_compared_by_numbers() {
+        assert_eq!(compare("0.10.0", "0.9.9"), Ordering::Greater);
+        assert_eq!(compare("v0.2.0", "0.2.0"), Ordering::Equal);
+        assert_eq!(compare("0.2.0-beta.1", "0.2.0"), Ordering::Equal);
+        assert_eq!(compare("1", "0.99.99"), Ordering::Greater);
+        assert_eq!(compare("0.2", "0.2.1"), Ordering::Less);
+        for good in ["0.2.0", "v1.0", "0.3.0-beta.2"] {
+            assert!(is_version(good), "{good}");
+        }
+        for bad in ["", "скоро", "beta", "0.2/../x", &"1".repeat(50)] {
+            assert!(!is_version(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn latest_json_is_read_with_care() {
+        let address = reqwest::Url::parse("https://a.b/downloads/mixpilot-studio/latest.json").unwrap();
+        let sum = "AB".repeat(32);
+        let read = |raw: Value| read_latest(raw.to_string().as_bytes(), &address);
+        let good = read(json!({
+            "version": "0.2.0", "url": "MixPilot-Studio-Setup-0.2.0.exe", "sha256": sum, "size": 10,
+            "notes": " - Вход через MChat ", "page": "./",
+        }))
+        .unwrap();
+        assert_eq!(
+            good.url.as_str(),
+            "https://a.b/downloads/mixpilot-studio/MixPilot-Studio-Setup-0.2.0.exe"
+        );
+        assert_eq!(good.sha256, "ab".repeat(32));
+        assert_eq!(good.notes, "- Вход через MChat");
+        assert_eq!(
+            good.page.as_deref(),
+            Some("https://a.b/downloads/mixpilot-studio/")
+        );
+        assert_eq!(good.size, 10);
+        let bad = |raw: Value, why: &str| assert!(read(raw.clone()).unwrap_err().contains(why), "{raw}");
+        bad(json!([]), "версии");
+        bad(json!({ "version": "0.2.0" }), "адреса");
+        bad(json!({ "version": "0.2.0", "url": "a.exe" }), "суммы");
+        bad(
+            json!({ "version": "0.2.0", "url": "file:///c:/a.exe", "sha256": sum }),
+            "адреса",
+        );
+        bad(
+            json!({ "version": "0.2.0", "url": "http://a.b/a.exe", "sha256": sum }),
+            "незащищённому",
+        );
+        assert_eq!(
+            read_latest(b"<html>", &address).unwrap_err(),
+            "в latest.json не JSON"
+        );
+        assert!(setup_line(Path::new("C:\\Папка с пробелом\\install.log"))
+            .ends_with("/LOG=\"C:\\Папка с пробелом\\install.log\""));
+    }
+}

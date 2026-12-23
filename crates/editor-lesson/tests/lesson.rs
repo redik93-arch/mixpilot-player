@@ -5,10 +5,10 @@ mod common;
 use common::{changed, lesson, lesson_dir, lesson_with_a_return, parse, FakeDisk, LESSON};
 use mixpilot_editor_core::{BandKind, EffectType};
 use mixpilot_editor_lesson::lesson::{
-    effect_type_of, images_in, normalized, Anchor, AudioFormat, BandField, BandSel, Check, CheckKind,
-    EnvelopeProp, Equals, FxProp, ItemProp, ItemSel, Lesson, MarkerProp, Near, ParamRef, ProjectProp,
-    RelativeProp, RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp, TrackProp,
-    TrackRef, Versus, View, When, FILE, NATIVE_FILE,
+    effect_type_of, images_in, normalized, Anchor, AudioFormat, BandField, BandSel, Check, CheckKind, Disk,
+    EnvelopeProp, Equals, FxProp, ItemProp, ItemSel, Lesson, MarkerProp, Near, ProjectProp, RelativeProp,
+    RenderBounds, RenderFormat, ResultProp, SeenWhat, Severity, SourceProp, TrackProp, TrackRef, Versus,
+    View, When, FILE,
 };
 use std::path::{Path, PathBuf};
 
@@ -51,12 +51,12 @@ fn the_head_of_a_lesson_is_read() {
 }
 
 #[test]
-fn the_files_of_reaper_are_read_as_the_files_of_the_editor() {
-    // template: template.rpp — у урока свой проект; файла .mixproj нет, значит проект соберётся из записи
+fn a_lesson_names_its_project_and_the_teachers_solution() {
+    // у урока свой проект, а файла .mixproj нет: проект соберётся из записи
     let lesson = lesson();
     assert!(lesson.own_project);
     assert_eq!(lesson.template, None);
-    // решение преподавателя редактор держит рядом с решением для REAPER
+    // решение преподавателя не названо: оно лежит под обычным именем
     assert_eq!(lesson.reference.project, lesson_dir().join("reference.mixproj"));
     assert_eq!(lesson.reference.wav, lesson_dir().join("reference.wav"));
 
@@ -74,7 +74,7 @@ fn the_files_of_reaper_are_read_as_the_files_of_the_editor() {
     // решение названо своим именем и лежит в подпапке
     let moved = parse(&changed(
         "solutionAfter: 3",
-        "solutionAfter: 3\nreference: answers/teacher.rpp",
+        "solutionAfter: 3\nreference: answers/teacher.mixproj",
     ))
     .unwrap();
     assert_eq!(
@@ -84,9 +84,22 @@ fn the_files_of_reaper_are_read_as_the_files_of_the_editor() {
     assert_eq!(moved.reference.wav, lesson_dir().join("answers/teacher.wav"));
 
     // урок без шаблона идёт в том проекте, который открыт
-    let open = parse(&changed("template: template.rpp\n", "")).unwrap();
+    let open = parse(&changed("template: template.mixproj\n", "")).unwrap();
     assert!(!open.own_project);
     assert_eq!(open.template, None);
+
+    // проект чужой программы — ошибка, а не проект «из записи»
+    refused(
+        &changed("template: template.mixproj", "template: template.abc"),
+        &[
+            "в поле template стоит «template.abc»",
+            "нужен проект Studio: template.mixproj",
+        ],
+    );
+    refused(
+        &changed("solutionAfter: 3", "solutionAfter: 3\nreference: answers/teacher"),
+        &["в поле reference стоит «answers/teacher»"],
+    );
 }
 
 #[test]
@@ -406,11 +419,11 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     // мягкие непосчитанные проверки урок не останавливают
     assert_eq!(
         export[5].unsupported().as_deref(),
-        Some("посылов в редакторе пока нет")
+        Some("посылов в Studio пока нет")
     );
     assert_eq!(
         export[6].unsupported().as_deref(),
-        Some("в редакторе у дорожки есть только огибающая громкости (Volume)")
+        Some("в Studio у дорожки есть только огибающая громкости (Volume)")
     );
     assert!(export[7].unsupported().is_some());
     assert!(export[..5].iter().all(|check| check.unsupported().is_none()));
@@ -423,7 +436,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     .unwrap();
     assert_eq!(
         hard.blockers(),
-        ["шаг «export», проверка «export-6»: посылов в редакторе пока нет"]
+        ["шаг «export», проверка «export-6»: посылов в Studio пока нет"]
     );
 
     // у мастера редактор проверяет громкость и заглушение, а соло у мастера нет
@@ -440,7 +453,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     .unwrap();
     assert_eq!(
         master_solo.blockers(),
-        ["шаг «cut», проверка «cut-10»: у мастера в редакторе только громкость и заглушение"]
+        ["шаг «cut», проверка «cut-10»: у мастера в Studio только громкость и заглушение"]
     );
 
     // готовый файл, какого редактор не пишет
@@ -456,7 +469,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     assert_eq!(selection.blockers().len(), 1);
 
     for (from, to, why) in [
-        ("prop: srcStart", "prop: fadeInShape", "формы фейдов"),
+        ("prop: srcStart", "prop: fadeInShape", "форму фейда"),
         ("prop: srcStart", "prop: takeVol", "одна громкость"),
         (
             "prop: mute\n        equals: false",
@@ -513,7 +526,7 @@ fn a_broken_head_is_refused_with_the_place() {
     refused("version: 2\n  kind: [", &["lesson.yaml не читается: строка"]);
     refused(
         &changed("version: 2", "version: 1"),
-        &["редактор читает формат урока 2", "стоит 1"],
+        &["Studio читает формат урока 2", "стоит 1"],
     );
     refused(&changed("version: 2\n", ""), &["урок: нет поля version"]);
     refused(
@@ -633,11 +646,11 @@ fn a_broken_head_is_refused_with_the_place() {
 
     // урок без записи, а в тексте её имя
     refused(
-        &changed("material: ../media/talk.wav\ntemplate: template.rpp\n", ""),
+        &changed("material: ../media/talk.wav\ntemplate: template.mixproj\n", ""),
         &["{material.name}: у урока нет записи (поле material)"],
     );
     // свой проект, а собрать его не из чего
-    let text = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Т\ntemplate: template.rpp\nsteps:\n  - id: a\n    title: Ш\n";
+    let text = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Т\ntemplate: template.mixproj\nsteps:\n  - id: a\n    title: Ш\n";
     refused(text, &["проекту ученика не из чего собраться"]);
 }
 
@@ -1092,51 +1105,95 @@ fn the_real_disk_reads_a_lesson_folder() {
 }
 
 #[test]
-fn the_editor_reads_its_own_text_of_a_lesson_when_there_is_one() {
-    let root = std::env::temp_dir().join(format!("mixpilot-lesson-native-{}", std::process::id()));
-    let dir = root.join("probe-cut-01");
-    std::fs::create_dir_all(&dir).unwrap();
-    let common = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Для другой программы\nsteps:\n  - id: one\n    title: Шаг\n";
-    std::fs::write(dir.join(FILE), common).unwrap();
-    assert_eq!(Lesson::file_in(&dir), dir.join("lesson.yaml"));
-    assert_eq!(Lesson::load(&dir).unwrap().title, "Для другой программы");
-
-    // свой текст урока рядом с общим: редактор берёт его, и отпечаток считается по нему
-    let own = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Для редактора\nview: tour\nsteps:\n  - id: one\n    title: Шаг\n    anchor: play\n";
-    std::fs::write(dir.join(NATIVE_FILE), own).unwrap();
-    assert_eq!(Lesson::file_in(&dir), dir.join("lesson.native.yaml"));
-    let lesson = Lesson::load(&dir).expect("свой текст урока читается");
+fn the_course_of_a_lesson_is_known_without_reading_it_whole() {
+    let root = std::env::temp_dir().join(format!("mixpilot-lesson-kind-{}", std::process::id()));
+    let kind = |id: &str, text: &str| {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), text).unwrap();
+        Lesson::kind_in(&dir)
+    };
+    // урок этого курса узнаётся и тогда, когда прочитать его целиком нельзя
     assert_eq!(
-        (lesson.title.as_str(), lesson.view),
-        ("Для редактора", View::Tour)
+        kind("a", "kind: editor\nsteps: потом\n").as_deref(),
+        Some("editor")
     );
-    assert_eq!(lesson.steps[0].anchor, Some(Anchor::Play));
+    assert_eq!(kind("b", "version: 2\nkind: rf\n").as_deref(), Some("rf"));
+    // без поля kind урок — на пульте
     assert_eq!(
-        lesson.rev,
-        mixpilot_editor_lesson::stamp::revision(own.as_bytes())
+        kind("c", "version: 1\ntitle: Сцена\n").as_deref(),
+        Some("operator")
     );
+    // испорченный файл и папка без урока
+    assert_eq!(kind("d", "kind: [\n"), None);
+    assert_eq!(kind("e", ""), None);
+    assert_eq!(kind("f", "просто текст"), None);
+    assert_eq!(Lesson::kind_in(&root), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
 
-    // ошибка в своём тексте урока называет его файл: править надо его, а не общий
-    std::fs::write(
-        dir.join(NATIVE_FILE),
-        own.replace("anchor: play", "anchor: nowhere"),
-    )
-    .unwrap();
-    let error = Lesson::load(&dir).unwrap_err().0;
+#[test]
+fn recordings_can_lie_apart_from_the_lesson() {
+    /// Диск, на котором записи лежат в папке `/storage`, а не там, где их назвал урок.
+    struct Apart(FakeDisk);
+
+    impl Disk for Apart {
+        fn find(&self, named: PathBuf) -> PathBuf {
+            Path::new("/storage").join(named.file_name().unwrap())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+
+        fn audio_format(&self, path: &Path) -> Result<AudioFormat, String> {
+            assert_eq!(path, Path::new("/storage/talk.wav"));
+            self.0.audio_format(path)
+        }
+    }
+
+    let lesson = Lesson::parse(&lesson_dir(), LESSON, &Apart(FakeDisk::default())).unwrap();
+    assert_eq!(lesson.material.as_deref(), Some(Path::new("/storage/talk.wav")));
+    assert_eq!(
+        lesson.screencast.as_deref(),
+        Some(Path::new("/storage/screen.mp4"))
+    );
+    // решение преподавателя и теория остаются у самого урока
+    assert_eq!(lesson.reference.wav, lesson_dir().join("reference.wav"));
+    assert_eq!(lesson.theory_dir, lesson_dir().join("theory"));
+    // записи нет: названо то место, где её искали
+    let place = Path::new("/storage").join("talk.wav");
+    let missing = Apart(FakeDisk {
+        missing: vec![place.clone()],
+        ..FakeDisk::default()
+    });
+    let error = Lesson::parse(&lesson_dir(), LESSON, &missing).unwrap_err().0;
     assert!(
-        error.starts_with("lesson.native.yaml: шаг «one»: в поле anchor стоит «nowhere»"),
+        error.starts_with(&format!("нет записи урока: {}", place.display())),
         "{error}"
     );
-    std::fs::write(dir.join(NATIVE_FILE), "").unwrap();
-    assert_eq!(Lesson::load(&dir).unwrap_err().0, "lesson.native.yaml: пуст");
-    std::fs::write(dir.join(NATIVE_FILE), "version: 2\n  kind: [").unwrap();
-    assert!(Lesson::load(&dir)
-        .unwrap_err()
-        .0
-        .starts_with("lesson.native.yaml: не читается: строка"));
+}
 
-    // общий текст в ошибке назван как прежде
-    std::fs::remove_file(dir.join(NATIVE_FILE)).unwrap();
+#[test]
+fn a_lesson_is_read_from_its_folder() {
+    let root = std::env::temp_dir().join(format!("mixpilot-lesson-folder-{}", std::process::id()));
+    let dir = root.join("probe-cut-01");
+    std::fs::create_dir_all(&dir).unwrap();
+    let error = Lesson::load(&dir).unwrap_err().0;
+    assert!(
+        error.contains("lesson.yaml") && error.contains("не читается"),
+        "{error}"
+    );
+    let text = "version: 2\nkind: editor\nid: probe-cut-01\ntitle: Коротко\nview: tour\nsteps:\n  - id: one\n    title: Шаг\n    anchor: play\n";
+    std::fs::write(dir.join(FILE), text).unwrap();
+    let lesson = Lesson::load(&dir).unwrap();
+    assert_eq!((lesson.title.as_str(), lesson.view), ("Коротко", View::Tour));
+    assert_eq!(lesson.steps[0].anchor, Some(Anchor::Play));
+    // отпечаток считается по байтам файла
+    assert_eq!(
+        lesson.rev,
+        mixpilot_editor_lesson::stamp::revision(text.as_bytes())
+    );
     std::fs::write(dir.join(FILE), "").unwrap();
     assert_eq!(Lesson::load(&dir).unwrap_err().0, "lesson.yaml пуст");
     let _ = std::fs::remove_dir_all(&root);
@@ -1164,19 +1221,14 @@ fn the_lessons_of_the_course_are_read() {
         .map(|entry| entry.unwrap().path())
         .collect();
     folders.sort();
-    // у урока бывает и свой текст для редактора: читаются оба
-    let texts = folders
-        .iter()
-        .flat_map(|dir| [FILE, NATIVE_FILE].map(|file| (dir, file)));
-    for (dir, file) in texts {
-        let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
+    for dir in &folders {
+        let Ok(text) = std::fs::read_to_string(dir.join(FILE)) else {
             continue;
         };
         if !text.lines().any(|line| line.trim() == "kind: editor") {
             continue;
         }
-        let lesson =
-            Lesson::parse(dir, &text, &disk).unwrap_or_else(|e| panic!("{}: {file}: {e}", dir.display()));
+        let lesson = Lesson::parse(dir, &text, &disk).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let checks: usize = lesson.steps.iter().map(|step| step.checks.len()).sum();
         let soft_unsupported = lesson
             .steps
@@ -1185,7 +1237,7 @@ fn the_lessons_of_the_course_are_read() {
             .filter(|check| check.severity == Severity::Soft && check.unsupported().is_some())
             .count();
         println!(
-            "{} ({file}): шагов {}, проверок {checks}, не посчитать мягких {soft_unsupported}, мешает пройти {}",
+            "{}: шагов {}, проверок {checks}, не посчитать мягких {soft_unsupported}, мешает пройти {}",
             lesson.id,
             lesson.steps.len(),
             lesson.blockers().len()
@@ -1268,18 +1320,12 @@ fn an_effect_check_reads_what_to_look_at() {
             if *kinds == [BandKind::Notch, BandKind::Peak]
     ));
     assert_eq!(band.cond.max, Some(0.5));
-    // номер вида — как у эквалайзера REAPER: 0 — ФВЧ, 5 — ФНЧ
-    let numbered = fx_check("        name: EQ\n        prop: band\n        band: 5\n");
-    assert!(matches!(
-        &numbered.kind,
-        CheckKind::Fx { band: Some(BandSel { kinds }), .. } if *kinds == [BandKind::LowPass]
-    ));
     let param = fx_check(
         "        name: Noise Gate\n        prop: param\n        param: Threshold\n        max: -25\n",
     );
     assert!(matches!(
         &param.kind,
-        CheckKind::Fx { prop: FxProp::Param, param: Some(ParamRef::Name(name)), .. } if name == "Threshold"
+        CheckKind::Fx { prop: FxProp::Param, param: Some(name), .. } if name == "Threshold"
     ));
     assert_eq!(param.unsupported(), None);
     let order = fx_check("        name: EQ\n        prop: position\n        before: FIR\n");
@@ -1293,7 +1339,7 @@ fn an_effect_check_reads_what_to_look_at() {
     for (fields, why) in [
         (
             "        name: Хорус\n",
-            "эффекта «Хорус» в редакторе нет: есть эквалайзер, шумоподавление, гейт, компрессор, де-эссер, \
+            "эффекта «Хорус» в Studio нет: есть эквалайзер, шумоподавление, гейт, компрессор, де-эссер, \
              лимитер и ревербератор",
         ),
         (
@@ -1301,16 +1347,12 @@ fn an_effect_check_reads_what_to_look_at() {
             "эффекта «Хорус»",
         ),
         (
-            "        name: ReaVerbate\n        prop: param\n        param: Room size\n",
-            "у эффекта «Ревербератор» в редакторе нет параметра «Room size»",
+            "        name: Reverb\n        prop: param\n        param: Room size\n",
+            "у эффекта «Ревербератор» в Studio нет параметра «Room size»",
         ),
         (
             "        name: Gate\n        prop: param\n        param: Ratio\n",
             "нет параметра «Ratio»",
-        ),
-        (
-            "        name: Gate\n        prop: param\n        param: 4\n",
-            "по названию",
         ),
         (
             "        name: Gate\n        prop: band\n        band: hpf\n",
@@ -1328,7 +1370,7 @@ fn an_effect_check_reads_what_to_look_at() {
     .unwrap();
     assert_eq!(
         master.step("export").unwrap().checks[5].unsupported().as_deref(),
-        Some("эффектов у мастера в редакторе нет")
+        Some("эффектов у мастера в Studio нет")
     );
 
     for (fields, parts) in [
@@ -1348,8 +1390,8 @@ fn an_effect_check_reads_what_to_look_at() {
             ],
         ),
         (
-            "        name: EQ\n        prop: band\n        band: 6\n",
-            &["номер от 0 до 5"],
+            "        name: EQ\n        prop: band\n        band: 5\n",
+            &["в поле band нужен вид полосы: hpf, lowshelf"],
         ),
         (
             "        name: EQ\n        prop: bypass\n",
@@ -1363,8 +1405,8 @@ fn an_effect_check_reads_what_to_look_at() {
             &["в поле field"],
         ),
         (
-            "        name: EQ\n        prop: param\n        param: [1, 2]\n",
-            &["название параметра или его номер"],
+            "        name: EQ\n        prop: param\n        param: 2\n",
+            &["в поле param"],
         ),
         ("        prop: exists\n", &["нет поля name"]),
     ] {
@@ -1386,18 +1428,17 @@ fn effects_are_known_by_the_words_lessons_name_them_with() {
         // гейт против шума — гейт
         ("Noise Gate", Some(EffectType::Gate)),
         ("гейт", Some(EffectType::Gate)),
-        ("ReaComp", Some(EffectType::Compressor)),
-        ("VST: ReaXcomp (Cockos)", Some(EffectType::Compressor)),
+        ("Vocal Compressor", Some(EffectType::Compressor)),
+        ("Comp", Some(EffectType::Compressor)),
         ("Компрессор", Some(EffectType::Compressor)),
-        ("ReaLimit", Some(EffectType::Limiter)),
-        ("JS: Master Limiter", Some(EffectType::Limiter)),
+        ("Limit", Some(EffectType::Limiter)),
+        ("Master Limiter", Some(EffectType::Limiter)),
         ("лимитер", Some(EffectType::Limiter)),
         ("De-esser", Some(EffectType::DeEsser)),
-        ("JS: Liteon/deesser", Some(EffectType::DeEsser)),
+        ("deesser", Some(EffectType::DeEsser)),
         // де-эссер, сделанный компрессором, — де-эссер
         ("De-Esser (compressor)", Some(EffectType::DeEsser)),
         ("де-эссер", Some(EffectType::DeEsser)),
-        ("ReaVerbate", Some(EffectType::Reverb)),
         ("Reverb", Some(EffectType::Reverb)),
         ("ревербератор", Some(EffectType::Reverb)),
         ("Хорус", None),
@@ -1463,7 +1504,7 @@ fn an_envelope_check_reads_what_to_look_at_and_its_window() {
     .unwrap();
     assert_eq!(
         master.step("export").unwrap().checks[6].unsupported().as_deref(),
-        Some("у мастера в редакторе только громкость и заглушение")
+        Some("у мастера в Studio только громкость и заглушение")
     );
 
     refused(

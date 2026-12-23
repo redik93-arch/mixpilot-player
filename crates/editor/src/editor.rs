@@ -98,6 +98,22 @@ pub struct ExportEnded {
     pub end: ExportEnd,
 }
 
+/// Что вышло или не вышло с файлами. Программа вокруг редактора пишет об этом в журнал работы.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Happened {
+    OpenFailed(String),
+    SaveFailed(String),
+    /// Готовый файл записан: сколько в нём секунд и какой он частоты.
+    Exported {
+        seconds: f64,
+        rate: u32,
+    },
+    ExportFailed(String),
+}
+
+/// Больше стольких событий не держим: редактор сам по себе их никому не отдаёт.
+const HAPPENED_MOST: usize = 32;
+
 /// Что ответил поток экспорта, когда файл записан.
 struct Written {
     report: RenderReport,
@@ -244,6 +260,8 @@ pub struct Editor {
     /// Экспорт, который кончился последним, и сколько их кончилось всего, чем бы ни кончились.
     ended: Option<ExportEnded>,
     export_ends: u64,
+    /// Чего ещё не забрали через [`Editor::take_happened`].
+    happened: Vec<Happened>,
     collect: Option<Collect>,
     /// Выбранная дорожка: импорт кладёт запись на неё, новая дорожка встаёт под ней.
     selected_track: Option<TrackId>,
@@ -342,6 +360,7 @@ impl Editor {
             export_count: 0,
             ended: None,
             export_ends: 0,
+            happened: Vec::new(),
             collect: None,
             selected_track: None,
             envelopes: BTreeSet::new(),
@@ -614,6 +633,17 @@ impl Editor {
         });
     }
 
+    fn tell(&mut self, what: Happened) {
+        if self.happened.len() < HAPPENED_MOST {
+            self.happened.push(what);
+        }
+    }
+
+    /// Забрать то, что случилось с файлами с прошлого раза.
+    pub fn take_happened(&mut self) -> Vec<Happened> {
+        std::mem::take(&mut self.happened)
+    }
+
     // ---- каждый кадр ----
 
     /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны, замечает конец
@@ -685,6 +715,7 @@ impl Editor {
         let project = match file::load(&leftover.copy) {
             Ok(project) => project,
             Err(e) => {
+                self.tell(Happened::OpenFailed(e.why()));
                 self.error(format!("Автосохранение не открылось. {e}"));
                 return false;
             }
@@ -883,7 +914,8 @@ impl Editor {
                 true
             }
             Err(e) => {
-                self.error(format!("Проект не открылся. {e}"));
+                self.tell(Happened::OpenFailed(e.why()));
+                self.error(format!("Проект «{}» не открылся: {}", file_name(&path), e.why()));
                 false
             }
         }
@@ -935,6 +967,7 @@ impl Editor {
                 true
             }
             Err(e) => {
+                self.tell(Happened::SaveFailed(e.why()));
                 self.error(format!("Проект не сохранился. {e}"));
                 false
             }
@@ -1323,11 +1356,16 @@ impl Editor {
                 return self.info("Экспорт отменён");
             }
             Err(e) => {
+                self.tell(Happened::ExportFailed(e.clone()));
                 self.end_export(path, ExportEnd::Failed(e.clone()));
                 return self.error(format!("Экспорт не удался. {e}"));
             }
         };
         let length = Time::from_frames(report.frames as i64, rate);
+        self.tell(Happened::Exported {
+            seconds: length.as_secs_f64(),
+            rate,
+        });
         let clock = format_clock(length);
         let peak = db_text(20.0 * report.peak.max(1e-10).log10());
         let (kind, text, measure) = match measure {

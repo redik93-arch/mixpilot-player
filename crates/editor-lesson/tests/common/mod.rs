@@ -72,7 +72,7 @@ description: Выдуманный урок для автотестов реда�
 module: Проба
 order: 9.1
 material: ../media/talk.wav
-template: template.rpp
+template: template.mixproj
 screencast: screen.mp4
 solutionAfter: 3
 ribbon: false

@@ -184,7 +184,7 @@ impl Command {
         const NEW: [KeyboardShortcut; 1] = [key(CTRL, Key::N)];
         const OPEN: [KeyboardShortcut; 1] = [key(CTRL, Key::O)];
         const SAVE: [KeyboardShortcut; 1] = [key(CTRL, Key::S)];
-        // Ctrl+Alt+S — как в REAPER: кто к нему привык, нажимает её
+        // Ctrl+Alt+S — вторая привычная клавиша «сохранить как» у звуковых редакторов
         const SAVE_AS: [KeyboardShortcut; 2] = [key(CTRL_SHIFT, Key::S), key(CTRL_ALT, Key::S)];
         const PROJECT_SETTINGS: [KeyboardShortcut; 1] = [key(ALT, Key::Enter)];
         const IMPORT: [KeyboardShortcut; 1] = [key(CTRL, Key::I)];
@@ -212,7 +212,7 @@ impl Command {
         const GO_TO_TIME: [KeyboardShortcut; 1] = [key(CTRL, Key::J)];
         const ZOOM_IN: [KeyboardShortcut; 2] = [key(NONE, Key::Plus), key(NONE, Key::Equals)];
         const ZOOM_OUT: [KeyboardShortcut; 1] = [key(NONE, Key::Minus)];
-        // Ctrl+PgDn — как в REAPER, по нему этой клавише учат уроки
+        // Ctrl+PgDn — этой клавише учат уроки курса
         const ZOOM_FIT: [KeyboardShortcut; 2] = [key(CTRL, Key::Num0), key(CTRL, Key::PageDown)];
         const MIXER: [KeyboardShortcut; 1] = [key(CTRL, Key::M)];
         match self {

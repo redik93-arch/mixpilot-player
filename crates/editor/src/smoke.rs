@@ -163,7 +163,7 @@ impl Smoke {
             .editor
             .notice()
             .map(|n| n.text.clone())
-            .unwrap_or_else(|| "редактор ничего не сообщил".into())
+            .unwrap_or_else(|| "Studio ничего не сообщила".into())
     }
 
     fn advance(&mut self, ctx: &egui::Context) -> Result<Option<Step>, String> {
@@ -295,7 +295,7 @@ impl Smoke {
                     .app
                     .editor
                     .last_export()
-                    .ok_or("редактор не запомнил готовый файл")?
+                    .ok_or("Studio не запомнила готовый файл")?
                     .measure
                     .clone()
                     .map_err(|why| format!("готовый файл не измерен: {why}"))?;

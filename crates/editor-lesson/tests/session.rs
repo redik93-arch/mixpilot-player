@@ -142,12 +142,12 @@ fn a_lesson_is_walked_from_the_first_step_to_the_end() {
     assert_eq!(
         unchecked,
         [
-            ("export-6", "посылов в редакторе пока нет"),
+            ("export-6", "посылов в Studio пока нет"),
             (
                 "export-7",
-                "в редакторе у дорожки есть только огибающая громкости (Volume)"
+                "в Studio у дорожки есть только огибающая громкости (Volume)"
             ),
-            ("export-8", "записи со входов в редакторе пока нет"),
+            ("export-8", "записи со входов в Studio пока нет"),
         ]
     );
 
@@ -575,7 +575,7 @@ fn another_project_is_not_checked() {
     assert_eq!(class.statuses(1), before, "чужой проект проверки не трогает");
     assert_eq!(
         class.run.begin_check(&other.world()).unwrap_err(),
-        "в редакторе открыт другой проект: открой проект урока и нажми «Проверить» ещё раз"
+        "в Studio открыт другой проект: открой проект урока и нажми «Проверить» ещё раз"
     );
     assert_eq!(class.run.step().attempts, 0);
 
@@ -634,7 +634,7 @@ fn the_export_of_another_project_is_not_taken() {
     };
     assert_eq!(
         class.run.finish_check(&other.world(), outcome, 900).unwrap_err(),
-        "в редакторе открыт другой проект: открой проект урока и нажми «Проверить» ещё раз"
+        "в Studio открыт другой проект: открой проект урока и нажми «Проверить» ещё раз"
     );
     assert!(!class.run.checking());
     assert_eq!(class.run.step().attempts, 0, "попытка не считается");
@@ -1039,7 +1039,7 @@ fn the_log_tells_the_story() {
 
 #[test]
 fn a_lesson_without_its_own_project_runs_in_the_open_one() {
-    let lesson = parse(&changed("template: template.rpp\n", "")).unwrap();
+    let lesson = parse(&changed("template: template.mixproj\n", "")).unwrap();
     assert!(!lesson.own_project);
     let (mut desk, _) = Desk::with_talk();
     let setup = Setup {

@@ -376,7 +376,7 @@ pub fn html(session: &LessonSession, info: &ReportInfo, theory: &dyn Fn(&str) ->
                 .filter(|check| check.step == step.id)
                 .map(|check| {
                     format!(
-                        "<tr class=\"skipped\"><td>–</td><td>{}</td><td><div class=\"muted\">редактор пока не проверяет: {}</div></td><td></td></tr>",
+                        "<tr class=\"skipped\"><td>–</td><td>{}</td><td><div class=\"muted\">Studio пока не проверяет: {}</div></td><td></td></tr>",
                         esc(&check.message),
                         esc(&check.why)
                     )

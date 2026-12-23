@@ -4,7 +4,8 @@
 //! Нажатия выполняет окно (`app.rs`): им нужен редактор, а некоторым и вопрос ученику.
 
 use crate::editor::{db_text, Editor};
-use crate::lesson::{Awaiting, LessonRun, Queued, Stage, REFERENCE_BUSY};
+use crate::lesson::{without_solution, Awaiting, LessonRun, Queued, Stage, REFERENCE_BUSY};
+use crate::outer::Delivery;
 use crate::prefs::{self, LESSON_TEXT};
 use crate::{markdown, theme};
 use egui::{
@@ -17,6 +18,7 @@ use mixpilot_editor_lesson::session::{
 };
 use mixpilot_editor_lesson::{fmt, ghost};
 use mixpilot_editor_lesson::{Lesson, Severity};
+use mixpilot_ui::page;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -106,6 +108,10 @@ pub struct Pane {
     /// Высота низа панели без задания на последнем кадре: кнопки шага, ответ на «Проверить»,
     /// строка ученика.
     buttons_height: f32,
+    /// Вокруг редактора есть начальный экран: с урока возвращаются туда.
+    home: bool,
+    /// Что стало с итогом урока на пути в MChat: об этом знает программа вокруг редактора.
+    delivery: Option<Delivery>,
 }
 
 /// Где на кадре стояла подсказка шага в уроке подсказками.
@@ -317,8 +323,16 @@ impl Pane {
             pictures: std::mem::take(&mut self.pictures),
             text: self.text,
             chats: self.chats.fresh(),
+            home: self.home,
             ..Pane::default()
         };
+    }
+
+    /// Редактор работает внутри Studio с начальным экраном. `delivery` — что она знает об итоге
+    /// законченного урока.
+    pub(crate) fn set_outer(&mut self, delivery: Option<Delivery>) {
+        self.home = true;
+        self.delivery = delivery;
     }
 
     /// Кому слать вопросы ИИ из подсказок урока: без него окошка «Задать вопрос ИИ» нет.
@@ -445,7 +459,8 @@ impl Pane {
                 if self.quiz_answers.len() != total {
                     self.quiz_answers = vec![None; total];
                 }
-                egui::Panel::bottom("lesson-finish").show(ui, |ui| finish_footer(ui, run, &mut actions));
+                egui::Panel::bottom("lesson-finish")
+                    .show(ui, |ui| finish_footer(ui, run, self.home, &mut actions));
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.finished(ui, run, session, &mut actions));
@@ -588,24 +603,8 @@ impl Pane {
         }
 
         let mut notes = Vec::new();
-        if lesson.uses_reference() && !run.has_reference() {
-            // без решения обязательная проверка «как у преподавателя» не считается, и в обучении
-            // шаг с ней не пройти: об этом лучше узнать до начала
-            let needed = lesson
-                .steps
-                .iter()
-                .flat_map(|step| &step.checks)
-                .any(|check| check.uses_reference() && check.severity == Severity::Hard);
-            notes.push(if needed {
-                "У урока ещё нет решения преподавателя, а с ним сравниваются обязательные проверки: в режиме \
-                 «Обучение» урок дальше них не пойдёт. Преподаватель проходит урок в режиме «Практика» и \
-                 записывает решение в меню «Урок»."
-                    .to_string()
-            } else {
-                "У урока ещё нет решения преподавателя: проверки «как у преподавателя» останутся без ответа. \
-                 Преподаватель записывает решение в меню «Урок»."
-                    .to_string()
-            });
+        if !run.has_reference() {
+            notes.extend(without_solution(lesson).map(str::to_string));
         }
         let unchecked = lesson
             .steps
@@ -615,7 +614,7 @@ impl Pane {
             .count();
         if unchecked > 0 {
             notes.push(format!(
-                "Проверок, которые редактор пока не умеет считать: {unchecked}. В счёт они не идут и показаны в \
+                "Проверок, которые Studio пока не умеет считать: {unchecked}. В счёт они не идут и показаны в \
                  отчёте отдельно."
             ));
         }
@@ -634,15 +633,22 @@ impl Pane {
             ui.label(RichText::new(format!("Урок не начался. {problem}")).color(theme::error()));
         }
         ui.add_space(10.0);
-        if ui
-            .add(primary("Начать урок").min_size((vec2(140.0, 30.0) * scale(ui)).round()))
-            .clicked()
-        {
-            actions.push(PaneAction::Start);
-        }
+        ui.horizontal(|ui| {
+            let least = (vec2(140.0, 30.0) * scale(ui)).round();
+            if ui.add(page::large("Начать урок", least)).clicked() {
+                actions.push(PaneAction::Start);
+            }
+            if self.home
+                && ui
+                    .add(Button::new("К урокам").min_size(vec2(0.0, least.y)))
+                    .clicked()
+            {
+                actions.push(PaneAction::Close);
+            }
+        });
         ui.add_space(4.0);
         ui.label(small(
-            "Редактор соберёт проект урока в папке ученика и откроет его. Несохранённое в открытом проекте он \
+            "Studio соберёт проект урока в папке ученика и откроет его. Несохранённое в открытом проекте она \
              сначала предложит сохранить.",
         ));
     }
@@ -1050,7 +1056,7 @@ impl Pane {
                 let check = ui
                     .add_enabled(!busy, button)
                     .on_hover_text(
-                        "Посчитать проверки шага. Если шагу нужен готовый файл, редактор сначала соберёт его.",
+                        "Посчитать проверки шага. Если шагу нужен готовый файл, Studio сначала соберёт его.",
                     )
                     .on_disabled_hover_text("Идёт экспорт: дождись его конца.");
                 if check.clicked() {
@@ -1068,7 +1074,8 @@ impl Pane {
             {
                 let label = next_label;
                 // «Дальше» — у правого края; в узкой панели она переносится на свою строку
-                let width = text_width(ui, label, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+                let width =
+                    text_width(ui, label, egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
                 push_right(ui, width);
                 let why = if waiting.is_some() {
                     "Идёт проверка: дождись её конца."
@@ -1077,11 +1084,7 @@ impl Pane {
                 } else {
                     "Сначала ответь на мини-тест шага."
                 };
-                let button = if ready {
-                    primary(label)
-                } else {
-                    Button::new(label)
-                };
+                let button = if ready { primary(label) } else { Button::new(label) };
                 let next = ui.add_enabled(can_go, button).on_disabled_hover_text(why);
                 if next.clicked() {
                     if quiz_pending {
@@ -1173,12 +1176,14 @@ impl Pane {
                 actions.push(PaneAction::OpenFolder);
             }
         });
-        ui.label(small(match run.queued() {
-            Queued::NotYet => String::new(),
-            Queued::Mock => "Пробный режим: итог урока в MChat не отправляется.".into(),
-            Queued::Done(_) => "Итог урока в очереди: MixPilot отправит его в MChat.".into(),
-            Queued::Failed(why) => format!("Итог урока не встал в очередь MChat. {why}"),
-        }));
+        ui.label(match (run.queued(), &self.delivery) {
+            (Queued::NotYet, _) => small(""),
+            (Queued::Mock, _) => small("Пробный режим: итог урока в MChat не отправляется."),
+            (Queued::Done(_), Some(delivery)) => small(&delivery.text).color(delivery.tone.color()),
+            (Queued::Done(_), None) if self.home => small("Итог урока в очереди на отправку в MChat."),
+            (Queued::Done(_), None) => small("Итог урока в очереди: MixPilot отправит его в MChat."),
+            (Queued::Failed(why), _) => small(format!("Итог урока не встал в очередь MChat. {why}")),
+        });
         problems(ui, run);
         ui.add_space(8.0);
     }
@@ -1252,7 +1257,7 @@ fn project_note(ui: &mut Ui, session: &LessonSession, actions: &mut Vec<PaneActi
 
 /// Низ панели после урока: пройти его ещё раз или закрыть. Он не прокручивается: длинный итог не
 /// прячет эти кнопки.
-fn finish_footer(ui: &mut Ui, run: &LessonRun, actions: &mut Vec<PaneAction>) {
+fn finish_footer(ui: &mut Ui, run: &LessonRun, home: bool, actions: &mut Vec<PaneAction>) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         // пока записывается решение преподавателя, занятие остаётся на месте
@@ -1264,9 +1269,20 @@ fn finish_footer(ui: &mut Ui, run: &LessonRun, actions: &mut Vec<PaneAction>) {
         {
             actions.push(PaneAction::Again);
         }
+        let (close, hint) = if home {
+            (
+                primary("К урокам"),
+                "На начальный экран. Проект урока и отчёт сохранены.",
+            )
+        } else {
+            (
+                Button::new("Закрыть урок"),
+                "Убрать панель урока. Проект останется открытым.",
+            )
+        };
         if ui
-            .add_enabled(free, Button::new("Закрыть урок"))
-            .on_hover_text("Убрать панель урока. Проект останется открытым.")
+            .add_enabled(free, close)
+            .on_hover_text(hint)
             .on_disabled_hover_text(REFERENCE_BUSY)
             .clicked()
         {

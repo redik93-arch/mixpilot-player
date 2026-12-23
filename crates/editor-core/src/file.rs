@@ -70,6 +70,16 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
+impl FileError {
+    /// Причина без пути: там, где имя файла человек и так видит, и в журнале, где путям не место.
+    pub fn why(&self) -> String {
+        match self {
+            FileError::Io(_, e) => e.to_string(),
+            FileError::Format(why) => why.clone(),
+        }
+    }
+}
+
 fn is_absolute(path: &str) -> bool {
     let bytes = path.as_bytes();
     path.starts_with('/')
@@ -128,7 +138,7 @@ pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
         ticks_per_second: Option<i64>,
     }
     let head: Head = serde_json::from_str(text)
-        .map_err(|e| FileError::Format(format!("файл не читается как проект: {e}")))?;
+        .map_err(|e| FileError::Format(format!("файл не читается как проект ({e})")))?;
     if head.format.as_deref() != Some(FORMAT) {
         return Err(FileError::Format("это не проект MixPilot Studio".into()));
     }
@@ -136,7 +146,7 @@ pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
         Some(v) if (1..=VERSION).contains(&v) => {}
         Some(v) if v > VERSION => {
             return Err(FileError::Format(format!(
-                "проект записан более новой версией редактора (формат {v}): обновите редактор"
+                "проект записан более новой версией Studio (формат {v}): обновите Studio"
             )))
         }
         _ => return Err(FileError::Format("в проекте не указана версия формата".into())),

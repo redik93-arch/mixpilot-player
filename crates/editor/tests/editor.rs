@@ -1125,7 +1125,11 @@ fn a_project_whose_recording_is_gone_still_opens() {
     let junk = dir.join("мусор.mixproj");
     fs::write(&junk, "{").unwrap();
     assert!(!editor.open_project(&junk));
-    assert!(notice_of(&editor).1.starts_with("Проект не открылся. "));
+    let (_, text) = notice_of(&editor);
+    assert!(
+        text.starts_with("Проект «мусор.mixproj» не открылся: файл не читается как проект"),
+        "{text}"
+    );
     assert_eq!(editor.project().item_count(), 1);
 }
 
