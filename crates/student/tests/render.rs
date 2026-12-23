@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
-    status_with, thirteen_channels, window, window_sized, window_with, Test,
+    status_with, studio, thirteen_channels, window, window_sized, window_with, Test,
 };
 use egui::{Color32, Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -93,8 +93,7 @@ fn the_way_to_a_lesson() {
 
     test.arrive(vec![Event::Link(true)]);
     let first_screen = json!({
-        "mode": null, "modes": ["stand", "home", "editor"],
-        "homeSound": "native"
+        "mode": null, "modes": ["stand", "home"], "homeSound": "native", "studio": studio(true),
     });
     test.state(first_screen.clone(), Value::Null);
     shoot(&mut test, "02-выбор-режима.png");
@@ -126,15 +125,15 @@ fn the_way_to_a_lesson() {
     shoot(&mut test, "05-стенд-старт.png");
 }
 
-/// «Звукоредактор» окно отдаёт странице в браузере, а окно без программы запускает её.
+/// Стенд по просьбе ученика ведёт страница в браузере, а окно без программы запускает её.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_window_hands_over_and_starts_mixpilot() {
-    // ученик попросил вести курс на странице в браузере
+    // ученик попросил вести стенд на странице в браузере
     let mut test = window(None);
-    test.hello(editor_status(json!({ "windows": 1 })), Value::Null, Value::Null);
-    test.arrive(vec![editor_lessons()]);
-    test.click("открой его на странице в браузере");
+    test.hello(stand_status(json!({ "windows": 1 })), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event()]);
+    test.click("открой урок на странице в браузере");
     shoot(&mut test, "26-страница-по-просьбе.png");
     test.arrive(vec![Event::Done(
         Request::Call(Call::OpenPage),
@@ -149,60 +148,40 @@ fn the_window_hands_over_and_starts_mixpilot() {
     shoot(&mut test, "28-запускаю-mixpilot.png");
 }
 
-/// Курс «Звукоредактор» в MixPilot Studio; `changes` — что иначе.
-fn editor_status(changes: Value) -> Value {
-    let mut status = status_with(json!({
-        "mode": "editor", "home": false, "editor": true, "audio": null, "player": false, "mixer": false,
-        "editorExe": { "path": "C:\\MixPilot\\tools\\editor\\mixpilot-editor.exe", "found": true },
-        "editorRun": null,
-    }));
-    for (key, value) in changes.as_object().unwrap() {
-        status[key] = value.clone();
-    }
-    status
-}
-
-/// Уроки курса «Звукоредактор» с модулями.
-fn editor_lessons() -> Event {
-    Event::Lessons(Ok(serde_json::from_value(json!([
-        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1", "kind": "operator" },
-        { "id": "intro-1", "title": "Окно MixPilot Studio: что где", "dir": "intro-1", "kind": "editor",
-          "module": "0. Знакомство с MixPilot Studio", "ownReference": false },
-        { "id": "edit-1", "title": "Монтаж", "dir": "edit-1", "kind": "editor", "module": "1. Монтаж",
-          "ownReference": true },
-    ]))
-    .unwrap()))
-}
-
-/// Курс «Звукоредактор» в окне: стартовый экран, урок открыт в MixPilot Studio, раздел
-/// преподавателя и компьютер, где MixPilot Studio нет.
+/// MixPilot Studio в окне: карточка и задания курса «Звукоредактор» на первом экране, строка на
+/// стартовом, компьютер без Studio и окно размером с ноутбук.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
-fn the_editor_course_in_the_window() {
-    let mut test = window(None);
-    let mut signed = signed_status(Some(("u-1", "Аня Смирнова")));
-    for (key, value) in editor_status(json!({})).as_object().unwrap() {
-        if key != "account" && key != "journal" && key != "outbox" && key != "version" {
-            signed[key] = value.clone();
+fn mixpilot_studio_in_the_window() {
+    let signed = |changes: Value| {
+        let mut status = signed_status(Some(("u-1", "Аня Смирнова")));
+        for (key, value) in changes.as_object().unwrap() {
+            status[key] = value.clone();
         }
-    }
-    test.hello(signed.clone(), Value::Null, Value::Null);
-    test.arrive(vec![editor_lessons(), courses_reply()]);
-    shoot(&mut test, "34-звукоредактор-старт.png");
-
-    signed["editorRun"] = json!({ "lessonId": "edit-1", "title": "Монтаж", "student": "Аня Смирнова",
-        "regime": "learn", "pid": 77, "startedAt": 1_765_181_100_000.0_f64, "exitedAt": null, "exitCode": null,
-        "error": null });
-    test.state(signed, Value::Null);
-    shoot(&mut test, "35-звукоредактор-урок-открыт.png");
+        status
+    };
+    let mut test = window_sized(None, Vec2::new(1280.0, 1000.0), 1.0);
+    test.hello(signed(json!({ "mode": null })), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event(), courses_reply()]);
+    shoot(&mut test, "34-studio-первый-экран.png");
+    test.window.get_by_label("Звукоредактор: MixPilot Studio").click();
+    test.window.run_steps(3);
+    shoot(&mut test, "34b-studio-открывается.png");
 
     let mut test = window(None);
-    let missing = json!({ "editorExe": { "path": "C:\\MixPilot\\tools\\editor\\mixpilot-editor.exe", "found": false } });
-    test.hello(editor_status(missing), Value::Null, Value::Null);
-    test.arrive(vec![editor_lessons()]);
-    test.type_in("Аня");
-    test.click("Преподаватель");
-    shoot(&mut test, "36-звукоредактор-нет-studio.png");
+    test.hello(signed(json!({})), Value::Null, Value::Null);
+    test.arrive(vec![lessons_event(), courses_reply()]);
+    shoot(&mut test, "35-studio-стартовый-экран.png");
+
+    // экран ноутбука 1920×1080 при масштабе 150 %, Studio на нём нет
+    let mut test = window_sized(None, Vec2::new(1280.0, 649.0), 1.5);
+    test.hello(
+        signed(json!({ "mode": null, "studio": studio(false) })),
+        Value::Null,
+        Value::Null,
+    );
+    test.arrive(vec![lessons_event()]);
+    shoot(&mut test, "36-нет-studio-ноутбук.png");
 }
 
 /// Состояние программы на стенде: пульт на связи, плеер готов играть записи; `changes` — что

@@ -25,7 +25,7 @@ pub struct Status {
     /// Пробный режим программы: пульт и звук ненастоящие.
     #[serde(deserialize_with = "or_default")]
     pub mock: bool,
-    /// Режим занятий: `stand`, `home`, `editor` или `mock`; `None` — ещё не выбран.
+    /// Режим занятий: `stand`, `home` или `mock`; `None` — ещё не выбран.
     pub mode: Option<String>,
     /// Режимы, которые поставлены на этом компьютере.
     #[serde(deserialize_with = "or_default")]
@@ -33,9 +33,6 @@ pub struct Status {
     /// Занимаемся дома, без пульта (и в пробном режиме тоже).
     #[serde(deserialize_with = "or_default")]
     pub home: bool,
-    /// Курс «Звукоредактор».
-    #[serde(deserialize_with = "or_default")]
-    pub editor: bool,
     /// Пульт на связи (дома — виртуальный пульт программы).
     #[serde(deserialize_with = "or_default")]
     pub mixer: bool,
@@ -105,53 +102,23 @@ pub struct Status {
     /// Стенд: записи играют, а пульт не получает звук с компьютера по USB. `None` — всё в
     /// порядке.
     pub usb_silent: Option<UsbSilent>,
-    /// Действия преподавателя закрыты PIN-кодом (config.json программы: `teacherPin`). Самого кода
-    /// окно не знает: его вводят, и программа сверяет.
-    #[serde(deserialize_with = "or_default")]
-    pub teacher_pin: bool,
-    /// Курс «Звукоредактор»: где программа MixPilot Studio и есть ли она.
-    pub editor_exe: Option<EditorExe>,
-    /// Последнее окно MixPilot Studio, которое открыла программа: урок, ученик, закрыто ли.
-    pub editor_run: Option<EditorRun>,
+    /// MixPilot Studio на этом компьютере: карточка первого экрана и задания курса «Звукоредактор».
+    pub studio: Option<Studio>,
 }
 
-/// Программа MixPilot Studio, своего редактора MixPilot.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// MixPilot Studio — отдельная программа: монтаж записей и курс «Звукоредактор». MixPilot её не
+/// ставит, а находит и открывает.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
-pub struct EditorExe {
+pub struct Studio {
+    /// Стоит ли она на этом компьютере.
     #[serde(deserialize_with = "or_default")]
-    pub path: String,
+    pub installed: bool,
+    /// Версия выпуска; `None` — Studio нет или версию прочитать не вышло.
+    pub version: Option<String>,
+    /// Страница, откуда её скачать.
     #[serde(deserialize_with = "or_default")]
-    pub found: bool,
-}
-
-/// Окно MixPilot Studio с уроком, которое открыла программа.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct EditorRun {
-    #[serde(deserialize_with = "or_default")]
-    pub lesson_id: String,
-    #[serde(deserialize_with = "or_default")]
-    pub title: String,
-    #[serde(deserialize_with = "or_default")]
-    pub student: String,
-    #[serde(deserialize_with = "or_default")]
-    pub regime: String,
-    /// Когда окно открылось, мс с 1970 года.
-    #[serde(deserialize_with = "or_default")]
-    pub started_at: f64,
-    /// Когда окно закрыли; `None` — оно открыто.
-    pub exited_at: Option<f64>,
-    pub exit_code: Option<i64>,
-    /// Программа редактора не запустилась: почему.
-    pub error: Option<String>,
-}
-
-impl EditorRun {
-    /// Окно MixPilot Studio с уроком открыто сейчас.
-    pub fn open(&self) -> bool {
-        self.exited_at.is_none() && self.error.is_none()
-    }
+    pub url: String,
 }
 
 /// Стенд: Ui24R перестал получать звук с компьютера по USB. Так бывает после сброса USB, и
@@ -415,12 +382,7 @@ impl Status {
     /// Занимаемся со стендом: настоящий пульт Ui24R, записи играет плеер MixPilot. Пробный режим со
     /// стендом (пульт и плеер ненастоящие) — тоже стенд.
     pub fn stand(&self) -> bool {
-        self.mode.is_some() && !self.home && !self.editor
-    }
-
-    /// Окно MixPilot Studio с уроком открыто сейчас.
-    pub fn editor_open(&self) -> bool {
-        self.editor_run.as_ref().is_some_and(EditorRun::open)
+        self.mode.is_some() && !self.home
     }
 
     /// Вход через MChat обязателен, а никто не вошёл: дальше экрана входа программа не пускает.
@@ -600,7 +562,7 @@ pub struct CoursesReply {
     pub at: Option<f64>,
 }
 
-/// Курс с практикой в MixPilot.
+/// Курс с практикой в MixPilot и MixPilot Studio.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Course {
@@ -632,13 +594,17 @@ pub struct Progress {
     pub percent: f64,
 }
 
-/// Задание курса: пройти урок MixPilot.
+/// Задание курса: пройти урок MixPilot или MixPilot Studio.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CourseTask {
-    /// Урок MixPilot.
+    /// Урок программы.
     #[serde(deserialize_with = "or_default")]
     pub lesson: String,
+    /// Чей урок: `operator` — звукооператора, его проходят здесь; `editor` — курса «Звукоредактор», он
+    /// в MixPilot Studio.
+    #[serde(deserialize_with = "or_default")]
+    pub course: String,
     /// Название урока по каталогу сайта.
     pub title: Option<String>,
     /// Урок курса на сайте.
@@ -681,35 +647,8 @@ pub struct LessonListItem {
     pub id: String,
     #[serde(deserialize_with = "or_default")]
     pub title: String,
-    /// `operator` — урок звукооператора, `editor` — урок курса «Звукоредактор».
-    pub kind: Option<String>,
     /// Урок не читается: что в нём не так.
     pub error: Option<String>,
-    /// Курс «Звукоредактор»: модуль курса, «1. Монтаж».
-    pub module: Option<String>,
-    /// Курс «Звукоредактор»: решение преподавателя записано.
-    #[serde(rename = "ownReference", deserialize_with = "or_default")]
-    pub own_reference: bool,
-}
-
-impl LessonListItem {
-    /// Урок звукооператора: дома и на стенде.
-    pub fn for_operator(&self) -> bool {
-        self.kind.as_deref() != Some("editor")
-    }
-
-    /// Урок курса «Звукоредактор».
-    pub fn for_editor(&self) -> bool {
-        !self.for_operator()
-    }
-
-    /// Название в списке уроков: у курса «Звукоредактор» — с модулем, как на странице ученика.
-    pub fn full_title(&self) -> String {
-        match self.module.as_deref().filter(|m| !m.is_empty()) {
-            Some(module) => format!("{module} · {}", self.title),
-            None => self.title.clone(),
-        }
-    }
 }
 
 /// Открытый урок звукооператора: шаги по времени песни, маркеры, видео.
@@ -1735,7 +1674,7 @@ mod tests {
     #[test]
     fn hello_brings_everything_at_once() {
         let text = r#"{"type":"hello","pos":12.5,"play":true,
-            "status":{"mock":false,"mode":"home","modes":["stand","home"],"home":true,"editor":false,
+            "status":{"mock":false,"mode":"home","modes":["stand","home"],"home":true,
                 "mixer":true,"player":true,"playing":true,"pos":12.5,"homeSound":"native",
                 "audio":{"ready":true,"device":"Динамики","version":"0.1.0","problem":null},
                 "lesson":"u1","session":"running","version":"0.8.1","port":3000,"update":{"phase":"idle"}},
@@ -1815,8 +1754,9 @@ mod tests {
 
     #[test]
     fn a_mode_not_chosen_yet_and_no_lesson() {
-        let text = r#"{"type":"state","status":{"mode":null,"modes":["stand","home","editor"],
-            "home":false,"mixer":false,"lesson":null,"session":null,"audio":null},"session":null}"#;
+        let text = r#"{"type":"state","status":{"mode":null,"modes":["stand","home"],
+            "home":false,"mixer":false,"lesson":null,"session":null,"audio":null,
+            "studio":{"installed":true,"version":"0.2.0","url":"https://mchat-ai.com/downloads/mixpilot/#studio"}},"session":null}"#;
         let ServerMessage::State {
             status,
             session,
@@ -1826,7 +1766,10 @@ mod tests {
             panic!("не state");
         };
         assert_eq!(status.mode, None);
-        assert_eq!(status.modes.len(), 3);
+        assert_eq!(status.modes.len(), 2);
+        let studio = status.studio.as_ref().unwrap();
+        assert!(studio.installed && studio.version.as_deref() == Some("0.2.0"));
+        assert!(studio.url.ends_with("#studio"));
         assert!(!status.native_sound());
         assert!(session.is_none());
         assert!(mirror.is_none());

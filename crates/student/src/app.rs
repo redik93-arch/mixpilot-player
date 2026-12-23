@@ -5,11 +5,11 @@ use crate::account::{self, Forget, SignIn};
 use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server};
 use crate::mirror::{self, Knob};
 use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
-use crate::prefs::{Prefs, Regime, StartState};
+use crate::prefs::{Prefs, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    bar, channel, courses, editor, full_mixer, issue, lesson, media, report, rf, screens, selfcheck, stand,
-    steps, tablet, update,
+    bar, channel, courses, full_mixer, issue, lesson, media, report, rf, screens, selfcheck, stand, steps,
+    tablet, update,
 };
 use egui::{Key, Modifiers, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -27,9 +27,8 @@ const KNOB_EVERY: Duration = Duration::from_millis(40);
 /// программе; дольше — остаётся кнопка «Открыть страницу в браузере».
 const HANDOFF_WAIT: Duration = Duration::from_secs(25);
 
-/// Урок ведёт страница ученика в браузере, если ученик сам попросил (стенд, курс «Звукоредактор»):
-/// окно просит программу открыть её и уступает ей место — закрывается, когда страница
-/// подключилась.
+/// Урок стенда ведёт страница ученика в браузере, если ученик сам попросил: окно просит программу
+/// открыть её и уступает ей место — закрывается, когда страница подключилась.
 #[derive(Debug, Default)]
 pub(crate) struct Handoff {
     /// Для какого режима окно попросило страницу: режим сменили — просит снова.
@@ -101,13 +100,8 @@ impl Clock {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartForm {
     pub student: String,
-    /// Урок звукооператора.
     pub lesson: String,
     pub start_state: StartState,
-    /// Урок курса «Звукоредактор».
-    pub editor_lesson: String,
-    /// Режим урока курса «Звукоредактор».
-    pub regime: Regime,
 }
 
 /// Список уроков программы.
@@ -118,7 +112,6 @@ pub(crate) enum LessonList {
     Unknown,
     /// Спросили, ждём ответа.
     Loading,
-    /// Все уроки программы, обоих курсов.
     Ready(Vec<LessonListItem>),
     Failed(String),
 }
@@ -152,8 +145,7 @@ pub(crate) enum Action {
     MixerHost(String),
     /// Открыть поле адреса пульта с этим адресом или закрыть его (`None`).
     EditMixerHost(Option<String>),
-    /// Вести урок на странице ученика в браузере, как раньше (стенд или курс «Звукоредактор»): до
-    /// следующего запуска MixPilot.
+    /// Вести урок стенда на странице ученика в браузере, как раньше: до следующего запуска MixPilot.
     ToBrowser,
     Seek(f64),
     TogglePlay,
@@ -270,8 +262,8 @@ pub struct StudentApp {
     pub(crate) check: selfcheck::Board,
     /// Стенд: адрес пульта.
     pub(crate) stand: stand::Board,
-    /// Курс «Звукоредактор»: раздел преподавателя, какое окно MixPilot Studio уже открывали.
-    pub(crate) editor: editor::Board,
+    /// Программу попросили открыть MixPilot Studio, ответа ещё нет.
+    pub(crate) studio_opening: bool,
     /// Окно «Сообщить о проблеме», пока оно открыто.
     pub(crate) issue: Option<issue::Dialog>,
     /// Тренажёр «Радиосистемы», пока он открыт.
@@ -287,7 +279,7 @@ pub struct StudentApp {
     /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
     /// открылся на странице в браузере.
     quit: bool,
-    /// Окно открывает страницу ученика для «Звукоредактора» (и для стенда, если ученик попросил).
+    /// Окно открывает страницу ученика для стенда, если ученик попросил.
     pub(crate) handoff: Handoff,
     /// Чем запустить MixPilot, если окно открыли без него.
     starter: Option<Starter>,
@@ -357,8 +349,6 @@ impl StudentApp {
                 student: prefs.student,
                 lesson: String::new(),
                 start_state: prefs.start_state,
-                editor_lesson: String::new(),
-                regime: prefs.regime,
             },
             prefs_file,
             last_mode: Some(prefs.last_mode.clone()).filter(|m| !m.is_empty()),
@@ -372,7 +362,7 @@ impl StudentApp {
             tablet: tablet::Board::default(),
             check: selfcheck::Board::default(),
             stand: stand::Board::default(),
-            editor: editor::Board::default(),
+            studio_opening: false,
             issue: None,
             rf: None,
             channel_panel: None,
@@ -604,21 +594,10 @@ impl StudentApp {
             Event::Message(message) => self.message(message),
             Event::Lessons(result) => {
                 if let Ok(list) = &result {
-                    let usable = |l: &&LessonListItem| l.for_operator() && l.error.is_none();
+                    let usable = |l: &&LessonListItem| l.error.is_none();
                     let known = list.iter().filter(usable).any(|l| l.id == self.form.lesson);
                     if !known {
                         self.form.lesson = list.iter().find(usable).map(|l| l.id.clone()).unwrap_or_default();
-                    }
-                    // курс «Звукоредактор», как на странице: выбранный урок остаётся, пока он есть в
-                    // списке; нет — первый урок без ошибки, а нет и такого — первый
-                    let editor: Vec<&LessonListItem> = list.iter().filter(|l| l.for_editor()).collect();
-                    if !editor.iter().any(|l| l.id == self.form.editor_lesson) {
-                        self.form.editor_lesson = editor
-                            .iter()
-                            .find(|l| l.error.is_none())
-                            .or(editor.first())
-                            .map(|l| l.id.clone())
-                            .unwrap_or_default();
                     }
                 }
                 self.lessons = match result {
@@ -723,7 +702,8 @@ impl StudentApp {
         }
     }
 
-    /// Программа ответила на кнопку обновления, записей, точки доступа или сохранения обращения.
+    /// Программа ответила на кнопку обновления, записей, точки доступа, MixPilot Studio или сохранения
+    /// обращения.
     fn called(&mut self, call: Call, result: Result<Value, String>) {
         match call {
             // старая программа или нет сети — не страшно
@@ -735,6 +715,13 @@ impl StudentApp {
                 self.tablet.error = result.err();
             }
             Call::OpenPage => self.handoff.answer = Some(result.map(|_| ())),
+            // Studio открывается своим окном: сказать надо, только если не вышло
+            Call::OpenStudio(_) => {
+                self.studio_opening = false;
+                if let Err(why) = result {
+                    self.error = Some(why);
+                }
+            }
             Call::SaveIssue(_) => {
                 if let Some(dialog) = &mut self.issue {
                     dialog.busy = false;
@@ -755,10 +742,10 @@ impl StudentApp {
         }
     }
 
-    /// «Звукоредактор» (и стенд, если ученик попросил) ведёт страница ученика: окно просит
-    /// программу открыть её — так же, как это делает MixPilot при запуске, окном браузера без
-    /// адресной строки, — и закрывается, когда страница подключилась: тогда окон ученика у
-    /// программы два. Старая программа окон не считает — у неё остаётся кнопка.
+    /// Стенд ведёт страница ученика, если ученик попросил: окно просит программу открыть её — так же,
+    /// как это делает MixPilot при запуске, окном браузера без адресной строки, — и закрывается,
+    /// когда страница подключилась: тогда окон ученика у программы два. Старая программа окон не
+    /// считает — у неё остаётся кнопка.
     fn hand_off(&mut self, status: &Status) {
         let Some(windows) = status.windows else {
             return;
@@ -866,22 +853,7 @@ impl StudentApp {
             },
             ServerMessage::Other => {}
         }
-        self.follow_editor_run();
         self.settle();
-    }
-
-    /// MixPilot Studio открыл новое окно урока: «Открываем MixPilot Studio…» больше не нужно.
-    fn follow_editor_run(&mut self) {
-        let Some(status) = &self.status else {
-            return;
-        };
-        if !self.busy || !status.editor {
-            return;
-        }
-        let started = status.editor_run.as_ref().map(|r| r.started_at);
-        if started.is_some() && started != self.editor.seen_run {
-            self.busy = false;
-        }
     }
 
     /// Урок открылся, закончился или сменился: «Открываем урок…» больше не нужно.
@@ -945,13 +917,7 @@ impl StudentApp {
                 self.stand.host = host;
                 self.stand.host_error = None;
             }
-            Action::ToBrowser => {
-                if self.status.as_ref().is_some_and(|s| s.editor) {
-                    self.editor.to_browser = true;
-                } else {
-                    self.stand.to_browser = true;
-                }
-            }
+            Action::ToBrowser => self.stand.to_browser = true,
             Action::Seek(pos) => self.seek(pos),
             Action::TogglePlay => {
                 let action = if self.playing() { "stop" } else { "play" };
@@ -993,14 +959,7 @@ impl StudentApp {
                 self.courses.error = None;
                 self.server.request(Request::RefreshCourses);
             }
-            Action::PickLesson(id) => {
-                let editor = self.lessons.all().iter().any(|l| l.id == id && l.for_editor());
-                if editor {
-                    self.form.editor_lesson = id;
-                } else {
-                    self.form.lesson = id;
-                }
-            }
+            Action::PickLesson(id) => self.form.lesson = id,
             Action::Journal(call) => {
                 self.journal_busy = true;
                 self.journal_error = None;
@@ -1023,6 +982,10 @@ impl StudentApp {
                     | Call::HotspotPrepare { .. } => {
                         self.tablet.busy = true;
                         self.tablet.error = None;
+                    }
+                    Call::OpenStudio(_) => {
+                        self.studio_opening = true;
+                        self.error = None;
                     }
                     Call::CheckUpdate | Call::SaveIssue(_) | Call::OpenPage => {}
                 }
@@ -1259,7 +1222,6 @@ impl StudentApp {
     fn start(&mut self) {
         let student = self.student_name();
         let typed = self.status.as_ref().and_then(Status::sign_in).is_none();
-        let editor = self.status.as_ref().is_some_and(|s| s.editor);
         if let Some(file) = &self.prefs_file {
             // имя с экрана запоминается, имя из MChat — нет: оно приходит со входом
             let remembered = if typed {
@@ -1271,28 +1233,12 @@ impl StudentApp {
                 student: remembered,
                 start_state: self.form.start_state,
                 calib_ms: self.calib_ms,
-                regime: self.form.regime,
                 last_mode: self.last_mode.clone().unwrap_or_default(),
             };
             // не запомнилось — не беда: в следующий раз имя наберут ещё раз
             let _ = prefs.save(file);
         }
         self.busy = true;
-        if editor {
-            // MixPilot Studio откроет новое окно урока: по нему видно, что урок открылся
-            self.editor.seen_run = self
-                .status
-                .as_ref()
-                .and_then(|s| s.editor_run.as_ref())
-                .map(|r| r.started_at);
-            self.server.send(json!({
-                "type": "start",
-                "lessonId": self.form.editor_lesson,
-                "student": student,
-                "regime": self.form.regime.word(),
-            }));
-            return;
-        }
         self.server.send(json!({
             "type": "start",
             "lessonId": self.form.lesson,
@@ -1567,8 +1513,7 @@ impl StudentApp {
         };
         let session = self.session.clone();
         // панель канала — только поверх идущего урока дома, который ведёт это окно
-        let panel_fits =
-            self.home() && self.leads() && !status.editor && session.as_ref().is_some_and(Session::running);
+        let panel_fits = self.home() && self.leads() && session.as_ref().is_some_and(Session::running);
         if !panel_fits {
             self.close_panel();
         }
@@ -1595,15 +1540,10 @@ impl StudentApp {
             if status.signed_in().is_some() {
                 self.want_lessons();
             }
-            // режим выбирают заново: стенд и курс «Звукоредактор» снова в окне
+            // режим выбирают заново: стенд снова в окне
             self.handoff = Handoff::default();
             self.stand = stand::Board::default();
-            self.editor.to_browser = false;
             screens::mode_picker(self, ui, &status, actions);
-            return;
-        }
-        if status.editor {
-            self.editor_screen(ui, &status, actions);
             return;
         }
         if !self.leads() {
@@ -1624,23 +1564,6 @@ impl StudentApp {
                 screens::start(self, ui, &status, actions);
             }
         }
-    }
-
-    /// Курс «Звукоредактор»: стартовый экран курса и проверка компьютера. Сам урок идёт в окне
-    /// MixPilot Studio; стартовый экран ведёт страница ученика в браузере, если ученик попросил.
-    fn editor_screen(&mut self, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
-        if self.editor.to_browser {
-            self.hand_off(status);
-            screens::elsewhere(self, ui, status, actions);
-            return;
-        }
-        self.handoff = Handoff::default();
-        if self.check.open {
-            selfcheck::screen(self, ui, actions);
-            return;
-        }
-        self.want_lessons();
-        editor::start(self, ui, status, actions);
     }
 
     /// Экран урока ([`lesson`]): видео и шаг сверху, транспорт с полосой урока одной строкой, пульт

@@ -94,8 +94,10 @@ pub enum Call {
     /// Сохранить обращение папкой на рабочий стол.
     SaveIssue(String),
     /// Открыть страницу ученика в браузере так же, как это делает MixPilot при запуске: окном без
-    /// адресной строки. Она ведёт стенд и курс «Звукоредактор», когда ученик сам попросил.
+    /// адресной строки. Она ведёт стенд, когда ученик сам попросил.
     OpenPage,
+    /// Открыть MixPilot Studio, а если урок назван — сразу на нём.
+    OpenStudio(Option<String>),
 }
 
 /// Сколько ждать ответа на кнопки прямого подключения планшета. Программа отвечает на них, когда
@@ -131,6 +133,10 @@ impl Call {
             }
             Call::SaveIssue(id) => return (format!("/api/issue/{}/save", http::component(id)), json!({})),
             Call::OpenPage => "/api/window/page",
+            Call::OpenStudio(None) => "/api/studio/open",
+            Call::OpenStudio(Some(lesson)) => {
+                return ("/api/studio/open".into(), json!({ "lesson": lesson }));
+            }
         };
         (path.into(), json!({}))
     }
@@ -459,6 +465,10 @@ fn answer(address: &Address, request: Request) -> Event {
             call("/api/account/courses/refresh", json!({})),
         ),
         Request::Call(what) => {
+            // Studio запустит программа MixPilot, а выйти вперёд её окну разрешает то, в котором щёлкнули
+            if matches!(what, Call::OpenStudio(_)) {
+                mixpilot_ui::front::give_way();
+            }
             let (path, body) = what.post();
             let result = call_within(&path, body, what.wait());
             done(Request::Call(what), result)
@@ -714,6 +724,7 @@ mod tests {
             Call::CancelMedia,
             Call::SaveIssue("x".into()),
             Call::OpenPage,
+            Call::OpenStudio(Some("edit-cut-01".into())),
         ];
         for call in quick {
             assert_eq!(call.wait(), http::TIMEOUT, "{call:?}");

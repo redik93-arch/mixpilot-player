@@ -98,23 +98,10 @@ pub fn ask(data: &Path, ask: &Ask) -> std::io::Result<()> {
     let dir = data.join("open");
     std::fs::create_dir_all(&dir)?;
     let asked = files::write_json(&dir.join(name), &ask.to_json());
-    allow_focus();
+    // окно откроет то, о чём просили, и выйдет вперёд
+    mixpilot_ui::front::give_way();
     asked
 }
-
-/// Windows не даёт чужому окну выйти вперёд, пока ему не разрешит тот, кого только что запустил
-/// человек. Разрешаем: окно откроет то, о чём просили.
-#[cfg(windows)]
-fn allow_focus() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-    // SAFETY: функция принимает число и ничего не хранит.
-    unsafe {
-        AllowSetForegroundWindow(ASFW_ANY);
-    }
-}
-
-#[cfg(not(windows))]
-fn allow_focus() {}
 
 /// Просьбы, которые лежат в папке, по порядку. Прочитанные убираются.
 fn take(asks: &Path) -> Vec<Ask> {

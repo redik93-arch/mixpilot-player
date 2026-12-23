@@ -1,7 +1,6 @@
-//! Окно, которое MixPilot открывает вместо страницы в браузере: стенд и курс «Звукоредактор» окно
-//! ведёт само (а страницу открывает, только если ученик попросил, и уступает ей место), второй
-//! запуск MixPilot показывает уже открытое окно, а окно, запущенное само по себе, запускает
-//! MixPilot.
+//! Окно, которое MixPilot открывает вместо страницы в браузере: стенд окно ведёт само (а страницу
+//! открывает, только если ученик попросил, и уступает ей место), второй запуск MixPilot показывает
+//! уже открытое окно, а окно, запущенное само по себе, запускает MixPilot.
 
 mod common;
 
@@ -13,12 +12,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// Состояние программы в курсе «Звукоредактор»; `windows` — сколько окон ученика она видит.
-fn editor(windows: u32) -> Value {
-    status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": windows }))
-}
-
-/// Состояние программы на стенде.
+/// Состояние программы на стенде; `windows` — сколько окон ученика она видит.
 fn stand(windows: u32) -> Value {
     status_with(json!({
         "mode": "stand", "home": false, "mixerHost": "192.168.0.101",
@@ -27,28 +21,11 @@ fn stand(windows: u32) -> Value {
 }
 
 #[test]
-fn the_editor_course_stays_in_the_window() {
-    let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
-    assert_eq!(
-        test.requests(),
-        [Request::Lessons],
-        "окно ведёт курс само и спрашивает его уроки, страница не нужна"
-    );
-    assert_eq!(test.mode(), "Звукоредактор");
-    test.state(editor(2), Value::Null);
-    assert!(
-        !test.window.state().quitting(),
-        "вторая страница с курсом окно не закрывает"
-    );
-}
-
-#[test]
 fn a_page_that_does_not_open_leaves_the_button() {
     let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
+    test.hello(stand(1), Value::Null, Value::Null);
     test.requests();
-    test.click("открой его на странице в браузере");
+    test.click("открой урок на странице в браузере");
     assert_eq!(test.requests(), [Request::Call(Call::OpenPage)]);
     assert!(test.shows("Открываю страницу ученика в браузере…"));
     assert!(test.shows("Это окно закроется само, когда страница откроется."));
@@ -64,32 +41,8 @@ fn a_page_that_does_not_open_leaves_the_button() {
     test.click("Открыть страницу в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
     // страницу открыли кнопкой: окно на месте, его закрывают как обычно
-    test.state(editor(2), Value::Null);
+    test.state(stand(2), Value::Null);
     assert!(!test.window.state().quitting());
-}
-
-#[test]
-fn choosing_the_editor_course_again_brings_it_back_to_the_window() {
-    let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
-    test.requests();
-    test.click("открой его на странице в браузере");
-    assert_eq!(test.requests(), [Request::Call(Call::OpenPage)]);
-    test.arrive(vec![Event::Done(
-        Request::Call(Call::OpenPage),
-        Err("не вышло".into()),
-    )]);
-    test.click("Сменить режим");
-    assert_eq!(test.requests(), [Request::Mode(None)]);
-    test.arrive(vec![Event::Saved(Ok(()))]);
-    test.state(status_with(json!({ "mode": null, "windows": 1 })), Value::Null);
-    assert!(test.shows("Как занимаемся сегодня?"));
-    test.state(editor(1), Value::Null);
-    assert!(
-        !test.requests().contains(&Request::Call(Call::OpenPage)),
-        "«Звукоредактор» выбрали снова — курс снова в окне"
-    );
-    assert_eq!(test.mode(), "Звукоредактор");
 }
 
 #[test]

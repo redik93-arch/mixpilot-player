@@ -3,9 +3,9 @@
 //! они складывают в список действий, а выполняет его окно.
 
 use crate::app::{Action, LessonList, StudentApp};
-use crate::model::{Session, Status};
+use crate::model::{Session, Status, Studio};
 use crate::prefs::StartState;
-use crate::{account, courses, journal, media, rf, stand, tablet};
+use crate::{account, courses, journal, media, rf, stand, studio, tablet};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, Vec2, WidgetInfo,
@@ -25,11 +25,6 @@ fn mode_card_text(mode: &str) -> (&'static str, &'static str, &'static str) {
             "Дома, без пульта",
             "Пульт в окне MixPilot или на планшете, звук — в колонки или наушники компьютера.",
         ),
-        "editor" => (
-            "Звукоредактор",
-            "Монтаж, запись и сведение",
-            "В MixPilot Studio: задание, проверки и подсказки прямо в окне редактора.",
-        ),
         _ => ("", "Другой режим", ""),
     }
 }
@@ -39,7 +34,6 @@ fn mode_title(mode: &str) -> &str {
     match mode {
         "stand" => "со стендом Ui24R",
         "home" => "дома, без пульта",
-        "editor" => "звукоредактор",
         "mock" => "пробный режим",
         other => other,
     }
@@ -219,28 +213,20 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
     });
 }
 
-/// Цвет курса на карточке первого экрана: у курса «Звукоредактор» — зелёный, у радиосистем —
-/// рыжий, у звукооператора — акцент. Им написан курс над названием и точка перед ним.
+/// Цвет курса на карточке первого экрана: у MixPilot Studio — зелёный, у радиосистем — рыжий, у
+/// звукооператора — акцент. Им написан курс над названием и точка перед ним.
 #[derive(Debug, Clone, Copy)]
 enum Tint {
     Plain,
-    Editor,
+    Studio,
     Rf,
 }
 
 impl Tint {
-    fn of(mode: &str) -> Tint {
-        if mode == "editor" {
-            Tint::Editor
-        } else {
-            Tint::Plain
-        }
-    }
-
     fn color(self) -> Color32 {
         match self {
             Tint::Plain => theme::accent(),
-            Tint::Editor => theme::ok(),
+            Tint::Studio => theme::ok(),
             Tint::Rf => theme::warning(),
         }
     }
@@ -398,51 +384,6 @@ pub(crate) fn tile<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) 
         .inner;
     ui.add_space(GAP - ui.spacing().item_spacing.y);
     inner
-}
-
-/// Свёрнутая плитка: заголовок с треугольником (вправо — закрыта, вниз — открыта), щелчок по
-/// заголовку открывает и закрывает её; пока открыта, под заголовком — `add`. Возвращает щелчок по
-/// заголовку: что открыто, помнит вызывающий.
-pub(crate) fn fold_tile(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) -> bool {
-    let clicked = theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(18, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // заголовок — во всю ширину плитки, название там же, где у остальных плиток, а
-            // треугольник у правого края, как у раскрывающегося списка
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(title.to_string(), theme::strong(TILE_TITLE), theme::text());
-            let size = vec2(ui.available_width(), galley.size().y + 8.0);
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), title));
-            if response.hovered() {
-                ui.set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter()
-                    .rect_filled(rect.expand2(vec2(8.0, 2.0)), theme::RADIUS, theme::button_hover());
-            }
-            let color = if response.hovered() {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            ui.painter().galley_with_override_text_color(
-                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
-                galley,
-                color,
-            );
-            let at = egui::pos2(rect.right() - 8.0, rect.center().y);
-            triangle(ui.painter(), at, open, theme::text_dim());
-            if open {
-                ui.add_space(6.0);
-                add(ui);
-                ui.add_space(4.0);
-            }
-            response.clicked()
-        })
-        .inner;
-    ui.add_space(GAP - ui.spacing().item_spacing.y);
-    clicked
 }
 
 /// Плитка своего цвета: жёлтая «Записи уроков», красная ошибка.
@@ -678,10 +619,21 @@ fn paint_mode_icon(painter: &egui::Painter, rect: Rect, icon: ModeIcon, color: C
     }
 }
 
-/// Режим на первом экране: курс, название, пояснение, цвет и значок.
+/// Куда ведёт карточка первого экрана.
+enum Door {
+    /// Режим программы: дальше — его стартовый экран.
+    Mode(String),
+    /// Тренажёр радиосистем — свой экран окна.
+    Rf,
+    /// MixPilot Studio — отдельная программа.
+    Studio(Studio),
+}
+
+/// Карточка первого экрана: курс, название, пояснение, цвет и значок.
 struct ModeCard {
-    /// Что выбирает карточка: режим программы или тренажёр радиосистем (`None`).
-    mode: Option<String>,
+    door: Door,
+    /// Что будет по щелчку, внизу карточки: «Выбрать».
+    act: &'static str,
     course: &'static str,
     name: &'static str,
     text: &'static str,
@@ -689,8 +641,8 @@ struct ModeCard {
     icon: ModeIcon,
 }
 
-/// Карточка режима: курс мелкими заглавными, название, пояснение, «Выбрать →» внизу и значок
-/// справа. Нажимается вся карточка. Режим прошлого раза обведён и подписан «в прошлый раз».
+/// Карточка: курс мелкими заглавными, название, пояснение, «Выбрать →» внизу и значок справа.
+/// Нажимается вся карточка. Режим прошлого раза обведён и подписан «в прошлый раз».
 fn mode_card(ui: &mut Ui, card: &ModeCard, last: bool, enabled: bool, height: f32) -> bool {
     let wide = ui.available_width() >= 420.0;
     let icon_side = if wide { 112.0 } else { 72.0 };
@@ -741,7 +693,7 @@ fn mode_card(ui: &mut Ui, card: &ModeCard, last: bool, enabled: bool, height: f3
                     ui.add_space((inner_height - used - 22.0).max(8.0));
                     ui.add(
                         Label::new(
-                            RichText::new("Выбрать →")
+                            RichText::new(format!("{} →", card.act))
                                 .font(theme::strong(14.0))
                                 .color(theme::accent()),
                         )
@@ -791,41 +743,54 @@ fn installed_modes(status: &Status) -> Vec<String> {
     }
 }
 
-/// Карточки режимов, какие поставлены, и тренажёр радиосистем.
-fn mode_cards(status: &Status) -> Vec<ModeCard> {
+/// Карточки режимов, какие поставлены, тренажёр радиосистем и MixPilot Studio.
+fn mode_cards(app: &StudentApp, status: &Status) -> Vec<ModeCard> {
     let mut cards: Vec<ModeCard> = installed_modes(status)
-        .iter()
+        .into_iter()
         .map(|mode| {
-            let (course, name, text) = mode_card_text(mode);
-            let icon = match mode.as_str() {
-                "stand" => ModeIcon::Console,
-                "home" => ModeIcon::House,
-                _ => ModeIcon::Wave,
+            let (course, name, text) = mode_card_text(&mode);
+            let icon = if mode == "stand" {
+                ModeIcon::Console
+            } else {
+                ModeIcon::House
             };
             ModeCard {
-                mode: Some(mode.clone()),
+                door: Door::Mode(mode),
+                act: "Выбрать",
                 course,
                 name,
                 text,
-                tint: Tint::of(mode),
+                tint: Tint::Plain,
                 icon,
             }
         })
         .collect();
-    // тренажёр радиосистем — свой экран окна
     cards.push(ModeCard {
-        mode: None,
+        door: Door::Rf,
+        act: "Выбрать",
         course: "Радиосистемы",
         name: "Настройка радиомикрофонов",
         text: "Sennheiser ew 500 G3: базы, передатчики, антенны в зале и звук.",
         tint: Tint::Rf,
         icon: ModeIcon::Antenna,
     });
+    if let Some(studio) = &status.studio {
+        cards.push(ModeCard {
+            act: studio::word(app, studio),
+            door: Door::Studio(studio.clone()),
+            course: "Звукоредактор",
+            name: "MixPilot Studio",
+            text: "Монтаж, запись и сведение: уроки и свои проекты. Отдельная программа.",
+            tint: Tint::Studio,
+            icon: ModeIcon::Wave,
+        });
+    }
     cards
 }
 
-/// Режим занятий ещё не выбран: первый экран. Режимы и тренажёр радиосистем — карточками в два
-/// столбца, под ними задания из курсов и свёрнутое «Дополнительно» с выбором проверочного срока.
+/// Режим занятий ещё не выбран: первый экран. Режимы, тренажёр радиосистем и MixPilot Studio —
+/// карточками в два столбца, под ними задания из курсов и свёрнутое «Дополнительно» с выбором
+/// проверочного срока.
 pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     page(ui, |ui| {
         journal::notice_box(app, ui, actions);
@@ -839,7 +804,7 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
         );
         ui.add_space(12.0);
         let enabled = app.connected && !app.saving;
-        let cards = mode_cards(status);
+        let cards = mode_cards(app, status);
         let width = ui.available_width();
         let two = width >= 760.0;
         // две строки карточек помещаются в окно 1280×720 вместе с «Дополнительно»
@@ -860,11 +825,11 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         ui.set_width(w);
-                        let was_last = card.mode.is_some() && card.mode.as_deref() == last;
-                        let open = if card.mode.is_some() {
-                            enabled
-                        } else {
-                            app.connected
+                        let was_last = matches!(&card.door, Door::Mode(mode) if last == Some(mode.as_str()));
+                        let open = match &card.door {
+                            Door::Mode(_) => enabled,
+                            Door::Rf => app.connected,
+                            Door::Studio(studio) => studio::ready(app, studio),
                         };
                         if mode_card(ui, card, was_last, open, height) {
                             picked = Some(card);
@@ -875,12 +840,13 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
         if let Some(card) = picked {
-            match &card.mode {
-                Some(mode) => actions.push(Action::PickMode(Some(mode.clone()))),
-                None => actions.push(Action::Rf(rf::Call::Open)),
-            }
+            actions.push(match &card.door {
+                Door::Mode(mode) => Action::PickMode(Some(mode.clone())),
+                Door::Rf => Action::Rf(rf::Call::Open),
+                Door::Studio(studio) => studio::action(studio, None),
+            });
         }
-        courses::card(app, ui, None, actions);
+        courses::card(app, ui, false, actions);
         extras(app, ui, status, actions);
         journal::line(app, ui, actions, false);
     });
@@ -926,7 +892,7 @@ fn extras(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Acti
     ui.add_space(GAP - ui.spacing().item_spacing.y);
 }
 
-/// Стенд или курс «Звукоредактор» ведёт страница ученика в браузере: ученик сам попросил.
+/// Стенд ведёт страница ученика в браузере: ученик сам попросил.
 pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     centered(ui, 560.0, |ui| {
         title(ui);
@@ -937,13 +903,9 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.label(RichText::new(mode_title(mode)).font(theme::strong(14.0)));
         });
         ui.add_space(10.0);
-        let why = if status.editor {
-            "По твоей просьбе курс «Звукоредактор» на этот раз ведёт страница ученика в браузере: там всё как \
-             раньше. В следующий запуск MixPilot снова откроет курс в своём окне."
-        } else {
+        let why =
             "По твоей просьбе стенд на этот раз ведёт страница ученика в браузере: там всё как раньше. В \
-             следующий запуск MixPilot снова откроет урок стенда в своём окне."
-        };
+                   следующий запуск MixPilot снова откроет урок стенда в своём окне.";
         ui.add(Label::new(why).wrap());
         ui.add_space(10.0);
         let handoff = &app.handoff;
@@ -997,7 +959,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         columns(ui, 0.6, |ui, column| {
             if column == 0 {
                 lesson_tile(app, ui, status, gate.is_some(), actions);
-                spaced(ui, |ui| courses::card(app, ui, Some("operator"), actions));
+                spaced(ui, |ui| courses::card(app, ui, true, actions));
             } else {
                 match &gate {
                     Some(account) => spaced(ui, |ui| account::panel(app, ui, account, actions)),
@@ -1042,13 +1004,7 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
     // дома урок идёт только со своей программой звука; на стенде записи играет плеер
     let sound_ready = !status.home || app.native_sound();
     tile(ui, "Урок", |ui| {
-        let list: Vec<_> = app
-            .lessons
-            .all()
-            .iter()
-            .filter(|l| l.for_operator())
-            .cloned()
-            .collect();
+        let list = app.lessons.all().to_vec();
         let chosen = list.iter().find(|l| l.id == app.form.lesson).cloned();
         // поле выбора урока — крупное, во всю ширину плитки
         ui.scope(|ui| {
@@ -1080,7 +1036,7 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
                         });
                 }
                 LessonList::Ready(_) => {
-                    muted(ui, "В этой установке нет уроков звукооператора.");
+                    muted(ui, "В этой установке нет уроков.");
                 }
                 LessonList::Loading => {
                     ui.horizontal(|ui| {
@@ -1222,8 +1178,8 @@ fn media_tile(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// Под плитками справа: проверка компьютера или стенда, тренажёр радиосистем, строки о странице в
-/// браузере и журнале работы.
+/// Под плитками справа: проверка компьютера или стенда, тренажёр радиосистем, MixPilot Studio, строки
+/// о странице в браузере и журнале работы.
 fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     let (label, checks) = if status.home {
         (
@@ -1238,6 +1194,8 @@ fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Actio
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
+        // ссылка, которой не хватило места, целиком уходит на следующую строку, а не рвётся посередине
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if ui
             .add_enabled(
                 app.connected && !app.busy,
@@ -1258,6 +1216,7 @@ fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Actio
         {
             actions.push(Action::Rf(rf::Call::Open));
         }
+        studio::line(app, ui, actions);
     });
     if status.mode.as_deref() == Some("stand") {
         ui.add_space(6.0);

@@ -414,8 +414,7 @@ impl Test {
         self.window.query_all_by_label(label).next().is_some()
     }
 
-    /// Режим в верхней строке: «Со стендом», «Дома, без пульта», «Звукоредактор». Пусто — режим
-    /// не выбран.
+    /// Режим в верхней строке: «Со стендом», «Дома, без пульта». Пусто — режим не выбран.
     pub fn mode(&self) -> String {
         ["сменить режим", "режим"]
             .into_iter()
@@ -443,15 +442,24 @@ pub fn in_lesson(active: i64, pos: f64) -> Test {
     test
 }
 
-/// Состояние программы дома: пульт виртуальный, звук считает своя программа.
+/// Состояние программы дома: пульт виртуальный, звук считает своя программа, MixPilot Studio на
+/// этом компьютере стоит.
 pub fn home_status() -> Value {
     json!({
-        "mock": false, "mode": "home", "modes": ["stand", "home", "editor"], "home": true,
-        "editor": false, "mixer": true, "player": true, "playing": false, "pos": 0,
+        "mock": false, "mode": "home", "modes": ["stand", "home"], "home": true,
+        "mixer": true, "player": true, "playing": false, "pos": 0,
         "homeSound": "native",
         "audio": { "ready": true, "device": "Динамики (Realtek)", "version": "0.1.0-beta.3", "problem": null },
-        "lesson": null, "session": null, "version": "0.9.0", "port": 3000,
+        "lesson": null, "session": null, "version": "0.9.0", "port": 3000, "studio": studio(true),
     })
+}
+
+/// Страница загрузки MixPilot Studio, как её называет программа.
+pub const STUDIO_PAGE: &str = "https://mchat-ai.com/downloads/mixpilot/#studio";
+
+/// Что программа говорит о MixPilot Studio: стоит на этом компьютере или нет.
+pub fn studio(installed: bool) -> Value {
+    json!({ "installed": installed, "version": installed.then_some("0.2.0"), "url": STUDIO_PAGE })
 }
 
 /// То же состояние с изменениями.
@@ -463,15 +471,13 @@ pub fn status_with(changes: Value) -> Value {
     status
 }
 
-/// Список уроков, как его отдаёт программа: два урока звукооператора, урок с ошибкой и урок
-/// курса «Звукоредактор», которого окно не показывает.
+/// Список уроков, как его отдаёт программа: два урока и урок с ошибкой.
 pub fn lessons() -> Value {
     json!([
-        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1", "kind": "operator" },
-        { "id": "probe-2", "title": "Пробный урок: реверберация", "dir": "probe-2", "kind": "operator" },
-        { "id": "broken", "title": "Урок с ошибкой", "dir": "broken", "kind": "operator",
+        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1" },
+        { "id": "probe-2", "title": "Пробный урок: реверберация", "dir": "probe-2" },
+        { "id": "broken", "title": "Урок с ошибкой", "dir": "broken",
           "error": "шаг 2, проверка 1: нет поля target" },
-        { "id": "edit-1", "title": "Монтаж", "dir": "edit-1", "kind": "editor" },
     ])
 }
 
@@ -879,8 +885,8 @@ pub fn signed_status(active: Option<(&str, &str)>) -> Value {
     }))
 }
 
-/// Задания из курсов, как их отдаёт программа: курс звукооператора с тремя заданиями и урок
-/// звукоредактора; одного урока в этой версии программы нет.
+/// Задания из курсов, как их отдаёт программа: курс звукооператора с тремя заданиями, одного урока
+/// в этой версии программы нет, и урок звукоредактора — он в MixPilot Studio.
 pub fn courses_reply() -> Event {
     Event::Courses(Ok(serde_json::from_value(json!({
         "userId": "u-1", "at": 1765000000000.0_f64,
@@ -888,13 +894,14 @@ pub fn courses_reply() -> Event {
             "id": "c1", "title": "Звукооператор с нуля", "url": "https://mchat-ai.com/courses/c1",
             "completed": false, "progress": { "done": 3, "total": 12, "percent": 25 },
             "practice": [
-                { "lesson": "probe-1", "title": "Громкость", "state": "passed", "passedAt": "2026-12-05T12:00:00Z",
+                { "lesson": "probe-1", "title": "Громкость", "course": "operator", "state": "passed",
+                  "passedAt": "2026-12-05T12:00:00Z",
                   "courseLesson": { "id": "l1", "title": "Громкость и баланс", "url": "https://mchat-ai.com/l/1" } },
-                { "lesson": "probe-2", "title": null, "state": "open", "passedAt": null,
+                { "lesson": "probe-2", "title": null, "course": "operator", "state": "open", "passedAt": null,
                   "courseLesson": { "id": "l2", "title": "Реверберация", "url": null } },
-                { "lesson": "edit-1", "title": "Монтаж", "state": "locked", "passedAt": null,
+                { "lesson": "edit-1", "title": "Монтаж", "course": "editor", "state": "locked", "passedAt": null,
                   "courseLesson": { "id": "l3", "title": "Монтаж голоса", "url": null } },
-                { "lesson": "old-9", "title": "Старый урок", "state": "open", "passedAt": null,
+                { "lesson": "old-9", "title": "Старый урок", "course": "operator", "state": "open", "passedAt": null,
                   "courseLesson": { "id": "l9", "title": "Архив", "url": null } },
             ],
         }],

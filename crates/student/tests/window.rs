@@ -10,7 +10,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, Pos2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_student::link::{Event, Request};
-use mixpilot_student::prefs::{Prefs, Regime, StartState};
+use mixpilot_student::prefs::{Prefs, StartState};
 use serde_json::{json, Value};
 
 #[test]
@@ -22,14 +22,12 @@ fn waits_for_the_program_then_offers_the_modes() {
     assert!(test.shows("Получаем состояние программы…"));
     assert!(test.shows("связь: в порядке"));
     test.state(
-        json!({ "mode": null, "modes": ["stand", "home", "editor"], "homeSound": "browser" }),
+        json!({ "mode": null, "modes": ["stand", "home"], "homeSound": "browser" }),
         Value::Null,
     );
     assert!(test.shows("Как занимаемся сегодня?"));
     assert!(test.shows("режим не выбран"));
     assert!(test.shows("Звукооператор: Со стендом"));
-    assert!(test.shows("Звукоредактор: Монтаж, запись и сведение"));
-    assert!(test.shows("В MixPilot Studio: задание, проверки и подсказки прямо в окне редактора."));
     test.click("Звукооператор: Дома, без пульта");
     assert_eq!(test.requests(), [Request::Mode(Some("home".into()))]);
     // пока программа сохраняет выбор, второй щелчок ничего не делает
@@ -57,8 +55,7 @@ fn checked(test: &common::Test, label: &str) -> bool {
 
 #[test]
 fn the_first_screen_has_the_choice_of_the_page() {
-    let first_screen =
-        |sound: &str| json!({ "mode": null, "modes": ["stand", "home", "editor"], "homeSound": sound });
+    let first_screen = |sound: &str| json!({ "mode": null, "modes": ["stand", "home"], "homeSound": sound });
     let mut test = window(None);
     test.hello(first_screen("native"), Value::Null, Value::Null);
     // как на первом экране страницы ученика: кто считает звук дома — в свёрнутом «Дополнительно»
@@ -106,7 +103,7 @@ fn the_first_screen_shows_the_choice_only_when_home_is_installed() {
     assert!(test.shows("Дома звук считает"));
     // на компьютере стенда, где дома не занимаются, выбирать нечего: свёрнутой строки нет
     test.state(
-        json!({ "mode": null, "modes": ["stand", "editor"], "homeSound": "native" }),
+        json!({ "mode": null, "modes": ["stand"], "homeSound": "native" }),
         Value::Null,
     );
     assert!(test.shows("Звукооператор: Со стендом"));
@@ -150,7 +147,6 @@ fn starts_a_lesson_at_home_and_remembers_the_name() {
             student: "Аня Смирнова".into(),
             start_state: StartState::Keep,
             calib_ms: 0,
-            regime: Regime::Learn,
             last_mode: String::new(),
         }
     );
@@ -408,24 +404,6 @@ fn the_end_of_the_lesson() {
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/api/report/latest"]);
     test.click("Новый урок");
     assert_eq!(test.sent(), [json!({ "type": "reset" })]);
-}
-
-#[test]
-fn the_editor_course_is_in_the_window_too() {
-    let mut test = window(None);
-    test.hello(
-        status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null })),
-        Value::Null,
-        Value::Null,
-    );
-    assert!(test.shows("MixPilot · Звукоредактор"));
-    assert!(
-        !test.shows("пульт: в порядке"),
-        "у курса «Звукоредактор» огонька пульта нет"
-    );
-    assert_eq!(test.requests(), [Request::Lessons], "страницу окно не просит");
-    test.click("сменить режим");
-    assert_eq!(test.requests(), [Request::Mode(None)]);
 }
 
 #[test]

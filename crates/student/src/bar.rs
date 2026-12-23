@@ -95,7 +95,6 @@ fn mode_name(mode: &str, short: bool) -> &str {
         ("stand", true) => "Стенд",
         ("home", false) => "Дома, без пульта",
         ("home", true) => "Дома",
-        ("editor", _) => "Звукоредактор",
         ("mock", false) => "Пробный режим",
         ("mock", true) => "Пробный",
         (other, _) => other,
@@ -202,8 +201,7 @@ fn mode_button(app: &StudentApp, ui: &mut Ui, status: &Status, name: &str, actio
         }
         return;
     }
-    // пока открыто окно MixPilot Studio с уроком, режим не меняется
-    let enabled = app.connected && !app.saving && !app.busy && !status.editor_open();
+    let enabled = app.connected && !app.saving && !app.busy;
     // место справа — под треугольник «раскрыть»: в шрифтах окна такого знака нет
     let text = RichText::new(format!("{name}    "))
         .font(theme::strong(size))
@@ -273,10 +271,8 @@ fn theme_button(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// Точки состояния: связь, пульт, звук (на стенде — плеер, в курсе «Звукоредактор» — MixPilot
-/// Studio).
-/// Слово стоит рядом, только если точка жёлтая или красная; по наведению видны все строки и
-/// версия программы.
+/// Точки состояния: связь, пульт, звук (на стенде — плеер). Слово стоит рядом, только если точка
+/// жёлтая или красная; по наведению видны все строки и версия программы.
 fn lights(app: &StudentApp, ui: &mut Ui) {
     let lamps = lamps(app);
     const DOT: f32 = 9.0;
@@ -355,31 +351,27 @@ fn lamps(app: &StudentApp) -> Vec<Lamp> {
     if status.mode.is_none() {
         return lamps;
     }
-    if !status.editor {
-        let name = if status.mock {
-            "пульт (пробный)"
-        } else if status.home {
-            "пульт (виртуальный)"
+    let name = if status.mock {
+        "пульт (пробный)"
+    } else if status.home {
+        "пульт (виртуальный)"
+    } else {
+        "пульт"
+    };
+    lamps.push(if status.mixer {
+        let hint = if status.home {
+            "пульт урока на связи"
         } else {
-            "пульт"
+            "пульт Ui24R на связи"
         };
-        lamps.push(if status.mixer {
-            let hint = if status.home {
-                "пульт урока на связи"
-            } else {
-                "пульт Ui24R на связи"
-            };
-            Lamp::new(Light::Ok, name, hint, "")
-        } else {
-            Lamp::new(Light::Bad, name, "пульта нет на связи", "пульт не отвечает")
-        });
-    }
+        Lamp::new(Light::Ok, name, hint, "")
+    } else {
+        Lamp::new(Light::Bad, name, "пульта нет на связи", "пульт не отвечает")
+    });
     if status.home {
         lamps.push(sound(status));
     } else if status.stand() {
         lamps.push(player(status));
-    } else if status.editor {
-        lamps.push(editor(status));
     }
     lamps
 }
@@ -429,26 +421,6 @@ fn player(status: &Status) -> Lamp {
         (None, None) => "записи играет плеер MixPilot".into(),
     };
     Lamp::new(light, "плеер", hint, problem)
-}
-
-/// Курс «Звукоредактор»: есть ли программа MixPilot Studio, в которой идут его уроки.
-fn editor(status: &Status) -> Lamp {
-    let exe = status.editor_exe.clone().unwrap_or_default();
-    let hint = if exe.path.is_empty() {
-        "MixPilot Studio, свой редактор MixPilot".to_string()
-    } else {
-        exe.path
-    };
-    if exe.found {
-        Lamp::new(Light::Ok, "MixPilot Studio", hint, "")
-    } else {
-        Lamp::new(
-            Light::Bad,
-            "MixPilot Studio (нет программы)",
-            hint,
-            "нет MixPilot Studio",
-        )
-    }
 }
 
 /// Значок в верхней строке: рисунок, короткая надпись его цветом и полное имя для экранного
@@ -546,6 +518,5 @@ mod tests {
         assert_eq!(mode_name("home", false), "Дома, без пульта");
         assert_eq!(mode_name("home", true), "Дома");
         assert_eq!(mode_name("stand", true), "Стенд");
-        assert_eq!(mode_name("editor", true), "Звукоредактор");
     }
 }

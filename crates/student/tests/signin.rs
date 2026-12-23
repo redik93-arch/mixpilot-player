@@ -238,8 +238,8 @@ fn course_tasks_pick_a_lesson() {
     assert!(test.shows("Курс «Звукооператор с нуля»: пройдено 25 %"));
     assert!(test.shows("сдано 5 декабря"));
     assert!(
-        test.shows("курс «Звукоредактор»"),
-        "урок другого курса здесь не выбрать"
+        test.shows("Открыть в Studio: Монтаж") && !test.shows("Выбрать: Монтаж"),
+        "урок «Звукоредактора» здесь не выбирают: он в MixPilot Studio"
     );
     assert!(test.shows("этого урока нет в этой версии MixPilot — обнови программу"));
     assert!(test.shows_part("он ещё закрыт, но практику можно сдать заранее"));
