@@ -107,6 +107,10 @@ fn a_video_that_does_not_open_says_why_and_leads_to_the_browser() {
         &mut test,
         "Видео не показывается: нет декодера для этого видео (нужен H.264)",
     );
+    // шаг урока стоит рядом с видео и не закрывает, почему его нет
+    let picture = test.window.get_by_label("Видео урока").rect();
+    let step = test.window.get_by_label("Голос над музыкой").rect();
+    assert!(picture.right() < step.left(), "{picture:?} {step:?}");
     test.click("открыть урок в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
 }
