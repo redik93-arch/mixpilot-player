@@ -1641,9 +1641,10 @@ pub struct FxKnob {
     pub reset: f64,
 }
 
-/// Эффект в единицах: реверб и room (`hall`, `room`) — время спада на серединах, низах и верхах
-/// (с), фильтры (Гц), предзадержка (с); дилей (`echo`) — время повтора (с) и обратная связь
-/// (1 — удержание); хорус (`chorus`) — детюн (центы) и плотность (0…1).
+/// Эффект в единицах: реверб и room (`hall`, `room`) — время спада на серединах и верхах (с),
+/// басы хвоста к середине (дБ), фильтры (Гц), предзадержка (с); дилей (`echo`) — время повтора (с)
+/// и обратная связь (1 — удержание); хорус (`chorus`) — детюн (центы) и плотность (0…1). Без
+/// `bass` — прежняя программа звука: у неё низы стихают за своё время, `lowDecay`.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct FxEffect {
@@ -1653,6 +1654,7 @@ pub struct FxEffect {
     pub decay: f64,
     #[serde(deserialize_with = "or_default")]
     pub low_decay: f64,
+    pub bass: Option<f64>,
     #[serde(deserialize_with = "or_default")]
     pub high_decay: f64,
     #[serde(deserialize_with = "or_default")]

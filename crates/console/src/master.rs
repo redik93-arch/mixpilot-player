@@ -1,5 +1,5 @@
-//! Обработка мастера, как у мастера Ui24R: 31-полосный графический EQ (трети октавы, ±15 дБ) с
-//! HPF и LPF и компрессор. Стоит между сведением и фейдером мастера.
+//! Обработка мастера, как у мастера Ui24R: компрессор, за ним 31-полосный графический EQ (трети
+//! октавы, ±15 дБ) с HPF и LPF. Стоит между сведением и фейдером мастера.
 //!
 //! У левой и правой стороны свои ручки: на пульте стороны можно развязать (`m.eq.linked`,
 //! `m.dyn.linked`). Связанный компрессор сжимает обе стороны одинаково, по более громкой, чтобы
@@ -7,40 +7,36 @@
 //! фильтры и пороги — двумя ступенями сглаживания по 5 мс, кнопки EQ и компрессора — за 20 мс.
 //! Мастер без обработки отдаёт звук бит в бит.
 //!
-//! Полоса — колокол той же формулы, что у полос EQ канала, с постоянной шириной в треть октавы
-//! ([`GEQ_Q`]): как Ui24R строит полосы графического EQ, по его интерфейсу не видно. HPF и LPF —
-//! второго порядка (12 дБ на октаву), как у канала. Компрессор — как у канала: средний квадрат за
-//! 5 мс, кривая с коленом, атака и восстановление на самом сжатии.
+//! Числа — по замеру настоящего Ui24R (22.12.2026). Компрессор тот же, что у канала
+//! ([`crate::comp`]), и стоит до эквалайзера: подъём полосы он не слышит. Полоса — колокол той же
+//! формулы, что у полос EQ канала, с постоянной добротностью [`GEQ_Q`]. HPF и LPF — по 24 дБ на
+//! октаву (две одинаковые ступени второго порядка) и работают при обходе эквалайзера, как у канала.
 //!
 //! Шкал ручек Ui24R здесь нет: мастер получает дБ, Гц и мс, а ручки в единицы переводит
 //! приложение.
 
-use crate::strip::{
-    cascade_steady, coef, comp_curve, db_to_lin, svf_hp, svf_lp, svf_peak, Filter, Shape, Smooth, Svf,
-    Switch, COMP_DETECTOR_SECONDS, SINE_PEAK_DB,
-};
+use crate::comp::{follow, pace, squeeze_db, Law, BLOCK};
+use crate::strip::{db_to_lin, run_filters, svf_hp, svf_lp, svf_peak, Filter, Shape, Smooth, Svf, Switch};
 use crate::QUANTUM;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::{FRAC_1_SQRT_2, LN_10};
+use std::f64::consts::FRAC_1_SQRT_2;
 
 /// Полос графического EQ мастера.
 pub const GEQ_BANDS: usize = 31;
-/// Середины полос, Гц: трети октавы по ISO, от 20 Гц до 20 кГц.
+/// Середины полос, Гц: десять полос на декаду, `20·10^(k/10)` (на ручках — круглые трети октавы).
 pub const GEQ_HZ: [f64; GEQ_BANDS] = [
-    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0,
-    800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0,
-    16000.0, 20000.0,
+    20.0, 25.18, 31.70, 39.91, 50.24, 63.25, 79.62, 100.24, 126.19, 158.87, 200.0, 251.79, 316.98, 399.05,
+    502.38, 632.46, 796.21, 1002.37, 1261.91, 1588.66, 2000.0, 2517.85, 3169.79, 3990.52, 5023.77, 6324.56,
+    7962.14, 10023.74, 12619.15, 15886.56, 20000.0,
 ];
-/// Добротность полосы: ширина в треть октавы.
-pub const GEQ_Q: f64 = 4.318;
+/// Добротность полосы.
+pub const GEQ_Q: f64 = 3.15;
 /// Ход полосы, дБ: ±15, как у Ui24R.
 pub const GEQ_RANGE_DB: f64 = 15.0;
-/// Мягкое колено компрессора, дБ: как у канала.
-const SOFT_KNEE_DB: f64 = 12.0;
-/// Гнёзд фильтров на сторону: HPF, 31 полоса, LPF.
-pub(crate) const SLOTS: usize = GEQ_BANDS + 2;
-const HPF_SLOT: usize = 0;
-const LPF_SLOT: usize = SLOTS - 1;
+/// Гнёзда срезов: HPF, HPF, LPF, LPF.
+const CUTS: usize = 4;
+/// Гнёзд фильтров на сторону: срезы и 31 полоса.
+pub(crate) const SLOTS: usize = CUTS + GEQ_BANDS;
 
 /// Ручки компрессора одной стороны мастера, в единицах.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -75,7 +71,7 @@ impl Default for MasterComp {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MasterUpdate {
-    /// EQ работает; `false` — обход (полосы и фильтры звук не меняют).
+    /// EQ работает; `false` — обход полос (HPF и LPF работают и тогда).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eq_on: Option<bool>,
     /// Усиления полос, дБ: левая и правая стороны, по 31 числу от 20 Гц вверх.
@@ -189,24 +185,20 @@ impl MasterParams {
         *self != before
     }
 
-    /// Цели фильтров стороны `side` для частоты `sr`: HPF, 31 полоса, LPF.
+    /// Цели фильтров стороны `side` для частоты `sr`: HPF, HPF, LPF, LPF и 31 полоса.
     pub(crate) fn filters(&self, side: usize, sr: f64) -> [Option<Svf>; SLOTS] {
         let mut out = [None; SLOTS];
         let hpf = self.hpf_hz[side];
-        out[HPF_SLOT] = if hpf > 0.0 {
-            svf_hp(sr, hpf.clamp(20.0, 20_000.0), FRAC_1_SQRT_2)
-        } else {
-            None
-        };
-        for (k, (&hz, &db)) in GEQ_HZ.iter().zip(&self.geq[side]).enumerate() {
-            out[1 + k] = svf_peak(sr, hz, GEQ_Q, db);
+        if hpf > 0.0 {
+            out[..2].fill(svf_hp(sr, hpf.clamp(20.0, 22_050.0), FRAC_1_SQRT_2));
         }
         let lpf = self.lpf_hz[side];
-        out[LPF_SLOT] = if lpf > 0.0 {
-            svf_lp(sr, lpf.clamp(20.0, 22_050.0), FRAC_1_SQRT_2)
-        } else {
-            None
-        };
+        if lpf > 0.0 {
+            out[2..CUTS].fill(svf_lp(sr, lpf.clamp(20.0, 22_050.0), FRAC_1_SQRT_2));
+        }
+        for ((slot, &hz), &db) in out[CUTS..].iter_mut().zip(&GEQ_HZ).zip(&self.geq[side]) {
+            *slot = svf_peak(sr, hz, GEQ_Q, db);
+        }
         out
     }
 
@@ -220,11 +212,11 @@ impl MasterParams {
                 let ratio = if c.ratio >= 1.0 { c.ratio } else { 1.0 };
                 CompSide {
                     thr: c.thresh_db,
-                    slope: 1.0 / ratio - 1.0,
-                    att: coef(sr, c.attack_ms),
-                    rel: coef(sr, c.release_ms),
+                    r: 1.0 / ratio,
+                    att: pace(sr, c.attack_ms),
+                    rel: pace(sr, c.release_ms),
                     out: db_to_lin(c.out_gain_db),
-                    knee: if c.soft_knee { SOFT_KNEE_DB } else { 0.0 },
+                    soft: if c.soft_knee { 1.0 } else { 0.0 },
                 }
             }),
         }
@@ -235,12 +227,12 @@ impl MasterParams {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CompSide {
     thr: f64,
-    /// `1/ratio − 1`: сколько дБ убавить на каждый дБ выше порога (≤ 0).
-    slope: f64,
+    /// Единица, делённая на отношение.
+    r: f64,
     att: f64,
     rel: f64,
     out: f64,
-    knee: f64,
+    soft: f64,
 }
 
 /// Посчитанные настройки компрессора мастера.
@@ -254,13 +246,12 @@ pub(crate) struct CompTargets {
 /// Сторона компрессора в звуковом потоке.
 #[derive(Debug, Clone, Copy)]
 struct CompState {
-    ms: f64,
-    /// Сжатие сейчас, дБ (≤ 0).
-    gr: f64,
+    /// Множитель сжатия в конце прошлого блока: 1 — не сжимает.
+    gain: f64,
     out: Smooth,
     thr: Smooth,
-    slope: Smooth,
-    knee: Smooth,
+    r: Smooth,
+    soft: Smooth,
     att: f64,
     rel: f64,
 }
@@ -268,64 +259,48 @@ struct CompState {
 impl CompState {
     fn new(sr: f64) -> CompState {
         CompState {
-            ms: 0.0,
-            gr: 0.0,
+            gain: 1.0,
             out: Smooth::new(1.0, sr),
             thr: Smooth::new(0.0, sr),
-            slope: Smooth::new(0.0, sr),
-            knee: Smooth::new(0.0, sr),
-            att: 0.0,
-            rel: 0.0,
+            r: Smooth::new(1.0, sr),
+            soft: Smooth::new(0.0, sr),
+            att: 1.0,
+            rel: 1.0,
         }
     }
 
     fn set(&mut self, s: &CompSide, snap: bool) {
         self.att = s.att;
         self.rel = s.rel;
-        if snap {
-            self.out.jump(s.out);
-            self.thr.jump(s.thr);
-            self.slope.jump(s.slope);
-            self.knee.jump(s.knee);
-        } else {
-            self.out.set(s.out);
-            self.thr.set(s.thr);
-            self.slope.set(s.slope);
-            self.knee.set(s.knee);
+        for (knob, to) in [
+            (&mut self.out, s.out),
+            (&mut self.thr, s.thr),
+            (&mut self.r, s.r),
+            (&mut self.soft, s.soft),
+        ] {
+            if snap {
+                knob.jump(to);
+            } else {
+                knob.set(to);
+            }
         }
     }
 
-    /// Сжатие, к которому идти, по среднему квадрату `ms`, дБ (≤ 0).
-    #[inline(always)]
-    fn want(&self, ms: f64, thr: f64, slope: f64, knee: f64) -> f64 {
-        let start = if knee > 0.0 { thr - knee / 2.0 } else { thr };
-        let level = if ms > 1e-30 {
-            10.0 / LN_10 * ms.ln() + SINE_PEAK_DB
-        } else {
-            -300.0
-        };
-        if level <= start {
-            0.0
-        } else {
-            comp_curve(level, thr, slope, knee)
+    /// Ручки на `n` отсчётов вперёд: выходное усиление на каждом и кривая в конце.
+    fn knobs(&mut self, n: usize) -> ([f64; BLOCK], Law) {
+        let mut out = [1.0; BLOCK];
+        for o in &mut out[..n] {
+            *o = self.out.next();
+            self.thr.next();
+            self.r.next();
+            self.soft.next();
         }
-    }
-
-    #[inline(always)]
-    fn follow(&mut self, want: f64) {
-        let c = if want < self.gr { self.att } else { self.rel };
-        self.gr = want + c * (self.gr - want);
+        (out, Law::new(self.thr.value(), self.r.value(), self.soft.value()))
     }
 
     fn settle(&mut self) {
-        for p in [&mut self.out, &mut self.thr, &mut self.slope, &mut self.knee] {
-            p.settle();
-        }
-        if self.ms < 1e-30 {
-            self.ms = 0.0;
-        }
-        if self.gr.abs() < 1e-6 {
-            self.gr = 0.0;
+        for knob in [&mut self.out, &mut self.thr, &mut self.r, &mut self.soft] {
+            knob.settle();
         }
     }
 }
@@ -339,7 +314,6 @@ struct StereoComp {
     want_on: bool,
     active: bool,
     linked: bool,
-    k_ms: f64,
     side: [CompState; 2],
 }
 
@@ -350,7 +324,6 @@ impl StereoComp {
             want_on: false,
             active: false,
             linked: true,
-            k_ms: (-1.0 / (COMP_DETECTOR_SECONDS * sr)).exp(),
             side: [CompState::new(sr); 2],
         }
     }
@@ -360,16 +333,11 @@ impl StereoComp {
         let starting = t.on && !self.active;
         if starting {
             for s in &mut self.side {
-                s.ms = 0.0;
-                s.gr = 0.0;
+                s.gain = 1.0;
             }
             self.active = true;
         }
-        if self.linked != t.linked {
-            // стороны развели или свели: сжатие правой — с левой, дальше каждая идёт своим ходом
-            self.side[1].gr = self.side[0].gr;
-            self.linked = t.linked;
-        }
+        self.linked = t.linked;
         for (state, side) in self.side.iter_mut().zip(&t.sides) {
             state.set(side, snap || starting);
         }
@@ -389,49 +357,36 @@ impl StereoComp {
         if !self.active {
             return 0.0;
         }
-        let mut gr_max = 0.0f64;
-        let k_ms = self.k_ms;
-        let linked = self.linked;
-        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
-            let x = [*a, *b];
-            let mut g = [1.0; 2];
-            let mut knobs = [(0.0, 0.0, 0.0, 0.0); 2];
-            for (s, state) in self.side.iter_mut().enumerate() {
-                let sq = x[s] * x[s];
-                state.ms = sq + k_ms * (state.ms - sq);
-                knobs[s] = (
-                    state.out.next(),
-                    state.thr.next(),
-                    state.slope.next(),
-                    state.knee.next(),
-                );
+        let mut least = 1.0f64;
+        for (l, r) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
+            let mut mix = [1.0; BLOCK];
+            for m in &mut mix[..l.len()] {
+                *m = self.on.next();
             }
-            if linked {
-                let (_, thr, slope, knee) = knobs[0];
-                let ms = self.side[0].ms.max(self.side[1].ms);
-                let want = self.side[0].want(ms, thr, slope, knee);
-                self.side[0].follow(want);
-                self.side[1].gr = self.side[0].gr;
-            } else {
-                for (s, state) in self.side.iter_mut().enumerate() {
-                    let (_, thr, slope, knee) = knobs[s];
-                    let want = state.want(state.ms, thr, slope, knee);
-                    state.follow(want);
+            let peak = |x: &[f64]| x.iter().fold(0.0f64, |p, v| p.max(v.abs()));
+            let mut peaks = [peak(l), peak(r)];
+            if self.linked {
+                // связанные стороны слышат более громкую и живут по ручкам левой
+                peaks = [peaks[0].max(peaks[1]); 2];
+            }
+            let mut left = None;
+            for ((state, x), peak) in self.side.iter_mut().zip([l, r]).zip(peaks) {
+                let (out, law) = state.knobs(x.len());
+                let mut g = state.gain;
+                let own = (out, follow(g, law.gain(peak), state.att, state.rel));
+                let (out, to) = if self.linked {
+                    *left.get_or_insert(own)
+                } else {
+                    own
+                };
+                state.gain = to;
+                least = least.min(to);
+                let step = (to - g) / BLOCK as f64;
+                for ((v, o), m) in x.iter_mut().zip(out).zip(mix) {
+                    g += step;
+                    *v *= 1.0 + m * (o * g - 1.0);
                 }
             }
-            for (s, state) in self.side.iter().enumerate() {
-                let gr = state.gr;
-                gr_max = gr_max.max(-gr);
-                let out = if linked { knobs[0].0 } else { knobs[s].0 };
-                g[s] = if gr == 0.0 {
-                    out
-                } else {
-                    out * (gr * (LN_10 / 20.0)).exp()
-                };
-            }
-            let m = self.on.next();
-            *a *= 1.0 + m * (g[0] - 1.0);
-            *b *= 1.0 + m * (g[1] - 1.0);
         }
         for s in &mut self.side {
             s.settle();
@@ -440,7 +395,7 @@ impl StereoComp {
             self.active = false;
         }
         if self.want_on {
-            gr_max
+            squeeze_db(least)
         } else {
             0.0
         }
@@ -448,14 +403,16 @@ impl StereoComp {
 
     /// Звука нет и сжимать нечего.
     fn at_rest(&self) -> bool {
-        !self.active || self.side.iter().all(|s| s.ms == 0.0 && s.gr == 0.0)
+        !self.active || self.side.iter().all(|s| s.gain == 1.0)
     }
 }
 
 /// Мастер в звуковом потоке.
 #[derive(Debug, Clone)]
 pub(crate) struct MasterStrip {
-    filters: [[Filter; SLOTS]; 2],
+    /// Срезы сторон: HPF, HPF, LPF, LPF. Работают и при обходе EQ.
+    cuts: [[Filter; CUTS]; 2],
+    bands: [[Filter; GEQ_BANDS]; 2],
     eq_on: Switch,
     eq_target: bool,
     comp: StereoComp,
@@ -466,18 +423,9 @@ pub(crate) struct MasterStrip {
 
 impl MasterStrip {
     pub(crate) fn new(sr: f64) -> MasterStrip {
-        let side = || {
-            std::array::from_fn(|slot| {
-                let shape = match slot {
-                    HPF_SLOT => Shape::Hp,
-                    LPF_SLOT => Shape::Lp,
-                    _ => Shape::Bell,
-                };
-                Filter::new(shape, sr)
-            })
-        };
         MasterStrip {
-            filters: [side(), side()],
+            cuts: [[Shape::Hp, Shape::Hp, Shape::Lp, Shape::Lp].map(|shape| Filter::new(shape, sr)); 2],
+            bands: [[Filter::new(Shape::Bell, sr); GEQ_BANDS]; 2],
             eq_on: Switch::new(true, sr),
             eq_target: true,
             comp: StereoComp::new(sr),
@@ -486,9 +434,12 @@ impl MasterStrip {
         }
     }
 
-    /// Новая цель гнезда фильтра: `slot` 0 — HPF, 1…31 — полосы, 32 — LPF.
+    /// Новая цель гнезда фильтра, гнёзда — как у [`MasterParams::filters`].
     pub(crate) fn set_filter(&mut self, side: usize, slot: usize, target: Option<Svf>) {
-        if let Some(f) = self.filters.get_mut(side).and_then(|s| s.get_mut(slot)) {
+        let (Some(cuts), Some(bands)) = (self.cuts.get_mut(side), self.bands.get_mut(side)) else {
+            return;
+        };
+        if let Some(f) = cuts.iter_mut().chain(bands).nth(slot) {
             f.set(target, self.fresh);
         }
     }
@@ -509,7 +460,12 @@ impl MasterStrip {
 
     /// Звука нет: всё сразу на свои места.
     fn snap(&mut self) {
-        for f in self.filters.iter_mut().flatten() {
+        for f in self
+            .cuts
+            .iter_mut()
+            .flatten()
+            .chain(self.bands.iter_mut().flatten())
+        {
             f.snap();
         }
         self.eq_on.jump(self.eq_target);
@@ -519,8 +475,10 @@ impl MasterStrip {
         self.fresh = true;
     }
 
-    fn filters_active(&self) -> bool {
-        self.filters.iter().flatten().any(|f| f.active)
+    /// Работающие фильтры обеих сторон.
+    fn working(&self) -> impl Iterator<Item = &Filter> {
+        let all = self.cuts.iter().flatten().chain(self.bands.iter().flatten());
+        all.filter(|f| f.active)
     }
 
     /// Один такт на месте: `l` и `r` — сведение до фейдера мастера. Возвращает наибольшее сжатие
@@ -528,11 +486,10 @@ impl MasterStrip {
     pub(crate) fn process(&mut self, l: &mut [f32], r: &mut [f32]) -> f64 {
         let n = l.len().min(r.len()).min(QUANTUM);
         let silent = l[..n].iter().chain(&r[..n]).all(|v| *v == 0.0);
-        let eq_work = self.filters_active();
+        let filters_work = self.working().next().is_some();
         if silent {
             // тишина и в фильтрах, и в компрессоре: всё встаёт на места сразу, считать нечего
-            let ringing = self.filters.iter().flatten().any(|f| f.active && !f.at_rest());
-            if !ringing && self.comp.at_rest() {
+            if self.working().all(|f| f.at_rest()) && self.comp.at_rest() {
                 if !self.fresh {
                     self.snap();
                 }
@@ -541,7 +498,7 @@ impl MasterStrip {
         } else {
             self.fresh = false;
         }
-        if !eq_work && !self.comp.active {
+        if !filters_work && !self.comp.active {
             // обработки нет: звук проходит бит в бит
             self.eq_on.jump(self.eq_target);
             return 0.0;
@@ -553,7 +510,12 @@ impl MasterStrip {
         for (v, &s) in x[1].iter_mut().zip(&r[..n]) {
             *v = s as f64;
         }
-        if eq_work {
+        let [xl, xr] = &mut x;
+        let gr = self.comp.run(&mut xl[..n], &mut xr[..n]);
+        for (cuts, x) in self.cuts.iter_mut().zip(&mut x) {
+            run_filters(cuts, &mut x[..n]);
+        }
+        if self.bands.iter().flatten().any(|f| f.active) {
             // подмес обхода — один на обе стороны
             let bypass_moves = !(self.eq_on.steady() && self.eq_on.value() == 1.0);
             let mut mix = [1.0f64; QUANTUM];
@@ -562,24 +524,11 @@ impl MasterStrip {
                     *m = self.eq_on.next();
                 }
             }
-            for (side, filters) in self.filters.iter_mut().enumerate() {
-                let x = &mut x[side][..n];
-                let dry: [f64; QUANTUM] = if bypass_moves {
-                    let mut d = [0.0; QUANTUM];
-                    d[..n].copy_from_slice(x);
-                    d
-                } else {
-                    [0.0; QUANTUM]
-                };
-                if filters.iter().all(|f| !f.active || f.steady()) {
-                    cascade_steady(filters, x);
-                } else {
-                    for f in filters.iter_mut() {
-                        f.run(x);
-                    }
-                }
+            for (bands, x) in self.bands.iter_mut().zip(&mut x) {
+                let dry = *x;
+                run_filters(bands, &mut x[..n]);
                 if bypass_moves {
-                    for ((v, &d), &m) in x.iter_mut().zip(&dry[..n]).zip(&mix[..n]) {
+                    for ((v, &d), &m) in x[..n].iter_mut().zip(&dry).zip(&mix) {
                         *v = d + m * (*v - d);
                     }
                 }
@@ -587,8 +536,6 @@ impl MasterStrip {
         } else {
             self.eq_on.jump(self.eq_target);
         }
-        let [xl, xr] = &mut x;
-        let gr = self.comp.run(&mut xl[..n], &mut xr[..n]);
         for (y, &v) in l[..n].iter_mut().zip(&x[0][..n]) {
             *y = v as f32;
         }
@@ -705,13 +652,17 @@ mod tests {
     }
 
     #[test]
-    fn bypass_lets_the_sound_by() {
+    fn bypass_lets_the_sound_by_the_bands_only() {
         let mut p = MasterParams::default();
         p.geq[0][17] = 12.0;
         p.geq[1][17] = 12.0;
         p.eq_on = false;
         let [l, r] = gain_at(&p, 1000.0);
         assert!(l.abs() < 1e-6 && r.abs() < 1e-6, "{l} {r}");
+        // HPF работает и при обходе EQ
+        p.hpf_hz = [200.0; 2];
+        let [low, _] = gain_at(&p, 50.0);
+        assert!(low < -45.0, "{low}");
     }
 
     #[test]
@@ -724,20 +675,28 @@ mod tests {
         let [low, _] = gain_at(&p, 50.0);
         let [mid, _] = gain_at(&p, 1000.0);
         let [high, _] = gain_at(&p, 16_000.0);
-        assert!(low < -20.0, "{low}");
-        assert!(mid.abs() < 0.5, "{mid}");
-        assert!(high < -15.0, "{high}");
+        // 24 дБ на октаву: 50 Гц — две октавы ниже среза
+        assert!((low + 48.0).abs() < 1.0, "{low}");
+        assert!(mid.abs() < 0.1, "{mid}");
+        assert!(high < -40.0, "{high}");
     }
 
-    /// Сжатие компрессора на ровном синусе, дБ, по второй половине.
+    /// Меандр: модуль звука всё время один.
+    fn square(amp: f64, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| if i / 60 % 2 == 0 { amp } else { -amp } as f32)
+            .collect()
+    }
+
+    /// Сжатие компрессора на ровном уровне, дБ, по второй половине.
     fn squeeze(p: &MasterParams, l_amp: f64, r_amp: f64) -> [f64; 2] {
         let mut m = with(p);
-        let (xl, xr) = (sine(440.0, l_amp, 48_000), sine(440.0, r_amp, 48_000));
+        let (xl, xr) = (square(l_amp, 48_000), square(r_amp, 48_000));
         let (l, r, _) = run(&mut m, &xl, &xr);
         let half = xl.len() / 2;
         [
-            20.0 * (peak(&l[half..]) / peak(&xl[half..])).log10(),
-            20.0 * (peak(&r[half..]) / peak(&xr[half..])).log10(),
+            20.0 * (peak(&l[half..]) / l_amp).log10(),
+            20.0 * (peak(&r[half..]) / r_amp).log10(),
         ]
     }
 
@@ -759,16 +718,16 @@ mod tests {
             comp: [comp(-20.0, 4.0); 2],
             ..MasterParams::default()
         };
-        // левая на −6 дБFS (на 14 дБ выше порога), правая тихая
+        // левая в 5 раз выше порога, правая тихая: множитель 1/4 + 3/4 : 5
         let [l, r] = squeeze(&p, 0.5, 0.05);
-        let want = -14.0 * (1.0 - 1.0 / 4.0);
-        assert!((l - want).abs() < 0.5, "{l}");
-        assert!((r - l).abs() < 0.05, "правая сжата так же: {r}");
+        let want = 20.0 * (0.25 + 0.75 / 5.0f64).log10();
+        assert!((l - want).abs() < 0.01, "{l}");
+        assert!((r - l).abs() < 0.01, "правая сжата так же: {r}");
         // развели — тихая правая не сжимается
         p.comp_linked = false;
         let [l, r] = squeeze(&p, 0.5, 0.05);
-        assert!((l - want).abs() < 0.5, "{l}");
-        assert!(r.abs() < 0.05, "{r}");
+        assert!((l - want).abs() < 0.01, "{l}");
+        assert!(r.abs() < 0.01, "{r}");
     }
 
     #[test]
@@ -782,13 +741,30 @@ mod tests {
             ..MasterParams::default()
         };
         let mut m = with(&p);
-        let x = sine(440.0, 0.5, 48_000);
+        let x = square(0.5, 48_000);
         let (l, _, gr) = run(&mut m, &x, &x);
         let half = x.len() / 2;
         let got = 20.0 * (peak(&l[half..]) / peak(&x[half..])).log10();
-        // −6 дБFS на 4 дБ выше порога: сжатие 2 дБ, выход +6
-        assert!((got - 4.0).abs() < 0.5, "{got}");
-        assert!((gr - 2.0).abs() < 0.5, "{gr}");
+        // −6 дБFS на 4 дБ выше порога: сжатие 1,76 дБ, выход +6
+        assert!((got - 4.24).abs() < 0.01, "{got}");
+        assert!((gr - 1.76).abs() < 0.01, "{gr}");
+    }
+
+    #[test]
+    fn compressor_does_not_hear_the_bands() {
+        // полоса поднимает тон выше порога, но стоит после компрессора
+        let mut p = MasterParams {
+            comp_on: true,
+            comp: [comp(-20.0, 4.0); 2],
+            ..MasterParams::default()
+        };
+        p.geq[0][17] = 12.0;
+        p.geq[1][17] = 12.0;
+        let mut m = with(&p);
+        let x = sine(1000.0, 0.09, 48_000);
+        let (l, _, gr) = run(&mut m, &x, &x);
+        assert_eq!(gr, 0.0);
+        assert!((20.0 * (peak(&l[24_000..]) / 0.09).log10() - 12.0).abs() < 0.3);
     }
 
     #[test]
@@ -870,7 +846,8 @@ mod tests {
             ..ready
         };
         let squeeze = click(100.0, &ready, &on);
-        assert!(squeeze < -80.0, "компрессор: {squeeze} дБ");
+        // усиление компрессора — ломаная по блокам, её изломы чуть слышнее хода кнопки
+        assert!(squeeze < -75.0, "компрессор: {squeeze} дБ");
     }
 
     #[test]

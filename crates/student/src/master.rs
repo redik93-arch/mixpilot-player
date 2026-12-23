@@ -34,6 +34,8 @@ const SIDE_NAMES: [&str; 2] = ["L", "R"];
 
 /// Ход полосы, если программа его не назвала, дБ.
 const RANGE_DB: f64 = 15.0;
+/// Добротность полосы, если программа её не назвала.
+const GEQ_Q: f64 = 3.15;
 /// Шаг полосы колесом мыши, дБ.
 const WHEEL_DB: f64 = 0.5;
 /// Ширина столбика полосы и его ручки, не больше.
@@ -294,24 +296,31 @@ fn bars(
     hot
 }
 
-/// Звенья EQ стороны: HPF и LPF (12 дБ на октаву) и колокола полос.
+/// Срезы HPF и LPF стороны: 24 дБ на октаву, как у мастера Ui24R. Выключатель EQ их не трогает.
+fn cuts(units: &GeqSide) -> Vec<Stage> {
+    let hpf = (units.hpf > 0.0).then(|| channel::high_pass(units.hpf.clamp(20.0, 20_000.0), SQRT_2 / 2.0));
+    let lpf = (units.lpf > 0.0).then(|| channel::low_pass(units.lpf.clamp(20.0, 22_050.0), SQRT_2 / 2.0));
+    [hpf, lpf]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|c| (c, 2))
+        .collect()
+}
+
+/// Звенья EQ стороны: срезы и колокола полос.
 fn stages(units: &GeqSide, q: f64, db: impl Fn(usize) -> f64) -> Vec<Stage> {
-    let q = if q > 0.0 { q } else { 4.318 };
-    let mut out = Vec::new();
-    if units.hpf > 0.0 {
-        out.extend(channel::high_pass(units.hpf.clamp(20.0, 20_000.0), SQRT_2 / 2.0).map(|c| (c, 1)));
-    }
+    let q = if q > 0.0 { q } else { GEQ_Q };
+    let mut out = cuts(units);
     for (k, band) in units.bands.iter().enumerate() {
         out.extend(peak(band.hz.max(20.0), q, db(k)).map(|c| (c, 1)));
-    }
-    if units.lpf > 0.0 {
-        out.extend(channel::low_pass(units.lpf.clamp(20.0, 22_050.0), SQRT_2 / 2.0).map(|c| (c, 1)));
     }
     out
 }
 
 /// Экран EQ мастера: сетка, столбики полос, кривая стороны на экране; у разведённых сторон —
-/// тонкой линией кривая другой стороны.
+/// тонкой линией кривая другой стороны. Выключатель EQ обходит только полосы: HPF и LPF режут и
+/// без них, поэтому поверх серой кривой остаётся их кривая.
 #[allow(clippy::too_many_arguments)]
 fn screen(
     ui: &Ui,
@@ -344,22 +353,11 @@ fn screen(
         theme::text_faint()
     };
     // срезы HPF и LPF — серой тенью
-    if eq.on {
-        let freqs = plot.freqs();
-        for filter in [
-            (units.hpf > 0.0)
-                .then(|| channel::high_pass(units.hpf.clamp(20.0, 20_000.0), SQRT_2 / 2.0))
-                .flatten(),
-            (units.lpf > 0.0)
-                .then(|| channel::low_pass(units.lpf.clamp(20.0, 22_050.0), SQRT_2 / 2.0))
-                .flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let points = plot.points(&freqs, |k| level(&[(filter, 1)], freqs[k]));
-            graph::fill(&painter, &points, zero, theme::text_faint(), 0.2, 0.2);
-        }
+    let freqs = plot.freqs();
+    let cut = cuts(units);
+    for filter in &cut {
+        let points = plot.points(&freqs, |k| level(&[*filter], freqs[k]));
+        graph::fill(&painter, &points, zero, theme::text_faint(), 0.2, 0.2);
     }
     // столбики полос: от нуля до усиления, ручка на конце
     for (k, db) in dbs.iter().enumerate() {
@@ -389,16 +387,23 @@ fn screen(
         }
     }
     // кривая: другая сторона — тонкой линией, эта — поверх
-    let freqs = plot.freqs();
+    let curve = |stages: &[Stage], width: f32, color: Color32| {
+        let points = plot.points(&freqs, |k| level(stages, freqs[k]));
+        painter.add(Shape::line(points, Stroke::new(width, color)));
+    };
     if let (true, Some(other)) = (eq.on, other) {
         let all = stages(other, eq.q, |k| other.bands[k].db);
-        let points = plot.points(&freqs, |k| level(&all, freqs[k]));
-        painter.add(Shape::line(points, Stroke::new(1.0, theme::text_faint())));
+        curve(&all, 1.0, theme::text_faint());
     }
     let all = stages(units, eq.q, |k| dbs[k]);
-    let points = plot.points(&freqs, |k| level(&all, freqs[k]));
-    let line = if eq.on { theme::text() } else { theme::text_faint() };
-    painter.add(Shape::line(points, Stroke::new(2.0, line)));
+    if eq.on {
+        curve(&all, 2.0, theme::text());
+    } else {
+        curve(&all, 2.0, theme::text_faint());
+        if !cut.is_empty() {
+            curve(&cut, 2.0, theme::text());
+        }
+    }
     // подпись у полосы под указателем: число — от программы, пока полосу не тянут
     if let Some(k) = hot {
         let (x, _) = bar_place(plot, units, k);
@@ -409,7 +414,11 @@ fn screen(
         painter.text(
             plot.area.center_top() + vec2(0.0, 6.0),
             Align2::CENTER_TOP,
-            "EQ выключен: звук идёт мимо",
+            if cut.is_empty() {
+                "EQ выключен: звук идёт мимо"
+            } else {
+                "Полосы выключены, HPF и LPF работают"
+            },
             FontId::proportional(12.0),
             theme::text_dim(),
         );
@@ -431,11 +440,13 @@ fn filters(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, units: &GeqSide, shown:
     ];
     let texts = [filter_text(units.hpf), filter_text(units.lpf)];
     let hints = [
-        "HPF: срезает низ ниже этой частоты. В самом низу — выключен.",
-        "LPF: срезает верх выше этой частоты. В самом верху — выключен.",
+        "HPF: срезает низ ниже этой частоты, 24 дБ на октаву. В самом низу — выключен. Работает и \
+         при выключенном EQ.",
+        "LPF: срезает верх выше этой частоты, 24 дБ на октаву. В самом верху — выключен. Работает и \
+         при выключенном EQ.",
     ];
     for k in 0..2 {
-        let dial = Dial::new(&labels[k], &parts[k], &texts[k], hints[k], eq.on);
+        let dial = Dial::new(&labels[k], &parts[k], &texts[k], hints[k], true);
         channel::dial(ui, knob, diameter, DIAL_W, &dial);
     }
 }
@@ -549,22 +560,24 @@ mod tests {
     #[test]
     fn a_band_lifts_its_third_of_an_octave() {
         let s = side(0.0, 0.0, &[(500.0, 0.0), (1000.0, 6.0), (2000.0, 0.0)]);
-        let all = stages(&s, 4.318, |k| s.bands[k].db);
+        let all = stages(&s, GEQ_Q, |k| s.bands[k].db);
         assert!((level(&all, 1000.0) - 6.0).abs() < 0.1);
         // треть октавы: октавой выше почти ничего
-        assert!(level(&all, 2000.0).abs() < 0.6, "{}", level(&all, 2000.0));
+        assert!(level(&all, 2000.0).abs() < 0.8, "{}", level(&all, 2000.0));
         let flat = side(0.0, 0.0, &[(1000.0, 0.0)]);
-        assert!(stages(&flat, 4.318, |_| 0.0).is_empty());
+        assert!(stages(&flat, GEQ_Q, |_| 0.0).is_empty());
     }
 
     #[test]
-    fn filters_of_the_master_cut_twelve_decibels_an_octave() {
-        let s = side(100.0, 8000.0, &[]);
-        let all = stages(&s, 4.318, |_| 0.0);
-        assert!((level(&all, 100.0) + 3.0).abs() < 0.3);
-        let octave = level(&all, 25.0) - level(&all, 50.0);
-        assert!((octave + 12.0).abs() < 1.0, "{octave}");
-        assert!((level(&all, 8000.0) + 3.0).abs() < 0.5);
+    fn filters_of_the_master_cut_twenty_four_decibels_an_octave() {
+        let s = side(100.0, 8000.0, &[(1000.0, 6.0)]);
+        let cut = cuts(&s);
+        assert!((level(&cut, 100.0) + 6.0).abs() < 0.3);
+        let octave = level(&cut, 25.0) - level(&cut, 50.0);
+        assert!((octave + 24.0).abs() < 1.0, "{octave}");
+        assert!((level(&cut, 8000.0) + 6.0).abs() < 0.5);
+        assert!(level(&cut, 1000.0).abs() < 0.1, "полосы — не в срезах");
+        assert_eq!(stages(&s, 0.0, |_| 6.0).len(), 3);
     }
 
     #[test]

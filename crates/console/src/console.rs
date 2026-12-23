@@ -1,12 +1,15 @@
-//! Пульт целиком, как граф узлов в `audio.ts`:
+//! Пульт целиком. Путь звука — как у настоящего Ui24R (замер 22.12.2026):
 //!
 //! ```text
-//! вход → канал (преамп…компрессор) ─┬→ фейдер × мьют ─┬→ соло → панорама ─────────→ мастер
-//!                                   │                 └→ посыл после фейдера ─┐
-//!                                   └→ посыл до фейдера ──────────────────────┴→ шина FX
+//! вход → канал (преамп…EQ) ─┬→ фейдер × мьют → панорама ─┬→ соло ─────────────────→ мастер
+//!                           │                            └→ посыл после фейдера ─┐
+//!                           └→ панорама → посыл до фейдера ──────────────────────┴→ шина FX, стерео
 //! шина FX → эффект → возврат × мьют → соло → панорама → мастер
-//! мастер → HPF, 31 полоса EQ, LPF → компрессор → фейдер × мьют × dim → выход
+//! мастер → компрессор → 31 полоса EQ, HPF, LPF → фейдер × мьют × dim → выход
 //! ```
+//!
+//! Посылы берутся после панорамы, поэтому шины эффектов стерео: дилей и хорус считают стороны
+//! отдельно, а реверб берёт их сумму.
 //!
 //! [`Console`] живёт в звуковом потоке и считает такты по 128 кадров; [`ConsoleControl`] — в
 //! обычном: принимает изменения ([`Change`]), строит эффекты, отдаёт метры и спектр.
@@ -123,14 +126,15 @@ fn pan_value(v: f64) -> Result<f32, ChangeError> {
 enum Param {
     Fader(usize),
     Solo(usize),
-    Pan(usize),
+    /// Множитель стороны (0 — левая, 1 — правая) после панорамы.
+    Pan(usize, usize),
     /// Посыл канала на шину: до фейдера.
     SendPre(usize, usize),
     /// Посыл канала на шину: после фейдера.
     SendPost(usize, usize),
     Return(usize),
     BusSolo(usize),
-    BusPan(usize),
+    BusPan(usize, usize),
     Master,
 }
 
@@ -152,7 +156,7 @@ enum Command {
     /// Новые ручки эффекта шины на ходу (тот же эффект, см. [`EffectSpec::tweakable`]).
     Tweak(usize, EffectSpec),
     Rta(Option<Tap>),
-    /// Гнездо фильтра мастера: сторона, гнездо (0 — HPF, 1…31 — полосы, 32 — LPF), цель.
+    /// Гнездо фильтра мастера: сторона, гнездо (срезы, за ними полосы EQ), цель.
     MasterFilter(usize, usize, Option<Svf>),
     /// EQ мастера работает (иначе обход).
     MasterEq(bool),
@@ -237,68 +241,98 @@ impl PeakMeter {
 struct ChannelMix {
     fader: Glide,
     solo: Glide,
-    pan: Glide,
+    /// Множители сторон после панорамы.
+    pan: [Glide; 2],
     /// На каждую шину: до фейдера и после (один из двух — ноль).
     sends: [[Glide; 2]; FX_BUSES],
 }
 
-/// Путь шины к мастеру: возврат × мьют → соло → панорама.
-#[derive(Clone)]
+/// Множители ручки на такт: одно число на весь такт или своё у каждого кадра, пока ручка в ходу.
+enum Gains<'a> {
+    Same(f32),
+    Each(&'a Buf),
+}
+
+impl<'a> Gains<'a> {
+    fn take(knob: &mut Glide, scratch: &'a mut Buf) -> Gains<'a> {
+        if knob.steady() {
+            Gains::Same(knob.value())
+        } else {
+            knob.fill(scratch);
+            Gains::Each(scratch)
+        }
+    }
+
+    /// Закрыто наглухо: на выходе нули.
+    fn shut(&self) -> bool {
+        matches!(self, Gains::Same(v) if *v == 0.0)
+    }
+
+    /// `out = input × множитель`.
+    fn scale(&self, input: &[f32], out: &mut [f32]) {
+        match self {
+            Gains::Same(v) => {
+                for (o, &x) in out.iter_mut().zip(input) {
+                    *o = x * v;
+                }
+            }
+            Gains::Each(vs) => {
+                for ((o, &x), &v) in out.iter_mut().zip(input).zip(vs.iter()) {
+                    *o = x * v;
+                }
+            }
+        }
+    }
+
+    /// `acc += input × множитель`.
+    fn add(&self, input: &[f32], acc: &mut [f32]) {
+        match self {
+            Gains::Same(v) => {
+                for (a, &x) in acc.iter_mut().zip(input) {
+                    *a += x * v;
+                }
+            }
+            Gains::Each(vs) => {
+                for ((a, &x), &v) in acc.iter_mut().zip(input).zip(vs.iter()) {
+                    *a += x * v;
+                }
+            }
+        }
+    }
+}
+
+/// Путь шины к мастеру: возврат × мьют → соло → панорама (баланс сторон).
 struct BusReturn {
     ret: Glide,
     solo: Glide,
-    pan: Glide,
+    pan: [Glide; 2],
 }
 
 impl BusReturn {
-    /// Провести выход эффекта к сведению `mix`. Отдаёт сигнал после соло (для метра) или `None`,
-    /// если до сведения ничего не дошло; время ручек идёт в любом случае.
-    fn route(
-        &mut self,
-        stereo: bool,
-        wet: [&Buf; 2],
-        gains: &mut Buf,
-        mix: [&mut Buf; 2],
-    ) -> Option<[Buf; 2]> {
-        let silent = wet.iter().all(|w| w.iter().all(|&v| v == 0.0));
-        let mut ret = [[0.0f32; QUANTUM]; 2];
-        if silent {
-            self.ret.skip(QUANTUM);
-        }
-        if silent || {
-            let [rl, rr] = &mut ret;
-            gain_stereo(&mut self.ret, [wet[0], wet[1]], [rl, rr], gains)
-        } {
-            self.solo.skip(QUANTUM);
-            self.pan.skip(QUANTUM);
-            return None;
-        }
-        let mut solo = [[0.0f32; QUANTUM]; 2];
-        {
-            let [sl, sr] = &mut solo;
-            if gain_stereo(&mut self.solo, [&ret[0], &ret[1]], [sl, sr], gains) {
-                self.pan.skip(QUANTUM);
-                return None;
+    /// Провести выход эффекта `wet` на месте к сведению `mix`. `true` — после соло звук есть
+    /// (он остался в `wet`, для метра); время ручек идёт в любом случае.
+    fn route(&mut self, wet: &mut [Buf; 2], scratch: &mut Buf, mix: &mut [Buf; 2]) -> bool {
+        let mut live = wet.iter().flatten().any(|&v| v != 0.0);
+        for knob in [&mut self.ret, &mut self.solo] {
+            if !live {
+                knob.skip(QUANTUM);
+                continue;
+            }
+            let gains = Gains::take(knob, scratch);
+            live = !gains.shut();
+            for x in wet.iter_mut() {
+                let dry = *x;
+                gains.scale(&dry, x);
             }
         }
-        let [l, r] = mix;
-        let [sl, sr] = &solo;
-        if self.pan.steady() {
-            let p = self.pan.value();
-            if stereo {
-                pan::add_stereo(sl, sr, p, l, r);
+        for ((knob, x), mix) in self.pan.iter_mut().zip(wet.iter()).zip(mix) {
+            if live {
+                Gains::take(knob, scratch).add(x, mix);
             } else {
-                pan::add_mono(sl, p, l, r);
-            }
-        } else {
-            self.pan.fill(gains);
-            if stereo {
-                pan::add_stereo_varying(sl, sr, gains, l, r);
-            } else {
-                pan::add_mono_varying(sl, gains, l, r);
+                knob.skip(QUANTUM);
             }
         }
-        Some(solo)
+        live
     }
 }
 
@@ -316,7 +350,7 @@ impl Spill {
     }
 
     /// Уход хвоста по плавной ступеньке `1 − p²(3 − 2p)`: без щелчка.
-    fn fade_out(&mut self, l: &mut Buf, r: &mut Buf) {
+    fn fade_out(&mut self, [l, r]: &mut [Buf; 2]) {
         let Some((done, total)) = &mut self.fade else {
             return;
         };
@@ -384,20 +418,8 @@ pub struct Console {
     fade_frames: usize,
     meters: Producer<MeterFrame>,
     rta: Producer<f32>,
-    dsp: Buf,
-    fader_out: Buf,
-    solo_out: Buf,
-    gains: Buf,
-    bus_in: [Buf; FX_BUSES],
-    wet_l: Buf,
-    wet_r: Buf,
-    /// Хвост прежнего эффекта и хвосты с другой панорамой (моно, когда эффект шины стерео, и наоборот).
-    tail_l: Buf,
-    tail_r: Buf,
-    apart_l: Buf,
-    apart_r: Buf,
-    mix_l: Buf,
-    mix_r: Buf,
+    bus_in: [[Buf; 2]; FX_BUSES],
+    mix: [Buf; 2],
 }
 
 /// Управление пультом из обычного потока.
@@ -468,7 +490,7 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
             .map(|_| ChannelMix {
                 fader: glide(0.0),
                 solo: glide(1.0),
-                pan: glide(0.0),
+                pan: [glide(1.0), glide(1.0)],
                 sends: std::array::from_fn(|_| [glide(0.0), glide(0.0)]),
             })
             .collect(),
@@ -479,7 +501,7 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
                 out: BusReturn {
                     ret: glide(1.0),
                     solo: glide(1.0),
-                    pan: glide(0.0),
+                    pan: [glide(1.0), glide(1.0)],
                 },
                 meter_pre: PeakMeter::new(every),
                 meter_post: PeakMeter::new(every),
@@ -497,19 +519,8 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
         fade_frames: ((rate * SPILL_FADE).round() as usize).max(1),
         meters: meter_tx,
         rta: rta_tx,
-        dsp: [0.0; QUANTUM],
-        fader_out: [0.0; QUANTUM],
-        solo_out: [0.0; QUANTUM],
-        gains: [0.0; QUANTUM],
-        bus_in: [[0.0; QUANTUM]; FX_BUSES],
-        wet_l: [0.0; QUANTUM],
-        wet_r: [0.0; QUANTUM],
-        tail_l: [0.0; QUANTUM],
-        tail_r: [0.0; QUANTUM],
-        apart_l: [0.0; QUANTUM],
-        apart_r: [0.0; QUANTUM],
-        mix_l: [0.0; QUANTUM],
-        mix_r: [0.0; QUANTUM],
+        bus_in: [[[0.0; QUANTUM]; 2]; FX_BUSES],
+        mix: [[0.0; QUANTUM]; 2],
     };
     let control = ConsoleControl {
         rate,
@@ -554,71 +565,54 @@ pub fn new_console(sample_rate: u32) -> (Console, ConsoleControl) {
     (console, control)
 }
 
-/// `out = input × усиление`, как `GainNode`. `true` — усиление стоит на нуле, выход — нули.
-#[inline]
-fn gain_into(g: &mut Glide, input: &[f32], out: &mut [f32], scratch: &mut [f32]) -> bool {
-    if g.steady() {
-        let v = g.value();
-        if v == 0.0 {
-            return true;
-        }
-        for (o, &x) in out.iter_mut().zip(input) {
-            *o = x * v;
-        }
-    } else {
-        g.fill(scratch);
-        for ((o, &x), &v) in out.iter_mut().zip(input).zip(scratch.iter()) {
-            *o = x * v;
+impl ChannelMix {
+    /// Звук канала после обработки — к посылам `bus_in` и сведению `mix`.
+    fn route(&mut self, dsp: &Buf, bus_in: &mut [[Buf; 2]; FX_BUSES], mix: &mut [Buf; 2]) {
+        let (mut fader, mut solo, mut send) = ([0.0; QUANTUM], [0.0; QUANTUM], [0.0; QUANTUM]);
+        let mut pans = [[0.0; QUANTUM]; 2];
+        let fader = Gains::take(&mut self.fader, &mut fader);
+        let solo = Gains::take(&mut self.solo, &mut solo);
+        let mut post = [0.0; QUANTUM];
+        fader.scale(dsp, &mut post);
+        let [scratch_l, scratch_r] = &mut pans;
+        let [pan_l, pan_r] = &mut self.pan;
+        let pan = [Gains::take(pan_l, scratch_l), Gains::take(pan_r, scratch_r)];
+        // после панорамы: звук до фейдера и после
+        for (from, x, shut) in [(0, dsp, false), (1, &post, fader.shut())] {
+            let mut sides: Option<[Buf; 2]> = None;
+            let mut panned = || {
+                let mut out = [[0.0; QUANTUM]; 2];
+                for (pan, out) in pan.iter().zip(&mut out) {
+                    pan.scale(x, out);
+                }
+                out
+            };
+            for (sends, bus) in self.sends.iter_mut().zip(bus_in.iter_mut()) {
+                let send = Gains::take(&mut sends[from], &mut send);
+                if shut || send.shut() {
+                    continue;
+                }
+                let sides = sides.get_or_insert_with(&mut panned);
+                for (x, acc) in sides.iter().zip(bus.iter_mut()) {
+                    send.add(x, acc);
+                }
+            }
+            if from == 1 && !shut && !solo.shut() {
+                let sides = sides.get_or_insert_with(&mut panned);
+                for (x, acc) in sides.iter().zip(mix.iter_mut()) {
+                    solo.add(x, acc);
+                }
+            }
         }
     }
-    false
-}
 
-/// `acc += input × усиление`.
-#[inline]
-fn gain_add(g: &mut Glide, input: &[f32], acc: &mut [f32], scratch: &mut [f32]) {
-    if g.steady() {
-        let v = g.value();
-        if v == 0.0 {
-            return;
-        }
-        for (a, &x) in acc.iter_mut().zip(input) {
-            *a += x * v;
-        }
-    } else {
-        g.fill(scratch);
-        for ((a, &x), &v) in acc.iter_mut().zip(input).zip(scratch.iter()) {
-            *a += x * v;
+    /// На выходе канала нули: всё, что за ним, тоже нули; время ручек идёт.
+    fn skip(&mut self) {
+        let knobs = [&mut self.fader, &mut self.solo].into_iter();
+        for knob in knobs.chain(&mut self.pan).chain(self.sends.iter_mut().flatten()) {
+            knob.skip(QUANTUM);
         }
     }
-}
-
-/// Стерео-вариант `gain_into`: оба канала одним и тем же множителем.
-#[inline]
-fn gain_stereo(g: &mut Glide, input: [&[f32]; 2], out: [&mut [f32]; 2], scratch: &mut [f32]) -> bool {
-    let [il, ir] = input;
-    let [ol, or] = out;
-    if g.steady() {
-        let v = g.value();
-        if v == 0.0 {
-            return true;
-        }
-        for (o, &x) in ol.iter_mut().zip(il) {
-            *o = x * v;
-        }
-        for (o, &x) in or.iter_mut().zip(ir) {
-            *o = x * v;
-        }
-    } else {
-        g.fill(scratch);
-        for ((o, &x), &v) in ol.iter_mut().zip(il).zip(scratch.iter()) {
-            *o = x * v;
-        }
-        for ((o, &x), &v) in or.iter_mut().zip(ir).zip(scratch.iter()) {
-            *o = x * v;
-        }
-    }
-    false
 }
 
 impl Console {
@@ -626,12 +620,12 @@ impl Console {
         match p {
             Param::Fader(n) => &mut self.chans[n].fader,
             Param::Solo(n) => &mut self.chans[n].solo,
-            Param::Pan(n) => &mut self.chans[n].pan,
+            Param::Pan(n, side) => &mut self.chans[n].pan[side],
             Param::SendPre(n, k) => &mut self.chans[n].sends[k][0],
             Param::SendPost(n, k) => &mut self.chans[n].sends[k][1],
             Param::Return(k) => &mut self.buses[k].out.ret,
             Param::BusSolo(k) => &mut self.buses[k].out.solo,
-            Param::BusPan(k) => &mut self.buses[k].out.pan,
+            Param::BusPan(k, side) => &mut self.buses[k].out.pan[side],
             Param::Master => &mut self.master,
         }
     }
@@ -715,138 +709,64 @@ impl Console {
     pub fn process(&mut self, inputs: &[Option<&[f32]>], out_l: &mut [f32], out_r: &mut [f32]) {
         debug_assert!(out_l.len() == QUANTUM && out_r.len() == QUANTUM);
         self.drain_commands();
-        self.mix_l = [0.0; QUANTUM];
-        self.mix_r = [0.0; QUANTUM];
-        for b in &mut self.bus_in {
-            *b = [0.0; QUANTUM];
-        }
+        self.mix = [[0.0; QUANTUM]; 2];
+        self.bus_in = [[[0.0; QUANTUM]; 2]; FX_BUSES];
 
         for n in 0..CHANNELS {
             let input = inputs.get(n).copied().flatten();
-            let any = self.strips[n].process(input, &mut self.dsp);
+            let mut dsp: Buf = [0.0; QUANTUM];
+            let any = self.strips[n].process(input, &mut dsp);
             if self.tap == Some(Tap::Channel(n)) {
-                let dsp = self.dsp;
                 self.tap_push(&dsp, None);
             }
-            let ch = &mut self.chans[n];
-            if !any {
-                // на выходе канала нули: всё, что за ним, тоже нули; время параметров идёт
-                ch.fader.skip(QUANTUM);
-                ch.solo.skip(QUANTUM);
-                ch.pan.skip(QUANTUM);
-                for s in ch.sends.iter_mut().flatten() {
-                    s.skip(QUANTUM);
-                }
-                continue;
-            }
-            let fader_zero = gain_into(&mut ch.fader, &self.dsp, &mut self.fader_out, &mut self.gains);
-            for (k, [pre, post]) in ch.sends.iter_mut().enumerate() {
-                gain_add(pre, &self.dsp, &mut self.bus_in[k], &mut self.gains);
-                if fader_zero {
-                    post.skip(QUANTUM);
-                } else {
-                    gain_add(post, &self.fader_out, &mut self.bus_in[k], &mut self.gains);
-                }
-            }
-            if fader_zero || gain_into(&mut ch.solo, &self.fader_out, &mut self.solo_out, &mut self.gains) {
-                if fader_zero {
-                    ch.solo.skip(QUANTUM);
-                }
-                ch.pan.skip(QUANTUM);
-                continue;
-            }
-            if ch.pan.steady() {
-                pan::add_mono(&self.solo_out, ch.pan.value(), &mut self.mix_l, &mut self.mix_r);
+            if any {
+                self.chans[n].route(&dsp, &mut self.bus_in, &mut self.mix);
             } else {
-                ch.pan.fill(&mut self.gains);
-                pan::add_mono_varying(&self.solo_out, &self.gains, &mut self.mix_l, &mut self.mix_r);
+                self.chans[n].skip();
             }
         }
 
         for k in 0..FX_BUSES {
             let bus = &mut self.buses[k];
-            bus.fx.process(&self.bus_in[k], &mut self.wet_l, &mut self.wet_r);
-            let stereo = bus.fx.stereo();
-            if !stereo {
-                self.wet_r = self.wet_l;
-            }
-            // хвосты прежних эффектов: такие же (стерео или моно) — вместе с эффектом, другие —
-            // своим путём через копию ручек шины (у моно и стерео разные законы панорамы)
-            let mut apart = false;
+            let mut wet = [[0.0f32; QUANTUM]; 2];
+            bus.fx.process(&self.bus_in[k], &mut wet);
+            // хвосты прежних эффектов идут тем же возвратом
             for spill in bus.spill.iter_mut().flatten() {
                 if spill.over() {
                     continue;
                 }
-                spill.fx.process(&SILENCE, &mut self.tail_l, &mut self.tail_r);
-                let same = spill.fx.stereo() == stereo;
-                if !spill.fx.stereo() {
-                    self.tail_r = self.tail_l;
-                }
-                spill.fade_out(&mut self.tail_l, &mut self.tail_r);
-                if !same && !apart {
-                    apart = true;
-                    self.apart_l = [0.0; QUANTUM];
-                    self.apart_r = [0.0; QUANTUM];
-                }
-                let (l, r) = if same {
-                    (&mut self.wet_l, &mut self.wet_r)
-                } else {
-                    (&mut self.apart_l, &mut self.apart_r)
-                };
-                for (a, b) in l.iter_mut().zip(&self.tail_l) {
-                    *a += b;
-                }
-                for (a, b) in r.iter_mut().zip(&self.tail_r) {
+                let mut tail = [[0.0f32; QUANTUM]; 2];
+                spill.fx.process(&[SILENCE; 2], &mut tail);
+                spill.fade_out(&mut tail);
+                for (a, b) in wet.iter_mut().flatten().zip(tail.iter().flatten()) {
                     *a += b;
                 }
             }
-            if apart {
-                bus.meter_pre.peak(&self.apart_l, &self.apart_r);
-                let mut other = bus.out.clone();
-                let post = other.route(
-                    !stereo,
-                    [&self.apart_l, &self.apart_r],
-                    &mut self.gains,
-                    [&mut self.mix_l, &mut self.mix_r],
-                );
-                if let Some([l, r]) = post {
-                    bus.meter_post.peak(&l, &r);
-                }
-            }
-            bus.meter_pre.feed(&self.wet_l, &self.wet_r);
+            bus.meter_pre.feed(&wet[0], &wet[1]);
             if self.tap == Some(Tap::Bus(k)) {
-                let (l, r) = (self.wet_l, self.wet_r);
-                self.tap_push(&l, stereo.then_some(&r[..]));
+                self.tap_push(&wet[0], Some(&wet[1]));
             }
             let bus = &mut self.buses[k];
-            let post = bus.out.route(
-                stereo,
-                [&self.wet_l, &self.wet_r],
-                &mut self.gains,
-                [&mut self.mix_l, &mut self.mix_r],
-            );
-            match post {
-                Some([l, r]) => bus.meter_post.feed(&l, &r),
-                None => bus.meter_post.tick(QUANTUM),
+            let mut scratch = [0.0f32; QUANTUM];
+            if bus.out.route(&mut wet, &mut scratch, &mut self.mix) {
+                bus.meter_post.feed(&wet[0], &wet[1]);
+            } else {
+                bus.meter_post.tick(QUANTUM);
             }
         }
 
-        self.master_pre.feed(&self.mix_l, &self.mix_r);
-        let gr = self.master_strip.process(&mut self.mix_l, &mut self.mix_r);
+        self.master_pre.feed(&self.mix[0], &self.mix[1]);
+        let [mix_l, mix_r] = &mut self.mix;
+        let gr = self.master_strip.process(mix_l, mix_r);
         self.master_gr = self.master_gr.max(gr);
         if self.tap == Some(Tap::Master) {
-            let (l, r) = (self.mix_l, self.mix_r);
+            let [l, r] = self.mix;
             self.tap_push(&l, Some(&r));
         }
-        if gain_stereo(
-            &mut self.master,
-            [&self.mix_l, &self.mix_r],
-            [out_l, out_r],
-            &mut self.gains,
-        ) {
-            out_l.fill(0.0);
-            out_r.fill(0.0);
-        }
+        let mut scratch = [0.0f32; QUANTUM];
+        let master = Gains::take(&mut self.master, &mut scratch);
+        master.scale(&self.mix[0], out_l);
+        master.scale(&self.mix[1], out_r);
         let before = self.master_post.left;
         self.master_post.feed(out_l, out_r);
         if self.master_post.left > before {
@@ -948,6 +868,13 @@ impl ConsoleControl {
         self.send(Command::Param(p, v));
     }
 
+    /// Панорама — множителями сторон.
+    fn send_pan(&mut self, side: impl Fn(usize) -> Param, pan: f32) {
+        for (k, v) in pan::sides(pan).into_iter().enumerate() {
+            self.param(side(k), v);
+        }
+    }
+
     /// Цели мастера звуковому потоку: только то, что сменилось.
     fn send_master(&mut self) {
         let p = self.master_strip;
@@ -1045,7 +972,7 @@ impl ConsoleControl {
             }
             if let (Some(p), Some(v)) = (pan, c.pan) {
                 self.chans[n].pan = v;
-                self.param(Param::Pan(n), p);
+                self.send_pan(|side| Param::Pan(n, side), p);
             }
             if let Some(u) = &c.strip {
                 let ch = &mut self.chans[n];
@@ -1085,7 +1012,7 @@ impl ConsoleControl {
             }
             if let (Some(p), Some(v)) = (pan, c.pan) {
                 self.buses[k].pan = v;
-                self.param(Param::BusPan(k), p);
+                self.send_pan(|side| Param::BusPan(k, side), p);
             }
             if let Some(spec) = c.effect {
                 let bus = &mut self.buses[k];
@@ -1236,7 +1163,7 @@ impl ConsoleControl {
             let sends = c.sends;
             let strip = c.strip;
             self.param(Param::Fader(n), fader);
-            self.param(Param::Pan(n), pan);
+            self.send_pan(|side| Param::Pan(n, side), pan);
             for (k, s) in sends.iter().enumerate() {
                 let lin = s.level as f32;
                 self.param(Param::SendPre(n, k), if s.post { 0.0 } else { lin });
@@ -1252,7 +1179,7 @@ impl ConsoleControl {
             let ret = if b.mute { 0.0 } else { b.fader as f32 };
             let (pan, effect) = (b.pan.clamp(-1.0, 1.0) as f32, b.effect);
             self.param(Param::Return(k), ret);
-            self.param(Param::BusPan(k), pan);
+            self.send_pan(|side| Param::BusPan(k, side), pan);
             self.buses[k].built = effect;
             if effect != EffectSpec::DEFAULT {
                 let fx = FxProcessor::new(effect, self.rate);

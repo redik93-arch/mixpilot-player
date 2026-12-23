@@ -579,7 +579,7 @@ pub fn master_detail(linked: bool) -> Value {
         "type": "mixer-detail", "master": true, "name": "MASTER", "raw": raw,
         "limits": { "m.eq.hpf.l": [0, 0.33], "m.eq.hpf.r": [0, 0.33], "m.eq.lpf.l": [0.33, 1], "m.eq.lpf.r": [0.33, 1] },
         "units": {
-            "eq": { "on": true, "linked": linked, "q": 4.318, "range": 15, "sides": sides },
+            "eq": { "on": true, "linked": linked, "q": 3.15, "range": 15, "sides": sides },
             "comp": { "on": true, "linked": linked, "sides": [comp(false), comp(!linked)] },
         },
     })
@@ -618,13 +618,33 @@ pub fn fx_detail(fx: u32, delay: bool) -> Value {
     json!({
         "type": "mixer-detail", "fx": fx, "kind": 0, "kindName": "реверб", "kinds": kinds,
         "preset": "Зал", "changed": false, "presets": ["Зал", "Комната", "Собор"],
-        "raw": raw([0.6, 0.4, 0.5, 1.0, 0.0, 0.0]),
+        "raw": raw([0.6, 0.4, 0.75, 1.0, 0.0, 0.0]),
         "knobs": [knob("par1", "время", "2,20 с", 0.5), knob("par2", "верха", "40 %", 0.4),
-                  knob("par3", "басы", "50 %", 0.5), knob("par4", "LPF", "18 кГц", 1.0),
+                  knob("par3", "басы", "75 %", 0.5), knob("par4", "LPF", "18 кГц", 1.0),
                   knob("par5", "HPF", "20 Гц", 0.0), knob("par6", "предзадержка", "0,0 мс", 0.0)],
-        "effect": { "kind": "hall", "decay": 2.2, "lowDecay": 2.2, "highDecay": 1.5, "lowpass": 18000,
+        "effect": { "kind": "hall", "decay": 2.2, "bass": 3, "highDecay": 0.6, "lowpass": 18000,
                     "highpass": 20, "predelay": 0 },
         "tempo": null, "note": "Реверб: время спада, верха и басы хвоста.", "heard": true,
+    })
+}
+
+/// Панель хоруса на FX `fx`, как её присылает программа (числа выдуманы для теста).
+pub fn chorus_detail(fx: u32) -> Value {
+    let p = format!("f.{}.", fx - 1);
+    let knob = |part: &str, label: &str, text: &str, reset: f64| json!({ "part": part, "label": label, "text": text, "hint": format!("Ручка «{label}»."), "reset": reset });
+    let mut raw = serde_json::Map::new();
+    for (i, v) in [0.6, 0.65, 0.8, 0.0, 0.0, 0.0].iter().enumerate() {
+        raw.insert(format!("{p}par{}", i + 1), json!(v));
+    }
+    raw.insert(format!("{p}bpm"), json!(120));
+    json!({
+        "type": "mixer-detail", "fx": fx, "kind": 2, "kindName": "хорус",
+        "kinds": [{ "kind": 0, "name": "реверб" }, { "kind": 1, "name": "дилей" }, { "kind": 2, "name": "хорус" }],
+        "preset": "Хор", "changed": false, "presets": ["Хор", "Флэнжер"], "raw": raw,
+        "knobs": [knob("par1", "детюн", "20 цент.", 0.6), knob("par2", "плотность", "65 %", 0.5),
+                  knob("par3", "LPF", "9,9 кГц", 1.0)],
+        "effect": { "kind": "chorus", "detune": 20, "density": 0.65, "lowpass": 5400 },
+        "tempo": null, "note": "Хорус: два голоса рядом со звуком.", "heard": true,
     })
 }
 

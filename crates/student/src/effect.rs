@@ -5,11 +5,11 @@
 //! Какие у эффекта ручки, как они подписаны, какие у него пресеты и виды, говорит программа: окно
 //! их только рисует, крутит ручки положениями 0…1 и просит программу поставить пресет, вид, долю
 //! такта или темп. Экран эффекта рисуется по эффекту в единицах, как его играет программа звука:
-//! у реверберации — спад хвоста на низах, серединах и верхах, у дилея — повторы, у хоруса —
-//! голоса, которые качаются по высоте.
+//! у реверберации — спад хвоста на низах, серединах и верхах, у дилея — повторы, у хоруса — два
+//! голоса, один выше звука, другой ниже.
 
 use crate::channel::{self, toggle, Dial, Head, Knobs, Live, Open};
-use crate::mirror::Knob;
+use crate::mirror::{db_text, Knob};
 use crate::model::{FxDetail, FxEffect, FxTempo};
 use egui::{
     pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, RichText, Role, Sense, Shape, Stroke, Ui, WidgetInfo,
@@ -17,7 +17,6 @@ use egui::{
 use mixpilot_ui::{graph, theme};
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::f64::consts::PI;
 
 /// У ручек эффекта пределов нет: каждая ходит по всему 0…1.
 static NO_LIMITS: BTreeMap<String, [f64; 2]> = BTreeMap::new();
@@ -31,6 +30,8 @@ const BPM_LEAST: f64 = 10.0;
 const BPM_MOST: f64 = 300.0;
 /// Низ шкалы экрана эффекта, дБ.
 const FLOOR_DB: f64 = -60.0;
+/// Запас над нулём у экрана ревербератора, дБ: на столько громче середины бывают басы хвоста.
+const BASS_DB: f64 = 6.0;
 /// Панель уже этого — вид эффекта и пресет встают двумя рядами.
 const KIND_AND_PRESET: f32 = 440.0;
 
@@ -259,11 +260,13 @@ pub(crate) fn tap(times: &mut Vec<f64>, now: f64) -> Option<f64> {
 
 // ---------------------------------------------------------------- экран эффекта
 
-/// Поле экрана эффекта: по ширине — время от нуля до `span` секунд, по высоте — уровень от 0 дБ
-/// (верх) до [`FLOOR_DB`] (низ).
+/// Поле экрана эффекта: по ширине — время от нуля до `span` секунд, по высоте — уровень от `top`
+/// (обычно 0 дБ) до [`FLOOR_DB`].
 struct TimePlot {
     area: Rect,
     span: f64,
+    /// Верх шкалы, дБ.
+    top: f64,
 }
 
 impl TimePlot {
@@ -274,6 +277,7 @@ impl TimePlot {
                 pos2(screen.right() - 10.0, screen.bottom() - 20.0),
             ),
             span: span.max(0.01),
+            top: 0.0,
         }
     }
 
@@ -282,7 +286,8 @@ impl TimePlot {
     }
 
     fn y(&self, db: f64) -> f32 {
-        self.area.top() + (db / FLOOR_DB).clamp(0.0, 1.0) as f32 * self.area.height()
+        let share = (db - self.top) / (FLOOR_DB - self.top);
+        self.area.top() + share.clamp(0.0, 1.0) as f32 * self.area.height()
     }
 
     fn at(&self, seconds: f64, db: f64) -> Pos2 {
@@ -376,8 +381,11 @@ fn screen(ui: &mut Ui, size: egui::Vec2, d: &FxDetail) {
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, name));
     let hint = match d.effect.kind.as_str() {
         "echo" => "Повторы дилея: через сколько они идут и как стихают.",
-        "chorus" => "Голоса хоруса: как они качаются по высоте вокруг исходного звука.",
-        _ => "Как стихает хвост: на низах, серединах и верхах — за сколько секунд на 60 дБ.",
+        "chorus" => "Голоса хоруса: на сколько центов они выше и ниже звука и насколько громкие.",
+        _ => {
+            "Как стихает хвост: середина и верха — за сколько секунд на 60 дБ, низы — громче они \
+              середины или тише."
+        }
     };
     response.on_hover_text(hint);
     if !ui.is_rect_visible(rect) {
@@ -422,26 +430,44 @@ fn legend(painter: &egui::Painter, area: Rect, lines: &[(Color32, String)]) {
     }
 }
 
-/// Реверберация и room: спад хвоста после предзадержки — на низах, серединах и верхах.
+/// Реверберация и room: спад хвоста после предзадержки — на низах, серединах и верхах. У
+/// программы с басами хвоста (`bass`) низы стихают вместе с серединой, только громче её или тише;
+/// у прежней — за своё время.
 fn decay(painter: &egui::Painter, rect: Rect, e: &FxEffect) {
     let pre = e.predelay.max(0.0);
     let mid = e.decay.max(0.01);
-    let low = if e.low_decay > 0.0 { e.low_decay } else { mid };
     let high = if e.high_decay > 0.0 { e.high_decay } else { mid };
-    let plot = TimePlot::inside(rect, nice_span(pre + low.max(mid).max(high)));
+    let (bass, low) = match e.bass {
+        Some(db) => (db.clamp(-BASS_DB, BASS_DB), mid),
+        None if e.low_decay > 0.0 => (0.0, e.low_decay),
+        None => (0.0, mid),
+    };
+    // до пола шкалы линия низов идёт столько: спад тот же, а начало выше или ниже нуля
+    let low_ends = low * (1.0 - bass / FLOOR_DB);
+    let mut plot = TimePlot::inside(rect, nice_span(pre + low_ends.max(mid).max(high)));
+    if e.bass.is_some() {
+        plot.top = BASS_DB;
+    }
     plot.grid(painter, rect);
     let inside = painter.with_clip_rect(plot.area.expand(1.0).intersect(painter.clip_rect()));
     let start = plot.at(pre, 0.0);
     // хвост на серединах — заливкой, все три — линиями
     let tail = [start, plot.at(pre + mid, FLOOR_DB)];
     graph::fill(&inside, &tail, plot.area.bottom(), theme::accent(), 0.3, 0.05);
+    let lows = match e.bass {
+        Some(_) => format!("низы {} дБ", db_text(bass).replace('.', ",")),
+        None => format!("низы {}", time_words(low)),
+    };
     let lines = [
-        (theme::band(0), low, "низы"),
-        (theme::accent(), mid, "середина"),
-        (theme::band(2), high, "верха"),
+        (theme::band(0), bass, low_ends, lows),
+        (theme::accent(), 0.0, mid, format!("середина {}", time_words(mid))),
+        (theme::band(2), 0.0, high, format!("верха {}", time_words(high))),
     ];
-    for (color, seconds, _) in lines {
-        inside.line_segment([start, plot.at(pre + seconds, FLOOR_DB)], Stroke::new(2.0, color));
+    for (color, from, seconds, _) in &lines {
+        inside.line_segment(
+            [plot.at(pre, *from), plot.at(pre + seconds, FLOOR_DB)],
+            Stroke::new(2.0, *color),
+        );
     }
     if pre > 0.0005 {
         inside.extend(Shape::dashed_line(
@@ -452,8 +478,8 @@ fn decay(painter: &egui::Painter, rect: Rect, e: &FxEffect) {
         ));
     }
     let mut words: Vec<(Color32, String)> = lines
-        .iter()
-        .map(|(color, seconds, name)| (*color, format!("{name} {}", time_words(*seconds))))
+        .into_iter()
+        .map(|(color, _, _, words)| (color, words))
         .collect();
     if pre > 0.0005 {
         words.push((
@@ -522,72 +548,72 @@ fn repeats(feedback: f64) -> usize {
     (1 + (-FLOOR_DB / step).floor() as usize).clamp(1, 8)
 }
 
-/// Хорус: голоса, которые качаются по высоте на детюн; чем больше плотность, тем больше голосов.
+/// Громкость голосов хоруса при плотности `density` (0…1), как у программы звука: первый голос с
+/// плотностью чуть тише, второй — громче.
+fn voice_gains(density: f64) -> [f64; 2] {
+    let d = density.clamp(0.0, 1.0);
+    [1.0 - 0.3 * d, 0.7 * d]
+}
+
+/// Хорус: звук и два голоса рядом с ним — столбики на своей высоте (в центах) и своей громкости.
+/// Первый голос сдвинут на детюн, второй — на столько же в другую сторону.
 fn voices(painter: &egui::Painter, rect: Rect, e: &FxEffect) {
-    let cents = e.detune.abs();
-    let reach = cents.max(5.0) * 1.35;
+    let cents = e.detune;
+    let reach = cents.abs().max(10.0) * 1.5;
     let area = Rect::from_min_max(
-        pos2(rect.left() + 30.0, rect.top() + 10.0),
+        pos2(rect.left() + 10.0, rect.top() + 10.0),
         pos2(rect.right() - 10.0, rect.bottom() - 20.0),
     );
-    let y = |c: f64| area.center().y - (c / reach) as f32 * area.height() / 2.0;
+    // над столбиками — место для подписей: громкий голос не уходит под них
+    let bars = area.with_min_y(area.top() + 38.0);
+    let x = |c: f64| bars.center().x + (c / reach) as f32 * bars.width() / 2.0;
     let line = Stroke::new(1.0, theme::screen_grid());
     let font = FontId::proportional(10.0);
-    for c in [-cents, 0.0, cents] {
-        painter.hline(area.x_range(), y(c), line);
-        let text = if c == 0.0 {
-            "0".into()
-        } else if c > 0.0 {
-            format!("+{c:.0}")
-        } else {
-            format!("−{:.0}", -c)
-        };
+    for k in 0..=2 {
+        painter.hline(bars.x_range(), bars.top() + k as f32 / 2.0 * bars.height(), line);
+    }
+    let signed = |c: f64| match c.round() {
+        c if c > 0.0 => format!("+{c:.0}"),
+        c if c < 0.0 => format!("−{:.0}", -c),
+        _ => "0".into(),
+    };
+    let width = (area.width() * 0.05).clamp(5.0, 16.0);
+    let bar = |c: f64, gain: f64, color: Color32| {
+        painter.vline(x(c), bars.y_range(), line);
         painter.text(
-            pos2(rect.left() + 4.0, y(c)),
-            Align2::LEFT_CENTER,
-            text,
+            pos2(x(c), rect.bottom() - 4.0),
+            Align2::CENTER_BOTTOM,
+            signed(c),
             font.clone(),
             theme::text_faint(),
         );
-    }
-    painter.text(
-        pos2(area.center().x, rect.bottom() - 4.0),
-        Align2::CENTER_BOTTOM,
-        "время →",
-        font,
-        theme::text_faint(),
-    );
-    // громкость голосов, как у программы звука: первый всегда, второй и третий — с плотностью
-    let d = e.density.clamp(0.0, 1.0);
-    let gains = [1.0, (2.0 * d).clamp(0.0, 1.0), (2.0 * d - 1.0).clamp(0.0, 1.0)];
-    let rates = [1.0, 1.6, 2.3];
-    let phases = [0.0, 2.1, 4.2];
-    let colors = [theme::accent(), theme::band(1), theme::band(3)];
-    let n = 120;
-    let mut count = 0;
-    for v in 0..3 {
-        if gains[v] < 0.02 {
-            continue;
+        if gain > 0.005 {
+            let top = bars.bottom() - gain as f32 * bars.height();
+            painter.rect_filled(
+                Rect::from_x_y_ranges(x(c) - width / 2.0..=x(c) + width / 2.0, top..=bars.bottom()),
+                2.0,
+                color,
+            );
         }
-        count += 1;
-        let points: Vec<Pos2> = (0..=n)
-            .map(|i| {
-                let t = i as f64 / n as f64;
-                let c = cents * (2.0 * PI * rates[v] * t + phases[v]).sin();
-                pos2(area.left() + t as f32 * area.width(), y(c))
-            })
-            .collect();
-        let color = colors[v].gamma_multiply(0.35 + 0.65 * gains[v] as f32);
-        painter.add(Shape::line(points, Stroke::new(2.0, color)));
+    };
+    let [first, second] = voice_gains(e.density);
+    if cents.abs() >= 0.5 {
+        bar(0.0, 0.0, Color32::TRANSPARENT);
+        bar(-cents, second, theme::band(1));
     }
-    legend(
-        painter,
-        area,
-        &[
-            (Color32::TRANSPARENT, format!("детюн ±{cents:.0} центов")),
-            (Color32::TRANSPARENT, format!("голосов: {count}")),
-        ],
-    );
+    bar(cents, first, theme::accent());
+    let percent = |gain: f64| format!("{:.0} %", gain * 100.0);
+    let mut words = vec![(
+        theme::accent(),
+        format!("голос {} цент., {}", signed(cents), percent(first)),
+    )];
+    if second > 0.005 {
+        words.push((
+            theme::band(1),
+            format!("голос {} цент., {}", signed(-cents), percent(second)),
+        ));
+    }
+    legend(painter, area, &words);
 }
 
 #[cfg(test)]
@@ -622,6 +648,23 @@ mod tests {
         // 30 %: −10,5 дБ на повтор — шесть повторов до −60 дБ
         assert_eq!(repeats(0.3), 6);
         assert_eq!(repeats(0.9), 8);
+    }
+
+    #[test]
+    fn chorus_voices_trade_loudness_with_density() {
+        assert_eq!(voice_gains(0.0), [1.0, 0.0], "без плотности — один голос");
+        let [first, second] = voice_gains(1.0);
+        assert!((first - 0.7).abs() < 1e-9 && (second - 0.7).abs() < 1e-9);
+        assert_eq!(voice_gains(3.0), voice_gains(1.0));
+    }
+
+    #[test]
+    fn the_time_plot_may_start_above_zero() {
+        let mut plot = TimePlot::inside(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0)), 1.0);
+        assert_eq!((plot.y(0.0), plot.y(FLOOR_DB)), (10.0, 80.0));
+        plot.top = BASS_DB;
+        assert_eq!((plot.y(BASS_DB), plot.y(FLOOR_DB)), (10.0, 80.0));
+        assert!((plot.y(0.0) - (10.0 + 70.0 * 6.0 / 66.0)).abs() < 1e-3);
     }
 
     #[test]
