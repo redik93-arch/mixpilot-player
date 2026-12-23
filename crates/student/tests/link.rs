@@ -6,7 +6,7 @@ use mixpilot_student::http::{self, Address};
 use mixpilot_student::link::{
     self, AccountCall, Call, CheckEvent, Event, Issue, JournalCall, Remote, Request, Server, GONE, SLOW,
 };
-use mixpilot_student::model::{ServerMessage, Setting};
+use mixpilot_student::model::ServerMessage;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -183,10 +183,10 @@ fn http(mut stream: TcpStream, seen: &Mutex<Seen>) {
             json!({ "error": "нельзя менять звук во время урока" }).to_string(),
             false,
         ),
-        ("POST", "/api/editor-settings") => (
+        ("POST", "/api/stand-settings") => (
             200,
             "application/json",
-            json!({ "editorApp": "native" }).to_string(),
+            json!({ "mixerHost": "192.168.0.50" }).to_string(),
             false,
         ),
         ("POST", "/api/window-closed") => (204, "text/plain", String::new(), false),
@@ -480,8 +480,8 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
         [json!({ "type": "transport", "action": "play" })]
     );
 
-    // запросы HTTP: уроки, режим, звук с отказом, редактор курса, теория с русским именем файла
-    // по кускам
+    // запросы HTTP: уроки, режим, звук с отказом, адрес пульта, теория с русским именем файла по
+    // кускам
     remote.request(Request::Lessons);
     let events = wait_for(&mut remote, "уроков", |e| matches!(e, Event::Lessons(_)));
     let Event::Lessons(Ok(list)) = events.last().unwrap() else {
@@ -491,17 +491,23 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
     remote.request(Request::Mode(Some("home".into())));
     let events = wait_for(&mut remote, "режима", |e| matches!(e, Event::Saved(_)));
     assert_eq!(events.last().unwrap(), &Event::Saved(Ok(())));
-    remote.request(Request::Setting(Setting::HomeSound, "browser".into()));
+    remote.request(Request::HomeSound("browser".into()));
     let events = wait_for(&mut remote, "звука", |e| matches!(e, Event::Saved(_)));
     assert_eq!(
         events.last().unwrap(),
         &Event::Saved(Err("нельзя менять звук во время урока".into()))
     );
-    remote.request(Request::Setting(Setting::EditorApp, "native".into()));
-    let events = wait_for(&mut remote, "редактора", |e| {
-        matches!(e, Event::Saved(_))
+    remote.request(Request::MixerHost("192.168.0.50".into()));
+    let events = wait_for(&mut remote, "адреса пульта", |e| {
+        matches!(e, Event::Done(..))
     });
-    assert_eq!(events.last().unwrap(), &Event::Saved(Ok(())));
+    assert_eq!(
+        events.last().unwrap(),
+        &Event::Done(
+            Request::MixerHost("192.168.0.50".into()),
+            Ok(json!({ "mixerHost": "192.168.0.50" }))
+        )
+    );
     remote.request(Request::Theory {
         lesson: "probe-1".into(),
         file: "гейн.md".into(),
@@ -528,8 +534,8 @@ fn talks_to_the_program_and_comes_back_after_a_break() {
         requests[3],
         (
             "POST".into(),
-            "/api/editor-settings".into(),
-            r#"{"editorApp":"native"}"#.into()
+            "/api/stand-settings".into(),
+            r#"{"mixerHost":"192.168.0.50"}"#.into()
         )
     );
 

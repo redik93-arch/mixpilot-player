@@ -268,7 +268,7 @@ pub fn open(
 
 fn open_error(name: &str, what: &str, error: &cpal::Error) -> OpenError {
     let (code, hint) = match error.kind() {
-        ErrorKind::DeviceBusy => ("busy", ": драйвер занят другой программой (закрой REAPER)"),
+        ErrorKind::DeviceBusy => ("busy", ": драйвер занят другой программой (закрой её)"),
         ErrorKind::DeviceNotAvailable => ("not-found", ": устройство отключено"),
         ErrorKind::UnsupportedConfig => (
             "config",

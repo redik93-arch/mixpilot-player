@@ -18,7 +18,7 @@ use common::{
 };
 use egui::{Color32, Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_student::link::{Call, Event, Request, StandCall};
+use mixpilot_student::link::{Call, Event, Request};
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -94,13 +94,14 @@ fn the_way_to_a_lesson() {
     test.arrive(vec![Event::Link(true)]);
     let first_screen = json!({
         "mode": null, "modes": ["stand", "home", "editor"],
-        "homeSound": "native", "standPlayer": "reaper", "editorApp": "native"
+        "homeSound": "native"
     });
     test.state(first_screen.clone(), Value::Null);
     shoot(&mut test, "02-выбор-режима.png");
-    // первый экран целиком: карточки и все три выбора, как на странице ученика
-    let mut whole = window_sized(None, Vec2::new(1280.0, 1240.0), 1.0);
+    // первый экран целиком: карточки и раскрытое «Дополнительно», как на странице ученика
+    let mut whole = window_sized(None, Vec2::new(1280.0, 1000.0), 1.0);
     whole.hello(first_screen, Value::Null, Value::Null);
+    whole.click("Дополнительно: проверочный срок");
     shoot(&mut whole, "02b-выбор-режима-целиком.png");
 
     let mut test = at_start(None);
@@ -152,7 +153,6 @@ fn the_window_hands_over_and_starts_mixpilot() {
 fn editor_status(changes: Value) -> Value {
     let mut status = status_with(json!({
         "mode": "editor", "home": false, "editor": true, "audio": null, "player": false, "mixer": false,
-        "editorApp": "native",
         "editorExe": { "path": "C:\\MixPilot\\tools\\editor\\mixpilot-editor.exe", "found": true },
         "editorRun": null,
     }));
@@ -167,15 +167,15 @@ fn editor_lessons() -> Event {
     Event::Lessons(Ok(serde_json::from_value(json!([
         { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1", "kind": "operator" },
         { "id": "intro-1", "title": "Окно MixPilot Studio: что где", "dir": "intro-1", "kind": "editor",
-          "module": "0. Знакомство с MixPilot Studio", "reference": false, "ownReference": false },
+          "module": "0. Знакомство с MixPilot Studio", "ownReference": false },
         { "id": "edit-1", "title": "Монтаж", "dir": "edit-1", "kind": "editor", "module": "1. Монтаж",
-          "reference": true, "ownReference": true },
+          "ownReference": true },
     ]))
     .unwrap()))
 }
 
-/// Курс «Звукоредактор» в окне: стартовый экран в MixPilot Studio, открытый урок, REAPER с
-/// разделом преподавателя и пробой стенда.
+/// Курс «Звукоредактор» в окне: стартовый экран, урок открыт в MixPilot Studio, раздел
+/// преподавателя и компьютер, где MixPilot Studio нет.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_editor_course_in_the_window() {
@@ -197,159 +197,19 @@ fn the_editor_course_in_the_window() {
     shoot(&mut test, "35-звукоредактор-урок-открыт.png");
 
     let mut test = window(None);
-    let reaper = editor_status(json!({
-        "editorApp": "reaper", "player": true, "editorExe": null,
-        "inspector": { "file": "C:\\REAPER\\MixPilot\\state.json", "ageSeconds": 1.6, "alive": true,
-                       "seq": 42, "reaper": "7.27", "buildMs": 12, "error": null },
-    }));
-    test.hello(reaper, Value::Null, Value::Null);
+    let missing = json!({ "editorExe": { "path": "C:\\MixPilot\\tools\\editor\\mixpilot-editor.exe", "found": false } });
+    test.hello(editor_status(missing), Value::Null, Value::Null);
     test.arrive(vec![editor_lessons()]);
     test.type_in("Аня");
     test.click("Преподаватель");
-    test.click("Пробы стенда");
-    test.click("Рендер-проба");
-    let probe = json!({
-        "reaper": { "ok": true, "path": "C:/MixPilot/students/_probe/render-2026-12-08.wav", "exists": true,
-                    "ms": 812, "action": 42230, "actionText": "Render project",
-                    "measure": { "lufsI": -16.24, "truePeak": -1.13, "peak": -1.32, "lufsSmax": -12.2,
-                                 "duration": 30.5 } },
-        "ours": { "lufsIntegrated": -16.31, "truePeakDb": -1.02, "samplePeakDb": -1.32, "clipRuns": 0,
-                  "clippedSamples": 0, "leadingSilence": 0.2, "trailingSilence": 0.4, "noiseFloorDb": -70.4,
-                  "loudnessRange": 5.5, "lufsShortTermMax": -12.3, "format": { "duration": 30.5 } },
-        "totalMs": 1500,
-    });
-    test.arrive(vec![Event::Done(
-        Request::Editor(mixpilot_student::link::EditorCall::Render),
-        Ok(probe),
-    )]);
-    shoot(&mut test, "36-звукоредактор-reaper-преподаватель.png");
+    shoot(&mut test, "36-звукоредактор-нет-studio.png");
 }
 
-/// Картинка экскурсии для снимка: тёмное окно с дорожкой и элементом, как снимок экрана REAPER.
-fn slide_picture() -> mixpilot_student::link::Picture {
-    let (w, h) = (640usize, 260usize);
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let lane = (70..150).contains(&y);
-            let item = lane && (160..520).contains(&x);
-            let edge = item && (160..166).contains(&x);
-            let color: [u8; 3] = if edge {
-                [240, 200, 80]
-            } else if item {
-                [59, 111, 179]
-            } else if lane {
-                [38, 42, 48]
-            } else {
-                [28, 30, 34]
-            };
-            rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
-        }
-    }
-    mixpilot_student::link::Picture { size: [w, h], rgba }
-}
-
-/// Урок курса «Звукоредактор» в REAPER: шаг с экскурсией, подсказкой и лентой проекта; результат
-/// рядом с эталоном; узкое окно с мини-тестом шага; конец урока.
-#[test]
-#[ignore = "нужна видеокарта или программная отрисовка"]
-fn the_reaper_lesson_in_the_window() {
-    use common::reaper_lesson::{lesson, project, quiz, reaper, session, step};
-    let picture = |test: &mut Test| {
-        test.arrive(vec![Event::Image(
-            "/api/theory/edit-1/img/edges.png".into(),
-            Ok(slide_picture()),
-        )]);
-    };
-
-    let mut test = window(None);
-    let mut first = session(
-        "learn",
-        0,
-        json!({ "lastMessage": "Пока не всё: начало элемента далеко от маркера «начало»." }),
-    );
-    first["steps"][0]["hintsShown"] = json!(["Наведи мышь на левый край элемента: курсор станет скобкой."]);
-    first["steps"][0]["attempts"] = json!(2);
-    first["steps"][0]["failures"] = json!(2);
-    first["checks"][0]["status"] = json!("fail");
-    first["checks"][0]["value"] = json!("1,00 с");
-    first["checks"][0]["detail"] = json!("маркер на 4,00 с");
-    test.hello(reaper(json!({})), lesson(json!({})), first);
-    test.message(project());
-    picture(&mut test);
-    shoot(&mut test, "37-звукоредактор-урок-reaper.png");
-
-    let measure = |lufs: f64, peak: f64, lead: f64| {
-        json!({ "lufs": lufs, "truePeak": peak, "peak": peak - 0.3, "clips": 0, "clicks": 0, "leadingSilence": lead,
-                "trailingSilence": 0.6, "duration": 31.2, "noiseFloor": -62.5, "lra": 5.1 })
-    };
-    let mut done = vec![
-        step("edges", "Края записи", "done"),
-        step("fade", "Фейды", "done"),
-        step("render", "Готовый файл", "active"),
-    ];
-    done[0]["passed"] = json!(true);
-    done[1]["passed"] = json!(true);
-    let result = json!({
-        "steps": done, "canAdvance": true, "lastMessage": "Шаг выполнен: громкость в цели.",
-        "result": { "file": "C:\\Ученики\\Аня\\Аня-edit-1.wav", "name": "Аня-edit-1.wav",
-                    "measure": measure(-16.2, -1.4, 0.18), "at": "2026-12-08T10:00:00.000Z", "stale": false },
-        "reference": { "available": true, "wav": true, "measure": measure(-16.0, -1.1, 0.2) },
-        "target": { "lufs": -16, "truePeak": -1 },
-    });
-    let mut checked = session("practice", 2, result);
-    checked["checks"][3]["status"] = json!("ok");
-    checked["checks"][3]["value"] = json!("−16,2 LUFS");
-    let mut test = window_sized(None, Vec2::new(1280.0, 1000.0), 1.0);
-    test.hello(reaper(json!({})), lesson(json!({})), checked);
-    test.message(project());
-    shoot(&mut test, "38-звукоредактор-результат.png");
-
-    let mut test = window_sized(None, Vec2::new(900.0, 900.0), 1.0);
-    let mut second = session("practice", 1, json!({ "canAdvance": true }));
-    second["steps"][0]["status"] = json!("done");
-    second["steps"][0]["passed"] = json!(true);
-    test.hello(reaper(json!({})), lesson(json!({})), second);
-    test.message(project());
-    test.click("Дальше →");
-    test.click("Чтобы не щёлкало");
-    shoot(&mut test, "39-звукоредактор-узкое-окно-тест.png");
-
-    let mut steps = vec![
-        step("edges", "Края записи", "done"),
-        step("fade", "Фейды", "done"),
-        step("render", "Готовый файл", "done"),
-    ];
-    steps[0]["passed"] = json!(true);
-    steps[0]["attempts"] = json!(3);
-    steps[0]["seconds"] = json!(400);
-    steps[1]["forced"] = json!(true);
-    steps[2]["passed"] = json!(true);
-    steps[2]["seconds"] = json!(325);
-    let finished = session(
-        "practice",
-        2,
-        json!({ "status": "finished", "steps": steps, "quiz": quiz(true),
-                "result": { "file": "C:\\Ученики\\Аня\\Аня-edit-1.wav", "name": "Аня-edit-1.wav",
-                            "measure": measure(-16.2, -1.4, 0.18), "at": "2026-12-08T10:00:00.000Z", "stale": false },
-                "reference": { "available": true, "wav": true, "measure": measure(-16.0, -1.1, 0.2) },
-                "target": { "lufs": -16, "truePeak": -1 },
-                "reportFile": "C:\\MixPilot\\students\\Аня\\edit-1-отчёт.html" }),
-    );
-    let mut test = window_sized(None, Vec2::new(1280.0, 1000.0), 1.0);
-    test.hello(
-        reaper(json!({ "session": "finished" })),
-        lesson(json!({})),
-        finished,
-    );
-    shoot(&mut test, "40-звукоредактор-конец-урока.png");
-}
-
-/// Состояние программы на стенде: пульт на связи, записи играет свой плеер; `changes` — что
+/// Состояние программы на стенде: пульт на связи, плеер готов играть записи; `changes` — что
 /// иначе.
 fn stand_status(changes: Value) -> Value {
     let mut status = status_with(json!({
-        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "mode": "stand", "home": false, "mixerHost": "192.168.0.101",
         "audio": { "ready": true, "device": "Soundcraft USB Audio ASIO", "version": "0.1.0-beta.4", "problem": null },
     }));
     for (key, value) in changes.as_object().unwrap() {
@@ -358,8 +218,8 @@ fn stand_status(changes: Value) -> Value {
     status
 }
 
-/// Стенд в окне: стартовый экран, адрес пульта, REAPER вместо своего плеера, урок, где пульт
-/// урока показывает Ui24R, и тревога, когда пульт перестал получать звук по USB.
+/// Стенд в окне: стартовый экран, адрес пульта, пульт и плеер не готовы, урок, где пульт урока
+/// показывает Ui24R, и тревога, когда пульт перестал получать звук по USB.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_stand_in_the_window() {
@@ -373,25 +233,21 @@ fn the_stand_in_the_window() {
     test.window.run_steps(3);
     test.click("Сохранить");
     test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::MixerHost("192.168.0.".into())),
+        Request::MixerHost("192.168.0.".into()),
         Err("«192.168.0.» не похоже на адрес пульта: нужен IP вида 192.168.1.10".into()),
     )]);
     shoot(&mut test, "29-стенд-адрес-пульта.png");
 
     let mut test = window(None);
-    let reaper = json!({ "standPlayer": "reaper", "audio": null, "player": false, "mixer": false });
-    test.hello(stand_status(reaper), Value::Null, Value::Null);
+    let broken = json!({
+        "player": false, "mixer": false,
+        "audio": { "ready": false, "device": null, "version": "0.1.0-beta.4",
+                   "problem": "звуковая карта не открылась: Soundcraft USB Audio ASIO занята" },
+    });
+    test.hello(stand_status(broken), Value::Null, Value::Null);
     test.arrive(vec![lessons_event()]);
-    test.click("играть своим плеером, без REAPER");
-    test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::Player("native".into())),
-        Ok(json!({ "reaperOpen": true })),
-    )]);
-    test.state(
-        stand_status(json!({ "player": false, "mixer": false })),
-        Value::Null,
-    );
-    shoot(&mut test, "30-стенд-reaper-открыт.png");
+    test.window.get_by_label("плеер: нет").hover();
+    shoot(&mut test, "30-стенд-плеер-не-готов.png");
 
     let mut test = window(None);
     let running = json!({ "lesson": "probe-1", "session": "running" });
