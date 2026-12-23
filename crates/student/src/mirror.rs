@@ -521,14 +521,17 @@ fn panel_name(
     response.clicked()
 }
 
-/// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, COMP (жёлтая,
-/// пока компрессор сжимает), GATE. Не влезли в строку — переносятся на вторую.
+/// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, DS (жёлтая, пока
+/// убавляет де-эссер), COMP (жёлтая, пока компрессор сжимает), GATE. Не влезли в строку —
+/// переносятся на вторую.
 fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
-    let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate);
-    let list: Vec<(&str, bool, bool)> = names
-        .iter()
-        .map(|name| (*name, true, *name == "COMP" && ch.gr > 0.05))
-        .collect();
+    let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate, ch.deesser);
+    let works = |name: &str| match name {
+        "COMP" => ch.gr > 0.05,
+        "DS" => ch.deesser_gr > 0.05,
+        _ => false,
+    };
+    let list: Vec<(&str, bool, bool)> = names.iter().map(|name| (*name, true, works(name))).collect();
     marks(painter, row, &list, muted);
 }
 

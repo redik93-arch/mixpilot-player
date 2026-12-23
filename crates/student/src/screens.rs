@@ -545,7 +545,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(
     options: &[(T, &str)],
     enabled: bool,
 ) -> bool {
-    segmented_sized(ui, value, options, enabled, vec2(64.0, 26.0))
+    segmented_sized(ui, value, options, enabled, SEGMENT)
 }
 
 /// То же, что [`segmented`], с кнопками не меньше `least`: для выбора из коротких слов, вроде «L» и
@@ -556,6 +556,57 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
     options: &[(T, &str)],
     enabled: bool,
     least: Vec2,
+) -> bool {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    segments(ui, value, options, enabled, least, font)
+}
+
+/// То же, что [`segmented`], в ряд не шире `width`: не помещается — кнопки уже и буквы мельче, но не
+/// мельче [`TIGHT_TEXT`].
+pub(crate) fn segmented_within<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    width: f32,
+) -> bool {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let words = |ui: &Ui, font: &egui::FontId, pad: f32, least: f32| -> f32 {
+        let one = |text: &str| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+            (galley.size().x + 2.0 * pad).max(least)
+        };
+        let gaps = 2.0 * options.len().saturating_sub(1) as f32;
+        options.iter().map(|(_, text)| one(text)).sum::<f32>() + gaps + 6.0
+    };
+    if words(ui, &font, ui.spacing().button_padding.x, SEGMENT.x) <= width {
+        return segmented(ui, value, options, true);
+    }
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding.x = TIGHT_PAD;
+        let mut font = font;
+        while font.size > TIGHT_TEXT && words(ui, &font, TIGHT_PAD, 0.0) > width {
+            font.size -= 0.5;
+        }
+        segments(ui, value, options, true, vec2(0.0, SEGMENT.y), font)
+    })
+    .inner
+}
+
+/// Кнопка выбора [`segmented`] — не меньше этого.
+const SEGMENT: Vec2 = vec2(64.0, 26.0);
+/// Поля слов и самые мелкие буквы выбора, которому тесно ([`segmented_within`]).
+const TIGHT_PAD: f32 = 6.0;
+const TIGHT_TEXT: f32 = 11.5;
+
+fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    value: &mut T,
+    options: &[(T, &str)],
+    enabled: bool,
+    least: Vec2,
+    font: egui::FontId,
 ) -> bool {
     let mut changed = false;
     egui::Frame::NONE
@@ -578,10 +629,11 @@ pub(crate) fn segmented_sized<T: PartialEq + Copy>(
                 };
                 for (option, text) in order {
                     let on = *value == *option;
+                    let label = RichText::new(*text).font(font.clone());
                     let label = if on {
-                        RichText::new(*text).color(theme::on_accent())
+                        label.color(theme::on_accent())
                     } else {
-                        RichText::new(*text)
+                        label
                     };
                     let button = Button::new(label)
                         .fill(if on { theme::accent() } else { Color32::TRANSPARENT })

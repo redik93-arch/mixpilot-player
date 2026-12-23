@@ -1,6 +1,6 @@
 //! Панель канала дома: щелчок по имени канала на пульте урока открывает EQ с кривой, гейт,
-//! компрессор и посылы на эффекты; ручки уходят программе положениями 0…1 (`mixer-set`), подписи
-//! в единицах приходят от программы (`mixer-detail`). Рядом с MUTE — SOLO.
+//! компрессор, де-эссер и посылы на эффекты; ручки уходят программе положениями 0…1 (`mixer-set`),
+//! подписи в единицах приходят от программы (`mixer-detail`). Рядом с MUTE — SOLO.
 
 mod common;
 
@@ -95,6 +95,16 @@ fn on_track(test: &Test, label: &str, share: f32) -> Pos2 {
 /// Поле кривой EQ на экране: по нему ходят ручки полос.
 fn eq_plot(test: &Test) -> FreqPlot {
     FreqPlot::inside(test.window.get_by_label("Кривая EQ").rect(), 20.0, 22_050.0, 20.0)
+}
+
+/// Поле экрана де-эссера: по ширине — частоты, как у EQ, по высоте — сколько звука осталось в полосе
+/// (верх поля — весь, низ — ничего).
+fn deesser_plot(test: &Test) -> (FreqPlot, impl Fn(f64) -> f32) {
+    let screen = test.window.get_by_label("График де-эссера").rect();
+    let plot = FreqPlot::inside(screen, 20.0, 22_050.0, 1.0);
+    let top = screen.top() + (screen.height() * 0.12).clamp(14.0, 24.0);
+    let bottom = screen.bottom() - 20.0;
+    (plot, move |left: f64| top + (1.0 - left as f32) * (bottom - top))
 }
 
 /// Открыть панель канала «Голос» и получить её от программы.
@@ -310,6 +320,192 @@ fn filter_handles_switch_off_at_the_edge() {
     let band = center(&test, "Полоса 2 на кривой");
     test.drag(band, band + Vec2::new(40.0, -40.0));
     assert!(commands(&test).is_empty());
+}
+
+#[test]
+fn the_deesser_tab_turns_its_three_knobs() {
+    let mut test = at_home(true);
+    open_voice(&mut test);
+    test.click("Де-эссер");
+    assert!(test.window.query_by_label("Кривая EQ").is_none());
+    assert_eq!(value(&test, "Де-эссер: частота"), "7.00 кГц");
+    assert_eq!(value(&test, "Де-эссер: порог"), "−30.0 дБ");
+    assert_eq!(value(&test, "Де-эссер: ratio"), "2.00:1");
+    assert!(selected(&test, "Де-эссер: вкл/выкл"));
+    // ручка стоит на дне выреза: на частоте де-эссера, где при 2:1 остаётся половина звука
+    let (plot, y) = deesser_plot(&test);
+    assert_eq!(
+        value(&test, "Де-эссер на графике"),
+        "7.00 кГц · 2.00:1 · до −6.0 дБ"
+    );
+    let from = center(&test, "Де-эссер на графике");
+    assert!((from.x - plot.x(7000.0)).abs() < 1.0, "{from:?}");
+    assert!((from.y - y(0.5)).abs() < 1.0, "{from:?} и {}", y(0.5));
+    // вбок — частота: её ход лежит между концами, которые прислала программа; вниз — ratio: ход
+    // ручки — вся высота поля
+    let run = plot.x(14_000.0) - plot.x(2500.0);
+    let by = Vec2::new(-0.2 * run, y(0.2) - y(0.5));
+    test.drag(from, from + by);
+    let sent = commands(&test);
+    let freq = last_of(&sent, "i.0.deesser.freq").unwrap();
+    let ratio = last_of(&sent, "i.0.deesser.ratio").unwrap();
+    assert!((freq - 0.4).abs() < 0.003, "{freq}");
+    assert!((ratio - 0.2).abs() < 0.003, "{ratio}");
+    assert!(
+        sent.iter()
+            .all(|c| c["key"] == "i.0.deesser.freq" || c["key"] == "i.0.deesser.ratio"),
+        "{sent:?}"
+    );
+    // пока программа не ответила, вырез с ручкой и крутилки стоят там, куда их привели
+    let now = center(&test, "Де-эссер на графике");
+    assert!((now - (from + by)).length() < 1.5, "{now:?}");
+    assert!((position(&test, "Де-эссер: частота") - freq).abs() < 1e-9);
+    // программа так и не ответила — ручка вернулась на место. Колесо над ней — порог
+    test.window.run_steps(4);
+    test.wheel(from, 3.0);
+    let sent = commands(&test);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let threshold = last_of(&sent, "i.0.deesser.threshold").unwrap();
+    assert!((threshold - 0.53).abs() < 1e-9, "{threshold}");
+    // двойной щелчок — всё, как после сброса; положения прислала программа
+    test.double_click(from);
+    let sent = commands(&test);
+    for (key, value) in [("freq", 0.7), ("threshold", 0.4), ("ratio", 0.25)] {
+        assert_eq!(
+            last_of(&sent, &format!("i.0.deesser.{key}")),
+            Some(value),
+            "{sent:?}"
+        );
+    }
+    // крутилка — как у остальных: вниз — меньше
+    test.window.run_steps(4);
+    let from = center(&test, "Де-эссер: порог");
+    test.drag(from, from + Vec2::new(0.0, 0.25 * knob::TRAVEL));
+    let last = last_of(&commands(&test), "i.0.deesser.threshold").unwrap();
+    assert!((last - 0.25).abs() < 1e-6, "{last}");
+    // выключатель; у выключенного ручка на графике не тянется
+    test.click("Де-эссер: вкл/выкл");
+    assert_eq!(
+        commands(&test),
+        [json!({ "type": "mixer-set", "key": "i.0.deesser.enabled", "value": 0.0 })]
+    );
+    let mut detail = detail(1);
+    detail["units"]["deesser"]["on"] = json!(false);
+    test.message(detail);
+    test.window.run_steps(4);
+    let from = center(&test, "Де-эссер на графике");
+    test.drag(from, from + Vec2::new(-20.0, 20.0));
+    assert!(commands(&test).is_empty());
+    test.click("Де-эссер: вкл/выкл");
+    assert_eq!(last_of(&commands(&test), "i.0.deesser.enabled"), Some(1.0));
+}
+
+#[test]
+fn the_deesser_shows_what_it_takes_away() {
+    let mut test = at_home(true);
+    open_voice(&mut test);
+    test.click("Де-эссер");
+    assert_eq!(value(&test, "Де-эссер: ослабление"), "0 дБ");
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    let mut mirror = mixer();
+    mirror["channels"][0]["deesser"] = json!(true);
+    mirror["channels"][0]["deesserGr"] = json!(0.25);
+    test.message(json!({
+        "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror,
+    }));
+    assert_eq!(value(&test, "Де-эссер: ослабление"), "5 дБ");
+    // ratio ∞:1 — ручка у самого низа: в полосе может не остаться ничего
+    let mut hard = detail(1);
+    hard["units"]["deesser"]["ratio"] = Value::Null;
+    hard["raw"]["i.0.deesser.ratio"] = json!(0.0);
+    test.message(hard);
+    assert_eq!(value(&test, "Де-эссер на графике"), "7.00 кГц · ∞:1 · до −∞ дБ");
+    let (_, y) = deesser_plot(&test);
+    let handle = center(&test, "Де-эссер на графике");
+    assert!((handle.y - y(0.0)).abs() < 1.0, "{handle:?} и {}", y(0.0));
+    // выключенный ничего не убавляет
+    let mut off = detail(1);
+    off["units"]["deesser"]["on"] = json!(false);
+    test.message(off);
+    assert_eq!(value(&test, "Де-эссер: ослабление"), "0 дБ");
+}
+
+#[test]
+fn a_sound_program_without_the_deesser_has_no_tab_for_it() {
+    let without = |channel: u32| {
+        let mut detail = detail(channel);
+        detail["units"].as_object_mut().unwrap().remove("deesser");
+        detail
+    };
+    let mut test = at_home(true);
+    test.click("Голос: панель канала");
+    test.message(without(1));
+    assert!(test.shows("Посылы") && !test.shows("Де-эссер"));
+    // новая программа звука подключилась — вкладка появилась
+    test.message(detail(1));
+    test.click("Де-эссер");
+    assert!(test.shows("График де-эссера"));
+    // программа звука перезапускается: де-эссера пока нет, вместо него — EQ, а выбор помнится
+    test.message(without(1));
+    assert!(test.shows("Кривая EQ") && !test.shows("Де-эссер"));
+    test.message(detail(1));
+    assert!(test.shows("График де-эссера"));
+    // и панель другого канала открывается на нём же
+    test.click("Музыка: панель канала");
+    assert!(
+        selected(&test, "Де-эссер"),
+        "вкладки не прыгают, пока панель не пришла"
+    );
+    test.message(detail(2));
+    assert!(test.shows("График де-эссера"));
+}
+
+#[test]
+fn the_deesser_fits_every_window_without_scrolling() {
+    for (size, scale) in [
+        (Vec2::new(1920.0, 1080.0), 1.0),
+        (Vec2::new(1280.0, 800.0), 1.0),
+        (Vec2::new(1280.0, 720.0), 1.0),
+        (Vec2::new(900.0, 800.0), 1.0),
+        // 1280×800 при 150 %
+        (Vec2::new(853.0, 533.0), 1.5),
+    ] {
+        let mut test = voice_in(size, scale);
+        test.click("Де-эссер");
+        test.window.run_steps(4);
+        let below = test.window.get_by_label("Закончить урок").rect().top();
+        for label in [
+            "EQ",
+            "Компрессор",
+            "Посылы",
+            "График де-эссера",
+            "Де-эссер на графике",
+            "Де-эссер: ослабление",
+            "Де-эссер: вкл/выкл",
+            "Де-эссер: частота",
+            "Де-эссер: порог",
+            "Де-эссер: ratio",
+        ] {
+            let rect = test.window.get_by_label(label).rect();
+            assert!(
+                rect.right() < size.x - 16.0 && rect.bottom() < below - 8.0,
+                "{size:?}: {label} {rect:?}, ниже — {below}"
+            );
+        }
+        let screen = test.window.get_by_label("График де-эссера").rect();
+        let meter = test.window.get_by_label("Де-эссер: ослабление").rect();
+        assert!(
+            screen.width() >= 240.0 && screen.height() >= 69.0,
+            "{size:?}: {screen:?}"
+        );
+        assert!(meter.left() >= screen.right(), "{size:?}: {screen:?} и {meter:?}");
+        // панель помещается целиком — колесо крутит ручки, а не прокручивает её
+        test.wheel(center(&test, "Де-эссер: порог"), 2.0);
+        let threshold = last_of(&commands(&test), "i.0.deesser.threshold").unwrap();
+        assert!((threshold - 0.52).abs() < 1e-9, "{size:?}: {threshold}");
+    }
 }
 
 #[test]

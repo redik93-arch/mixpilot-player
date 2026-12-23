@@ -1334,6 +1334,12 @@ pub struct ChannelStrip {
     /// В канале включён гейт.
     #[serde(deserialize_with = "or_default")]
     pub gate: bool,
+    /// В канале включён де-эссер.
+    #[serde(deserialize_with = "or_default")]
+    pub deesser: bool,
+    /// На сколько де-эссер сейчас убавляет середину своей полосы, доля 0…1 (×20 дБ).
+    #[serde(deserialize_with = "or_default")]
+    pub deesser_gr: f64,
     /// Срез HPF, Гц; 0 — выключен.
     #[serde(deserialize_with = "or_default")]
     pub hpf: f64,
@@ -1359,6 +1365,8 @@ impl Default for ChannelStrip {
             eq: false,
             comp: false,
             gate: false,
+            deesser: false,
+            deesser_gr: 0.0,
             hpf: 0.0,
         }
     }
@@ -1375,9 +1383,9 @@ impl ChannelStrip {
     }
 }
 
-/// Панель канала виртуального пульта (дома): EQ, гейт, компрессор, посылы на эффекты, панорама и
-/// фаза. Ручки окно крутит их положениями 0…1 (`raw`, команда `mixer-set`, как страница `/mixer`),
-/// а единицы для подписей и кривой EQ присылает программа: шкалы пульта считает она.
+/// Панель канала виртуального пульта (дома): EQ, гейт, компрессор, де-эссер, посылы на эффекты,
+/// панорама и фаза. Ручки окно крутит их положениями 0…1 (`raw`, команда `mixer-set`, как страница
+/// `/mixer`), а единицы для подписей и кривых присылает программа: шкалы пульта считает она.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct ChannelDetail {
@@ -1406,6 +1414,8 @@ pub struct DetailUnits {
     pub gate: GateUnits,
     #[serde(deserialize_with = "or_default")]
     pub comp: CompUnits,
+    /// Де-эссер; `None` — программа звука его не умеет, и ручек у него нет.
+    pub deesser: Option<DeesserUnits>,
     #[serde(deserialize_with = "or_default")]
     pub sends: Vec<SendUnits>,
     /// −100 (лево)…100 (право).
@@ -1480,6 +1490,26 @@ pub struct CompUnits {
     pub out: f64,
     #[serde(deserialize_with = "or_default")]
     pub soft: bool,
+}
+
+/// Де-эссер: середина полосы, Гц; порог, дБ; `ratio` `None` — ∞:1. По добротности полосы `q` и
+/// концам хода ручки частоты `range`, Гц, окно рисует вырез и кладёт на него ручку.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct DeesserUnits {
+    #[serde(deserialize_with = "or_default")]
+    pub on: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub hz: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub threshold: f64,
+    pub ratio: Option<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub q: f64,
+    #[serde(deserialize_with = "or_default")]
+    pub range: [f64; 2],
+    /// Положения частоты, порога и ratio после сброса, 0…1.
+    pub reset: Option<[f64; 3]>,
 }
 
 /// Посыл канала на эффект: номер эффекта с единицы, имя пресета, уровень (`None` — −∞).

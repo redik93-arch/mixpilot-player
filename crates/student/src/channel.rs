@@ -1,10 +1,11 @@
-//! Панель канала виртуального пульта дома: EQ с кривой, гейт, компрессор, посылы на эффекты,
-//! панорама и фаза одного канала — то же, что на странице `/mixer`, но в окне. Открывается
-//! щелчком по имени канала на пульте урока и встаёт в боковую колонку на место шагов урока.
+//! Панель канала виртуального пульта дома: EQ с кривой, гейт, компрессор, де-эссер, посылы на
+//! эффекты, панорама и фаза одного канала — то же, что на странице `/mixer`, но в окне.
+//! Открывается щелчком по имени канала на пульте урока и встаёт в боковую колонку на место шагов
+//! урока.
 //!
 //! Выглядит панель как экран цифрового пульта: у EQ — кривая с цветными полосами, ручки полос
-//! на ней тянут мышью; у компрессора и гейта — график «вход и выход» и метр сжатия; под графиками
-//! — ручки-крутилки с подписью и значением.
+//! на ней тянут мышью; у компрессора и гейта — график «вход и выход» и метр сжатия; у де-эссера —
+//! вырез, который он делает на «с» и «ш»; под графиками — ручки-крутилки с подписью и значением.
 //!
 //! Ручки ходят положениями 0…1, как ручки пульта Ui24R, и уходят программе командой `mixer-set`.
 //! Подписи в единицах (Гц, дБ, мс) и кривую EQ окно берёт из панели, которую присылает программа:
@@ -13,12 +14,13 @@
 
 use crate::mirror::{db_text, Knob};
 use crate::model::{
-    Band, ChannelDetail, CheckStatus, CompUnits, Detail, DetailUnits, EqUnits, FxStrip, GateUnits, SendUnits,
+    Band, ChannelDetail, CheckStatus, CompUnits, DeesserUnits, Detail, DetailUnits, EqUnits, FxStrip,
+    GateUnits, SendUnits,
 };
 use crate::steps;
 use egui::{
-    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Rect, Response, RichText, Role, Sense,
-    Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Pos2, Rect, Response, RichText, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
 use mixpilot_ui::{knob, theme};
@@ -90,6 +92,8 @@ pub struct Live<'a> {
     pub gr: f64,
     /// Уровень на входе канала (у мастера — до его обработки) сейчас, дБFS; `None` — сигнала нет.
     pub pre: Option<f64>,
+    /// На сколько де-эссер канала сейчас убавляет середину своей полосы, доля 0…1 (×20 дБ).
+    pub deesser: f64,
     /// Возвраты эффектов пульта: по ним видно, слышен ли посыл.
     pub fx: &'a [FxStrip],
 }
@@ -98,13 +102,15 @@ pub struct Live<'a> {
 /// пришлёт новое.
 const HOLD_SECONDS: f64 = 0.6;
 
-/// Вкладка панели, как на Ui24R: EQ, гейт, компрессор, посылы (с панорамой и фазой канала).
+/// Вкладка панели, как на Ui24R: EQ, гейт, компрессор, де-эссер, посылы (с панорамой и фазой
+/// канала).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
     Eq,
     Gate,
     Comp,
+    Deesser,
     Sends,
 }
 
@@ -168,7 +174,7 @@ const SCROLL_ROOM: f32 = 12.0;
 /// Нарисовать панель на месте шага урока. `live` — метры канала (мастера) сейчас; `step` — шаг
 /// урока, который идёт сейчас, одной строкой и итоги его проверок ([`steps::brief`]), чтобы
 /// видеть, засчитано ли то, что крутишь. У канала ручки — на вкладках EQ, Гейт, Компрессор,
-/// Посылы, у мастера — EQ и Компрессор, у эффекта — одна страница: каждая помещается без
+/// Де-эссер, Посылы, у мастера — EQ и Компрессор, у эффекта — одна страница: каждая помещается без
 /// прокрутки. Возвращает, что сделали с ручками; закрыли панель — [`Knob::Close`].
 pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<CheckStatus>)>) -> Vec<Knob> {
     let mut knobs = Vec::new();
@@ -233,8 +239,9 @@ pub(crate) struct Head {
 }
 
 /// Шапка панели: «← К шагам урока» и шаг урока строкой, под ними — заголовок и вкладки `tabs`
-/// (в низкой панели — всё одной строкой). Вкладка, выбранная под именем `id`, — в `tab`; нажали
-/// «назад» — в `knobs` [`Knob::Close`].
+/// (в низкой панели — всё одной строкой). Вкладка, выбранная под именем `id`, — в `tab`; если её
+/// сейчас нет среди `tabs`, `tab` остаётся, каким был, а выбор помнится. Нажали «назад» — в `knobs`
+/// [`Knob::Close`].
 pub(crate) fn head<T>(
     ui: &mut Ui,
     title: &str,
@@ -274,13 +281,16 @@ where
     }
     // ряд 2: заголовок и вкладки
     let id = ui.make_persistent_id(id);
-    if let Some(saved) = ui.data(|d| d.get_temp::<T>(id)) {
+    let saved = ui.data(|d| d.get_temp::<T>(id));
+    if let Some(saved) = saved.filter(|saved| tabs.iter().any(|(t, _)| t == saved)) {
         *tab = saved;
     }
     let title = RichText::new(title).font(theme::strong(17.0));
-    let segmented = |ui: &mut Ui, tab: &mut T| {
+    let mut chosen = false;
+    let mut segmented = |ui: &mut Ui, tab: &mut T| {
         if !tabs.is_empty() {
-            crate::screens::segmented(ui, tab, tabs, true);
+            let width = ui.available_width();
+            chosen = crate::screens::segmented_within(ui, tab, tabs, width);
         }
     };
     if low {
@@ -319,7 +329,9 @@ where
             segmented(ui, tab);
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, *tab));
+    if chosen {
+        ui.data_mut(|d| d.insert_temp(id, *tab));
+    }
     if back {
         knobs.push(Knob::Close);
     }
@@ -344,12 +356,23 @@ fn channel_panel(
     open: &Open,
     knobs: &mut Vec<Knob>,
 ) {
-    let tabs = [
+    // есть ли у программы звука де-эссер, видно по панели; пока её нет — как в прошлый раз
+    let has_id = Id::unique("channel-has-deesser");
+    let has = match detail {
+        Some(detail) => detail.units.deesser.is_some(),
+        None => ui.data(|d| d.get_temp(has_id)).unwrap_or(false),
+    };
+    ui.data_mut(|d| d.insert_temp(has_id, has));
+    let tabs: Vec<_> = [
         (Tab::Eq, "EQ"),
         (Tab::Gate, "Гейт"),
         (Tab::Comp, "Компрессор"),
+        (Tab::Deesser, "Де-эссер"),
         (Tab::Sends, "Посылы"),
-    ];
+    ]
+    .into_iter()
+    .filter(|(tab, _)| *tab != Tab::Deesser || has)
+    .collect();
     let mut tab = Tab::default();
     let Head { wide, low } = head(ui, title, "channel-tab", &tabs, &mut tab, open, knobs);
     let Some(detail) = detail else {
@@ -364,6 +387,11 @@ fn channel_panel(
         Tab::Eq => eq(ui, &mut knob, &units.eq, low),
         Tab::Gate => gate(ui, &mut knob, &units.gate, live, wide, low),
         Tab::Comp => comp(ui, &mut knob, &units.comp, "", live, wide, low),
+        Tab::Deesser => {
+            if let Some(units) = &units.deesser {
+                deesser(ui, &mut knob, units, live, wide, low);
+            }
+        }
         Tab::Sends => sends(ui, &mut knob, units, live, wide),
     }
 }
@@ -448,6 +476,15 @@ impl<'a> Knobs<'a> {
         self.set(part, value, last);
     }
 
+    /// Ручку ведут за графиком: сказать программе, если она сдвинулась или жест кончился.
+    fn lead(&mut self, ui: &Ui, part: &str, to: f64, last: bool) {
+        let [min, max] = self.limits(part);
+        let to = to.clamp(min, max);
+        if last || to != self.shown(ui, part) {
+            self.turn(ui, part, to, last);
+        }
+    }
+
     /// Сказать программе что-то, кроме положения ручки (пресет эффекта, темп).
     pub fn command(&mut self, command: Value) {
         self.list.push(Knob::Command(command));
@@ -484,6 +521,41 @@ pub(crate) fn wheel_steps(ui: &Ui) -> f64 {
             })
             .sum()
     })
+}
+
+/// Ручку на графике ведут мышью: где теперь обе ручки пульта, которые она крутит (вбок и вверх), и
+/// отпустили ли её. `from` — где они были, когда её взяли, `travel` — сколько точек графика занимает
+/// ход каждой. С Shift — точнее. `None` — ручку не держат.
+fn dragged(ui: &Ui, response: &Response, from: [f64; 2], travel: Vec2) -> Option<([f64; 2], bool)> {
+    let grip_id = response.id.with("grip");
+    let moved = |[x, y]: [f64; 2], by: Vec2| {
+        let share = by / travel.max(Vec2::splat(1.0));
+        [x + f64::from(share.x), y - f64::from(share.y)]
+    };
+    if response.drag_started() {
+        // то, что мышь прошла до того, как окно поняло, что это протяжка, тоже в счёт
+        let start = response.total_drag_delta().unwrap_or_default() - response.drag_delta();
+        ui.data_mut(|d| d.insert_temp(grip_id, moved(from, start)));
+    }
+    let last = response.drag_stopped();
+    if !last && !response.dragged() {
+        return None;
+    }
+    let grip = ui.data(|d| d.get_temp::<[f64; 2]>(grip_id))?;
+    let slow = if ui.input(|i| i.modifiers.shift) {
+        knob::FINE
+    } else {
+        1.0
+    };
+    let to = moved(grip, response.drag_delta() * slow);
+    ui.data_mut(|d| {
+        if last {
+            d.remove::<[f64; 2]>(grip_id);
+        } else {
+            d.insert_temp(grip_id, to);
+        }
+    });
+    Some((to, last))
 }
 
 /// Подпись ручки без раздела: «Полоса 1: частота» → «частота».
@@ -962,7 +1034,7 @@ fn eq_shown(ui: &Ui, knob: &Knobs, units: &EqUnits, plot: &FreqPlot) -> EqUnits 
 
 /// Где на поле графика стоит ручка: фильтры — на линии нуля у своего среза (выключенные — у
 /// края), полосы — на своей частоте и своём усилении.
-fn handle_center(plot: &FreqPlot, eq: &EqUnits, grab: Grab) -> egui::Pos2 {
+fn handle_center(plot: &FreqPlot, eq: &EqUnits, grab: Grab) -> Pos2 {
     match grab {
         Grab::Hpf => pos2(
             if eq.hpf > 0.0 {
@@ -1043,50 +1115,24 @@ fn eq_handles(
                 *selected = k;
             }
         }
-        let grip_id = id.with("grip");
-        let (w, h) = (plot.area.width(), plot.area.height());
-        if response.drag_started() {
-            // то, что мышь прошла до того, как окно поняло, что это протяжка, тоже в счёт
-            let start = response.total_drag_delta().unwrap_or_default() - response.drag_delta();
-            let f = knob.shown(ui, &freq) + f64::from(start.x / w);
-            let g = gain.as_ref().map_or(0.5, |gain| knob.shown(ui, gain)) - f64::from(start.y / h);
-            ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
-        }
-        let grip = ui.data(|d| d.get_temp::<[f64; 2]>(grip_id));
+        let from = [
+            knob.shown(ui, &freq),
+            gain.as_ref().map_or(0.5, |gain| knob.shown(ui, gain)),
+        ];
+        let drag = dragged(ui, &response, from, plot.area.size());
         if let (true, Some(gain)) = (response.double_clicked(), &gain) {
             knob.turn(ui, gain, 0.5, true);
-        } else if let (true, Some([mut f, mut g])) = (response.dragged() || response.drag_stopped(), grip) {
-            let slow = if ui.input(|i| i.modifiers.shift) {
-                knob::FINE
-            } else {
-                1.0
-            };
-            let delta = response.drag_delta() * slow;
-            f += f64::from(delta.x / w);
-            g -= f64::from(delta.y / h);
-            let last = response.drag_stopped();
-            if last {
-                ui.data_mut(|d| d.remove::<[f64; 2]>(grip_id));
-            } else {
-                ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
-            }
+        } else if let Some(([mut f, g], last)) = drag {
             let [min, max] = knob.limits(&freq);
-            let mut to = f.clamp(min, max);
             // фильтр у самого края хода — выключен
             match grab {
-                Grab::Hpf if to < min + FILTER_SNAP => to = min,
-                Grab::Lpf if to > max - FILTER_SNAP => to = max,
+                Grab::Hpf if f < min + FILTER_SNAP => f = min,
+                Grab::Lpf if f > max - FILTER_SNAP => f = max,
                 _ => {}
             }
-            if last || to != knob.shown(ui, &freq) {
-                knob.turn(ui, &freq, to, last);
-            }
+            knob.lead(ui, &freq, f, last);
             if let Some(gain) = &gain {
-                let [min, max] = knob.limits(gain);
-                let to = g.clamp(min, max);
-                if last || to != knob.shown(ui, gain) {
-                    knob.turn(ui, gain, to, last);
-                }
+                knob.lead(ui, gain, g, last);
             }
         } else if let (true, true, Some(q)) = (knob.wheel, response.hovered(), &q) {
             let steps = wheel_steps(ui);
@@ -1128,10 +1174,10 @@ fn eq_screen(
     let zero = plot.y(0.0);
     let stages = Stages::of(&eq);
     // кривая идёт от края экрана до края: за полем графика — с тем же наклоном, что у его края
-    let to_edges = |mut points: Vec<egui::Pos2>| {
+    let to_edges = |mut points: Vec<Pos2>| {
         let n = points.len();
         if n >= 2 {
-            let reach = |from: egui::Pos2, next: egui::Pos2, x: f32| {
+            let reach = |from: Pos2, next: Pos2, x: f32| {
                 pos2(x, from.y + (from.y - next.y) / (from.x - next.x) * (x - from.x))
             };
             let first = reach(points[0], points[1], screen.left());
@@ -1711,16 +1757,26 @@ fn comp_input(squeeze: f64, threshold: f64, ratio: Option<f64>, knee: f64) -> Op
     }
 }
 
-/// Метр сжатия рядом с графиком компрессора: столбик сверху вниз и число под ним.
-fn reduction(ui: &mut Ui, height: f32, db: f64) {
+/// Чем подписан метр «на сколько тише сейчас».
+struct Reduction<'a> {
+    /// Имя для экранного диктора: «Компрессор: сжатие».
+    label: &'a str,
+    /// Слово над столбиком.
+    title: &'a str,
+    hint: &'a str,
+}
+
+/// Метр сжатия рядом с графиком компрессора и такой же у де-эссера: столбик сверху вниз и число под
+/// ним.
+fn reduction(ui: &mut Ui, height: f32, db: f64, words: &Reduction) {
     let (screen, response) = ui.allocate_exact_size(vec2(METER_W, height), Sense::hover());
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::Meter, true, "Компрессор: сжатие");
+        let mut info = WidgetInfo::labeled(Role::Meter, true, words.label);
         info.value = Some(db);
         info.current_text_value = Some(format!("{db:.0} дБ"));
         info
     });
-    let response = response.on_hover_text("Сжатие: на сколько децибел компрессор сейчас делает тише");
+    let response = response.on_hover_text(words.hint);
     if !ui.is_rect_visible(screen) {
         return;
     }
@@ -1729,16 +1785,21 @@ fn reduction(ui: &mut Ui, height: f32, db: f64) {
         .animate_value_with_time(response.id.with("gr"), db as f32, GLIDE);
     let painter = ui.painter_at(screen);
     graph::screen(&painter, screen);
-    painter.text(
-        pos2(screen.center().x, screen.top() + 5.0),
-        Align2::CENTER_TOP,
-        "сжатие",
-        FontId::proportional(10.0),
-        theme::text_faint(),
-    );
+    // в низком метре место — столбику, а что он показывает, говорит подсказка
+    let titled = height >= 110.0;
+    if titled {
+        painter.text(
+            pos2(screen.center().x, screen.top() + 5.0),
+            Align2::CENTER_TOP,
+            words.title,
+            FontId::proportional(10.0),
+            theme::text_faint(),
+        );
+    }
+    let (above, below) = if titled { (22.0, 28.0) } else { (8.0, 22.0) };
     let bar = Rect::from_min_max(
-        pos2(screen.left() + 11.0, screen.top() + 22.0),
-        pos2(screen.right() - 6.0, screen.bottom() - 28.0),
+        pos2(screen.left() + 11.0, screen.top() + above),
+        pos2(screen.right() - 6.0, screen.bottom() - below),
     );
     graph::reduction(&painter, bar, shown, REDUCTION_MOST_DB);
     let squeezing = db >= 0.5;
@@ -1941,7 +2002,16 @@ pub(crate) fn comp(
                     squeeze,
                 },
             );
-            reduction(ui, graph_side, squeeze);
+            reduction(
+                ui,
+                graph_side,
+                squeeze,
+                &Reduction {
+                    label: "Компрессор: сжатие",
+                    title: "сжатие",
+                    hint: "Сжатие: на сколько децибел компрессор сейчас делает тише",
+                },
+            );
         },
         |ui| {
             ui.horizontal(|ui| {
@@ -2005,6 +2075,329 @@ pub(crate) fn comp(
             );
         },
     );
+}
+
+// ---------------------------------------------------------------- де-эссер
+
+/// Ручки де-эссера: частота, порог, ratio.
+const DEESSER: [&str; 3] = ["deesser.freq", "deesser.threshold", "deesser.ratio"];
+/// Экран де-эссера не ниже этого: тогда он помещается вместе с ручками и в узкой панели, а в низкой
+/// стоит с ними в ряд, вровень с их высотой.
+const DIP_LEAST: f32 = 86.0;
+const DIP_LEAST_LOW: f32 = 70.0;
+/// Ширина места под ручку де-эссера: в низкой панели и в остальных.
+const DEESSER_CELL_LOW: f32 = 66.0;
+const DEESSER_CELL: f32 = 80.0;
+/// Столько высоты узкая панель оставляет пояснению под ручками де-эссера, если экрану над ними
+/// хватает остального.
+const DEESSER_NOTE_ROOM: f32 = 72.0;
+/// Линии на экране де-эссера: на сколько тише стало в полосе, дБ.
+const DIP_GRID: [(f64, &str); 5] = [
+    (0.0, "0"),
+    (3.0, "−3"),
+    (6.0, "−6"),
+    (12.0, "−12"),
+    (f64::INFINITY, "−∞"),
+];
+
+/// Вкладка «Де-эссер»: экран с вырезом, который он делает на «с» и «ш», и метр ослабления, под ними
+/// выключатель, ручки и пояснение; в низкой панели всё это — в один ряд.
+fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wide: bool, low: bool) {
+    let most = f64::from(REDUCTION_MOST_DB);
+    let cut = if units.on {
+        (live.deesser * most).clamp(0.0, most)
+    } else {
+        0.0
+    };
+    let meter = Reduction {
+        label: "Де-эссер: ослабление",
+        title: "тише на",
+        hint: "На сколько децибел де-эссер сейчас убавляет середину своей полосы. На самом Ui24R \
+               такого метра нет.",
+    };
+    let gap = 8.0;
+    if low {
+        // целое число точек: лишняя доля точки показала бы полосу прокрутки
+        let height = ui.available_height().floor().clamp(DIP_LEAST_LOW, 160.0);
+        let controls = POWER.x + gap + 3.0 * DEESSER_CELL_LOW;
+        let size = vec2(ui.available_width(), height);
+        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let width = ui.available_width() - METER_W - controls - 2.0 * gap;
+            dip(ui, knob, units, cut, vec2(width, height));
+            reduction(ui, height, cut, &meter);
+            deesser_dials(ui, knob, units, DIAL, DEESSER_CELL_LOW);
+        });
+        return;
+    }
+    let row = knob::height(DIAL_BIG);
+    let room = ui.available_height() - row - gap - 2.0 * ui.spacing().item_spacing.y;
+    let spare = if wide { 0.0 } else { DEESSER_NOTE_ROOM };
+    let height = if room - spare >= 150.0 { room - spare } else { room };
+    let height = height.floor().clamp(DIP_LEAST, 460.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let width = ui.available_width() - METER_W - gap;
+        dip(ui, knob, units, cut, vec2(width, height));
+        reduction(ui, height, cut, &meter);
+    });
+    ui.add_space(gap);
+    let words = "Убавляет полосу «с» и «ш», только пока они громче порога. Опускай порог, пока метр не \
+                 покажет 3–6 дБ на «с»: больше — и голос шепелявит.";
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let cell = ((ui.available_width() - POWER.x - gap) / 3.0).min(DEESSER_CELL);
+        deesser_dials(ui, knob, units, DIAL_BIG, cell);
+        if wide {
+            ui.add_space(gap);
+            note_beside(ui, words, row);
+        }
+    });
+    if !wide {
+        note(ui, words);
+    }
+}
+
+/// Пояснение справа от ряда ручек высотой `height`, посередине его высоты, если помещается.
+fn note_beside(ui: &mut Ui, text: &str, height: f32) {
+    let text = RichText::new(text).color(theme::text_faint()).size(12.5);
+    let width = ui.available_width();
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        width,
+        egui::TextStyle::Body,
+    );
+    if width < 160.0 || galley.size().y > height {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let at = Rect::from_center_size(rect.center(), vec2(width, galley.size().y));
+    let column = egui::Layout::top_down(egui::Align::Min);
+    ui.new_child(egui::UiBuilder::new().max_rect(at).layout(column))
+        .label(text);
+}
+
+/// Выключатель де-эссера и его ручки в ряду.
+fn deesser_dials(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, diameter: f32, cell: f32) {
+    let on = units.on;
+    // выключатель — на высоте ручек
+    let (place, _) = ui.allocate_exact_size(vec2(POWER.x, knob::height(diameter)), Sense::hover());
+    let center = pos2(place.center().x, place.top() + knob::center(diameter));
+    if power_at(
+        ui,
+        Rect::from_center_size(center, POWER),
+        "Де-эссер: вкл/выкл",
+        on,
+    ) {
+        knob.set("deesser.enabled", if on { 0.0 } else { 1.0 }, true);
+    }
+    let texts = [
+        hz(units.hz),
+        format!("{} дБ", db_text(units.threshold)),
+        ratio(units.ratio),
+    ];
+    let words = [
+        (
+            "Де-эссер: частота",
+            "Частота: середина полосы, которую де-эссер убавляет. «С» режет слух обычно на 5–9 кГц, «ш» — \
+             ниже. Полоса широкая: стоит она на 6 кГц — тише станет и на 2 кГц.",
+        ),
+        (
+            "Де-эссер: порог",
+            "Порог: пока в полосе громче этого уровня, она становится тише. Ui24R срабатывает на 18 дБ \
+             выше, чем пишет: −45 дБ на ручке — это −27 дБ в полосе.",
+        ),
+        (
+            "Де-эссер: ratio",
+            "Ratio: самый глубокий вырез. 2:1 — не больше 6 дБ, 4:1 — 12 дБ, ∞:1 — сколько понадобится.",
+        ),
+    ];
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (k, (label, hint)) in words.into_iter().enumerate() {
+        let mut d = Dial::new(label, DEESSER[k], &texts[k], hint, on);
+        d.reset = units.reset.map(|reset| reset[k]);
+        dial(ui, knob, diameter, cell, &d);
+    }
+}
+
+/// Поле экрана де-эссера: по ширине — частоты, те же, что у EQ, по высоте — сколько звука осталось
+/// в полосе. Верх поля (нуль) — весь, низ — ничего: ход ручки ratio лежит по высоте.
+fn dip_plot(screen: Rect) -> FreqPlot {
+    let zero = screen.top() + (screen.height() * 0.12).clamp(14.0, 24.0);
+    let half = screen.bottom() - 20.0 - zero;
+    FreqPlot {
+        area: Rect::from_min_max(
+            pos2(screen.left() + 14.0, zero - half),
+            pos2(screen.right() - 14.0, zero + half),
+        ),
+        low: EQ_LOW_HZ,
+        high: EQ_HIGH_HZ,
+        span: 1.0,
+    }
+}
+
+/// Место на поле экрана де-эссера, где в полосе осталась доля звука `left`.
+fn dip_share(left: f64) -> f64 {
+    left - 1.0
+}
+
+/// Экран де-эссера размером `size`: вырез, глубже которого он не убавляет (пунктир), вырез сейчас —
+/// `cut` дБ (жёлтый) — и ручка на самой глубокой точке. Её тянут вбок — частота, вверх и вниз —
+/// ratio; колесо — порог, двойной щелчок — всё как после сброса.
+fn dip(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, cut: f64, size: Vec2) {
+    let (screen, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "График де-эссера"));
+    let plot = dip_plot(screen);
+    // какую долю ширины поля занимает ход ручки частоты: концы хода присылает программа
+    let run = plot.share(units.range[1]) - plot.share(units.range[0]);
+    // ручки, которые держат, увели от положений, которые знает программа: на столько же долей хода
+    // сдвинут вырез (как у EQ, [`eq_shown`])
+    let moved =
+        |ui: &Ui, knob: &Knobs, part: &str| knob.held(ui, part).map_or(0.0, |raw| raw - knob.raw(part));
+    let [freq, threshold, depth] = DEESSER;
+    let shown = |ui: &Ui, knob: &Knobs| {
+        let left = units.ratio.map_or(0.0, |ratio| 1.0 / ratio.max(1.0));
+        (
+            plot.hz_at(plot.share(units.hz) + moved(ui, knob, freq) * run),
+            (left + moved(ui, knob, depth)).clamp(0.0, 1.0),
+        )
+    };
+    let place = |(hz, left): (f64, f64)| pos2(plot.x(hz), plot.y(dip_share(left)));
+    let grab = Rect::from_center_size(place(shown(ui, knob)), Vec2::splat(2.0 * graph::HANDLE_GRAB));
+    let sense = if units.on {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let handle = ui.interact(grab, Id::unique("channel-deesser-handle"), sense);
+    let text = format!(
+        "{} · {} · до {} дБ",
+        hz(units.hz),
+        ratio(units.ratio),
+        units
+            .ratio
+            .map_or_else(|| "−∞".into(), |ratio| db_text(-20.0 * ratio.max(1.0).log10())),
+    );
+    handle.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::Slider, units.on, "Де-эссер на графике");
+        info.current_text_value = Some(text.clone());
+        info
+    });
+    if units.on {
+        // поле графика — только нижняя половина поля [`FreqPlot`]
+        let travel = vec2(run as f32 * plot.area.width(), plot.area.height() / 2.0);
+        let from = [knob.shown(ui, freq), knob.shown(ui, depth)];
+        if let (true, Some(reset)) = (handle.double_clicked(), units.reset) {
+            for (part, value) in DEESSER.into_iter().zip(reset) {
+                knob.turn(ui, part, value, true);
+            }
+        } else if let Some(([f, left], last)) = dragged(ui, &handle, from, travel) {
+            knob.lead(ui, freq, f, last);
+            knob.lead(ui, depth, left, last);
+        } else if knob.wheel && handle.hovered() {
+            let steps = wheel_steps(ui);
+            if steps != 0.0 {
+                let to = knob.shown(ui, threshold) + steps * knob::WHEEL_STEP;
+                knob.lead(ui, threshold, to, true);
+            }
+        }
+    }
+    if !ui.is_rect_visible(screen) {
+        return;
+    }
+    let hot = handle.hovered() || handle.dragged() || handle.is_pointer_button_down_on();
+    let (hz, left) = shown(ui, knob);
+    let now = f64::from(
+        ui.ctx()
+            .animate_value_with_time(response.id.with("cut"), cut as f32, GLIDE),
+    );
+    let painter = ui.painter_at(screen);
+    graph::screen(&painter, screen);
+    plot.freq_grid(&painter, screen);
+    dip_grid(&painter, screen, &plot);
+    let zero = plot.y(0.0);
+    // вырез — от края экрана до края, по точке на два пикселя; выше половины частоты дискретизации
+    // звука нет
+    let steps = (screen.width() / 2.0).max(2.0) as usize;
+    let curve = |left: f64| -> Vec<Pos2> {
+        let stage = notch(hz, units.q, left).map(|c| (c, 1));
+        let at = |k: usize| {
+            let x = screen.left() + screen.width() * k as f32 / steps as f32;
+            let octaves = f64::from((x - plot.area.left()) / plot.area.width());
+            let hz = plot.low * (plot.high / plot.low).powf(octaves);
+            let left = 10f64.powf(level(stage.as_slice(), hz.min(SR / 2.0)) / 20.0);
+            pos2(x, plot.y(dip_share(left)))
+        };
+        (0..=steps).map(at).collect()
+    };
+    let ink = if units.on {
+        theme::text_dim()
+    } else {
+        theme::text_faint()
+    };
+    let deepest = curve(left);
+    if units.on {
+        graph::fill(&painter, &deepest, zero, theme::accent(), 0.22, 0.05);
+    }
+    painter.extend(Shape::dashed_line(&deepest, Stroke::new(1.2, ink), 4.0, 3.0));
+    if now > 0.2 {
+        let points = curve(10f64.powf(-now / 20.0));
+        graph::fill(&painter, &points, zero, theme::warning(), 0.45, 0.12);
+        painter.add(Shape::line(points, Stroke::new(2.0, theme::warning())));
+    } else {
+        let color = if units.on {
+            theme::text()
+        } else {
+            theme::text_faint()
+        };
+        painter.hline(screen.x_range(), zero, Stroke::new(2.0, color));
+    }
+    let center = place((hz, left));
+    graph::handle(
+        &painter,
+        &Handle {
+            center,
+            color: theme::accent(),
+            mark: Mark::Text("DS"),
+            selected: false,
+            hot: hot && units.on,
+            active: units.on,
+        },
+    );
+    if hot {
+        graph::bubble(&painter, center, &text, screen);
+    }
+    response.on_hover_text(
+        "Пунктир — самый глубокий вырез при этом ratio, жёлтый — что де-эссер убирает сейчас. Ручку DS \
+         тяни вбок — частота, вверх и вниз — ratio, колесо над ней — порог. На самом Ui24R де-эссер \
+         открывается из EQ.",
+    );
+}
+
+/// Сетка экрана де-эссера по высоте: на сколько тише стало, дБ. В низком экране подписаны не все
+/// линии.
+fn dip_grid(painter: &egui::Painter, screen: Rect, plot: &FreqPlot) {
+    let dense = plot.area.height() / 2.0 < 52.0;
+    for (k, (db, label)) in DIP_GRID.into_iter().enumerate() {
+        let y = plot.y(dip_share(10f64.powf(-db / 20.0)));
+        let color = if db == 0.0 {
+            theme::text_faint().gamma_multiply(0.55)
+        } else {
+            theme::screen_grid()
+        };
+        painter.hline(screen.x_range(), y, Stroke::new(1.0, color));
+        if dense && k % 2 == 1 {
+            continue;
+        }
+        painter.text(
+            pos2(screen.left() + 5.0, y - 1.0),
+            Align2::LEFT_BOTTOM,
+            label,
+            FontId::proportional(10.0),
+            theme::text_faint(),
+        );
+    }
 }
 
 // ---------------------------------------------------------------- посылы
@@ -2324,6 +2717,14 @@ pub(crate) fn peak(hz: f64, q: f64, gain_db: f64) -> Option<Coef> {
     ]))
 }
 
+/// Вырез де-эссера: из звука вычли долю его полосы с серединой `hz` и добротностью `q`, и в середине
+/// осталась доля `left`. Это тот же «колокол», что у полосы EQ, только ширина задана полосой, какой
+/// бы глубины вырез ни был. `None` — осталось всё.
+fn notch(hz: f64, q: f64, left: f64) -> Option<Coef> {
+    let left = left.clamp(1e-4, 1.0);
+    peak(hz.max(20.0), q.max(0.05) / left.sqrt(), 20.0 * left.log10())
+}
+
 /// |H(e^jw)|² биквада.
 fn mag2(Coef([b0, b1, b2, a1, a2]): Coef, w: f64) -> f64 {
     let (cw, c2w, sw, s2w) = (w.cos(), (2.0 * w).cos(), w.sin(), (2.0 * w).sin());
@@ -2395,16 +2796,23 @@ pub fn response_points(eq: &EqUnits, points: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Метки обработки на полосе пульта: что включено в канале.
-pub fn flags(hpf: f64, eq: bool, comp: bool, gate: bool) -> Vec<&'static str> {
-    [("HPF", hpf > 0.0), ("EQ", eq), ("COMP", comp), ("GATE", gate)]
-        .into_iter()
-        .filter(|(_, on)| *on)
-        .map(|(name, _)| name)
-        .collect()
+/// Метки обработки на полосе пульта: что включено в канале. Де-эссер (DS) — сразу за EQ: на Ui24R он
+/// открывается оттуда же.
+pub fn flags(hpf: f64, eq: bool, comp: bool, gate: bool, deesser: bool) -> Vec<&'static str> {
+    [
+        ("HPF", hpf > 0.0),
+        ("EQ", eq),
+        ("DS", deesser),
+        ("COMP", comp),
+        ("GATE", gate),
+    ]
+    .into_iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| name)
+    .collect()
 }
 
-/// Цвет метки COMP, когда компрессор сейчас сжимает.
+/// Цвет метки COMP, когда компрессор сейчас сжимает, и DS, когда убавляет де-эссер.
 pub fn squeezing() -> Color32 {
     theme::warning()
 }
@@ -2473,6 +2881,35 @@ mod tests {
         assert_eq!((all.len(), stages.cuts().len()), (2, 1));
         let sum = level(&[stages.hpf.unwrap()], 300.0) + level(&[bell], 300.0);
         assert!((level(&all, 300.0) - sum).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_deesser_cuts_a_wide_band() {
+        let (hz, q) = (9500.0, 0.15);
+        let at = |left: f64, f: f64| level(&[(notch(hz, q, left).unwrap(), 1)], f);
+        for left in [0.9, 0.5, 0.25] {
+            assert!((at(left, hz) - 20.0 * left.log10()).abs() < 1e-6, "{left}");
+        }
+        // так полосу убавляет настоящий пульт: и вдвое, и впятеро ниже середины ещё заметно
+        for (f, db) in [(3000.0, -4.4), (2000.0, -3.2), (1000.0, -1.3), (500.0, -0.4)] {
+            assert!((at(0.5, f) - db).abs() < 0.06, "{f} Гц: {}", at(0.5, f));
+        }
+        // звук минус доля его полосы: ширина полосы от глубины не зависит
+        let w = 2.0 * PI * hz / SR;
+        let alpha = w * (2.0 * PI - w) / (q * (4.0 * PI - w));
+        for left in [0.75, 0.1] {
+            let n = 1.0 / (1.0 + alpha);
+            let (b1, a2) = (-2.0 * w.cos() * n, (1.0 - alpha) * n);
+            let want = Coef([(1.0 + alpha * left) * n, b1, (1.0 - alpha * left) * n, b1, a2]);
+            for f in [300.0, 4000.0, 15_000.0] {
+                assert!(
+                    (at(left, f) - level(&[(want, 1)], f)).abs() < 1e-6,
+                    "{left}: {f} Гц"
+                );
+            }
+        }
+        assert!(notch(hz, q, 1.0).is_none(), "ratio 1:1 — выреза нет");
+        assert!(at(0.0, hz) < -60.0, "∞:1 — в середине ничего не осталось");
     }
 
     #[test]
@@ -2554,7 +2991,8 @@ mod tests {
         assert_eq!(pan_text(0.0), "центр");
         assert_eq!(pan_text(-50.0), "L 50");
         assert_eq!(pan_text(30.0), "R 30");
-        assert_eq!(flags(80.0, true, false, true), ["HPF", "EQ", "GATE"]);
-        assert!(flags(0.0, false, false, false).is_empty());
+        assert_eq!(flags(80.0, true, false, true, false), ["HPF", "EQ", "GATE"]);
+        assert_eq!(flags(0.0, false, true, false, true), ["DS", "COMP"]);
+        assert!(flags(0.0, false, false, false, false).is_empty());
     }
 }

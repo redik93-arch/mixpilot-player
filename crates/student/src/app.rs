@@ -1880,11 +1880,9 @@ impl StudentApp {
     fn step_or_panel(&self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         if let Some(panel) = &self.channel_panel {
             let mirror = self.mirror.as_ref();
+            let strip = |n| mirror.and_then(|m| m.channels.iter().find(|c| c.index == n));
             let (gr, pre) = match panel.target {
-                channel::Target::Channel(n) => {
-                    let strip = mirror.and_then(|m| m.channels.iter().find(|c| c.index == n));
-                    (strip.map_or(0.0, |c| c.gr), strip.map(|c| c.pre))
-                }
+                channel::Target::Channel(n) => (strip(n).map_or(0.0, |c| c.gr), strip(n).map(|c| c.pre)),
                 channel::Target::Master => {
                     (mirror.map_or(0.0, |m| m.master.gr), mirror.map(|m| m.master.pre))
                 }
@@ -1893,6 +1891,7 @@ impl StudentApp {
             let live = channel::Live {
                 gr,
                 pre: pre.filter(|pre| *pre > -150.0),
+                deesser: panel.channel().and_then(strip).map_or(0.0, |c| c.deesser_gr),
                 fx: mirror.map_or(&[], |m| m.fx.as_slice()),
             };
             let step = steps::brief(session);

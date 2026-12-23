@@ -868,6 +868,65 @@ fn the_channel_panel() {
     test.click("EQ");
 }
 
+/// Вкладка «Де-эссер»: `units` — что в нём стоит, `cut` — на сколько он сейчас убавляет, дБ.
+fn deesser_tab(size: Vec2, scale: f32, units: &Value, cut: f64) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    for key in ["eq", "comp", "gate", "deesser"] {
+        mirror["channels"][0][key] = json!(true);
+    }
+    mirror["channels"][0]["deesserGr"] = json!(cut / 20.0);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test.click("Голос: панель канала");
+    let mut detail = tuned_channel();
+    detail["units"]["deesser"] = units.clone();
+    detail["raw"]["i.0.deesser.freq"] = json!(0.6);
+    detail["raw"]["i.0.deesser.threshold"] = json!(0.5);
+    detail["raw"]["i.0.deesser.ratio"] = json!(units["ratio"].as_f64().map_or(0.0, |ratio| 1.0 / ratio));
+    test.message(detail);
+    test.click("Де-эссер");
+    test.window.run_steps(4);
+    test
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_deesser() {
+    let units = json!({
+        "on": true, "hz": 7000, "threshold": -30, "ratio": 2.5, "q": 0.2, "range": [2500, 14_000],
+        "reset": [0.7, 0.4, 0.25],
+    });
+    let mut test = deesser_tab(Vec2::new(1280.0, 800.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55-де-эссер-ноутбук.png");
+    // указатель над ручкой: её числа и что с ней делать
+    let handle = test.window.get_by_label("Де-эссер на графике").rect().center();
+    test.window.hover_at(handle);
+    test.window.run_steps(4);
+    shoot(&mut test, "55б-де-эссер-ручка.png");
+    let mut test = deesser_tab(Vec2::new(1280.0, 720.0), 1.0, &units, 0.0);
+    shoot(&mut test, "55в-де-эссер-молчит.png");
+    let mut hard = units.clone();
+    hard["ratio"] = Value::Null;
+    let mut test = deesser_tab(Vec2::new(1920.0, 1080.0), 1.0, &hard, 11.0);
+    shoot(&mut test, "55г-де-эссер-1920.png");
+    let mut off = units.clone();
+    off["on"] = json!(false);
+    let mut test = deesser_tab(Vec2::new(1280.0, 800.0), 1.0, &off, 0.0);
+    shoot(&mut test, "55д-де-эссер-выключен.png");
+    // узкое окно: пять вкладок в ряд, ручки под экраном
+    let mut test = deesser_tab(Vec2::new(900.0, 800.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55е-де-эссер-узкое.png");
+    let mut test = deesser_tab(Vec2::new(900.0, 1100.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55ж-де-эссер-узкое-высокое.png");
+    // экран 1280×800 с масштабом 150 %: экран, метр и ручки — в один ряд
+    let mut test = deesser_tab(Vec2::new(853.0, 533.0), 1.5, &units, 4.5);
+    shoot(&mut test, "55з-де-эссер-150-процентов.png");
+}
+
 /// Панель канала, который уже настроили.
 fn tuned_panel(size: Vec2) -> Test {
     let mut test = window_sized(None, size, 1.0);
