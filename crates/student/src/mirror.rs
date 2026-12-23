@@ -53,6 +53,8 @@ pub struct Setup {
     pub gain_offset: f64,
     /// Программа присылает панель канала: щелчок по имени канала её открывает.
     pub panel: bool,
+    /// В панели канала есть де-эссер: он назван и в подсказке у имени канала.
+    pub deesser: bool,
     /// Программа присылает панели эффектов: щелчок по имени эффекта открывает его панель.
     pub fx_panel: bool,
     /// Программа присылает панель мастера: щелчок по «Мастер» её открывает.
@@ -560,7 +562,7 @@ fn strip_title(painter: &Painter, row: Rect, name: &str, color: Color32) {
 }
 
 /// Имя канала. Дома у новой программы — кнопка со стрелкой, как поле выбора: открывает панель
-/// канала (EQ, гейт, компрессор, посылы).
+/// канала (EQ, гейт, компрессор, де-эссер, посылы).
 fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
     let color = dim(theme::text(), ch.mute);
     if !(setup.control && setup.panel) {
@@ -568,7 +570,11 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
         return;
     }
     let target = Target::Channel(ch.index);
-    let hint = "EQ, гейт, компрессор и посылы на эффекты";
+    let hint = if setup.deesser {
+        "EQ, гейт, компрессор, де-эссер и посылы на эффекты"
+    } else {
+        "EQ, гейт, компрессор и посылы на эффекты"
+    };
     if panel_name(ui, row, target, name, color, setup, "панель канала", hint) {
         knobs.push(Knob::Open(target));
     }

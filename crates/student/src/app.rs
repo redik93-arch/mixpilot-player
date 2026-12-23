@@ -1405,6 +1405,7 @@ impl StudentApp {
             faders: control && self.status.as_ref().is_some_and(|s| s.mixer_set_db),
             gain_offset: if control { 24.0 } else { 0.0 },
             panel: control && self.status.as_ref().is_some_and(|s| s.mixer_detail),
+            deesser: control && self.status.as_ref().is_some_and(|s| s.mixer_deesser),
             fx_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_fx),
             master_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_master),
             open: self.channel_panel.as_ref().map(|p| p.target),

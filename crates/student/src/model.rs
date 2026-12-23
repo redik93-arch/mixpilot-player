@@ -79,6 +79,10 @@ pub struct Status {
     /// компрессор мастера. Есть, только когда мастер считает программа звука, которая это умеет.
     #[serde(deserialize_with = "or_default")]
     pub mixer_master: bool,
+    /// Де-эссер каналов слышен: его считает программа звука дома. У программы старше этого поля его
+    /// нет.
+    #[serde(deserialize_with = "or_default")]
+    pub mixer_deesser: bool,
     /// Вход через MChat (MixPilot 0.9.0 и новее): кто вошёл, кто входил раньше, идёт ли вход по
     /// коду. У программы старше поля нет, и ученик называет себя сам.
     pub account: Option<Account>,

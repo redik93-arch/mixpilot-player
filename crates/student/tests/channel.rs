@@ -463,6 +463,26 @@ fn a_sound_program_without_the_deesser_has_no_tab_for_it() {
 }
 
 #[test]
+fn the_hint_at_the_channel_name_says_what_is_inside() {
+    for (deesser, hint) in [
+        (true, "EQ, гейт, компрессор, де-эссер и посылы на эффекты"),
+        (false, "EQ, гейт, компрессор и посылы на эффекты"),
+    ] {
+        let mut test = at_home(true);
+        let status = status_with(json!({
+            "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true,
+            "mixerDeesser": deesser,
+        }));
+        test.message(json!({
+            "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mixer(),
+        }));
+        test.window.get_by_label("Голос: панель канала").hover();
+        test.window.run_steps(4);
+        assert!(test.shows(hint), "{hint}");
+    }
+}
+
+#[test]
 fn the_deesser_fits_every_window_without_scrolling() {
     for (size, scale) in [
         (Vec2::new(1920.0, 1080.0), 1.0),
