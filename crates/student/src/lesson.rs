@@ -16,7 +16,7 @@ use egui::{
     WidgetInfo,
 };
 use mixpilot_ui::icons::{self, Icon};
-use mixpilot_ui::theme;
+use mixpilot_ui::{os, theme};
 
 /// Промежуток между рядами экрана урока.
 pub(crate) const GAP: f32 = 12.0;
@@ -156,7 +156,7 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
         icon,
         color,
     );
-    response.on_hover_text(hint).clicked()
+    response.on_hover_text(os::keys(hint)).clicked()
 }
 
 /// Ряд транспорта: соседние шаги, старт и стоп, часы, полоса урока и «Закончить урок» — одной

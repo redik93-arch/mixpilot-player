@@ -25,6 +25,44 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Меню программы, «Завершить» и файлы из Finder (`mac`). Библиотеки уже в сборке: их берут wgpu и
+# окна выбора файла.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFBase",
+    "CFDate",
+    "CFString",
+    "CFURL",
+    "CFUserNotification",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSArray",
+    "NSEnumerator",
+    "NSNotification",
+    "NSObject",
+    "NSObjCRuntime",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSString",
+    "NSURL",
+] }
+
 # Тест `keyboard` открывает своё окно.
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

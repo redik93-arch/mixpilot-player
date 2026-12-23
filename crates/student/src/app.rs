@@ -415,6 +415,12 @@ impl StudentApp {
         self.starter = Some(Starter { after, start });
     }
 
+    /// Остальной MixPilot запускает только это окно, сразу и при каждом открытии (Mac). Работает ли он
+    /// уже и не от прежней ли версии, разбирается сам запуск.
+    pub fn start_now(&mut self, start: impl FnOnce() -> bool) {
+        self.starting = start();
+    }
+
     pub fn status(&self) -> Option<&Status> {
         self.status.as_ref()
     }

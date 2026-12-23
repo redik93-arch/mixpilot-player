@@ -20,6 +20,7 @@ use mixpilot_editor::studio::shell::{Screen, StudioApp};
 use mixpilot_editor::studio::single::Ask;
 use mixpilot_mchat::cloud::{Cloud, Timing};
 use mixpilot_mchat::{files, media, outbox, signin};
+use mixpilot_ui::os::Os;
 use serde_json::{json, Value};
 use site::{Answer, Asked, Site};
 use std::cell::RefCell;
@@ -254,6 +255,15 @@ impl World {
         self.dir.join("data")
     }
 
+    /// Папка данных MixPilot: здесь её искала бы Studio в этой системе.
+    pub fn mixpilot(&self) -> PathBuf {
+        let programs = match Os::HERE {
+            Os::MacOs => self.dir.join("Library").join("Application Support"),
+            _ => self.dir.join("ProgramData"),
+        };
+        programs.join("MixPilot")
+    }
+
     /// Папка копий несохранённых проектов.
     pub fn copies(&self) -> PathBuf {
         self.dir.join("copies")
@@ -273,6 +283,7 @@ impl World {
                 "MIXPILOT_STUDIO_UPDATE_URL" => format!("{}/downloads/latest.json", self.site.url),
                 "MIXPILOT_STUDIO_MEDIA_URL" => format!("{}/media/", self.site.url),
                 "ProgramData" => self.dir.join("ProgramData").display().to_string(),
+                "HOME" => self.dir.display().to_string(),
                 _ => return None,
             })
         };

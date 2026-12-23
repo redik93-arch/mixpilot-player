@@ -1,6 +1,7 @@
 //! Команды редактора: у каждой одно название и одни клавиши и в меню, и на панели, и в подсказке.
 
 use egui::{Key, KeyboardShortcut, Modifiers};
+use mixpilot_ui::os;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
@@ -257,7 +258,7 @@ impl Command {
         }
     }
 
-    /// Клавиши словами, как они пишутся в меню: «Ctrl+Shift+Z», «Пробел».
+    /// Клавиши словами, как они пишутся в меню: «Ctrl+Shift+Z», «Пробел», а на Mac — «⌘+Shift+Z».
     pub fn shortcut_text(self) -> Option<String> {
         let shortcut = self.shortcuts().first()?;
         let mut text = String::new();
@@ -277,7 +278,7 @@ impl Command {
             Key::Num0 => "0",
             other => other.name(),
         });
-        Some(text)
+        Some(os::keys(&text).into_owned())
     }
 
     /// Команда повторяется, пока её клавишу держат: так листают масштаб и отмену. Остальные

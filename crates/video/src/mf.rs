@@ -8,7 +8,7 @@
 //! без видео.
 
 use crate::yuv::{self, Matrix, Planes};
-use crate::{fit, Frame, Source};
+use crate::{fit, rgba_from_bgra, Frame, Source};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::{s, w, Interface, GUID, HRESULT, HSTRING, PCSTR, PCWSTR};
@@ -407,12 +407,7 @@ unsafe fn convert(scan0: *const u8, pitch: i32, length: usize, layout: &Layout) 
                         w * 4,
                     )
                 };
-                for (dst, src) in out.chunks_exact_mut(4).zip(line.chunks_exact(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 255;
-                }
+                rgba_from_bgra(out, line);
             }
             Ok(rgba)
         }

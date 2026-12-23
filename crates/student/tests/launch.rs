@@ -183,6 +183,24 @@ fn a_window_started_alone_starts_mixpilot_once() {
     assert!(test.shows("Начать урок"));
 }
 
+/// На Mac остальное запускает само окно: сразу, не ожидая, найдётся ли программа.
+#[test]
+fn a_mac_window_starts_mixpilot_itself() {
+    let started = Rc::new(Cell::new(0));
+    let count = started.clone();
+    let mut test = window_with(move |app| {
+        app.start_now(|| {
+            count.set(count.get() + 1);
+            true
+        })
+    });
+    assert_eq!(started.get(), 1);
+    assert!(test.shows("Запускаю программу MixPilot…"));
+    test.hello(status_with(json!({ "windows": 1 })), Value::Null, Value::Null);
+    assert!(test.shows("Начать урок"));
+    assert_eq!(started.get(), 1);
+}
+
 #[test]
 fn a_window_that_finds_mixpilot_starts_nothing() {
     let started = Rc::new(Cell::new(0));

@@ -10,7 +10,7 @@ use crate::link::Issue;
 use crate::model::{IssueDraft, IssueState, Outbox};
 use crate::screens::{muted, primary, small, tinted, Part};
 use egui::{Label, RichText, Ui};
-use mixpilot_ui::theme;
+use mixpilot_ui::{os, theme};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -222,7 +222,10 @@ fn write(ui: &mut Ui, dialog: &mut Dialog) {
     ui.label(RichText::new("Что уйдёт вместе с текстом").font(theme::strong(14.0)));
     small(
         ui,
-        "Сведения о программе: версия, режим, Windows, состояние пульта, плеера и связи.",
+        format!(
+            "Сведения о программе: версия, режим, {}, состояние пульта, плеера и связи.",
+            os::NAME
+        ),
     );
     match &dialog.draft {
         None => {

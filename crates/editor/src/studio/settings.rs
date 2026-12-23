@@ -14,7 +14,8 @@
 //! | `teacherPin` | `MIXPILOT_TEACHER_PIN` | PIN преподавателя |
 //! | `sendJournal` | | галочка установщика: отправлять ли журнал работы |
 //!
-//! Папку данных называет `MIXPILOT_STUDIO_DATA`, без неё это `%LOCALAPPDATA%\MixPilot Studio`.
+//! Папку данных называет `MIXPILOT_STUDIO_DATA`, без неё это `%LOCALAPPDATA%\MixPilot Studio`, а на Mac
+//! `~/Library/Application Support/MixPilot Studio`.
 //!
 //! Рядом с установленной программой лежит `release.json` с версией выпуска: выпуск бывает и без
 //! новой сборки программы, когда поменялись только уроки.
@@ -24,11 +25,17 @@ use mixpilot_editor_lesson::data;
 use mixpilot_mchat::cloud;
 use mixpilot_mchat::scrub::{Folder, Keep};
 use mixpilot_mchat::{files, media, update};
+use mixpilot_ui::os::Os;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const SITE: &str = "https://mchat-ai.com";
-const UPDATES: &str = "https://mchat-ai.com/downloads/mixpilot-studio/latest.json";
+/// Где написано, какая версия последняя. У Mac свой файл: выпуски могут выходить не в один день.
+const UPDATES: &str = if cfg!(target_os = "macos") {
+    "https://mchat-ai.com/downloads/mixpilot-studio/latest-mac.json"
+} else {
+    "https://mchat-ai.com/downloads/mixpilot-studio/latest.json"
+};
 const STORAGE: &str = "https://s3.regru.cloud/mixpilot-media/";
 /// Как называется папка данных.
 const FOLDER: &str = "MixPilot Studio";
@@ -75,28 +82,35 @@ pub struct Settings {
 }
 
 /// Папка данных Studio на этом компьютере.
-fn data_dir(env: Env) -> Result<PathBuf, String> {
+fn data_dir(os: Os, env: Env) -> Result<PathBuf, String> {
     let named = |name: &str| env(name).filter(|value| !value.trim().is_empty());
     if let Some(dir) = named("MIXPILOT_STUDIO_DATA") {
         let dir = PathBuf::from(dir.trim());
         return Ok(std::path::absolute(&dir).unwrap_or(dir));
     }
-    if cfg!(windows) {
-        return named("LOCALAPPDATA")
-            .map(|dir| Path::new(&dir).join(FOLDER))
-            .ok_or_else(|| "Windows не назвал папку данных пользователя (LOCALAPPDATA).".to_string());
+    let no_home = || "Не названа домашняя папка пользователя (HOME).".to_string();
+    match os {
+        Os::Windows => os
+            .user_data(env)
+            .map(|dir| dir.join(FOLDER))
+            .ok_or_else(|| "Windows не назвал папку данных пользователя (LOCALAPPDATA).".to_string()),
+        Os::MacOs => os.user_data(env).map(|dir| dir.join(FOLDER)).ok_or_else(no_home),
+        Os::Unix => named("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| named("HOME").map(|home| Path::new(&home).join(".local").join("share")))
+            .map(|dir| dir.join("mixpilot-studio"))
+            .ok_or_else(no_home),
     }
-    let base = named("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| named("HOME").map(|home| Path::new(&home).join(".local").join("share")));
-    base.map(|dir| dir.join("mixpilot-studio"))
-        .ok_or_else(|| "Не названа домашняя папка пользователя (HOME).".to_string())
 }
 
 /// Папка данных MixPilot, если он стоит на этом компьютере: у него те же записи и тот же PIN.
-fn neighbour(env: Env) -> Option<PathBuf> {
+fn neighbour(os: Os, env: Env) -> Option<PathBuf> {
+    let usual = || match os {
+        Os::MacOs => os.user_data(env),
+        _ => env("ProgramData").map(PathBuf::from),
+    };
     data::find_data_root(None, env, None)
-        .or_else(|| env("ProgramData").map(|dir| Path::new(&dir).join("MixPilot")))
+        .or_else(|| Some(usual()?.join("MixPilot")))
         .filter(|dir| dir.is_dir())
 }
 
@@ -130,7 +144,7 @@ fn words(config: &Value, key: &str) -> Result<Option<String>, String> {
 impl Settings {
     /// Прочитать настройки. `program` — папка программы, `version` — версия её сборки.
     pub fn read(env: Env, program: Option<&Path>, version: &str) -> Result<Settings, String> {
-        let data = data_dir(env)?;
+        let data = data_dir(Os::HERE, env)?;
         let raw = config(&data)?;
         let address = |key: &str, name: &str, usual: &str| -> Result<Option<String>, String> {
             let from_file = words(&raw, key)?;
@@ -164,7 +178,7 @@ impl Settings {
         let mut recordings_also = Vec::new();
         let mut teacher_pin = own.teacher_pin;
         let mut earlier = None;
-        if let Some(mixpilot) = neighbour(env) {
+        if let Some(mixpilot) = neighbour(Os::HERE, env) {
             let students = match config(&mixpilot).and_then(|raw| {
                 let config = data::read_config(&mixpilot, env)?;
                 Ok((words(&raw, "materialsDir")?, config))
@@ -276,10 +290,12 @@ mod tests {
         let settings = read(&vars, &program).unwrap();
         assert_eq!(settings.data, dir.join("data"));
         assert_eq!(settings.site.as_deref(), Some("https://mchat-ai.com"));
-        assert_eq!(
-            settings.updates.as_deref(),
-            Some("https://mchat-ai.com/downloads/mixpilot-studio/latest.json")
-        );
+        let latest = if cfg!(target_os = "macos") {
+            "https://mchat-ai.com/downloads/mixpilot-studio/latest-mac.json"
+        } else {
+            "https://mchat-ai.com/downloads/mixpilot-studio/latest.json"
+        };
+        assert_eq!(settings.updates.as_deref(), Some(latest));
         assert_eq!(
             settings.storage.as_deref(),
             Some("https://s3.regru.cloud/mixpilot-media/")
@@ -290,6 +306,42 @@ mod tests {
         assert_eq!(settings.recordings_also, Vec::<PathBuf>::new());
         assert_eq!((settings.teacher_pin, settings.send_journal), (None, None));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_system_has_its_own_data_folder() {
+        let env = |name: &str| match name {
+            "LOCALAPPDATA" => Some("L".to_string()),
+            "HOME" => Some("/h".to_string()),
+            _ => None,
+        };
+        let dir = |os| data_dir(os, &env).unwrap();
+        assert_eq!(dir(Os::Windows), Path::new("L").join("MixPilot Studio"));
+        assert_eq!(
+            dir(Os::MacOs),
+            Path::new("/h/Library/Application Support/MixPilot Studio")
+        );
+        assert_eq!(dir(Os::Unix), Path::new("/h/.local/share/mixpilot-studio"));
+        for (os, name) in [
+            (Os::Windows, "LOCALAPPDATA"),
+            (Os::MacOs, "HOME"),
+            (Os::Unix, "HOME"),
+        ] {
+            let why = data_dir(os, &|_| None).unwrap_err();
+            assert!(why.contains(name), "{why}");
+        }
+    }
+
+    #[test]
+    fn mixpilot_on_a_mac_is_found_next_door() {
+        let (home, _) = place("neighbour-mac");
+        let env = |name: &str| (name == "HOME").then(|| home.to_string_lossy().into_owned());
+        assert_eq!(neighbour(Os::MacOs, &env), None, "MixPilot не стоит");
+        let mixpilot = home.join("Library/Application Support/MixPilot");
+        std::fs::create_dir_all(&mixpilot).unwrap();
+        assert_eq!(neighbour(Os::MacOs, &env), Some(mixpilot));
+        assert_eq!(neighbour(Os::Windows, &env), None);
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -351,12 +403,18 @@ mod tests {
     #[test]
     fn a_neighbouring_mixpilot_shares_its_recordings_and_pin() {
         let (dir, mut vars) = place("neighbour");
-        let mixpilot = dir.join("ProgramData").join("MixPilot");
+        // где MixPilot держит свои данные в этой системе
+        let (variable, folder, programs) = match Os::HERE {
+            Os::MacOs => (
+                "HOME",
+                dir.clone(),
+                dir.join("Library").join("Application Support"),
+            ),
+            _ => ("ProgramData", dir.join("ProgramData"), dir.join("ProgramData")),
+        };
+        let mixpilot = programs.join("MixPilot");
         std::fs::create_dir_all(&mixpilot).unwrap();
-        vars.insert(
-            "ProgramData".into(),
-            dir.join("ProgramData").to_string_lossy().into_owned(),
-        );
+        vars.insert(variable.into(), folder.to_string_lossy().into_owned());
         // настроек у MixPilot нет: записи в его обычной папке, PIN не задан
         let settings = read(&vars, &dir).unwrap();
         assert_eq!(settings.recordings_also, vec![mixpilot.join("Материалы")]);

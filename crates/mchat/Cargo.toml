@@ -29,6 +29,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Случайные байты для номеров. Уже есть в сборке: их берёт egui.
 getrandom = "0.4"
 
+[target.'cfg(unix)'.dependencies]
+# Место на диске, а на Mac и имя компьютера, память, версия системы.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Имя компьютера, память, место на диске, название Windows из реестра, рабочий стол.
 windows-sys = { version = "0.61", features = [

@@ -8,6 +8,7 @@ use crate::link::Call;
 use crate::model::Update;
 use crate::screens::{muted, primary, tinted};
 use egui::{Button, Label, RichText, Ui};
+use mixpilot_ui::os::Os;
 use mixpilot_ui::theme;
 
 /// Что окно знает об обновлении сверх того, что говорит программа.
@@ -127,10 +128,16 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                 ui.add(Label::new(notes).wrap());
             }
             ui.add_space(8.0);
+            let install = match Os::HERE {
+                Os::MacOs => "Обновление скачается и установится само.",
+                _ => "Обновление скачается и установится само, Windows один раз спросит разрешение.",
+            };
             muted(
                 ui,
-                "Обновление скачается и установится само, Windows один раз спросит разрешение. Настройки, отчёты \
-                 учеников и записи останутся на месте. MixPilot закроется на минуту и откроется снова.",
+                format!(
+                    "{install} Настройки, отчёты учеников и записи останутся на месте. MixPilot закроется на минуту \
+                     и откроется снова."
+                ),
             );
             if lesson {
                 tinted(

@@ -1,7 +1,8 @@
 //! Видео урока для окон MixPilot. Видео в уроке ничего не решает само: оно идёт за часами плеера,
 //! как `<video>` на странице ученика, — показывает кадр, который должен быть на экране сейчас.
 //!
-//! Кадры даёт [`Source`]: в Windows это Media Foundation ([`open`]), в тестах — сам тест.
+//! Кадры даёт [`Source`]: в Windows это Media Foundation, на Mac — AVFoundation ([`open`]), в тестах —
+//! сам тест.
 //! [`Player`] держит источник в своём потоке, расшифровывает кадры чуть впереди часов и
 //! перематывает источник, когда часы прыгнули.
 
@@ -9,6 +10,8 @@ pub mod mp4;
 mod player;
 pub mod yuv;
 
+#[cfg(target_os = "macos")]
+mod av;
 #[cfg(windows)]
 mod mf;
 
@@ -46,18 +49,33 @@ pub trait Source {
 /// Самый большой кадр, который нужен окну: крупнее кадр уменьшает декодер, а не окно.
 pub const LARGEST: (u32, u32) = (1280, 720);
 
-/// Открыть видео по адресу (файл или `http://`) системным декодером. `timeline` — время кадров
-/// по заголовку MP4 ([`mp4::timeline`]): по нему время кадров выравнивается с браузером.
-#[cfg(windows)]
+/// Системный декодер читает видео только из файла на этом компьютере, а не по адресу `http://`.
+pub const FILES_ONLY: bool = cfg!(target_os = "macos");
+
+/// Открыть видео системным декодером: файл или, где можно ([`FILES_ONLY`]), адрес `http://`.
+/// `timeline` — время кадров по заголовку MP4 ([`mp4::timeline`]): по нему время кадров
+/// выравнивается с браузером.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn open(url: &str, timeline: Option<mp4::Timeline>) -> Result<Box<dyn Source>, String> {
-    let source = Box::new(mf::MfSource::open(url, LARGEST)?);
-    Ok(Box::new(Aligned::new(source, timeline)?))
+    #[cfg(windows)]
+    let source = mf::MfSource::open(url, LARGEST)?;
+    #[cfg(target_os = "macos")]
+    let source = av::AvSource::open(url, LARGEST)?;
+    Ok(Box::new(Aligned::new(Box::new(source), timeline)?))
 }
 
-/// Открыть видео по адресу: системный декодер есть только в Windows.
-#[cfg(not(windows))]
+/// Открыть видео: на остальных системах своего декодера нет.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open(_url: &str, _timeline: Option<mp4::Timeline>) -> Result<Box<dyn Source>, String> {
-    Err("видео в окне показывает только Windows".into())
+    Err("видео в окне показывают только Windows и macOS".into())
+}
+
+/// Строка точек, как её отдаёт системный декодер (BGRA), — в RGBA. Прозрачности у видео нет.
+#[cfg(any(windows, target_os = "macos"))]
+fn rgba_from_bgra(rgba: &mut [u8], bgra: &[u8]) {
+    for (to, from) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+        to.copy_from_slice(&[from[2], from[1], from[0], 255]);
+    }
 }
 
 /// Источник, у которого время кадров — как у браузера: если декодер не сдвинул кадры по списку

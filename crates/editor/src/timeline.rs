@@ -27,6 +27,7 @@ use mixpilot_editor_core::{
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use mixpilot_editor_lesson::Anchor;
+use mixpilot_ui::os;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -182,16 +183,21 @@ pub struct Timeline {
 struct WheelGain {
     /// Элементы и их громкость до того, как колесо тронули.
     items: Vec<(ItemId, f32)>,
-    /// На сколько децибел колесо повернуло громкость.
+    /// На сколько децибел колесо повернуло громкость, точно: трекпад крутит её мелкими долями.
     turned: f32,
     /// Когда колесо повернули в последний раз, секунды часов окна.
     last: f64,
 }
 
 impl WheelGain {
+    /// На сколько громкость меняется: до десятой децибела.
+    fn by(&self) -> f32 {
+        (self.turned * 10.0).round() / 10.0
+    }
+
     /// Громкость элемента, которая была `from`, после поворота.
     fn gain(&self, from: f32) -> f32 {
-        (from + self.turned).clamp(*GAIN_RANGE.start(), *GAIN_RANGE.end())
+        (from + self.by()).clamp(*GAIN_RANGE.start(), *GAIN_RANGE.end())
     }
 
     /// Действие, которое запишет поворот: у одного элемента — его громкость, у нескольких —
@@ -217,11 +223,11 @@ impl WheelGain {
 
     /// Подпись у указателя.
     fn readout(&self) -> String {
-        let by = format!("{:.1}", self.turned.abs()).replace('.', ",");
+        let by = format!("{:.1}", self.by().abs()).replace('.', ",");
         match self.items[..] {
             [(_, from)] => format!("Громкость элемента: {} дБ", db_text(self.gain(from))),
-            _ if self.turned > 0.0 => format!("Выделенные элементы громче на {by} дБ"),
-            _ if self.turned < 0.0 => format!("Выделенные элементы тише на {by} дБ"),
+            _ if self.by() > 0.0 => format!("Выделенные элементы громче на {by} дБ"),
+            _ if self.by() < 0.0 => format!("Выделенные элементы тише на {by} дБ"),
             _ => "Громкость выделенных элементов прежняя".into(),
         }
     }
@@ -1503,11 +1509,16 @@ impl Timeline {
                 i.key_pressed(Key::Escape),
             )
         });
-        // щелчки колеса этого кадра, как они пришли, без сглаживания: громкость меняется сразу
+        // щелчки колеса этого кадра, как они пришли, без сглаживания: громкость меняется сразу. Пальцы
+        // с трекпада Mac уже подняли, а лента ещё катится по инерции — громкость за ней не идёт
         let notches: f32 = ui.input(|i| {
             i.events
                 .iter()
                 .map(|event| match event {
+                    egui::Event::MouseWheel {
+                        source: egui::MouseWheelSource::Momentum,
+                        ..
+                    } => 0.0,
                     egui::Event::MouseWheel { unit, delta, .. } => match unit {
                         egui::MouseWheelUnit::Point => (delta.x + delta.y) / line,
                         _ => delta.x + delta.y,
@@ -1610,7 +1621,7 @@ impl Timeline {
             turned: 0.0,
             last: now,
         });
-        wheel.turned = ((wheel.turned + notches * WHEEL_GAIN_STEP) * 10.0).round() / 10.0;
+        wheel.turned += notches * WHEEL_GAIN_STEP;
         wheel.last = now;
         editor.preview(&wheel.action());
         // колесо встанет, и громкость запишется, даже если мышь больше не тронут
@@ -2271,7 +2282,9 @@ impl Timeline {
                 .layout(Layout::top_down(Align::Min)),
         );
         let hint = "Новая пустая дорожка (Ctrl+T). Двойной щелчок по пустому месту под дорожками — тоже";
-        let button = child.add(Button::new("+ Новая дорожка")).on_hover_text(hint);
+        let button = child
+            .add(Button::new("+ Новая дорожка"))
+            .on_hover_text(os::keys(hint));
         anchor::mark_in(&child, Anchor::NewTrack, button.rect);
         if button.clicked() {
             editor.add_track(true);
@@ -3747,7 +3760,7 @@ impl Timeline {
             ui.close();
         }
         if ui
-            .add(Button::new("Переименовать элемент…").shortcut_text("F2"))
+            .add(Button::new("Переименовать элемент…").shortcut_text(os::keys("F2")))
             .clicked()
         {
             editor.click_item(id, false);

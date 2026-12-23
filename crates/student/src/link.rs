@@ -355,7 +355,12 @@ impl Server for Remote {
         Arc::new(move |path: &str| {
             // заголовок не прочитался — время кадров берём, как его даёт декодер
             let timeline = video_timeline(&address, path).ok().flatten();
-            mixpilot_video::open(&address.url(path), timeline)
+            let place = if mixpilot_video::FILES_ONLY {
+                http::file_of(&address, path).map_err(|e| e.to_string())?
+            } else {
+                address.url(path)
+            };
+            mixpilot_video::open(&place, timeline)
         })
     }
 
@@ -375,8 +380,11 @@ pub fn video_timeline(address: &Address, path: &str) -> io::Result<Option<Timeli
 }
 
 /// Слова для человека, когда программы нет: соединение с ней не открывается.
-pub const GONE: &str =
-    "нет связи с программой MixPilot — она остановилась. Запусти MixPilot с ярлыка ещё раз";
+pub const GONE: &str = if cfg!(target_os = "macos") {
+    "нет связи с программой MixPilot — она остановилась. Закрой MixPilot и открой ещё раз"
+} else {
+    "нет связи с программой MixPilot — она остановилась. Запусти MixPilot с ярлыка ещё раз"
+};
 
 /// Слова для человека, когда программа приняла запрос, но не ответила за отведённое время: она
 /// работает и занята долгим делом. Сказать тут «остановилась» — неправда: так окно пугало посреди

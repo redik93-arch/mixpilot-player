@@ -19,8 +19,8 @@ use crate::model::{
 };
 use crate::steps;
 use egui::{
-    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Pos2, Rect, Response, RichText, Role,
-    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelSource, MouseWheelUnit, Pos2, Rect, Response,
+    RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
 use mixpilot_ui::{knob, theme};
@@ -602,12 +602,17 @@ fn hold(ui: &Ui, id: Id, value: f64, seconds: f64) {
         .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
 }
 
-/// Сколько шагов прошло колесо мыши в этом кадре: от себя — плюс.
+/// Сколько шагов прошло колесо мыши в этом кадре: от себя — плюс. Инерция трекпада Mac, когда пальцы
+/// уже подняли, ручку не крутит.
 pub(crate) fn wheel_steps(ui: &Ui) -> f64 {
     ui.input(|i| {
         i.events
             .iter()
             .map(|event| match event {
+                Event::MouseWheel {
+                    source: MouseWheelSource::Momentum,
+                    ..
+                } => 0.0,
                 Event::MouseWheel { unit, delta, .. } => match unit {
                     MouseWheelUnit::Point => f64::from(delta.y) / 40.0,
                     MouseWheelUnit::Line => f64::from(delta.y),

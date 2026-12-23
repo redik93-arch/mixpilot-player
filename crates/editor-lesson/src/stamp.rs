@@ -204,10 +204,27 @@ pub fn local_now() -> Civil {
     }
 }
 
-/// Вне Windows часовой пояс не спрашиваем: время всемирное.
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn local_now() -> Civil {
-    Civil::from_unix_ms(now_ms())
+    let now = now_ms();
+    let seconds = now.div_euclid(1000) as libc::time_t;
+    // SAFETY: система разбирает переданное ей число и заполняет структуру, на которую дали указатель.
+    let time = unsafe {
+        let mut time: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut time).is_null() {
+            return Civil::from_unix_ms(now);
+        }
+        time
+    };
+    Civil {
+        year: i64::from(time.tm_year) + 1900,
+        month: time.tm_mon as u32 + 1,
+        day: time.tm_mday as u32,
+        hour: time.tm_hour as u32,
+        minute: time.tm_min as u32,
+        second: time.tm_sec as u32,
+        millis: now.rem_euclid(1000) as u32,
+    }
 }
 
 /// Номер из шестнадцати случайных байтов, записанный как UUID версии 4:

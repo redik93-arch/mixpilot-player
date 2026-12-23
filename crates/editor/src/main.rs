@@ -12,6 +12,9 @@
 //!   установщика;
 //! * `mixpilot-editor --smoke` — проверка сборки: окно само проходит короткий сценарий и
 //!   закрывается, итог уходит в стандартный вывод и в код завершения.
+//!
+//! На Mac проект из Finder и урок из MixPilot приходят не ключами, а сообщением системы: их слушает
+//! [`mixpilot_ui::mac`].
 
 // У готовой сборки под Windows нет чёрного окна консоли.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -31,8 +34,10 @@ use mixpilot_editor_audio::Player;
 use mixpilot_editor_lesson::session::Regime;
 use mixpilot_mchat::cloud::Cloud;
 use mixpilot_mchat::journal::Journal;
+use mixpilot_ui::mac;
+use mixpilot_ui::os::{self, Os};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -65,6 +70,9 @@ MixPilot Studio — монтаж записей и уроки по нему
 const LESSON_KEYS: [&str; 5] = ["--lesson", "--regime", "--data", "--students", "--student"];
 
 fn main() -> ExitCode {
+    if Os::HERE == Os::MacOs {
+        os::mac_keyboard();
+    }
     let mut paths = Vec::new();
     let mut smoke = false;
     let mut from_setup = false;
@@ -167,9 +175,9 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// Папка, где лежит программа.
+/// Папка с файлами программы: уроки и версия выпуска.
 fn program_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+    os::program_files(&std::env::current_exe().ok()?)
 }
 
 /// Размер окна, если его уменьшить: ленте рядом с панелью урока нужно место.
@@ -184,8 +192,13 @@ fn options(maximized: bool) -> eframe::NativeOptions {
         .with_min_inner_size([820.0, 420.0])
         .with_maximized(maximized)
         .with_drag_and_drop(true);
-    // значок окна, панели задач и Alt+Tab — тот же, что у файла программы
-    if let Some(icon) = mixpilot_editor::icon::window_icon() {
+    // значок окна, панели задач и Alt+Tab — тот же, что у файла программы. На Mac его даёт сама
+    // программа (`.app`), а пустой значит «не менять»
+    let icon = match Os::HERE {
+        Os::MacOs => Some(egui::IconData::default()),
+        _ => mixpilot_editor::icon::window_icon(),
+    };
+    if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));
     }
     eframe::NativeOptions {
@@ -196,16 +209,21 @@ fn options(maximized: bool) -> eframe::NativeOptions {
 
 /// Почему окно могло не открыться, словами для человека.
 fn window_error(error: eframe::Error) -> String {
-    format!(
-        "Окно MixPilot Studio не открылось: {error}.\n\nПрограмме нужна графика DirectX 12 или Vulkan. \
-         Обновите драйвер видеокарты и откройте Studio ещё раз."
-    )
+    let advice = match Os::HERE {
+        Os::MacOs => "Перезагрузите Mac и откройте Studio ещё раз.",
+        _ => {
+            "Программе нужна графика DirectX 12 или Vulkan. Обновите драйвер видеокарты и откройте Studio ещё \
+             раз."
+        }
+    };
+    format!("Окно MixPilot Studio не открылось: {error}.\n\n{advice}")
 }
 
 /// Окно редактора со звуком, автосохранением и видом, которые человек выбрал в прошлый раз.
 fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
     // имя дорожки набирают в окне: без фокуса клавиатуры Windows пищала бы на каждую букву
     mixpilot_ui::keyboard::hold(cc);
+    mac::menu(TITLE);
     let dialogs = Box::new(SystemDialogs::new(cc));
     let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
     // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
@@ -247,6 +265,11 @@ fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>) -> Result<(), String>
         .map_err(|why| format!("MixPilot Studio не запустилась: {why}."))?;
     let _ = JOURNAL.set(cloud.journal());
     let asks = place.watch(wake);
+    // проект из Finder и урок из MixPilot на Mac — такая же просьба, как у второго запуска
+    let folder = data.clone();
+    mac::listen(move |opened| {
+        let _ = single::ask(&folder, &Ask::from(opened));
+    });
     let updating = Arc::new(AtomicBool::new(false));
     let (link, leaving) = (cloud.clone(), updating.clone());
     let shown = eframe::run_native(
@@ -278,6 +301,7 @@ fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>) -> Result<(), String>
 
 /// Один урок, без входа и начального экрана.
 fn run_lesson(paths: Vec<PathBuf>, setup: LessonSetup) -> Result<(), String> {
+    mac::listen(|_| {});
     eframe::run_native(
         "mixpilot-editor",
         options(true),
@@ -403,8 +427,13 @@ fn message(kind: Message, text: &str) {
         .show();
 }
 
-/// Окна с сообщением вне Windows нет. Ошибка уже ушла в стандартный вывод ошибок.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn message(_kind: Message, text: &str) {
+    mac::alert(TITLE, text);
+}
+
+/// Окна с сообщением на других системах нет. Ошибка уже ушла в стандартный вывод ошибок.
+#[cfg(not(any(windows, target_os = "macos")))]
 fn message(kind: Message, text: &str) {
     if let Message::Note = kind {
         println!("{text}");

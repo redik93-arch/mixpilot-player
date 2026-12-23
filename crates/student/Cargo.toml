@@ -47,8 +47,8 @@ mixpilot-editor-audio = { path = "../editor-audio" }
 # программа MixPilot.
 mixpilot-rf = { path = "../rf" }
 
-[target.'cfg(windows)'.dependencies]
-# Звук тренажёра «Радиосистемы» — в устройство вывода, выбранное в Windows.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Звук тренажёра «Радиосистемы» — в устройство вывода, выбранное в системе.
 cpal = { workspace = true }
 
 [build-dependencies]

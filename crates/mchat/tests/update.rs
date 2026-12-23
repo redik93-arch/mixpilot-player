@@ -117,7 +117,12 @@ async fn a_new_version_is_downloaded_checked_and_started() {
         .unwrap();
     let (exe, log) = started.borrow_mut().take().unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), SETUP);
-    assert_eq!(exe.file_name().unwrap(), "MixPilot-Studio-Setup-0.3.0.exe");
+    let name = if cfg!(target_os = "macos") {
+        "MixPilot-Studio-0.3.0.dmg"
+    } else {
+        "MixPilot-Studio-Setup-0.3.0.exe"
+    };
+    assert_eq!(exe.file_name().unwrap(), name);
     assert_eq!(log, t.dir.join("update").join(INSTALL_LOG));
     assert_eq!(t.updater.view().phase, Phase::Installing);
     assert_eq!(

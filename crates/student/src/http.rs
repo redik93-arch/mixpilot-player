@@ -84,10 +84,10 @@ pub fn get(address: &Address, path: &str) -> io::Result<Response> {
     )
 }
 
-/// Кусок файла: `len` байт с `offset`. Возвращает байты и длину всего файла.
-pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Result<(Vec<u8>, u64)> {
+/// Попросить кусок файла: `len` байт с `offset`.
+fn ask_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Result<Response> {
     let last = offset + len.max(1) - 1;
-    let response = exchange(
+    exchange(
         address,
         &format!(
             "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: */*\r\nRange: bytes={offset}-{last}\r\n\
@@ -95,7 +95,43 @@ pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Re
             address.host, address.port
         ),
         &[],
-    )?;
+    )
+}
+
+/// Где на этом компьютере лежит файл, который программа отдаёт по адресу `path`. Окну на этом же
+/// компьютере она называет его в заголовке `X-MixPilot-File`, записанным как в адресе: `%D0%9C…`.
+pub fn file_of(address: &Address, path: &str) -> io::Result<String> {
+    let response = ask_range(address, path, 0, 1)?;
+    if !response.ok() {
+        return Err(bad(&response.error()));
+    }
+    response
+        .header("x-mixpilot-file")
+        .and_then(unescape)
+        .ok_or_else(|| bad("программа MixPilot не сказала, где лежит файл"))
+}
+
+/// Текст из записи `%D0%9C…`; `None` — запись оборвана или это не UTF-8.
+fn unescape(text: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((first, after)) = rest.split_first() {
+        rest = after;
+        if *first != b'%' {
+            bytes.push(*first);
+            continue;
+        }
+        let (digits, after) = rest.split_at_checked(2)?;
+        let digit = |at: usize| char::from(digits[at]).to_digit(16);
+        bytes.push((digit(0)? * 16 + digit(1)?) as u8);
+        rest = after;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Кусок файла: `len` байт с `offset`. Возвращает байты и длину всего файла.
+pub fn get_range(address: &Address, path: &str, offset: u64, len: u64) -> io::Result<(Vec<u8>, u64)> {
+    let response = ask_range(address, path, offset, len)?;
     // 416 — кусок за концом файла: байт нет, длина в Content-Range
     let total = response
         .header("content-range")
@@ -405,6 +441,16 @@ mod tests {
                 ],
                 "разрез на {cut}"
             );
+        }
+    }
+
+    #[test]
+    fn a_path_comes_back_from_the_address_as_it_was() {
+        let path = "/Users/аня/Library/Application Support/100%/видео.mp4";
+        assert_eq!(unescape(&component(path)).as_deref(), Some(path));
+        assert_eq!(unescape("/a b+c").as_deref(), Some("/a b+c"));
+        for broken in ["%", "%D", "%D0", "%zz", "%+1"] {
+            assert_eq!(unescape(broken), None, "{broken}");
         }
     }
 

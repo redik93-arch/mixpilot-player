@@ -66,7 +66,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenRequest {
-    /// `asio`, `wasapi` или `null` (звуковая карта без звука: для проверок и разработки).
+    /// `asio`, `wasapi` (Windows), `coreaudio` (macOS) или `null` (звуковая карта без звука: для
+    /// проверок и разработки).
     #[serde(default = "default_host")]
     pub host: String,
     /// Часть имени звуковой карты, регистр не важен. Нет — первая карта хоста.
@@ -92,7 +93,11 @@ pub struct OpenRequest {
 }
 
 fn default_host() -> String {
-    "asio".into()
+    if cfg!(target_os = "macos") {
+        "coreaudio".into()
+    } else {
+        "asio".into()
+    }
 }
 
 fn default_outs() -> usize {
@@ -220,7 +225,7 @@ mod tests {
         let Request::Open(open) = parse(r#"{"cmd":"open"}"#) else {
             panic!()
         };
-        assert_eq!((open.host.as_str(), open.outs, open.rate), ("asio", 14, 48_000));
+        assert_eq!((open.host, open.outs, open.rate), (default_host(), 14, 48_000));
         assert!(open.device.is_none() && open.buffer.is_none() && !open.manual && !open.console);
     }
 

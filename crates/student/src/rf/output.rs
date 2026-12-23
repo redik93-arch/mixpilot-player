@@ -1,9 +1,9 @@
 //! Звук тренажёра «Радиосистемы» на звуковую карту.
 //!
-//! На Windows звук идёт в устройство вывода, выбранное в системе (библиотека cpal, обычный вывод
-//! Windows), — туда же, куда играла страница тренажёра в браузере. Если устройства нет или оно не
-//! открылось, а также на других системах, работает «карта без звука»: она забирает звук в темпе
-//! настоящей, так что индикаторы живут и всё проверяется, только ничего не слышно.
+//! На Windows и macOS звук идёт в устройство вывода, выбранное в системе (библиотека cpal, обычный
+//! вывод системы), — туда же, куда играла страница тренажёра в браузере. Если устройства нет или
+//! оно не открылось, а также на других системах, работает «карта без звука»: она забирает звук в
+//! темпе настоящей, так что индикаторы живут и всё проверяется, только ничего не слышно.
 
 use mixpilot_rf::sound::Engine;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -15,7 +15,7 @@ pub const NULL_NAME: &str = "без звука";
 
 enum Kind {
     Null,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Cpal {
         device: cpal::Device,
         format: cpal::SampleFormat,
@@ -43,13 +43,13 @@ pub fn silent(rate: u32, note: Option<String>) -> OutputConfig {
     }
 }
 
-/// Устройство, выбранное в Windows, иначе «карта без звука».
+/// Устройство, выбранное в системе, иначе «карта без звука».
 pub fn default_config() -> OutputConfig {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         cpal_out::default_config().unwrap_or_else(|why| silent(48_000, Some(why)))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         silent(48_000, None)
     }
@@ -68,7 +68,7 @@ pub struct Output {
 #[allow(dead_code)]
 enum Inner {
     Null(NullOutput),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Cpal(cpal::Stream),
 }
 
@@ -83,7 +83,7 @@ pub fn start(config: OutputConfig, engine: Engine) -> Result<Output, String> {
     } = config;
     let inner = match kind {
         Kind::Null => Inner::Null(NullOutput::start(rate, engine)?),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Kind::Cpal { device, format } => {
             Inner::Cpal(cpal_out::start(&device, format, rate, channels, &name, engine)?)
         }
@@ -153,7 +153,7 @@ impl Drop for NullOutput {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod cpal_out {
     use super::{Kind, OutputConfig};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -162,12 +162,17 @@ mod cpal_out {
 
     /// Кадров за один проход; блок карты длиннее делится на части.
     const CHUNK: usize = 4096;
+    const NO_DEVICE: &str = if cfg!(target_os = "macos") {
+        "в macOS не выбрано устройство вывода звука"
+    } else {
+        "в Windows не выбрано устройство вывода звука"
+    };
 
     pub fn default_config() -> Result<OutputConfig, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
-            .ok_or_else(|| "в Windows не выбрано устройство вывода звука".to_string())?;
+            .ok_or_else(|| NO_DEVICE.to_string())?;
         let name = device
             .description()
             .map(|d| d.name().to_string())
