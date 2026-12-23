@@ -377,6 +377,12 @@ fn strip_rect(ui: &mut Ui, width: f32, bars: f32, fill: Color32) -> Rect {
     rect
 }
 
+/// Ширина текста одной строкой.
+fn line_width(painter: &Painter, text: &str, font: &FontId) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    galley.size().x
+}
+
 /// Текст в одну строку по центру ряда; не влез — обрезается многоточием.
 fn text(painter: &Painter, row: Rect, text: &str, size: f32, color: Color32) {
     let mut job = LayoutJob::single_section(
@@ -548,9 +554,28 @@ fn halves(row: Rect) -> (Rect, Rect) {
     )
 }
 
+/// Имя канала, которое не влезло целиком (`fits` — влезает ли такой текст): начало, многоточие и
+/// последний знак. «Оркес… L» и «Оркес… R» различаются, два «Оркестр…» — нет. `None` — отдельного
+/// конца из одного-двух знаков у имени нет или не влезло и так.
+fn short_name(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let (head, tail) = name.trim_end().rsplit_once(' ')?;
+    if tail.chars().count() > 2 {
+        return None;
+    }
+    let head: Vec<char> = head.trim_end().chars().collect();
+    (2..head.len())
+        .rev()
+        .map(|n| format!("{}… {tail}", head[..n].iter().collect::<String>()))
+        .find(|text| fits(text))
+}
+
 /// Подпись полосы без кнопки: эффект, мастер, канал на стенде.
 fn strip_title(painter: &Painter, row: Rect, name: &str, color: Color32) {
-    let mut job = LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.5), color));
+    let font = theme::strong(11.5);
+    let fits = |text: &str| line_width(painter, text, &font) <= row.width() - 6.0;
+    let short = if fits(name) { None } else { short_name(name, fits) };
+    let text = short.unwrap_or_else(|| name.to_string());
+    let mut job = LayoutJob::single_section(text, TextFormat::simple(font.clone(), color));
     job.wrap = TextWrapping::truncate_at_width(row.width() - 6.0);
     job.halign = Align::Center;
     let galley = painter.layout_job(job);
@@ -625,19 +650,26 @@ fn panel_name(
     let color = if open { theme::on_accent() } else { color };
     // у узкой полосы стрелки нет: всё место — имени; и у широкой стрелка уступает место имени,
     // если без неё имя влезает целиком («Оркестр R», а не «Оркестр…»)
-    let layout = |room: f32| {
+    let layout = |name: &str, room: f32| {
         let mut job =
             LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.0), color));
         job.wrap = TextWrapping::truncate_at_width(room);
         painter.layout_job(job)
     };
     let mut arrow = rect.width() >= 60.0;
-    let mut galley = layout(rect.width() - if arrow { 13.0 } else { 6.0 });
+    let mut galley = layout(name, rect.width() - if arrow { 13.0 } else { 6.0 });
     if arrow && galley.elided {
-        let whole = layout(rect.width() - 6.0);
+        let whole = layout(name, rect.width() - 6.0);
         if !whole.elided {
             arrow = false;
             galley = whole;
+        }
+    }
+    if galley.elided {
+        let room = rect.width() - if arrow { 13.0 } else { 6.0 };
+        let font = theme::strong(11.0);
+        if let Some(short) = short_name(name, |text| line_width(painter, text, &font) <= room) {
+            galley = layout(&short, room);
         }
     }
     let wide = galley.size().x + if arrow { 9.0 } else { 0.0 };
@@ -1288,6 +1320,19 @@ mod tests {
         assert_eq!(meter_share(0.0), 1.0);
         assert_eq!(meter_share(-40.0), 0.5);
         assert_eq!(meter_share(-90.0), 0.0);
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_end_that_tells_it_apart() {
+        let up_to = |most: usize| move |text: &str| text.chars().count() <= most;
+        assert_eq!(short_name("Оркестр L", up_to(8)).unwrap(), "Оркес… L");
+        assert_eq!(short_name("Оркестр R", up_to(6)).unwrap(), "Орк… R");
+        assert_eq!(short_name("Бэк-вокал 12", up_to(8)).unwrap(), "Бэк-… 12");
+        // конец — слово, а не номер: такое имя режется, как обычно
+        assert_eq!(short_name("Large Hall", up_to(8)), None);
+        assert_eq!(short_name("Барабаны", up_to(5)), None);
+        // от имени осталась бы одна буква
+        assert_eq!(short_name("Оркестр L", up_to(4)), None);
     }
 
     #[test]

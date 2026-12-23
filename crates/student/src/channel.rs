@@ -117,9 +117,44 @@ enum Tab {
 /// Панель шире этого — график и ручки рядом, уже — столбиком.
 const WIDE: f32 = 520.0;
 
-/// Панель ниже этого (низкое окно, крупный текст) — шапка одной строкой: назад, канал и вкладки;
-/// шаг урока тогда в подсказке у «← К шагам урока», а место — ручкам.
-const LOW: f32 = 200.0;
+/// Сколько высоты нужно странице панели вместе с шапкой: от этого шапка плотнее или короче, а
+/// место остаётся ручкам.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Need {
+    /// Панель ниже этого — ряды шапки ближе друг к другу, а ряд страницы, который стоял под
+    /// заголовком, встаёт рядом с ним ([`Head::beside`]). Так на ноутбуке 1920×1080 при 150 %.
+    pub roomy: f32,
+    /// Ниже этого (низкое окно, крупный текст) — шапка одной строкой: назад, заголовок и вкладки;
+    /// шаг урока тогда в подсказке у «← К шагам урока».
+    pub tight: f32,
+}
+
+impl Need {
+    /// То же для страницы с компрессором на панели шириной `width`: где пять его ручек рядом с
+    /// графиком в один ряд не встают, плотной шапке нужно место для двух.
+    pub fn with_comp(self, width: f32) -> Need {
+        let two_rows = if width >= COMP_ABREAST { 0.0 } else { 256.0 };
+        Need {
+            tight: self.tight.max(two_rows),
+            ..self
+        }
+    }
+}
+
+/// Канал: в обычной шапке помещается компрессор с ручками в два ряда, в плотной — кривая EQ
+/// высотой 70 с ручками под ней.
+const NEED: Need = Need {
+    roomy: 274.0,
+    tight: 222.0,
+};
+
+/// Вкладке осталось меньше этого — её график ниже обычного.
+const LOW: f32 = 156.0;
+
+/// Высота строки шапки с заголовком и вкладками.
+const HEAD_ROW: f32 = 32.0;
+/// Зазор между заголовком, рядом страницы рядом с ним и вкладками.
+const BESIDE_GAP: f32 = 14.0;
 
 /// Края поля кривой EQ: ход ручки частоты (20 Гц…22 кГц) лежит по ширине поля, ход ручки
 /// усиления (±20 дБ) — по его высоте.
@@ -230,22 +265,47 @@ pub(crate) struct Open<'a> {
     pub fits: bool,
 }
 
+/// Что написано в шапке панели.
+pub(crate) struct Heading<'a> {
+    pub title: &'a str,
+    /// Заголовок, рядом с которым встал ряд страницы: того, что видно в самом ряду, в нём нет.
+    pub short: &'a str,
+    /// Под этим именем помнится выбранная вкладка.
+    pub id: &'a str,
+    pub need: Need,
+    /// Ширина ряда страницы, который в плотной шапке встаёт рядом с заголовком; 0 — такого нет.
+    pub row: f32,
+}
+
 /// Шапка панели, как она встала.
 pub(crate) struct Head {
     /// Панель шире [`WIDE`]: график и ручки рядом.
     pub wide: bool,
-    /// Панель ниже [`LOW`]: шапка одной строкой.
+    /// Вкладке осталось мало высоты ([`LOW`]).
     pub low: bool,
+    /// Место рядом с заголовком для ряда страницы ([`Heading::row`]), если шапка плотная и ряд там
+    /// помещается; иначе он стоит под шапкой.
+    pub beside: Option<Rect>,
+}
+
+/// Как стоит шапка панели.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// Два ряда с обычными промежутками.
+    Roomy,
+    /// Два ряда поближе.
+    Tight,
+    /// Одна строка.
+    Line,
 }
 
 /// Шапка панели: «← К шагам урока» и шаг урока строкой, под ними — заголовок и вкладки `tabs`
-/// (в низкой панели — всё одной строкой). Вкладка, выбранная под именем `id`, — в `tab`; если её
-/// сейчас нет среди `tabs`, `tab` остаётся, каким был, а выбор помнится. Нажали «назад» — в `knobs`
-/// [`Knob::Close`].
+/// (в низкой панели — всё одной строкой, см. [`Need`]). Вкладка, выбранная под именем
+/// `heading.id`, — в `tab`; если её сейчас нет среди `tabs`, `tab` остаётся, каким был, а выбор
+/// помнится. Нажали «назад» — в `knobs` [`Knob::Close`].
 pub(crate) fn head<T>(
     ui: &mut Ui,
-    title: &str,
-    id: &str,
+    heading: &Heading,
     tabs: &[(T, &str)],
     tab: &mut T,
     open: &Open,
@@ -256,11 +316,22 @@ where
 {
     let room = ui.available_height();
     let wide = ui.available_width() >= WIDE;
-    let low = wide && room < LOW;
+    let form = if !wide || room >= heading.need.roomy {
+        Form::Roomy
+    } else if room >= heading.need.tight {
+        Form::Tight
+    } else {
+        Form::Line
+    };
+    let beside = heading.row > 0.0 && form != Form::Roomy;
     let step = open.step;
+    let spacing = ui.spacing().item_spacing.y;
+    if form == Form::Tight {
+        ui.spacing_mut().item_spacing.y = 4.0;
+    }
     // ряд 1: назад к шагу и сам шаг одной строкой
     let mut back = false;
-    if !low {
+    if form != Form::Line {
         egui::containers::Sides::new().shrink_right().truncate().show(
             ui,
             |ui| back = ui.button("← К шагам урока").clicked(),
@@ -277,14 +348,17 @@ where
                 }
             },
         );
-        ui.add_space(8.0);
+        if form == Form::Roomy {
+            ui.add_space(8.0);
+        }
     }
     // ряд 2: заголовок и вкладки
-    let id = ui.make_persistent_id(id);
+    let id = ui.make_persistent_id(heading.id);
     let saved = ui.data(|d| d.get_temp::<T>(id));
     if let Some(saved) = saved.filter(|saved| tabs.iter().any(|(t, _)| t == saved)) {
         *tab = saved;
     }
+    let title = if beside { heading.short } else { heading.title };
     let title = RichText::new(title).font(theme::strong(17.0));
     let mut chosen = false;
     let mut segmented = |ui: &mut Ui, tab: &mut T| {
@@ -293,35 +367,36 @@ where
             chosen = crate::screens::segmented_within(ui, tab, tabs, width);
         }
     };
-    if low {
-        // всё одной строкой: «← К шагам урока», заголовок, вкладки справа
-        egui::containers::Sides::new()
-            .height(32.0)
+    let mut place = None;
+    if wide {
+        let (title, tabs) = egui::containers::Sides::new()
+            .height(HEAD_ROW)
             .shrink_left()
             .truncate()
             .show(
                 ui,
                 |ui| {
-                    let button = ui.button("← К шагам урока");
-                    let button = match step {
-                        Some((text, _)) => button.on_hover_text(format!("Сейчас: {text}")),
-                        None => button,
-                    };
-                    back = button.clicked();
-                    ui.add(egui::Label::new(title).truncate());
+                    // всё одной строкой: «← К шагам урока», заголовок, вкладки справа
+                    if form == Form::Line {
+                        let button = ui.button("← К шагам урока");
+                        let button = match step {
+                            Some((text, _)) => button.on_hover_text(format!("Сейчас: {text}")),
+                            None => button,
+                        };
+                        back = button.clicked();
+                    }
+                    ui.add(egui::Label::new(title).truncate()).rect
                 },
-                |ui| segmented(ui, tab),
+                |ui| {
+                    segmented(ui, tab);
+                    ui.min_rect()
+                },
             );
-    } else if wide {
-        egui::containers::Sides::new()
-            .height(32.0)
-            .shrink_left()
-            .truncate()
-            .show(
-                ui,
-                |ui| ui.add(egui::Label::new(title).truncate()),
-                |ui| segmented(ui, tab),
-            );
+        // ряд страницы — от заголовка до вкладок
+        let line = Rect::from_center_size(title.center(), Vec2::splat(HEAD_ROW)).y_range();
+        let between = title.right() + BESIDE_GAP..=tabs.left() - BESIDE_GAP;
+        place =
+            Some(Rect::from_x_y_ranges(between, line)).filter(|place| beside && place.width() >= heading.row);
     } else {
         ui.label(title);
         if !tabs.is_empty() {
@@ -335,8 +410,22 @@ where
     if back {
         knobs.push(Knob::Close);
     }
-    ui.add_space(8.0);
-    Head { wide, low }
+    ui.spacing_mut().item_spacing.y = spacing;
+    ui.add_space(match form {
+        Form::Roomy => 8.0,
+        Form::Tight | Form::Line => 2.0,
+    });
+    Head {
+        wide,
+        low: wide && ui.available_height() < LOW,
+        beside: place,
+    }
+}
+
+/// Ряд страницы на месте `place` рядом с заголовком ([`Head::beside`]).
+pub(crate) fn row_beside(ui: &mut Ui, place: Rect) -> Ui {
+    let row = egui::Layout::left_to_right(egui::Align::Center);
+    ui.new_child(egui::UiBuilder::new().max_rect(place).layout(row))
 }
 
 /// Панель ещё не пришла от программы: крутилка и слова.
@@ -374,7 +463,14 @@ fn channel_panel(
     .filter(|(tab, _)| *tab != Tab::Deesser || has)
     .collect();
     let mut tab = Tab::default();
-    let Head { wide, low } = head(ui, title, "channel-tab", &tabs, &mut tab, open, knobs);
+    let heading = Heading {
+        title,
+        short: title,
+        id: "channel-tab",
+        need: NEED.with_comp(ui.available_width()),
+        row: 0.0,
+    };
+    let Head { wide, low, .. } = head(ui, &heading, &tabs, &mut tab, open, knobs);
     let Some(detail) = detail else {
         waiting(ui, "панель канала");
         return;
@@ -384,12 +480,12 @@ fn channel_panel(
     let mut knob = Knobs::new(&detail.raw, &detail.limits, prefix, knobs, open.fits);
     let units = &detail.units;
     match tab {
-        Tab::Eq => eq(ui, &mut knob, &units.eq, low),
+        Tab::Eq => eq(ui, &mut knob, &units.eq, wide),
         Tab::Gate => gate(ui, &mut knob, &units.gate, live, wide, low),
         Tab::Comp => comp(ui, &mut knob, &units.comp, "", live, wide, low),
         Tab::Deesser => {
             if let Some(units) = &units.deesser {
-                deesser(ui, &mut knob, units, live, wide, low);
+                deesser(ui, &mut knob, units, live, wide);
             }
         }
         Tab::Sends => sends(ui, &mut knob, units, live, wide),
@@ -740,25 +836,32 @@ const DIAL_SIZES: [f32; 3] = [64.0, 56.0, 48.0];
 /// Самый мелкий: когда места мало.
 const DIAL_SMALL: f32 = 38.0;
 /// Ширина места под ручку гейта и компрессора: не меньше подписи «восстановление» и не шире этого.
-const DIAL_CELL_LEAST: f32 = 96.0;
+const DIAL_CELL_LEAST: f32 = 90.0;
 const DIAL_CELL_MOST: f32 = 150.0;
 /// Столько высоты крупные ручки оставляют под пояснение.
 const NOTE_ROOM: f32 = 44.0;
 
-/// Какого диаметра ручки встанут в `lines` рядов на месте высотой `room` при ширине места под
-/// ручку `cell`: чем просторнее, тем крупнее. Самые крупные оставляют место пояснению под собой.
-fn dial_size(lines: usize, cell: f32, room: f32) -> f32 {
-    let fits =
-        |d: f32, spare: f32| d + 40.0 <= cell && lines as f32 * (knob::height(d) + 8.0) + spare <= room;
-    DIAL_SIZES
-        .into_iter()
-        .find(|d| fits(*d, if *d > 48.0 { NOTE_ROOM } else { 0.0 }))
-        .unwrap_or(DIAL_SMALL)
+/// Промежуток между рядами ручек и под ними, сверх обычного.
+const DIAL_LINE_GAP: f32 = 4.0;
+
+/// Какого диаметра ручки встанут в `lines` рядов с промежутком `gap` на месте высотой `room` при
+/// ширине места под ручку `cell`: чем просторнее, тем крупнее. Под ними останется место высотой
+/// `under`, а под самыми крупными — ещё и пояснению.
+fn dial_size(lines: usize, cell: f32, room: f32, gap: f32, under: f32) -> f32 {
+    let fits = |d: f32| {
+        let note = if d > 48.0 { NOTE_ROOM } else { 0.0 };
+        let below = under + note;
+        // под последним рядом промежуток нужен, только если там что-то стоит
+        let gaps = if below > 0.0 { lines } else { lines - 1 };
+        d + 40.0 <= cell && lines as f32 * knob::height(d) + gaps as f32 * gap + below <= room
+    };
+    DIAL_SIZES.into_iter().find(|d| fits(*d)).unwrap_or(DIAL_SMALL)
 }
 
 /// Ручки рядами, как они собраны в `rows` (уровни в одном ряду, времена в другом); все в один
-/// ряд, если каждой хватает места на подпись.
-pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
+/// ряд, если каждой хватает места на подпись. `under` — высота того, что встанет под ними: ручки
+/// оставят ему место.
+pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]], under: f32) {
     let width = ui.available_width();
     let count: usize = rows.iter().map(|row| row.len()).sum();
     let longest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
@@ -768,13 +871,34 @@ pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
     let one = width / count as f32 >= DIAL_CELL_LEAST;
     let (per_row, lines) = if one { (count, 1) } else { (longest, rows.len()) };
     let cell = (width / per_row as f32).floor().min(DIAL_CELL_MOST);
-    let diameter = dial_size(lines, cell, ui.available_height());
+    let gap = DIAL_LINE_GAP + ui.spacing().item_spacing.y;
+    let diameter = dial_size(lines, cell, ui.available_height(), gap, under);
     if one {
         dial_line(ui, knob, diameter, cell, rows.iter().flat_map(|row| row.iter()));
     } else {
-        for row in rows {
+        for (k, row) in rows.iter().enumerate() {
+            if k > 0 {
+                ui.add_space(DIAL_LINE_GAP);
+            }
             dial_line(ui, knob, diameter, cell, row.iter());
         }
+    }
+    // под последним рядом — пока есть место: панели впритык он добавил бы прокрутку
+    if ui.available_height() >= DIAL_LINE_GAP {
+        ui.add_space(DIAL_LINE_GAP);
+    }
+}
+
+/// Сторона графика `side` рядом с ручками, которых `dials` (`between` — ширина того, что стоит
+/// между ними): не помещаются ручки в два ряда по высоте — график меньше, и они встают в один.
+fn side_by_dials(ui: &Ui, side: f32, between: f32, dials: usize) -> f32 {
+    let spacing = ui.spacing().item_spacing.y;
+    let two_rows = POWER.y + 6.0 + DIAL_LINE_GAP + 2.0 * (knob::height(DIAL_SMALL) + spacing);
+    let one_row = ui.available_width() - between - BESIDE_GRAPH - dials as f32 * DIAL_CELL_LEAST;
+    if ui.available_height() < two_rows && one_row >= LEVEL_SIDE_LOW {
+        side.min(one_row)
+    } else {
+        side
     }
 }
 
@@ -792,7 +916,6 @@ fn dial_line<'a, 'b: 'a>(
             dial(ui, knob, diameter, cell, d);
         }
     });
-    ui.add_space(4.0);
 }
 
 /// Высота места под фейдер посыла и размер его ручки.
@@ -938,8 +1061,15 @@ fn filter_text(hz: f64) -> String {
     }
 }
 
+/// Кривая EQ не ниже этого: в широкой панели, где ручки под ней видны всегда, и в узкой, где до них
+/// доходят прокруткой.
+const CURVE_LEAST_WIDE: f32 = 70.0;
+const CURVE_LEAST: f32 = 120.0;
+/// Кривая ниже этого — выключатель EQ на ней закрыл бы ручку LPF и стоит справа.
+const CURVE_WITH_POWER: f32 = 98.0;
+
 /// Вкладка EQ: кривая с цветными полосами и ручками на ней, под кривой — ручки-крутилки.
-fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, low: bool) {
+fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, wide: bool) {
     let units = units.clone();
     let width = ui.available_width();
     let band_id = Id::unique("channel-eq-band");
@@ -949,26 +1079,34 @@ fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, low: bool) {
         .min(units.bands.len().clamp(1, 4) - 1);
     // под кривой — ряд ручек: его высота намерена в прошлом кадре, кривой — остальное
     let rows_id = Id::unique("channel-eq-rows");
-    let gap = 8.0 + 2.0 * ui.spacing().item_spacing.y;
+    let spacing = ui.spacing().item_spacing.y;
     let below = ui
         .data(|d| d.get_temp::<f32>(rows_id))
         .unwrap_or(knob::height(DIAL))
-        + gap;
-    let least = if low { 70.0 } else { 120.0 };
+        + 8.0
+        + spacing;
+    let least = if wide { CURVE_LEAST_WIDE } else { CURVE_LEAST };
     // в просторной панели ручки под кривой крупнее; ручки всех полос сразу важнее их размера
     let all = units.bands.len() >= 4 && width >= all_bands(DIAL);
     let fit = if all { all_bands(DIAL_BIG) } else { ROOMY.x };
-    let roomy = !low && width >= fit && ui.available_height() >= ROOMY.y;
+    let roomy = width >= fit && ui.available_height() >= ROOMY.y;
     let row = EqRow {
         dial: if roomy { DIAL_BIG } else { DIAL },
         all,
     };
-    let height = (ui.available_height() - below).clamp(least, 460.0);
+    // под ручками — ещё промежуток, пока высоты хватает
+    let room = ui.available_height() - below;
+    let height = if room - spacing >= CURVE_LEAST {
+        room - spacing
+    } else {
+        room
+    };
+    // целое число точек: лишняя доля точки показала бы полосу прокрутки
+    let height = height.floor().clamp(least, 460.0);
     let (place, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Кривая EQ"));
-    // выключатель EQ — в правом верхнем углу экрана; в низкой панели он закрыл бы ручку LPF и
-    // стоит справа от экрана
-    let (screen, corner) = if low {
+    // выключатель EQ — в правом верхнем углу экрана, у низкого — справа от него
+    let (screen, corner) = if height < CURVE_WITH_POWER {
         let screen = place.with_max_x(place.right() - POWER.x - 8.0);
         let at = pos2(place.right() - POWER.x / 2.0, place.center().y);
         (screen, Rect::from_center_size(at, POWER))
@@ -1604,11 +1742,17 @@ fn slope(ui: &mut Ui, knob: &mut Knobs, enabled: bool, dial: f32) {
 
 // ---------------------------------------------------------------- гейт и компрессор
 
+/// Сторона графика «вход и выход» в широкой панели не меньше этого: в низкой и в остальных.
+const LEVEL_SIDE_LOW: f32 = 120.0;
+const LEVEL_SIDE: f32 = 150.0;
+
 /// Сторона квадратного графика «вход и выход» на вкладке.
 pub(crate) fn level_side(ui: &Ui, wide: bool, low: bool) -> f32 {
     if wide {
-        let least = if low { 120.0 } else { 150.0 };
+        let least = if low { LEVEL_SIDE_LOW } else { LEVEL_SIDE };
+        // целое число точек: лишняя доля точки показала бы полосу прокрутки
         ui.available_height()
+            .floor()
             .clamp(least, 380.0)
             .min(ui.available_width() * 0.42)
     } else {
@@ -1820,13 +1964,32 @@ fn reduction(ui: &mut Ui, height: f32, db: f64, words: &Reduction) {
     );
 }
 
-/// Пояснение под ручками, если для него осталось место.
+/// Пояснение под ручками, если оно помещается целиком.
 pub(crate) fn note(ui: &mut Ui, text: &str) {
-    if ui.available_height() >= 30.0 {
+    let (text, size) = note_text(ui, text);
+    if ui.available_height() >= size.y + 2.0 {
         ui.add_space(2.0);
-        ui.label(RichText::new(text).color(theme::text_faint()).size(12.5));
+        ui.label(text);
     }
 }
+
+/// Текст пояснения и сколько места он займёт на ширине панели.
+fn note_text(ui: &Ui, text: &str) -> (RichText, Vec2) {
+    let text = RichText::new(text).color(theme::text_faint()).size(12.5);
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    (text, galley.size())
+}
+
+/// Промежуток между графиком и метром и между ними и тем, что справа.
+const GRAPH_GAP: f32 = 8.0;
+const BESIDE_GRAPH: f32 = GRAPH_GAP + 6.0;
+/// На панели шире этого пять ручек компрессора встают в один ряд рядом с графиком и метром.
+const COMP_ABREAST: f32 = LEVEL_SIDE_LOW + GRAPH_GAP + METER_W + BESIDE_GRAPH + 5.0 * DIAL_CELL_LEAST;
 
 /// График слева, всё остальное (`rest`) справа; в узкой панели — график, под ним остальное.
 pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
@@ -1837,9 +2000,9 @@ pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui),
         return;
     }
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = GRAPH_GAP;
         graph(ui);
-        ui.add_space(6.0);
+        ui.add_space(BESIDE_GRAPH - GRAPH_GAP);
         let size = ui.available_size();
         ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(size.x);
@@ -1853,7 +2016,10 @@ pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui),
 fn gate(ui: &mut Ui, knob: &mut Knobs, gate: &GateUnits, live: &Live, wide: bool, low: bool) {
     let gate: GateUnits = gate.clone();
     let on = gate.on;
-    let side = level_side(ui, wide, low);
+    let mut side = level_side(ui, wide, low);
+    if wide {
+        side = side_by_dials(ui, side, 0.0, 5);
+    }
     let law = |input: f64| {
         if input >= gate.threshold {
             input
@@ -1933,7 +2099,7 @@ fn gate(ui: &mut Ui, knob: &mut Knobs, gate: &GateUnits, live: &Live, wide: bool
                 ),
             ];
             // уровни — в верхнем ряду, времена — в нижнем
-            dial_rows(ui, knob, &[&dials[..2], &dials[2..]]);
+            dial_rows(ui, knob, &[&dials[..2], &dials[2..]], 0.0);
             note(
                 ui,
                 "Гейт закрывает канал, пока сигнал тише порога: шум и подзвук между фразами.",
@@ -1961,7 +2127,10 @@ pub(crate) fn comp(
         0.0
     };
     let knee = if comp.soft { SOFT_KNEE_DB } else { 0.0 };
-    let graph_side = level_side(ui, wide, low);
+    let mut graph_side = level_side(ui, wide, low);
+    if wide {
+        graph_side = side_by_dials(ui, graph_side, METER_W + GRAPH_GAP, 5);
+    }
     let law = |input: f64| input + comp_gain(input, comp.threshold, comp.ratio, knee) + comp.out;
     // где сейчас уровень: когда компрессор сжимает — там, где кривая даёт такое сжатие; иначе —
     // уровень на входе, но не выше начала сжатия
@@ -2068,7 +2237,7 @@ pub(crate) fn comp(
                 ),
             ];
             // уровни — в верхнем ряду, времена — в нижнем
-            dial_rows(ui, knob, &[&dials[..3], &dials[3..]]);
+            dial_rows(ui, knob, &[&dials[..3], &dials[3..]], 0.0);
             note(
                 ui,
                 "Сжимает громкое выше порога: ratio — во сколько раз, выход — вернуть громкость.",
@@ -2081,9 +2250,10 @@ pub(crate) fn comp(
 
 /// Ручки де-эссера: частота, порог, ratio.
 const DEESSER: [&str; 3] = ["deesser.freq", "deesser.threshold", "deesser.ratio"];
-/// Экран де-эссера не ниже этого: тогда он помещается вместе с ручками и в узкой панели, а в низкой
-/// стоит с ними в ряд, вровень с их высотой.
+/// Экран де-эссера не ниже этого: тогда он помещается вместе с ручками и в узкой панели; в широкой,
+/// где тесно, ручки под ним мельче и ближе, а в низкой он стоит с ними в ряд, вровень с их высотой.
 const DIP_LEAST: f32 = 86.0;
+const DIP_LEAST_TIGHT: f32 = 80.0;
 const DIP_LEAST_LOW: f32 = 70.0;
 /// Ширина места под ручку де-эссера: в низкой панели и в остальных.
 const DEESSER_CELL_LOW: f32 = 66.0;
@@ -2102,7 +2272,7 @@ const DIP_GRID: [(f64, &str); 5] = [
 
 /// Вкладка «Де-эссер»: экран с вырезом, который он делает на «с» и «ш», и метр ослабления, под ними
 /// выключатель, ручки и пояснение; в низкой панели всё это — в один ряд.
-fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wide: bool, low: bool) {
+fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wide: bool) {
     let most = f64::from(REDUCTION_MOST_DB);
     let cut = if units.on {
         (live.deesser * most).clamp(0.0, most)
@@ -2116,7 +2286,16 @@ fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wid
                такого метра нет.",
     };
     let gap = 8.0;
-    if low {
+    let spacing = ui.spacing().item_spacing.y;
+    let room = ui.available_height();
+    let tight = wide && room < DIP_LEAST + spacing + gap + knob::height(DIAL_BIG);
+    let (dial, least, below) = if tight {
+        (DIAL, DIP_LEAST_TIGHT, 4.0)
+    } else {
+        (DIAL_BIG, DIP_LEAST, gap)
+    };
+    let row = knob::height(dial);
+    if tight && room < least + spacing + below + row {
         // целое число точек: лишняя доля точки показала бы полосу прокрутки
         let height = ui.available_height().floor().clamp(DIP_LEAST_LOW, 160.0);
         let controls = POWER.x + gap + 3.0 * DEESSER_CELL_LOW;
@@ -2130,24 +2309,23 @@ fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wid
         });
         return;
     }
-    let row = knob::height(DIAL_BIG);
-    let room = ui.available_height() - row - gap - 2.0 * ui.spacing().item_spacing.y;
+    let room = room - row - below - if tight { spacing } else { 2.0 * spacing };
     let spare = if wide { 0.0 } else { DEESSER_NOTE_ROOM };
     let height = if room - spare >= 150.0 { room - spare } else { room };
-    let height = height.floor().clamp(DIP_LEAST, 460.0);
+    let height = height.floor().clamp(least, 460.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         let width = ui.available_width() - METER_W - gap;
         dip(ui, knob, units, cut, vec2(width, height));
         reduction(ui, height, cut, &meter);
     });
-    ui.add_space(gap);
+    ui.add_space(below);
     let words = "Убавляет полосу «с» и «ш», только пока они громче порога. Опускай порог, пока метр не \
                  покажет 3–6 дБ на «с»: больше — и голос шепелявит.";
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         let cell = ((ui.available_width() - POWER.x - gap) / 3.0).min(DEESSER_CELL);
-        deesser_dials(ui, knob, units, DIAL_BIG, cell);
+        deesser_dials(ui, knob, units, dial, cell);
         if wide {
             ui.add_space(gap);
             note_beside(ui, words, row);
@@ -2160,19 +2338,13 @@ fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wid
 
 /// Пояснение справа от ряда ручек высотой `height`, посередине его высоты, если помещается.
 fn note_beside(ui: &mut Ui, text: &str, height: f32) {
-    let text = RichText::new(text).color(theme::text_faint()).size(12.5);
     let width = ui.available_width();
-    let galley = egui::WidgetText::from(text.clone()).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Wrap),
-        width,
-        egui::TextStyle::Body,
-    );
-    if width < 160.0 || galley.size().y > height {
+    let (text, size) = note_text(ui, text);
+    if width < 160.0 || size.y > height {
         return;
     }
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let at = Rect::from_center_size(rect.center(), vec2(width, galley.size().y));
+    let at = Rect::from_center_size(rect.center(), vec2(width, size.y));
     let column = egui::Layout::top_down(egui::Align::Min);
     ui.new_child(egui::UiBuilder::new().max_rect(at).layout(column))
         .label(text);
@@ -2378,7 +2550,8 @@ fn dip(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, cut: f64, size: Vec2
 /// Сетка экрана де-эссера по высоте: на сколько тише стало, дБ. В низком экране подписаны не все
 /// линии.
 fn dip_grid(painter: &egui::Painter, screen: Rect, plot: &FreqPlot) {
-    let dense = plot.area.height() / 2.0 < 52.0;
+    // «−3» и «−6» ближе всех: между ними пятая часть высоты
+    let dense = plot.area.height() / 2.0 < 60.0;
     for (k, (db, label)) in DIP_GRID.into_iter().enumerate() {
         let y = plot.y(dip_share(10f64.powf(-db / 20.0)));
         let color = if db == 0.0 {
@@ -2967,14 +3140,27 @@ mod tests {
 
     #[test]
     fn knobs_grow_with_the_room() {
+        let size = |lines, cell, room| dial_size(lines, cell, room, 10.0, 0.0);
         // просторно — ручки крупные, и пояснению под ними остаётся место
-        assert_eq!(dial_size(2, 140.0, 300.0), 64.0);
+        assert_eq!(size(2, 140.0, 300.0), 64.0);
         // место под ручку поуже — ручка по нему
-        assert_eq!(dial_size(2, 100.0, 300.0), 56.0);
+        assert_eq!(size(2, 100.0, 300.0), 56.0);
         // тесно по высоте — мельче, до самой мелкой
-        assert_eq!(dial_size(2, 140.0, 190.0), 48.0);
-        assert_eq!(dial_size(2, 140.0, 150.0), DIAL_SMALL);
-        assert_eq!(dial_size(1, 80.0, 400.0), DIAL_SMALL);
+        assert_eq!(size(2, 140.0, 190.0), 48.0);
+        assert_eq!(size(2, 140.0, 150.0), DIAL_SMALL);
+        assert_eq!(size(1, 80.0, 400.0), DIAL_SMALL);
+        // впритык: под последним рядом промежутка нет
+        assert_eq!(size(2, 140.0, 2.0 * knob::height(48.0) + 10.0), 48.0);
+    }
+
+    #[test]
+    fn knobs_leave_room_for_what_is_under_them() {
+        // те же ручки, а под ними ряды темпа дилея: ручки мельче на столько, чтобы и они поместились
+        assert_eq!(dial_size(1, 140.0, 200.0, 10.0, 0.0), 64.0);
+        assert_eq!(dial_size(1, 140.0, 200.0, 10.0, 64.0), 48.0);
+        let snug = knob::height(48.0) + 10.0 + 64.0;
+        assert_eq!(dial_size(1, 140.0, snug, 10.0, 64.0), 48.0);
+        assert_eq!(dial_size(1, 140.0, snug - 1.0, 10.0, 64.0), DIAL_SMALL);
     }
 
     #[test]

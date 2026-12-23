@@ -516,6 +516,47 @@ pub fn mixer() -> Value {
     })
 }
 
+/// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):
+/// оркестр, ритм-группа, четыре вокала, хор, рояль, реверберация и мастер.
+pub fn thirteen_channels() -> Value {
+    let names = [
+        "Оркестр L",
+        "Оркестр R",
+        "Барабаны",
+        "Бас",
+        "Гитара",
+        "Вокал 1",
+        "Вокал 2",
+        "Вокал 3",
+        "Вокал 4",
+        "Хор L",
+        "Хор R",
+        "Рояль L",
+        "Рояль R",
+    ];
+    let channels: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let quiet = matches!(k, 9 | 10);
+            json!({
+                "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
+                "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
+                "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
+                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
+                "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
+                "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
+                "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
+            })
+        })
+        .collect();
+    json!({
+        "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
+        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 }],
+        "channels": channels,
+    })
+}
+
 /// Панель канала, как её присылает программа (числа выдуманы для теста).
 pub fn channel_detail(channel: u32) -> Value {
     let p = format!("i.{}.", channel - 1);

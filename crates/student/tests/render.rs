@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
-    status_with, window, window_sized, window_with, Test,
+    status_with, thirteen_channels, window, window_sized, window_with, Test,
 };
 use egui::{Color32, Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -922,6 +922,9 @@ fn the_deesser() {
     shoot(&mut test, "55е-де-эссер-узкое.png");
     let mut test = deesser_tab(Vec2::new(900.0, 1100.0), 1.0, &units, 4.5);
     shoot(&mut test, "55ж-де-эссер-узкое-высокое.png");
+    // ноутбук 1920×1080 при 150 %: ручки под экраном мельче, шаг урока на виду
+    let mut test = deesser_tab(Vec2::new(1280.0, 649.0), 1.5, &units, 4.5);
+    shoot(&mut test, "55и-де-эссер-ноутбук-150-процентов.png");
     // экран 1280×800 с масштабом 150 %: экран, метр и ручки — в один ряд
     let mut test = deesser_tab(Vec2::new(853.0, 533.0), 1.5, &units, 4.5);
     shoot(&mut test, "55з-де-эссер-150-процентов.png");
@@ -1063,47 +1066,6 @@ fn the_report_of_a_stage_lesson() {
     test.window.get_by_label("Тишина между частями").scroll_to_me();
     test.window.run_steps(3);
     shoot(&mut test, "54з-отчёт-сцена-853x533-150-проверки.png");
-}
-
-/// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):
-/// оркестр, ритм-группа, четыре вокала, хор, рояль, реверберация и мастер.
-fn thirteen_channels() -> Value {
-    let names = [
-        "Оркестр L",
-        "Оркестр R",
-        "Барабаны",
-        "Бас",
-        "Гитара",
-        "Вокал 1",
-        "Вокал 2",
-        "Вокал 3",
-        "Вокал 4",
-        "Хор L",
-        "Хор R",
-        "Рояль L",
-        "Рояль R",
-    ];
-    let channels: Vec<Value> = names
-        .iter()
-        .enumerate()
-        .map(|(k, name)| {
-            let quiet = matches!(k, 9 | 10);
-            json!({
-                "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
-                "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
-                "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
-                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
-                "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
-                "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
-                "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
-            })
-        })
-        .collect();
-    json!({
-        "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
-        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 }],
-        "channels": channels,
-    })
 }
 
 /// Урок на 13 каналах размером `size` при масштабе `scale`: идёт второй шаг.
@@ -1300,6 +1262,60 @@ fn the_master_and_effect_panels() {
     test.click("FX1 · Plate: панель эффекта");
     test.message(common::fx_detail(1, false));
     shoot(&mut test, "65а-панель-эффекта-узкое.png");
+}
+
+/// Все страницы панели на ноутбуке 1920×1080 при 150 %: видео открыто, пульт на 13 каналов с кнопкой
+/// «Интерфейс Ui24R» — шапка панели плотная, прокрутки нет.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_panel_on_a_laptop() {
+    let (mut test, _pages) = common::window_with_pages(Vec2::new(1280.0, 649.0), 1.5);
+    let mut status = common::ui24_status("stage-1", 0);
+    for key in [
+        "mixerSetDb",
+        "mixerDetail",
+        "mixerDeesser",
+        "mixerFx",
+        "mixerMaster",
+    ] {
+        status[key] = json!(true);
+    }
+    let session = common::stage_running(0, 47.0);
+    test.hello(status.clone(), common::stage_lesson(), session.clone());
+    let mut mirror = thirteen_channels();
+    mirror["channels"][6]["deesser"] = json!(true);
+    mirror["channels"][6]["deesserGr"] = json!(0.25);
+    test.message(json!({ "type": "state", "status": status, "session": session, "mirror": mirror }));
+    test.click("Вокал 2: панель канала");
+    test.message(common::channel_detail(7));
+    for (letter, tab) in ["EQ", "Гейт", "Компрессор", "Де-эссер", "Посылы"]
+        .iter()
+        .enumerate()
+    {
+        test.click(tab);
+        shoot(
+            &mut test,
+            &format!("75-{}-панель-на-ноутбуке-{tab}.png", letter + 1),
+        );
+    }
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    for (letter, tab) in ["EQ", "Компрессор"].iter().enumerate() {
+        test.click(tab);
+        shoot(
+            &mut test,
+            &format!("76-{}-мастер-на-ноутбуке-{tab}.png", letter + 1),
+        );
+    }
+    test.click("FX1 · Plate: панель эффекта");
+    for (letter, name, detail) in [
+        (1, "реверб", common::fx_detail(1, false)),
+        (2, "дилей", common::fx_detail(1, true)),
+        (3, "хорус", common::chorus_detail(1)),
+    ] {
+        test.message(detail);
+        shoot(&mut test, &format!("77-{letter}-эффект-на-ноутбуке-{name}.png"));
+    }
 }
 
 /// Интерфейс Ui24R на экране урока: кнопка в углу пульта урока, сама страница (её место на снимке —

@@ -8,7 +8,7 @@
 //! у реверберации — спад хвоста на низах, серединах и верхах, у дилея — повторы, у хоруса — два
 //! голоса, один выше звука, другой ниже.
 
-use crate::channel::{self, toggle, Dial, Head, Knobs, Live, Open};
+use crate::channel::{self, toggle, Dial, Head, Heading, Knobs, Live, Need, Open};
 use crate::mirror::{db_text, Knob};
 use crate::model::{FxDetail, FxEffect, FxTempo};
 use egui::{
@@ -35,6 +35,13 @@ const BASS_DB: f64 = 6.0;
 /// Панель уже этого — вид эффекта и пресет встают двумя рядами.
 const KIND_AND_PRESET: f32 = 440.0;
 
+/// В обычной шапке у эффекта помещаются ряд с видом и пресетом и под ним ручки в два ряда, в плотной
+/// вид и пресет стоят рядом с заголовком.
+const NEED: Need = Need {
+    roomy: 310.0,
+    tight: 222.0,
+};
+
 /// Нарисовать панель эффекта. `name` — имя с полосы пульта: его видно, пока программа не прислала
 /// панель.
 pub(crate) fn show(
@@ -46,17 +53,31 @@ pub(crate) fn show(
     knobs: &mut Vec<Knob>,
 ) {
     let title = detail.map_or_else(|| name.to_string(), title);
+    // вид и пресет рядом с заголовком видны в самом ряду
+    let short = detail.map_or_else(|| title.clone(), |d| format!("FX{}", d.fx));
     let mut none = 0u8;
-    let Head { wide, low } =
-        channel::head(ui, &title, "fx-tab", &[] as &[(u8, &str)], &mut none, open, knobs);
+    let heading = Heading {
+        title: &title,
+        short: &short,
+        id: "fx-tab",
+        need: NEED,
+        row: detail.map_or(0.0, row_width),
+    };
+    let Head { wide, low, beside } =
+        channel::head(ui, &heading, &[] as &[(u8, &str)], &mut none, open, knobs);
     let Some(d) = detail else {
         channel::waiting(ui, "панель эффекта");
         return;
     };
     let prefix = format!("f.{}.", d.fx.saturating_sub(1));
     let mut knob = Knobs::new(&d.raw, &NO_LIMITS, prefix, knobs, open.fits);
-    // вид и пресет — одним рядом, на узкой панели — двумя
-    if d.kinds.len() > 1 && ui.available_width() < KIND_AND_PRESET {
+    // вид и пресет — рядом с заголовком, если шапка плотная, иначе под ней: одним рядом, на узкой
+    // панели — двумя
+    if let Some(place) = beside {
+        let mut row = channel::row_beside(ui, place);
+        kinds(&mut row, &mut knob, d);
+        preset(&mut row, &mut knob, d);
+    } else if d.kinds.len() > 1 && ui.available_width() < KIND_AND_PRESET {
         ui.horizontal(|ui| kinds(ui, &mut knob, d));
         ui.add_space(4.0);
         ui.horizontal(|ui| preset(ui, &mut knob, d));
@@ -66,7 +87,9 @@ pub(crate) fn show(
             preset(ui, &mut knob, d);
         });
     }
-    ui.add_space(8.0);
+    if beside.is_none() {
+        ui.add_space(8.0);
+    }
     // экран эффекта — шире квадратного графика канала: по ширине у него идёт время
     let side = channel::level_side(ui, wide, low);
     let size = if wide {
@@ -79,9 +102,15 @@ pub(crate) fn show(
         wide,
         |ui| screen(ui, size, d),
         |ui| {
-            dials(ui, &mut knob, d);
+            // ряды темпа под ручками дилея: их высота намерена в прошлом кадре
+            let rows_id = Id::unique(("fx-tempo-rows", d.fx));
+            let rows = d.tempo.as_ref().map_or(0.0, |_| {
+                ui.data(|data| data.get_temp::<f32>(rows_id)).unwrap_or(TEMPO_H)
+            });
+            dials(ui, &mut knob, d, rows);
             if let Some(tempo) = &d.tempo {
-                tempo_rows(ui, &mut knob, d.fx, tempo);
+                let rows = tempo_rows(ui, &mut knob, d.fx, tempo);
+                ui.data_mut(|data| data.insert_temp(rows_id, rows));
             }
             channel::note(ui, &d.note);
             if !d.heard {
@@ -93,6 +122,17 @@ pub(crate) fn show(
             }
         },
     );
+}
+
+/// Ширина ряда с видом и пресетом.
+fn row_width(d: &FxDetail) -> f32 {
+    let kinds = d.kinds.len();
+    let kinds = if kinds > 1 {
+        36.0 + 70.0 * kinds as f32
+    } else {
+        0.0
+    };
+    kinds + 236.0
 }
 
 /// Заголовок панели: «FX2 · реверб · Plate (изменён)».
@@ -160,8 +200,9 @@ fn preset(ui: &mut Ui, knob: &mut Knobs, d: &FxDetail) {
     });
 }
 
-/// Ручки эффекта: у реверберации шесть, в два ряда; у дилея и хоруса — три в ряд.
-fn dials(ui: &mut Ui, knob: &mut Knobs, d: &FxDetail) {
+/// Ручки эффекта: у реверберации шесть, в два ряда; у дилея и хоруса — три в ряд. `under` — высота
+/// рядов под ними.
+fn dials(ui: &mut Ui, knob: &mut Knobs, d: &FxDetail, under: f32) {
     let labels: Vec<String> = d
         .knobs
         .iter()
@@ -182,11 +223,15 @@ fn dials(ui: &mut Ui, knob: &mut Knobs, d: &FxDetail) {
     } else {
         vec![&dials[..]]
     };
-    channel::dial_rows(ui, knob, &rows);
+    channel::dial_rows(ui, knob, &rows, under);
 }
 
-/// Темп дилея: BPM, TAP, доли такта.
-fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) {
+/// Высота рядов темпа, пока их не намерили.
+const TEMPO_H: f32 = 64.0;
+
+/// Темп дилея: BPM, TAP, доли такта. Возвращает высоту этих рядов вместе с промежутком над ними.
+fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) -> f32 {
+    let top = ui.cursor().top();
     let taps_id = Id::unique(("fx-taps", fx));
     let now = ui.input(|i| i.time);
     let mut times: Vec<f64> = ui.data(|d| d.get_temp(taps_id)).unwrap_or_default();
@@ -231,6 +276,7 @@ fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) {
             }
         }
     });
+    let height = ui.cursor().top() - top;
     let line = match (&tempo.ratio, &tempo.time) {
         (Some(ratio), Some(time)) if tempo.div => {
             format!("Время повтора — от темпа: {ratio} удара, {time}. Ручка времени выключает долю такта.")
@@ -238,6 +284,7 @@ fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) {
         _ => "Время повтора задаёт ручка. Кнопка доли такта ставит его от темпа.".into(),
     };
     channel::note(ui, &line);
+    height
 }
 
 /// Удар TAP в момент `now`, секунды: как у пульта — пауза больше [`TAP_GAP`] начинает счёт
