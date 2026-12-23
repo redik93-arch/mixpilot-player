@@ -1,0 +1,41 @@
+[package]
+name = "mixpilot-mchat"
+description = "MixPilot Studio и сайт MChat: вход, отправка итогов уроков, журнал, обновление, записи уроков. Без окна"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mixpilot_mchat"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Один клиент HTTP/2 на программу, шифрование rustls: те же возможности, что у программы MixPilot.
+# Корневые сертификаты — и свои, и из Windows: антивирус, который проверяет трафик, ставит свой туда.
+reqwest = { version = "0.12", default-features = false, features = [
+    "http2",
+    "rustls-tls",
+    "rustls-tls-native-roots",
+] }
+# Очередь, вход, обновление и записи работают в фоне, не мешая окну и звуку.
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+# Контрольные суммы установщика и записей.
+sha2 = "0.11"
+# Время по UTC для сайта и по часам компьютера для лога.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Случайные байты для номеров. Уже есть в сборке: их берёт egui.
+getrandom = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# Имя компьютера, память, место на диске, название Windows из реестра, рабочий стол.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
