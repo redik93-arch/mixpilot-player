@@ -93,6 +93,13 @@ fn main() -> ExitCode {
             let env = |name: &str| std::env::var(name).ok();
             let mut app = StudentApp::new(&cc.egui_ctx, Box::new(server), prefs::default_file(&env));
             app.use_theme_file(mixpilot_ui::theme::choice_file(&env));
+            // интерфейс Ui24R на экране урока — страница внутри этого же окна
+            if let Some(host) = mixpilot_webview::Host::of(cc) {
+                app.set_mixer_pages(
+                    prefs::web_folder(&env),
+                    Box::new(move |setup, wake| Box::new(mixpilot_webview::Page::open(host, setup, wake))),
+                );
+            }
             if let Some(launcher) = launcher {
                 app.set_starter(ALONE_AFTER, Box::new(move || start_program(&launcher)));
             }

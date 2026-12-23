@@ -15,6 +15,7 @@ mod courses;
 mod editor;
 mod editor_lesson;
 mod effect;
+pub mod full_mixer;
 pub mod http;
 pub mod icon;
 mod issue;

@@ -73,8 +73,23 @@ pub fn status_word(status: CheckStatus) -> &'static str {
     }
 }
 
-/// Нарисовать панель шага. Возвращает файл теории, который попросили открыть.
-pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
+/// Где урок сейчас.
+pub(crate) enum Now<'a> {
+    /// Идёт шаг `number` (считая с единицы).
+    Step {
+        number: usize,
+        step: &'a SessionStep,
+        next: Option<&'a SessionStep>,
+    },
+    /// Вне шагов: до первого, между шагами или после последнего.
+    Outside {
+        head: &'static str,
+        next: Option<&'a SessionStep>,
+    },
+}
+
+/// Какой шаг идёт сейчас.
+pub(crate) fn now(session: &Session) -> Now<'_> {
     let active = usize::try_from(session.active_step).ok();
     let step = active.and_then(|i| session.steps.get(i));
     let previous = match active {
@@ -83,7 +98,6 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         _ => None,
     };
     let Some(shown) = step.or(previous) else {
-        // вне шагов: до первого, между шагами или после последнего
         let next = session.steps.iter().find(|s| s.from > session.pos);
         let head = if !session.steps.iter().any(|s| s.to <= session.pos) {
             "Ждём начала"
@@ -92,20 +106,7 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
         } else {
             "Все шаги позади"
         };
-        ui.label(RichText::new(head).font(theme::strong(18.0)));
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(format!("Позиция {} — вне шагов урока.", mmss(session.pos)))
-                .color(theme::text_dim()),
-        );
-        if let Some(next) = next {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("Дальше: {} с {}", next.title, mmss(next.from)))
-                    .color(theme::text_faint()),
-            );
-        }
-        return None;
+        return Now::Outside { head, next };
     };
     let number = session
         .steps
@@ -115,6 +116,22 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
     let next = match (active, step) {
         (Some(i), Some(_)) => session.steps.get(i + 1),
         _ => None,
+    };
+    Now::Step {
+        number,
+        step: shown,
+        next,
+    }
+}
+
+/// Нарисовать панель шага. Возвращает файл теории, который попросили открыть.
+pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
+    let (shown, number, next) = match now(session) {
+        Now::Step { number, step, next } => (step, number, next),
+        Now::Outside { head, next } => {
+            outside(ui, session, head, next);
+            return None;
+        }
     };
     if ui.available_width() < crate::lesson::STEP_TWO_COLUMNS {
         head(ui, session, shown, number);
@@ -154,19 +171,31 @@ pub fn show(ui: &mut Ui, session: &Session) -> Option<String> {
     theory
 }
 
+/// Вне шагов: где урок и что дальше.
+fn outside(ui: &mut Ui, session: &Session, head: &str, next: Option<&SessionStep>) {
+    ui.label(RichText::new(head).font(theme::strong(18.0)));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(format!("Позиция {} — вне шагов урока.", mmss(session.pos))).color(theme::text_dim()),
+    );
+    next_line(ui, next);
+}
+
+/// «Шаг 3 из 7 · 1:22–1:45».
+pub(crate) fn number_text(session: &Session, shown: &SessionStep, number: usize) -> String {
+    format!(
+        "Шаг {number} из {} · {}–{}",
+        session.steps.len(),
+        mmss(shown.from),
+        mmss(shown.to)
+    )
+}
+
 /// Начало шага: номер и время, название, что сделать.
 fn head(ui: &mut Ui, session: &Session, shown: &SessionStep, number: usize) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(
-            RichText::new(format!(
-                "Шаг {number} из {} · {}–{}",
-                session.steps.len(),
-                mmss(shown.from),
-                mmss(shown.to)
-            ))
-            .color(theme::text_dim()),
-        );
+        ui.label(RichText::new(number_text(session, shown, number)).color(theme::text_dim()));
         if shown.attempt > 1 {
             ui.label(RichText::new(format!(" · попытка {}", shown.attempt)).color(theme::warning()));
         }
@@ -215,7 +244,7 @@ pub fn brief(session: &Session) -> Option<(String, Vec<CheckStatus>)> {
 }
 
 /// Плашка строки проверки — мягкая, цвета её итога: зелёная, красная, жёлтая или серая.
-fn row_colors(status: CheckStatus) -> (Color32, Color32) {
+pub(crate) fn row_colors(status: CheckStatus) -> (Color32, Color32) {
     match status {
         CheckStatus::Ok => (theme::ok_fill(), theme::ok_edge()),
         CheckStatus::Fail => (theme::bad_fill(), theme::bad_edge()),
@@ -227,7 +256,10 @@ fn row_colors(status: CheckStatus) -> (Color32, Color32) {
 /// Что нужно и что есть одной строкой: «−10…−4 дБ · −6,5 дБ», у реакции — за сколько.
 fn detail_text(check: &Check) -> String {
     let reaction = match (check.kind.as_str(), check.reaction) {
-        ("reaction", Some(seconds)) => format!("реакция {seconds:.1} с"),
+        // программа пишет время реакции и в пояснении: дважды его не повторяем
+        ("reaction", Some(seconds)) if !check.detail.starts_with("реакция ") => {
+            format!("реакция {seconds:.1} с")
+        }
         _ => String::new(),
     };
     // к концу шага программа повторяет «что есть» в пояснении («не в норме: … · к концу шага не в
@@ -248,6 +280,29 @@ fn detail_text(check: &Check) -> String {
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ")
+}
+
+/// Что с проверкой сейчас, — для полосы под полным пультом, где места мало. Каналы проверки названы в
+/// ней самой, а те, что не в норме, перечислены без слов «не в норме»: их место занимают сами каналы.
+/// `needed` — ещё и чего ждём; без него — только то, что есть: чего ждём, тоже сказано в проверке.
+pub(crate) fn now_text(check: &Check, needed: bool) -> String {
+    let now = check.value.strip_prefix("не в норме: ").unwrap_or(&check.value);
+    let decided = !matches!(check.status, CheckStatus::Pending | CheckStatus::Watching);
+    // после решения в пояснении — почему так: «не сделано за 4 с», «в норме 43% времени»; у входов
+    // там всегда то, что нужно
+    let why = needed || now.is_empty() || (decided && check.kind != "input");
+    let repeats = !now.is_empty()
+        && (check.detail.ends_with(check.value.as_str()) || check.detail == "в норме к концу шага");
+    let detail = if why && !repeats {
+        check.detail.as_str()
+    } else {
+        ""
+    };
+    [now, detail]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Просвет между значком итога, проверкой, «мягкая» и «Теория» в строке отчёта.
@@ -333,7 +388,7 @@ fn head_width(ui: &Ui, check: &Check) -> f32 {
 }
 
 /// Теория проверки, если её стоит открыть: проверка не выполнена или с замечанием.
-fn theory_of(check: &Check) -> Option<&String> {
+pub(crate) fn theory_of(check: &Check) -> Option<&String> {
     let failed = matches!(check.status, CheckStatus::Fail | CheckStatus::Warn);
     check.theory.as_ref().filter(|_| failed)
 }
@@ -421,8 +476,8 @@ pub(crate) fn check_row(ui: &mut Ui, check: &Check) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::detail_text;
-    use crate::model::Check;
+    use super::{detail_text, now_text};
+    use crate::model::{Check, CheckStatus};
 
     fn check(kind: &str, target: &str, value: &str, detail: &str, reaction: Option<f64>) -> Check {
         Check {
@@ -441,6 +496,8 @@ mod tests {
         assert_eq!(detail_text(&fader), "−10…−4 дБ · −6,5 дБ");
         let fast = check("reaction", "6 Вокал 1", "-1.1 дБ", "", Some(0.62));
         assert_eq!(detail_text(&fast), "6 Вокал 1 · реакция 0.6 с · -1.1 дБ");
+        let said = check("reaction", "6 Вокал 1", "-1.1 дБ", "реакция 0.6 с", Some(0.62));
+        assert_eq!(detail_text(&said), "6 Вокал 1 · -1.1 дБ · реакция 0.6 с");
         let mostly = check(
             "param",
             "группа «запас»",
@@ -478,5 +535,49 @@ mod tests {
         assert_eq!(detail_text(&glued), "мастер · к концу шага всё выкл");
         let part = check("param", "мастер", "кл", "к концу шага выкл", None);
         assert_eq!(detail_text(&part), "мастер · кл · к концу шага выкл");
+    }
+
+    /// Полоса под полным пультом: что с проверкой сейчас, без повторов.
+    #[test]
+    fn under_the_mixer_a_check_says_what_is_there_now() {
+        let now = |status: CheckStatus, kind: &str, value: &str, detail: &str| {
+            let mut check = check(kind, "цель", value, detail, None);
+            check.status = status;
+            (now_text(&check, false), now_text(&check, true))
+        };
+        let same = |text: &str| (text.to_string(), text.to_string());
+        use CheckStatus::{Fail, Ok, Watching};
+        // пока шаг идёт: чего ждём — только подробно
+        let closed = "не в норме: 8 Вокал 3 -11.6 дБ, 9 Вокал 4 -12.6 дБ";
+        let channels = "8 Вокал 3 -11.6 дБ, 9 Вокал 4 -12.6 дБ";
+        assert_eq!(
+            now(Watching, "param", closed, "нужно до -30.0 дБ"),
+            (channels.to_string(), format!("{channels} · нужно до -30.0 дБ"))
+        );
+        assert_eq!(
+            now(Watching, "forbidden", "не трогали", "менять нельзя"),
+            ("не трогали".into(), "не трогали · менять нельзя".into())
+        );
+        assert_eq!(
+            now(Watching, "input", "", "метры недоступны"),
+            same("метры недоступны")
+        );
+        // шаг кончился: почему так
+        assert_eq!(
+            now(Fail, "param", closed, &format!("к концу шага {closed}")),
+            same(channels)
+        );
+        assert_eq!(
+            now(Ok, "param", "все в норме", "в норме к концу шага"),
+            same("все в норме")
+        );
+        assert_eq!(
+            now(Fail, "reaction", "-12.0 дБ", "не сделано за 4 с"),
+            same("-12.0 дБ · не сделано за 4 с")
+        );
+        assert_eq!(
+            now(Ok, "input", "уровни в норме", "без перегруза"),
+            ("уровни в норме".into(), "уровни в норме · без перегруза".into())
+        );
     }
 }

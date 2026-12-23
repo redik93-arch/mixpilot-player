@@ -1,0 +1,31 @@
+[package]
+name = "mixpilot-webview"
+description = "Веб-страница внутри окна MixPilot: интерфейс пульта на экране урока показывает Microsoft Edge WebView2"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mixpilot_webview"
+path = "src/lib.rs"
+
+[dependencies]
+# Ручка окна, внутри которого живёт страница.
+raw-window-handle = "0.6"
+
+# Страницу показывает WebView2 — браузер Edge, вложенный в окно. Он входит в Windows 11 и приходит на
+# Windows 10 с обновлениями, поэтому своего браузера в комплекте нет. Из SDK берётся только загрузчик:
+# при сборке MSVC он вшит в программу, при сборке MinGW рядом нужен WebView2Loader.dll.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Тест `page` открывает своё окно со страницей.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }

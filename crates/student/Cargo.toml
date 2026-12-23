@@ -19,6 +19,8 @@ path = "src/main.rs"
 mixpilot-ui = { path = "../ui" }
 # Видео урока: кадры от Media Foundation идут за часами плеера.
 mixpilot-video = { path = "../video" }
+# Интерфейс Ui24R на экране урока: страница пульта внутри окна (WebView2).
+mixpilot-webview = { path = "../webview" }
 egui = "0.37"
 # Окно и отрисовка, как у редактора: wgpu на Windows рисует через DirectX 12, а без видеокарты —
 # программным DirectX, который есть в каждой Windows 10 и 11.

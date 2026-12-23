@@ -126,7 +126,7 @@ pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mu
                 );
             }
             let direct = hotspot.filter(|h| h.supported);
-            let tablets = ui24.filter(|u| u.clients > 0);
+            let tablets = Some(app.tablets()).filter(|n| *n > 0);
             if direct.is_none() && tablets.is_none() {
                 return;
             }
@@ -144,9 +144,9 @@ pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mu
                         actions.push(Action::DirectConnect);
                     }
                 }
-                if let Some(ui24) = tablets {
+                if let Some(tablets) = tablets {
                     ui.label(
-                        RichText::new(format!("подключено: {}", ui24.clients))
+                        RichText::new(format!("подключено: {tablets}"))
                             .color(theme::ok())
                             .size(theme::body_size(ui.style()) - 1.5),
                     );
@@ -396,7 +396,7 @@ fn direct(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Acti
         wait(ui, "Выключаю точку доступа…");
     }
     if phase == "on" {
-        direct_on(ui, status, hotspot, busy, actions);
+        direct_on(ui, status, hotspot, app.tablets(), busy, actions);
     }
     if phase == "error" && !preparing {
         direct_error(ui, status, hotspot, busy, actions);
@@ -440,7 +440,14 @@ fn step_tile(ui: &mut Ui, width: f32, tall: f32, title: &str, add: impl FnOnce(&
 }
 
 /// Точка доступа включена: сеть, пароль, адрес пульта; планшет не получает адрес — что делать.
-fn direct_on(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, actions: &mut Vec<Action>) {
+fn direct_on(
+    ui: &mut Ui,
+    status: &Status,
+    hotspot: &Hotspot,
+    tablets: u32,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
     let ssid = hotspot.ssid.clone().unwrap_or_default();
     let url = hotspot.host.as_deref().map(|host| mixer_url(status, host));
     let vpn = vpn(hotspot);
@@ -509,8 +516,8 @@ fn direct_on(ui: &mut Ui, status: &Status, hotspot: &Hotspot, busy: bool, action
     } else {
         "К точке доступа пока никто не подключился.".to_string()
     };
-    if let Some(ui24) = status.ui24.filter(|u| u.clients > 0) {
-        line.push_str(&format!(" · пульт открыт на планшетах: {}", ui24.clients));
+    if tablets > 0 {
+        line.push_str(&format!(" · пульт открыт на планшетах: {tablets}"));
     }
     if hotspot.internet {
         line.push_str(" · интернет компьютера тоже раздаётся");

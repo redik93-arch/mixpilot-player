@@ -8,9 +8,11 @@ use egui::{Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mixpilot_student::app::StudentApp;
+use mixpilot_student::full_mixer::MixerPage;
 use mixpilot_student::link::{Event, Request, Server, VideoOpener};
 use mixpilot_student::model::ServerMessage;
 use mixpilot_video::{Frame, Source};
+use mixpilot_webview::{Place, Setup};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -130,6 +132,56 @@ impl Server for Fake {
             }
         })
     }
+}
+
+/// Страница полного пульта в тестах: какую открывали, где она стоит и что скажет в следующем кадре.
+#[derive(Default)]
+pub struct Pages {
+    /// Какие страницы открывали, по порядку.
+    pub opened: Vec<Setup>,
+    /// Где страница сейчас; `None` — закрыта.
+    pub place: Option<Place>,
+    pub inbox: Vec<mixpilot_webview::Event>,
+    /// Сколько раз страницу возвращали на её адрес.
+    pub returned: usize,
+}
+
+struct FakePage(Rc<RefCell<Pages>>);
+
+impl MixerPage for FakePage {
+    fn place(&mut self, place: Place) {
+        self.0.borrow_mut().place = Some(place);
+    }
+
+    fn come_back(&mut self) {
+        self.0.borrow_mut().returned += 1;
+    }
+
+    fn events(&mut self) -> Vec<mixpilot_webview::Event> {
+        std::mem::take(&mut self.0.borrow_mut().inbox)
+    }
+}
+
+impl Drop for FakePage {
+    fn drop(&mut self) {
+        self.0.borrow_mut().place = None;
+    }
+}
+
+/// Окно, которому есть чем показать страницу пульта: вместо WebView2 её играет сам тест.
+pub fn window_with_pages(size: Vec2, scale: f32) -> (Test, Rc<RefCell<Pages>>) {
+    let pages: Rc<RefCell<Pages>> = Rc::default();
+    let theirs = pages.clone();
+    let test = build(None, size, scale, move |app| {
+        let open = move |setup: Setup, _wake: Box<dyn Fn()>| -> Box<dyn MixerPage> {
+            let mut pages = theirs.borrow_mut();
+            pages.opened.push(setup);
+            pages.place = Some(Place::Hidden);
+            Box::new(FakePage(theirs.clone()))
+        };
+        app.set_mixer_pages(PathBuf::from("WebView2"), Box::new(open));
+    });
+    (test, pages)
 }
 
 /// Окно в тесте, провод к нему и адреса, которые окно открывало в браузере.
@@ -921,6 +973,49 @@ pub fn stage_session() -> Value {
         "checks": checks,
         "reportFile": "C:\\ProgramData\\MixPilot\\students\\Аня Смирнова\\2026-12-17T23-47_stage-1_practice.html",
     })
+}
+
+/// Урок на сцене идёт: шаг `active`, позиция `pos`. Прошлые шаги решены, следующие ещё ждут, а у
+/// нынешнего часть проверок не в норме, часть ещё идёт.
+pub fn stage_running(active: usize, pos: f64) -> Value {
+    let mut session = stage_session();
+    session["status"] = json!("running");
+    session["pos"] = json!(pos);
+    session["atEnd"] = json!(false);
+    session["activeStep"] = json!(active);
+    session["reportFile"] = Value::Null;
+    session["steps"][active]["text"] = json!(
+        "Открой всех, кто звучит с первой ноты: **оркестр**, ритм-группу, хор, рояль и обоих солистов. \
+         Запасные микрофоны закрой: MUTE или фейдер до низа.\n\nСрежь низ на гитаре, хоре и вокалах и \
+         поставь мастер около нуля."
+    );
+    let id = |k: usize| STAGE_STEPS[k].0;
+    let past: Vec<&str> = (0..active).map(id).collect();
+    for check in session["checks"].as_array_mut().unwrap() {
+        let step = check["stepId"].as_str().unwrap().to_string();
+        if past.contains(&step.as_str()) {
+            continue;
+        }
+        check["decidedAt"] = Value::Null;
+        check["reaction"] = Value::Null;
+        if step != id(active) {
+            check["status"] = json!("pending");
+            check["value"] = json!("");
+            check["detail"] = json!("");
+        } else if check["status"] == "ok" {
+            check["status"] = json!("watching");
+        }
+    }
+    session
+}
+
+/// Состояние программы дома, когда интерфейс Ui24R раздаётся на порту 3001 и его открыли на
+/// `clients` экранах.
+pub fn ui24_status(lesson: &str, clients: u32) -> Value {
+    status_with(json!({
+        "lesson": lesson, "session": "running", "mixerSetDb": true, "mixerDetail": true,
+        "ui24": { "port": 3001, "ready": true, "clients": clients },
+    }))
 }
 
 /// Окно размером `size` при масштабе `scale`, в котором урок на сцене только что закончился.

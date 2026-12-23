@@ -10,6 +10,7 @@ members = [
     "crates/editor-lesson",
     "crates/ui",
     "crates/video",
+    "crates/webview",
     "crates/editor",
     "crates/student",
     "crates/rf",
