@@ -6,6 +6,7 @@
 //! адрес на планшете вручную.
 
 use crate::app::{Action, StudentApp};
+use crate::full_mixer;
 use crate::link::Call;
 use crate::model::{Hotspot, Status};
 use crate::qr;
@@ -127,31 +128,39 @@ pub(crate) fn block(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mu
             }
             let direct = hotspot.filter(|h| h.supported);
             let tablets = Some(app.tablets()).filter(|n| *n > 0);
-            if direct.is_none() && tablets.is_none() {
-                return;
-            }
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(hotspot) = direct {
-                    let (text, color) = direct_button(hotspot);
-                    if ui
-                        .add_enabled(enabled, Button::new(RichText::new(text).color(color)).small())
-                        .on_hover_text(
-                            "компьютер сам включит точку доступа Wi-Fi, планшет подключится к нему без роутера",
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::DirectConnect);
+            if direct.is_some() || tablets.is_some() {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(hotspot) = direct {
+                        let (text, color) = direct_button(hotspot);
+                        if ui
+                            .add_enabled(enabled, Button::new(RichText::new(text).color(color)).small())
+                            .on_hover_text(
+                                "компьютер сам включит точку доступа Wi-Fi, планшет подключится к нему без роутера",
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::DirectConnect);
+                        }
                     }
-                }
-                if let Some(tablets) = tablets {
-                    ui.label(
-                        RichText::new(format!("подключено: {tablets}"))
-                            .color(theme::ok())
-                            .size(theme::body_size(ui.style()) - 1.5),
-                    );
-                }
-            });
+                    if let Some(tablets) = tablets {
+                        ui.label(
+                            RichText::new(format!("подключено: {tablets}"))
+                                .color(theme::ok())
+                                .size(theme::body_size(ui.style()) - 1.5),
+                        );
+                    }
+                });
+            }
+            // планшета под рукой может не быть: весь пульт есть и в самом уроке
+            if let Some(mixer) = full_mixer::Target::of(status).filter(|_| tablets.is_none()) {
+                ui.add_space(2.0);
+                let text = format!(
+                    "Нет планшета — в уроке нажми «{}»: весь пульт откроется в этом окне.",
+                    mixer.name()
+                );
+                small(ui, text);
+            }
         });
     });
 }

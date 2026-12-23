@@ -207,6 +207,14 @@ fn the_tablet_finds_the_mixer_by_address_or_directly() {
     let mut test = at_start(None);
     test.state(tablet_status(hotspot(json!({}))), Value::Null);
     assert!(test.shows_part("Пульт — на планшете в этой же Wi-Fi-сети"));
+    // планшет подключён — подсказка про пульт в самом уроке не нужна
+    let without = "Нет планшета — в уроке нажми «Интерфейс Ui24R»";
+    assert!(!test.shows_part(without));
+    let mut alone = tablet_status(hotspot(json!({})));
+    alone["ui24"]["clients"] = json!(0);
+    test.state(alone, Value::Null);
+    assert!(test.shows_part(without));
+    test.state(tablet_status(hotspot(json!({}))), Value::Null);
     assert!(test.shows("http://192.168.1.20:3001/"));
     assert!(test.shows("http://10.0.0.5:3001/"));
 
