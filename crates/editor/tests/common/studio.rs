@@ -272,6 +272,7 @@ impl World {
                 "MIXPILOT_STUDIO_MCHAT_URL" => self.site.url.clone(),
                 "MIXPILOT_STUDIO_UPDATE_URL" => format!("{}/downloads/latest.json", self.site.url),
                 "MIXPILOT_STUDIO_MEDIA_URL" => format!("{}/media/", self.site.url),
+                "ProgramData" => self.dir.join("ProgramData").display().to_string(),
                 _ => return None,
             })
         };

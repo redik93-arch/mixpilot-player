@@ -3,11 +3,14 @@
 //! Своего хранилища у начального экрана нет. Папка ученика и есть то, что было: отчёт удалили —
 //! занятия нет и на экране. Правило «пройдено» — то же, что у сайта: урок доведён до конца, и ни
 //! одна проверка не провалена.
+//!
+//! До отдельной Studio уроки «Звукоредактора» открывал MixPilot, и занятия оставались в его папках.
+//! Они не пропали: Studio читает и их, а меняет и пишет только своё ([`Earlier`]).
 
 use mixpilot_mchat::files;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Конец имени файла сводки.
 const SUMMARY: &str = ".summary.json";
@@ -62,17 +65,46 @@ fn attempt(file: &Path) -> Option<(String, Attempt)> {
     ))
 }
 
+/// Где MixPilot на этом же компьютере хранит занятия учеников.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Earlier {
+    /// Папка данных MixPilot: в ней список тех, кто в него входил.
+    pub data: PathBuf,
+    /// Папка работ и отчётов.
+    pub students: PathBuf,
+}
+
+impl Earlier {
+    /// Папка этого человека у MixPilot. Как она называется, знает только его список вошедших: с
+    /// именем в MChat она может не совпадать.
+    pub fn of(&self, user_id: &str) -> Option<PathBuf> {
+        let people = files::read_json(&self.data.join("account").join("account.json")).ok()??;
+        let person = people
+            .get("profiles")?
+            .as_array()?
+            .iter()
+            .find(|person| person.get("userId").and_then(Value::as_str) == Some(user_id))?;
+        let folder = person.get("folder")?.as_str()?;
+        // одно имя папки, а не путь наружу
+        let mut parts = Path::new(folder).components();
+        let plain = matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none();
+        plain.then(|| self.students.join(folder))
+    }
+}
+
 impl Results {
-    /// Прочитать занятия из папки ученика. Папки нет — человек ещё не занимался.
-    pub fn read(dir: &Path) -> Results {
+    /// Прочитать занятия из папок ученика. Папки нет — человек в ней не занимался.
+    pub fn read(dirs: &[PathBuf]) -> Results {
         let mut lessons: HashMap<String, Vec<Attempt>> = HashMap::new();
-        for name in files::names(dir) {
-            // сводки уроков MixPilot лежат так же, но кончаются иначе: у уроков редактора — «_editor»
-            if !name.ends_with(&format!("_editor{SUMMARY}")) {
-                continue;
-            }
-            if let Some((lesson, attempt)) = attempt(&dir.join(name)) {
-                lessons.entry(lesson).or_default().push(attempt);
+        for dir in dirs {
+            for name in files::names(dir) {
+                // сводки уроков MixPilot лежат так же, но кончаются иначе: у уроков редактора — «_editor»
+                if !name.ends_with(&format!("_editor{SUMMARY}")) {
+                    continue;
+                }
+                if let Some((lesson, attempt)) = attempt(&dir.join(name)) {
+                    lessons.entry(lesson).or_default().push(attempt);
+                }
             }
         }
         for attempts in lessons.values_mut() {
@@ -105,7 +137,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mixpilot-studio-results-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(Results::read(&dir.join("нет")), Results::default());
+        assert_eq!(Results::read(&[dir.join("нет")]), Results::default());
 
         let write = |name: &str, started: &str, completed: bool, fail: u32| {
             let text = format!(
@@ -142,7 +174,7 @@ mod tests {
         );
         std::fs::write(dir.join("2026-12-05T10-00_x_editor.summary.json"), "{").unwrap();
 
-        let results = Results::read(&dir);
+        let results = Results::read(std::slice::from_ref(&dir));
         let passed: Vec<(bool, bool)> = results
             .of("trim-01")
             .iter()
@@ -157,6 +189,35 @@ mod tests {
             Some(dir.join("2026-12-02T10-00_trim-01_editor.html"))
         );
         assert!(!results.passed("x") && results.last("x").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixpilot_knows_the_folder_of_a_person_by_the_account() {
+        let dir = std::env::temp_dir().join(format!("mixpilot-studio-earlier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let earlier = Earlier {
+            data: dir.clone(),
+            students: dir.join("students"),
+        };
+        // в MixPilot никто не входил
+        assert_eq!(earlier.of("u1"), None);
+        let account = dir.join("account");
+        std::fs::create_dir_all(&account).unwrap();
+        let people = |text: &str| std::fs::write(account.join("account.json"), text).unwrap();
+        people(
+            r#"{"v":1,"active":"u2","activeBy":"link","profiles":[
+                {"userId":"u1","displayName":"Анна Петрова","folder":"Аня П"},
+                {"userId":"u2","displayName":"Борис","folder":"../чужое"},
+                {"userId":"u3","displayName":"Вера"},
+                {"userId":"u4","displayName":"Глеб","folder":""}]}"#,
+        );
+        assert_eq!(earlier.of("u1"), Some(dir.join("students").join("Аня П")));
+        for user in ["u2", "u3", "u4", "u5"] {
+            assert_eq!(earlier.of(user), None, "{user}");
+        }
+        people("{");
+        assert_eq!(earlier.of("u1"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

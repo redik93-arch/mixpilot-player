@@ -216,6 +216,50 @@ fn a_lesson_goes_from_the_list_to_the_course_in_mchat() {
     assert!(!journal.contains("Анна"), "{journal}");
 }
 
+/// До отдельной Studio уроки «Звукоредактора» открывал MixPilot.
+#[test]
+fn a_lesson_passed_in_mixpilot_stays_passed() {
+    let world = World::new("earlier");
+    let mixpilot = world.dir.join("ProgramData").join("MixPilot");
+    let folder = mixpilot.join("students").join("Аня");
+    std::fs::create_dir_all(mixpilot.join("account")).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let people = format!(
+        r#"{{"v":1,"active":null,"profiles":[{{"userId":"{}","displayName":"Аня","folder":"Аня"}}]}}"#,
+        ANNA.id
+    );
+    std::fs::write(mixpilot.join("account").join("account.json"), people).unwrap();
+    let summary = format!(
+        r#"{{"lesson":"{}","startedAt":"2026-12-20T10:00:00.000Z","completed":true,"regime":"learn",
+            "counts":{{"ok":3,"fail":0,"warn":0,"skipped":0,"total":3}}}}"#,
+        probe::TOUR_ID
+    );
+    let work = format!("2026-12-20T17-00_{}_editor", probe::TOUR_ID);
+    std::fs::write(folder.join(format!("{work}.summary.json")), summary).unwrap();
+    std::fs::write(folder.join(format!("{work}.html")), "отчёт").unwrap();
+
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    harness.get_by_label("Пройдено 1 из 3 уроков");
+    assert!(unfolded(harness, TRIM), "раскрыт следующий урок");
+    unfold(harness, TOUR);
+    assert!(says(harness, "пройден, проверок выполнено 3 из 3"));
+    click(harness, "Открыть отчёт");
+    assert_eq!(
+        window.opened.borrow().last(),
+        Some(&folder.join(format!("{work}.html")))
+    );
+    // своё Studio пишет к себе, в папку MixPilot ничего не попадает
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
+    // другой человек на том же компьютере чужих занятий не видит
+    let other = World::new("earlier-other");
+    std::fs::create_dir_all(other.dir.join("ProgramData")).unwrap();
+    std::fs::rename(&mixpilot, other.dir.join("ProgramData").join("MixPilot")).unwrap();
+    let window = other.home(BORIS);
+    window.harness.get_by_label("Пройдено 0 из 3 уроков");
+}
+
 #[test]
 fn without_a_connection_the_result_waits_and_leaves_later() {
     let world = World::new("offline");

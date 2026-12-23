@@ -19,6 +19,7 @@
 //! Рядом с установленной программой лежит `release.json` с версией выпуска: выпуск бывает и без
 //! новой сборки программы, когда поменялись только уроки.
 
+use super::results::Earlier;
 use mixpilot_editor_lesson::data;
 use mixpilot_mchat::cloud;
 use mixpilot_mchat::scrub::{Folder, Keep};
@@ -55,6 +56,9 @@ pub struct Settings {
     pub recordings: PathBuf,
     /// Где записи уже могут лежать: у MixPilot на этом же компьютере и рядом с уроками.
     pub recordings_also: Vec<PathBuf>,
+    /// Занятия, пройденные в MixPilot на этом же компьютере: до отдельной Studio уроки
+    /// «Звукоредактора» открывал он. Их папки только читаются.
+    pub earlier: Option<Earlier>,
     /// Папка работ и отчётов.
     pub students: PathBuf,
     /// Решения преподавателя, записанные на этом компьютере. Не в папке уроков: её обновление
@@ -159,20 +163,30 @@ impl Settings {
         let mut notes = Vec::new();
         let mut recordings_also = Vec::new();
         let mut teacher_pin = own.teacher_pin;
+        let mut earlier = None;
         if let Some(mixpilot) = neighbour(env) {
-            match config(&mixpilot).and_then(|raw| {
+            let students = match config(&mixpilot).and_then(|raw| {
                 let config = data::read_config(&mixpilot, env)?;
-                Ok((words(&raw, "materialsDir")?, config.teacher_pin))
+                Ok((words(&raw, "materialsDir")?, config))
             }) {
-                Ok((materials, pin)) => {
+                Ok((materials, config)) => {
                     let materials = materials.filter(|dir| !dir.is_empty());
                     recordings_also.push(mixpilot.join(materials.as_deref().unwrap_or(media::FOLDER)));
-                    teacher_pin = teacher_pin.or(pin);
+                    teacher_pin = teacher_pin.or(config.teacher_pin);
+                    config.students_dir
                 }
                 Err(why) => {
                     recordings_also.push(mixpilot.join(media::FOLDER));
                     notes.push(format!("настройки MixPilot не прочитаны: {why}"));
+                    mixpilot.join("students")
                 }
+            };
+            // папка работ названа переменной — она одна на обе программы и уже прочитана
+            if students != own.students_dir {
+                earlier = Some(Earlier {
+                    data: mixpilot,
+                    students,
+                });
             }
         }
         // уроки прямо из папки проекта: записи лежат рядом с ними
@@ -190,6 +204,7 @@ impl Settings {
             lessons,
             recordings,
             recordings_also,
+            earlier,
             students: own.students_dir,
             solutions: data.join(SOLUTIONS),
             teacher_pin,
@@ -215,6 +230,9 @@ impl Settings {
         }
         for place in &self.recordings_also {
             folders.push(Folder::new(place, "<материалы>", Keep::Extension));
+        }
+        if let Some(earlier) = &self.earlier {
+            folders.push(Folder::new(&earlier.students, "<ученики>", Keep::Students));
         }
         cloud::Config {
             data: self.data.clone(),
@@ -343,6 +361,14 @@ mod tests {
         let settings = read(&vars, &dir).unwrap();
         assert_eq!(settings.recordings_also, vec![mixpilot.join("Материалы")]);
         assert_eq!(settings.teacher_pin, None);
+        // и прежние занятия
+        let earlier = |students: &str| {
+            Some(Earlier {
+                data: mixpilot.clone(),
+                students: mixpilot.join(students),
+            })
+        };
+        assert_eq!(settings.earlier, earlier("students"));
 
         std::fs::write(
             mixpilot.join("config.json"),
@@ -352,6 +378,7 @@ mod tests {
         let settings = read(&vars, &dir).unwrap();
         assert_eq!(settings.recordings_also, vec![mixpilot.join("Записи")]);
         assert_eq!(settings.teacher_pin.as_deref(), Some("0007"));
+        assert_eq!(settings.earlier, earlier("students"));
         assert_eq!(
             settings.places(),
             vec![settings.recordings.clone(), mixpilot.join("Записи")]
@@ -366,6 +393,16 @@ mod tests {
         let settings = read(&vars, &dir).unwrap();
         assert_eq!(settings.recordings_also, vec![mixpilot.join("Материалы")]);
         assert_eq!(settings.notes.len(), 1);
+        assert_eq!(settings.earlier, earlier("students"));
+
+        // папка учеников переехала — и прежние занятия берутся оттуда
+        std::fs::write(mixpilot.join("config.json"), r#"{"studentsDir":"Ученики"}"#).unwrap();
+        assert_eq!(read(&vars, &dir).unwrap().earlier, earlier("Ученики"));
+        // одна папка на обе программы: второй раз её не читают
+        let common = dir.join("общая");
+        vars.insert("MIXPILOT_STUDENTS".into(), common.to_string_lossy().into_owned());
+        let settings = read(&vars, &dir).unwrap();
+        assert_eq!((settings.students, settings.earlier), (common, None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -569,7 +569,14 @@ impl StudioApp {
         self.file = None;
         ctx.send_viewport_cmd(ViewportCommand::Title(TITLE.into()));
         if let Some(person) = &self.person {
-            self.results = Results::read(&self.settings.students.join(&person.folder));
+            let mut folders = vec![self.settings.students.join(&person.folder)];
+            folders.extend(
+                self.settings
+                    .earlier
+                    .as_ref()
+                    .and_then(|mixpilot| mixpilot.of(&person.user_id)),
+            );
+            self.results = Results::read(&folders);
             self.projects = self.recent.of(&person.user_id);
         }
         self.leftover = self.app.editor.leftovers().into_iter().next();
