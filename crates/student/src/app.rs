@@ -2,23 +2,20 @@
 //! программе в ответ на щелчки и клавиши.
 
 use crate::account::{self, Forget, SignIn};
-use crate::course::{EditorLesson, ProjectState};
-use crate::editor::{self, Teacher};
-use crate::link::{AccountCall, Call, EditorCall, Event, JournalCall, Request, Server, StandCall};
+use crate::link::{AccountCall, Call, Event, JournalCall, Request, Server};
 use crate::mirror::{self, Knob};
-use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setting, Status, Video};
+use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Status, Video};
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    bar, channel, courses, editor_lesson, full_mixer, issue, lesson, listen, media, report, rf, ribbon,
-    screens, selfcheck, slides, stand, steps, tablet, update,
+    bar, channel, courses, editor, full_mixer, issue, lesson, media, report, rf, screens, selfcheck, stand,
+    steps, tablet, update,
 };
 use egui::{Key, Modifiers, Ui};
 use mixpilot_ui::{markdown, theme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Как часто перерисовывать окно, пока играет запись: бегунок и часы идут плавно.
@@ -149,31 +146,15 @@ pub struct Theory {
 pub(crate) enum Action {
     Start,
     PickMode(Option<String>),
-    /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
-    /// в курсе «Звукоредактор».
-    Setting(Setting, String),
-    /// Настройка со стартового экрана стенда: чем играть записи, адрес пульта.
-    Stand(StandCall),
+    /// Кто считает звук дома: `native` — своя программа MixPilot, `browser` — браузер.
+    HomeSound(String),
+    /// Сохранить адрес пульта стенда.
+    MixerHost(String),
     /// Открыть поле адреса пульта с этим адресом или закрыть его (`None`).
     EditMixerHost(Option<String>),
     /// Вести урок на странице ученика в браузере, как раньше (стенд или курс «Звукоредактор»): до
     /// следующего запуска MixPilot.
     ToBrowser,
-    /// Действие преподавателя в курсе «Звукоредактор»: с PIN, если программа его требует.
-    Teacher(Teacher),
-    /// В окне PIN нажали «Ок» (введённый PIN) или «Отмена».
-    Pin(Option<String>),
-    /// Записать ли эталон урока: «Записать эталон» или «Отмена».
-    ConfirmReference(bool),
-    /// Кнопка курса «Звукоредактор»: урок в REAPER, пробы стенда.
-    Editor(EditorCall),
-    /// «Дальше» в уроке «Звукоредактора»; `true` — ученик согласился идти дальше с
-    /// невыполненными проверками.
-    Advance(bool),
-    /// Послушать свой файл или эталон, остановить.
-    Listen(listen::Ask),
-    /// Транспорт REAPER с ленты проекта.
-    Transport(ribbon::Transport),
     Seek(f64),
     TogglePlay,
     Step(i32),
@@ -253,10 +234,6 @@ pub struct StudentApp {
     pub(crate) connected: bool,
     pub(crate) status: Option<Status>,
     pub(crate) lesson: Option<Lesson>,
-    /// Урок курса «Звукоредактор» в REAPER, когда открыт он.
-    pub(crate) editor_lesson: Option<EditorLesson>,
-    /// Последний снимок проекта, открытого в REAPER.
-    pub(crate) project: Option<Arc<ProjectState>>,
     pub(crate) session: Option<Session>,
     /// Пульт урока, как его прислала программа.
     pub(crate) mirror: Option<Mirror>,
@@ -291,19 +268,10 @@ pub struct StudentApp {
     pub(crate) tablet: tablet::Board,
     /// «Проверить стенд».
     pub(crate) check: selfcheck::Board,
-    /// Стенд: адрес пульта, чем играть записи.
+    /// Стенд: адрес пульта.
     pub(crate) stand: stand::Board,
-    /// Курс «Звукоредактор»: преподаватель, пробы стенда, что ждёт ответа программы.
+    /// Курс «Звукоредактор»: раздел преподавателя, какое окно MixPilot Studio уже открывали.
     pub(crate) editor: editor::Board,
-    /// Урок «Звукоредактора» в REAPER: экскурсия, тест, заметка, лента.
-    pub(crate) desk: editor_lesson::Desk,
-    /// Картинки экскурсий урока.
-    pub(crate) pictures: slides::Pictures,
-    /// Послушать свой файл и эталон.
-    pub(crate) listen: listen::Listen,
-    /// В чём работали в курсе «Звукоредактор», когда спрашивали уроки: у MixPilot Studio у уроков
-    /// свои названия и модули, и выбор сменился — уроки спрашиваются заново.
-    lessons_app: Option<String>,
     /// Окно «Сообщить о проблеме», пока оно открыто.
     pub(crate) issue: Option<issue::Dialog>,
     /// Тренажёр «Радиосистемы», пока он открыт.
@@ -335,11 +303,11 @@ pub struct StudentApp {
     pub(crate) look: theme::Look,
     /// Нажали «Начать урок»: программа открывает урок.
     pub(crate) busy: bool,
-    /// Программа сохраняет режим или настройку с первого экрана.
+    /// Программа сохраняет режим или выбор звука.
     pub(crate) saving: bool,
-    /// Что выбрано в настройках, пока программа это ещё не сохранила: выбор виден сразу, как на
-    /// странице ученика.
-    pub(crate) wanted: HashMap<Setting, String>,
+    /// Кого выбрали считать звук дома, пока программа это ещё не сохранила: выбор виден сразу, как
+    /// на странице ученика.
+    wanted_sound: Option<String>,
     /// Что не получилось: от программы или у самого окна. Щелчок по сообщению закрывает его.
     pub(crate) error: Option<String>,
     pub(crate) theory: Option<Theory>,
@@ -376,8 +344,6 @@ impl StudentApp {
             connected: false,
             status: None,
             lesson: None,
-            editor_lesson: None,
-            project: None,
             session: None,
             mirror: None,
             video: None,
@@ -407,10 +373,6 @@ impl StudentApp {
             check: selfcheck::Board::default(),
             stand: stand::Board::default(),
             editor: editor::Board::default(),
-            desk: editor_lesson::Desk::default(),
-            pictures: slides::Pictures::default(),
-            listen: listen::Listen::default(),
-            lessons_app: None,
             issue: None,
             rf: None,
             channel_panel: None,
@@ -425,7 +387,7 @@ impl StudentApp {
             ctx: ctx.clone(),
             busy: false,
             saving: false,
-            wanted: HashMap::new(),
+            wanted_sound: None,
             error: None,
             theory: None,
             knob_sent: HashMap::new(),
@@ -501,9 +463,7 @@ impl StudentApp {
 
     /// Урок звукооператора идёт.
     pub(crate) fn running(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.running() && !s.for_editor())
+        self.session.as_ref().is_some_and(Session::running)
     }
 
     pub(crate) fn playing(&self) -> bool {
@@ -590,17 +550,10 @@ impl StudentApp {
         self.courses.asked = wanted;
     }
 
-    /// Спросить уроки, если их ещё не спрашивали. Уроки, полученные, пока курс «Звукоредактор» шёл
-    /// в другом редакторе, спрашиваются заново: у MixPilot Studio у уроков свои названия.
+    /// Спросить уроки, если их ещё не спрашивали.
     fn want_lessons(&mut self) {
-        let app = self.status.as_ref().and_then(|s| s.editor_app.clone());
-        let settled = matches!(self.lessons, LessonList::Ready(_) | LessonList::Failed(_));
-        if settled && self.lessons_app != app {
-            self.lessons = LessonList::Unknown;
-        }
         if self.lessons == LessonList::Unknown && self.connected {
             self.lessons = LessonList::Loading;
-            self.lessons_app = app;
             self.server.request(Request::Lessons);
         }
     }
@@ -640,7 +593,6 @@ impl StudentApp {
                     self.journal_busy = false;
                     self.tablet.busy = false;
                     self.stand.host_busy = false;
-                    self.editor.working = None;
                     if let Some(dialog) = &mut self.issue {
                         dialog.busy = false;
                     }
@@ -677,13 +629,11 @@ impl StudentApp {
             Event::Saved(result) => {
                 self.saving = false;
                 if let Err(why) = result {
-                    self.wanted.clear();
+                    self.wanted_sound = None;
                     self.error = Some(why);
                 }
                 self.settle();
             }
-            Event::Image(path, picture) => self.pictures.arrived(&self.ctx, path, picture),
-            Event::Clip(path, file) => self.listen.fetched(&path, file),
             Event::RfPack(result) => {
                 if let Some(trainer) = &mut self.rf {
                     trainer.pack_arrived(result);
@@ -733,8 +683,17 @@ impl StudentApp {
                 self.journal_error = result.err();
             }
             Event::Done(Request::Call(call), result) => self.called(call, result),
-            Event::Done(Request::Stand(call), result) => self.stand_saved(call, result),
-            Event::Done(Request::Editor(call), result) => editor::done(self, call, result),
+            Event::Done(Request::MixerHost(_), result) => {
+                self.stand.host_busy = false;
+                match result {
+                    Ok(_) => self.stand.host = None,
+                    Err(why) => {
+                        self.stand.host_error = Some(why);
+                        // курсор — снова в поле: опечатку правят сразу, не щёлкая по нему
+                        self.stand.host_focus = true;
+                    }
+                }
+            }
             Event::Done(Request::SendIssue(_), result) => {
                 if let Some(dialog) = &mut self.issue {
                     dialog.busy = false;
@@ -761,39 +720,6 @@ impl StudentApp {
             }
             Event::Check(event) => self.check.take(event),
             Event::Latency(ms) => self.check.add_window(selfcheck::latency_item(ms)),
-        }
-    }
-
-    /// Программа ответила на настройку стенда: плеер переключён (а REAPER, может быть, открыт и
-    /// держит звуковую карту пульта), адрес пульта сохранён — или почему нет.
-    fn stand_saved(&mut self, call: StandCall, result: Result<Value, String>) {
-        match call {
-            StandCall::Player(_) => {
-                self.saving = false;
-                match result {
-                    Ok(answer) => {
-                        if answer.get("reaperOpen").and_then(Value::as_bool) == Some(true) {
-                            self.stand.note = Some(stand::REAPER_OPEN.into());
-                        }
-                    }
-                    Err(why) => {
-                        self.wanted.remove(&Setting::StandPlayer);
-                        self.stand.note = Some(why);
-                    }
-                }
-                self.settle();
-            }
-            StandCall::MixerHost(_) => {
-                self.stand.host_busy = false;
-                match result {
-                    Ok(_) => self.stand.host = None,
-                    Err(why) => {
-                        self.stand.host_error = Some(why);
-                        // курсор — снова в поле: опечатку правят сразу, не щёлкая по нему
-                        self.stand.host_focus = true;
-                    }
-                }
-            }
         }
     }
 
@@ -894,19 +820,15 @@ impl StudentApp {
             ServerMessage::Hello {
                 status,
                 lesson,
-                editor_lesson,
                 session,
                 mirror,
-                project,
                 pos,
                 play,
             } => {
                 self.status = Some(*status);
                 self.lesson = lesson.map(|l| *l);
-                self.editor_lesson = editor_lesson.map(|l| *l);
                 self.set_session(session.map(|s| *s));
                 self.mirror = mirror.map(|m| *m);
-                self.project = project.map(|p| Arc::new(*p));
                 if let Some(pos) = pos {
                     self.clock.set(pos, play);
                 }
@@ -920,11 +842,7 @@ impl StudentApp {
                 self.set_session(session.map(|s| *s));
                 self.mirror = mirror.map(|m| *m);
             }
-            ServerMessage::Lesson { lesson, editor } => {
-                self.lesson = lesson.map(|l| *l);
-                self.editor_lesson = editor.map(|l| *l);
-            }
-            ServerMessage::Project(project) => self.project = project.map(|p| Arc::new(*p)),
+            ServerMessage::Lesson(lesson) => self.lesson = lesson.map(|l| *l),
             ServerMessage::Pos { pos, play } => self.clock.set(pos, play),
             ServerMessage::Error(text) => {
                 self.busy = false;
@@ -966,7 +884,7 @@ impl StudentApp {
         }
     }
 
-    /// Урок открылся, закончился или сменился: «Открываем проект…» больше не нужно.
+    /// Урок открылся, закончился или сменился: «Открываем урок…» больше не нужно.
     fn set_session(&mut self, session: Option<Session>) {
         let key = |s: &Option<Session>| s.as_ref().map(|s| (s.status.clone(), s.lesson_id.clone()));
         if session.is_some() && key(&session) != key(&self.session) {
@@ -977,20 +895,19 @@ impl StudentApp {
 
     /// Программа сохранила выбранное: показываем уже её состояние.
     fn settle(&mut self) {
-        if self.saving {
+        let Some(status) = self.status.as_ref().filter(|_| !self.saving) else {
             return;
-        }
-        let status = self.status.as_ref();
-        self.wanted
-            .retain(|setting, value| status.is_none_or(|s| s.setting(*setting) != value.as_str()));
+        };
+        self.wanted_sound
+            .take_if(|wanted| status.native_sound() == (wanted.as_str() == "native"));
     }
 
-    /// Что выбрано в настройке, даже если программа ещё не сохранила. Пока программа не прислала
-    /// состояние — `None`.
-    pub(crate) fn shown(&self, setting: Setting) -> Option<&str> {
-        match self.wanted.get(&setting) {
-            Some(value) => Some(value.as_str()),
-            None => self.status.as_ref().map(|s| s.setting(setting)),
+    /// Дома звук считает своя программа MixPilot, а не браузер: как выбрано, даже если программа
+    /// ещё не сохранила.
+    pub(crate) fn native_sound(&self) -> bool {
+        match &self.wanted_sound {
+            Some(wanted) => wanted == "native",
+            None => self.status.as_ref().is_some_and(Status::native_sound),
         }
     }
 
@@ -1013,25 +930,15 @@ impl StudentApp {
                 self.saving = true;
                 self.server.request(Request::Mode(mode));
             }
-            Action::Setting(setting, value) => {
+            Action::HomeSound(sound) => {
                 self.saving = true;
-                self.wanted.insert(setting, value.clone());
-                self.server.request(Request::Setting(setting, value));
+                self.wanted_sound = Some(sound.clone());
+                self.server.request(Request::HomeSound(sound));
             }
-            Action::Stand(call) => {
-                match &call {
-                    // выбор виден сразу, пока программа переключает плеер
-                    StandCall::Player(value) => {
-                        self.saving = true;
-                        self.wanted.insert(Setting::StandPlayer, value.clone());
-                        self.stand.note = None;
-                    }
-                    StandCall::MixerHost(_) => {
-                        self.stand.host_busy = true;
-                        self.stand.host_error = None;
-                    }
-                }
-                self.server.request(Request::Stand(call));
+            Action::MixerHost(host) => {
+                self.stand.host_busy = true;
+                self.stand.host_error = None;
+                self.server.request(Request::MixerHost(host));
             }
             Action::EditMixerHost(host) => {
                 self.stand.host_focus = host.is_some();
@@ -1044,57 +951,6 @@ impl StudentApp {
                 } else {
                     self.stand.to_browser = true;
                 }
-            }
-            Action::Teacher(what) => self.teacher(what),
-            Action::Pin(typed) => {
-                let pending = self.editor.asking.take();
-                self.editor.typed.clear();
-                if let (Some(pin), Some(what)) = (typed, pending) {
-                    self.editor.pin = Some(pin);
-                    self.teacher(what);
-                }
-            }
-            Action::ConfirmReference(yes) => {
-                let reference = self.editor.confirm.take();
-                if let (true, Some(reference)) = (yes, reference) {
-                    let pin = self.teacher_pin().unwrap_or_default();
-                    self.editor.notes = None;
-                    self.act(Action::Editor(EditorCall::Reference {
-                        lesson: reference.lesson,
-                        pin,
-                    }));
-                }
-            }
-            Action::Editor(call) => {
-                self.editor.working = Some(call.clone());
-                self.editor.error = None;
-                if call == EditorCall::Render {
-                    self.editor.probe = None;
-                }
-                self.server.request(Request::Editor(call));
-            }
-            Action::Advance(confirmed) => {
-                if let Some(call) = editor_lesson::advance(self, confirmed) {
-                    self.act(Action::Editor(call));
-                }
-            }
-            Action::Listen(ask) => {
-                if let Some(clip) = self.listen.ask(ask) {
-                    self.server.request(Request::Clip {
-                        path: clip.path(),
-                        to: clip.file(),
-                    });
-                }
-            }
-            Action::Transport(transport) => {
-                let command = match transport {
-                    ribbon::Transport::Play => json!({ "type": "transport", "action": "play" }),
-                    ribbon::Transport::Stop => json!({ "type": "transport", "action": "stop" }),
-                    ribbon::Transport::Seek(pos) => {
-                        json!({ "type": "transport", "action": "seek", "pos": pos })
-                    }
-                };
-                self.server.send(command);
             }
             Action::Seek(pos) => self.seek(pos),
             Action::TogglePlay => {
@@ -1247,31 +1103,6 @@ impl StudentApp {
                     let _ = prefs.save(file);
                 }
             }
-        }
-    }
-
-    /// PIN преподавателя для запроса: пустой — программа его не требует; `None` — его ещё не ввели.
-    fn teacher_pin(&self) -> Option<String> {
-        if !self.status.as_ref().is_some_and(|s| s.teacher_pin) {
-            return Some(String::new());
-        }
-        self.editor.pin.clone()
-    }
-
-    /// Действие преподавателя: PIN уже есть (или не нужен) — сразу, иначе окно сначала спросит его.
-    fn teacher(&mut self, what: Teacher) {
-        let Some(pin) = self.teacher_pin() else {
-            self.editor.asking = Some(what);
-            self.editor.typed.clear();
-            self.editor.pin_focus = true;
-            return;
-        };
-        let pin = Some(pin);
-        match what {
-            Teacher::Panel => self.editor.teacher = true,
-            Teacher::Reference(reference) => self.editor.confirm = Some(reference),
-            Teacher::Skip => self.act(Action::Editor(EditorCall::Next { force: true, pin })),
-            Teacher::SolutionNow => self.act(Action::Editor(EditorCall::Solution { force: true, pin })),
         }
     }
 
@@ -1454,7 +1285,6 @@ impl StudentApp {
                 .as_ref()
                 .and_then(|s| s.editor_run.as_ref())
                 .map(|r| r.started_at);
-            self.editor.error = None;
             self.server.send(json!({
                 "type": "start",
                 "lessonId": self.form.editor_lesson,
@@ -1507,15 +1337,11 @@ impl StudentApp {
     /// Открыто окно поверх экрана (теория, вопрос): клавиши урока молчат.
     pub(crate) fn dialog_open(&self) -> bool {
         self.theory.is_some()
-            || self.editor.asking.is_some()
-            || self.editor.confirm.is_some()
             || self.sign_in.forget.is_some()
             || self.update.dialog
             || self.media.dialog
             || self.tablet.dialog.is_some()
             || self.issue.is_some()
-            || self.desk.confirm_next
-            || self.pictures.zoomed.is_some()
     }
 
     /// Клавиши урока: пробел — старт и стоп, стрелки — на 5 секунд (с Shift на 30), PageUp и
@@ -1623,15 +1449,11 @@ impl StudentApp {
                 .show(ui, |ui| bar::error_strip(ui, &error, &mut actions));
         }
         // стенд: Ui24R перестал получать звук с компьютера по USB
-        let alarm = self
-            .status
-            .as_ref()
-            .and_then(|s| s.usb_silent.map(|silent| (silent, s.own_player())));
-        if let Some((silent, own_player)) = alarm {
+        if let Some(silent) = self.status.as_ref().and_then(|s| s.usb_silent) {
             egui::Panel::top("usb-alarm")
                 .show_separator_line(false)
                 .frame(stand::alarm_frame())
-                .show(ui, |ui| stand::usb_alarm(ui, &silent, own_player));
+                .show(ui, |ui| stand::usb_alarm(ui, &silent));
         }
         egui::CentralPanel::default()
             .frame(
@@ -1653,14 +1475,9 @@ impl StudentApp {
         media::dialog(self, &ctx, &mut actions);
         tablet::dialog(self, &ctx, &mut actions);
         issue::dialog(self, &ctx, &mut actions);
-        editor::dialogs(self, &ctx, &mut actions);
-        editor_lesson::dialogs(self, &ctx, &mut actions);
 
         for action in actions {
             self.act(action);
-        }
-        for path in std::mem::take(&mut self.pictures.wanted) {
-            self.server.request(Request::Image(path));
         }
         if !self.running() || !self.leads() {
             self.full.close();
@@ -1668,10 +1485,6 @@ impl StudentApp {
         // страница пульта лежит поверх окна: пока открыто окно или список, она спрятана
         let covered = self.dialog_open() || egui::Popup::is_any_open(&ctx);
         self.full.settle(&ctx, covered);
-        self.listen.tick();
-        if self.listen.playing() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
         if self.clock.playing() {
             ctx.request_repaint_after(PLAYING_FRAME);
         }
@@ -1754,10 +1567,8 @@ impl StudentApp {
         };
         let session = self.session.clone();
         // панель канала — только поверх идущего урока дома, который ведёт это окно
-        let panel_fits = self.home()
-            && self.leads()
-            && !status.editor
-            && session.as_ref().is_some_and(|s| s.running() && !s.for_editor());
+        let panel_fits =
+            self.home() && self.leads() && !status.editor && session.as_ref().is_some_and(Session::running);
         if !panel_fits {
             self.close_panel();
         }
@@ -1791,9 +1602,8 @@ impl StudentApp {
             screens::mode_picker(self, ui, &status, actions);
             return;
         }
-        let editor = status.editor || session.as_ref().is_some_and(Session::for_editor);
-        if editor {
-            self.editor_screen(ui, &status, session.as_ref(), actions);
+        if status.editor {
+            self.editor_screen(ui, &status, actions);
             return;
         }
         if !self.leads() {
@@ -1816,32 +1626,15 @@ impl StudentApp {
         }
     }
 
-    /// Курс «Звукоредактор»: стартовый экран курса, проверка стенда, урок в REAPER и его конец. Урок
-    /// в MixPilot Studio идёт в окне MixPilot Studio; весь курс ведёт страница ученика в браузере,
-    /// если ученик попросил.
-    fn editor_screen(
-        &mut self,
-        ui: &mut Ui,
-        status: &Status,
-        session: Option<&Session>,
-        actions: &mut Vec<Action>,
-    ) {
+    /// Курс «Звукоредактор»: стартовый экран курса и проверка компьютера. Сам урок идёт в окне
+    /// MixPilot Studio; стартовый экран ведёт страница ученика в браузере, если ученик попросил.
+    fn editor_screen(&mut self, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
         if self.editor.to_browser {
             self.hand_off(status);
             screens::elsewhere(self, ui, status, actions);
             return;
         }
         self.handoff = Handoff::default();
-        if let Some(lesson) = session.and_then(|s| s.editor.as_deref()) {
-            match lesson.status.as_str() {
-                "running" => return editor_lesson::screen(self, ui, status, lesson, actions),
-                "finished" => return editor_lesson::finished(self, ui, status, lesson, actions),
-                _ => {}
-            }
-        }
-        if self.listen.active() {
-            self.listen.reset();
-        }
         if self.check.open {
             selfcheck::screen(self, ui, actions);
             return;

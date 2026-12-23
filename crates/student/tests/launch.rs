@@ -18,10 +18,10 @@ fn editor(windows: u32) -> Value {
     status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": windows }))
 }
 
-/// Состояние программы на стенде: записи играет свой плеер.
+/// Состояние программы на стенде.
 fn stand(windows: u32) -> Value {
     status_with(json!({
-        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "mode": "stand", "home": false, "mixerHost": "192.168.0.101",
         "windows": windows,
     }))
 }

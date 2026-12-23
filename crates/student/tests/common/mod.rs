@@ -2,8 +2,6 @@
 //! сообщения, какие она присылает. Урок в них пробный, придуманный для тестов.
 #![allow(dead_code)]
 
-pub mod reaper_lesson;
-
 use egui::{Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
@@ -274,7 +272,7 @@ impl Test {
         self.arrive(vec![Event::Link(true)]);
         self.message(json!({
             "type": "hello", "status": status, "lesson": lesson, "session": session,
-            "mirror": null, "project": null, "pos": 0, "play": false,
+            "mirror": null, "pos": 0, "play": false,
         }));
     }
 
@@ -450,7 +448,7 @@ pub fn home_status() -> Value {
     json!({
         "mock": false, "mode": "home", "modes": ["stand", "home", "editor"], "home": true,
         "editor": false, "mixer": true, "player": true, "playing": false, "pos": 0,
-        "homeSound": "native", "editorApp": "reaper",
+        "homeSound": "native",
         "audio": { "ready": true, "device": "Динамики (Realtek)", "version": "0.1.0-beta.3", "problem": null },
         "lesson": null, "session": null, "version": "0.9.0", "port": 3000,
     })
@@ -506,10 +504,10 @@ pub fn mixer() -> Value {
         "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -200, "mute": true, "meter": -200 }],
         "channels": [
             { "index": 1, "name": "Голос", "mixerName": "Vox", "fader": -6, "mute": false, "solo": false,
-              "hpf": 80, "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": "usb.1", "meter": -20,
+              "hpf": 80, "pan": 0.5, "gain": 0, "gainKind": "track", "source": "usb.1", "meter": -20,
               "post": -18, "pre": -14, "peak": -9, "clip": false, "quiet": false, "gr": 0 },
             { "index": 2, "name": "Музыка", "mixerName": "Mus", "fader": -200, "mute": true, "gain": 0,
-              "gainKind": "reaper", "source": "usb.2", "meter": -200, "pre": -30, "peak": -24, "clip": false },
+              "gainKind": "track", "source": "usb.2", "meter": -200, "pre": -30, "peak": -24, "clip": false },
             { "index": 3, "name": "Бас", "mixerName": "Bass", "fader": 0, "mute": false, "gain": null,
               "gainKind": null, "source": "usb.3", "meter": -8, "pre": -2, "peak": -0.5, "clip": true },
         ],
@@ -543,7 +541,7 @@ pub fn thirteen_channels() -> Value {
                 "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
                 "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
                 "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
-                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
+                "pan": 0.5, "gain": 0, "gainKind": "track", "source": format!("usb.{}", k + 1),
                 "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
                 "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
                 "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
