@@ -1,6 +1,6 @@
-//! Стенд с пультом Ui24R в окне: стартовый экран стенда (адрес пульта), огни пульта и плеера,
-//! тревога USB, урок, где пульт урока только показывает настоящий пульт, кроме гейна дорожки
-//! записи.
+//! Стенд с пультом Ui24R в окне: стартовый экран стенда (адрес пульта и его звуковая карта), огни
+//! пульта и плеера, тревога USB, урок, где пульт урока только показывает настоящий пульт, кроме
+//! гейна дорожки записи.
 
 mod common;
 
@@ -84,6 +84,9 @@ fn the_stand_start_screen_has_the_mixer() {
     assert_eq!(test.mode(), "Со стендом");
     assert!(test.shows("192.168.0.101"));
     assert!(test.shows("на связи"));
+    // в какую звуковую карту играет плеер
+    assert!(test.shows("Soundcraft USB Audio ASIO"));
+    assert!(test.shows("открыта"));
     // огни строки состояния: пульт и плеер, звука дома здесь нет
     assert!(test.shows("пульт: в порядке"));
     assert!(test.shows("плеер: в порядке"));
@@ -178,7 +181,28 @@ fn the_player_light_tells_what_is_wrong() {
     });
     test.state(stand_with(broken), Value::Null);
     assert!(test.shows("плеер: нет"));
-    assert!(test.shows_part("звуковая карта не открылась: Soundcraft USB Audio ASIO занята"));
+    // причина — в подсказке огонька и в карточке «Стенд»
+    let why = "звуковая карта не открылась: Soundcraft USB Audio ASIO занята";
+    assert_eq!(test.window.query_all_by_label_contains(why).count(), 2);
+}
+
+#[test]
+fn a_closed_sound_card_is_explained_before_the_lesson() {
+    let mut test = at_stand_start();
+    let opening = json!({
+        "player": false,
+        "audio": { "ready": false, "device": null, "version": null, "problem": null },
+    });
+    test.state(stand_with(opening), Value::Null);
+    assert!(test.shows("открывается…"));
+    let busy = "звуковая карта не открылась: Soundcraft USB Audio ASIO занята";
+    let broken = json!({
+        "player": false,
+        "audio": { "ready": false, "device": null, "version": "0.1.0-beta.4", "problem": busy },
+    });
+    test.state(stand_with(broken), Value::Null);
+    assert!(test.shows("не открыта"));
+    assert!(test.shows(busy), "причина видна без подсказки огонька");
 }
 
 #[test]

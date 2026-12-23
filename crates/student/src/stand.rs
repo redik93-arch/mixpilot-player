@@ -1,7 +1,7 @@
-//! Стенд с пультом Ui24R в окне: адрес пульта на стартовом экране стенда, тревога, когда пульт
-//! перестал получать звук с компьютера по USB. Как у страницы ученика (`Start.tsx` и `App.tsx`
-//! программы MixPilot): адрес записывает и применяет программа, окно только просит и показывает её
-//! ответ.
+//! Стенд с пультом Ui24R в окне: адрес пульта и его звуковая карта на стартовом экране стенда,
+//! тревога, когда пульт перестал получать звук с компьютера по USB. Как у страницы ученика
+//! (`Start.tsx` и `App.tsx` программы MixPilot): адрес записывает и применяет программа, окно
+//! только просит и показывает её ответ.
 
 use crate::app::{Action, StudentApp};
 use crate::courses::hhmm;
@@ -120,6 +120,33 @@ pub(crate) fn mixer_address(app: &mut StudentApp, ui: &mut Ui, status: &Status, 
         actions.push(Action::MixerHost(value.trim().to_string()));
     } else if cancel {
         actions.push(Action::EditMixerHost(None));
+    }
+}
+
+/// Звуковая карта пульта на стартовом экране стенда: открыта или почему нет. Другого пути записям в
+/// пульт нет, поэтому причина видна сразу, а не после «Начать урок».
+pub(crate) fn sound_card(ui: &mut Ui, status: &Status) {
+    let Some(audio) = &status.audio else {
+        return;
+    };
+    flow(ui, |ui| {
+        part(ui, "Звуковая карта пульта ");
+        if let Some(device) = &audio.device {
+            bold(ui, device.as_str());
+            part(ui, " ");
+        }
+        let (text, color) = if status.player {
+            ("открыта", theme::ok())
+        } else if audio.problem.is_some() {
+            ("не открыта", theme::error())
+        } else {
+            ("открывается…", theme::text_faint())
+        };
+        let size = theme::body_size(ui.style()) - 1.5;
+        ui.label(RichText::new(text).color(color).size(size));
+    });
+    if let Some(problem) = &audio.problem {
+        tinted(ui, problem.clone(), theme::error());
     }
 }
 

@@ -1278,6 +1278,8 @@ impl StudentApp {
             let _ = prefs.save(file);
         }
         self.busy = true;
+        // прошлая попытка больше не в счёт: её сообщение не должно висеть над уроком
+        self.error = None;
         if editor {
             // MixPilot Studio откроет новое окно урока: по нему видно, что урок открылся
             self.editor.seen_run = self
