@@ -11,6 +11,7 @@ use mixpilot_editor::probe;
 use mixpilot_editor_core::{Action, ItemId, Time};
 use mixpilot_editor_lesson::session::{Hint, Regime, Status};
 use mixpilot_editor_lesson::stamp::Civil;
+use mixpilot_editor_lesson::ReferenceFiles;
 use serde_json::Value;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -604,7 +605,7 @@ fn another_project_pauses_the_lesson() {
     class.run.check(&mut class.editor);
     assert_eq!(
         class.run.flash(),
-        Some("В редакторе открыт другой проект: открой проект урока и нажми «Проверить» ещё раз")
+        Some("В Studio открыт другой проект: открой проект урока и нажми «Проверить» ещё раз")
     );
     assert!(class.run.save_reference(&mut class.editor).is_err());
     assert!(class.editor.open_project(&own));
@@ -633,10 +634,7 @@ fn another_project_pauses_the_lesson() {
 fn the_teacher_records_the_solution_and_students_are_compared_with_it() {
     let mut teacher = class("lesson-reference", Regime::Practice);
     let lesson_dir = teacher.lesson_dir.clone();
-    let (project, wav) = (
-        lesson_dir.join("reference.mixproj"),
-        lesson_dir.join("reference.wav"),
-    );
+    let files = ReferenceFiles::in_dir(&lesson_dir);
     assert!(!teacher.run.has_reference());
     assert_eq!(
         teacher.run.save_reference(&mut teacher.editor).unwrap_err(),
@@ -654,14 +652,14 @@ fn the_teacher_records_the_solution_and_students_are_compared_with_it() {
     // правка после нажатия в решение не попадает: оно то, из чего собран готовый файл
     teacher.trim(2.0);
     teacher.wait_export();
-    assert!(project.exists() && wav.exists());
+    assert!(files.project.exists() && files.wav.exists() && files.measure.exists());
     let (kind, text) = teacher.notice();
     assert_eq!(kind, NoticeKind::Info, "{text}");
-    assert!(
-        text.starts_with("Решение преподавателя записано в папку урока: "),
-        "{text}"
+    assert_eq!(
+        text,
+        format!("Решение преподавателя записано в папку {}", lesson_dir.display())
     );
-    let saved = mixpilot_editor_core::file::load(&project).unwrap();
+    let saved = mixpilot_editor_core::file::load(&files.project).unwrap();
     assert_eq!(saved.tracks[0].items[0].offset, secs(0.6));
     // проект преподавателя остался его проектом: решение — копия
     assert_eq!(teacher.editor.session().file(), Some(own.as_path()));
@@ -672,10 +670,11 @@ fn the_teacher_records_the_solution_and_students_are_compared_with_it() {
     assert!(session.reference_measure().is_some());
     assert_eq!(teacher.status("like-teacher"), Status::Pending, "шаг ещё не тот");
 
-    // ученик: решение читается с диска, его готовый файл измеряется в фоне
+    // ученик: решение читается с диска вместе с измерением, готовый файл заново не измеряется
     let mut student = class_in(&teacher.dir, &lesson_dir, Regime::Practice, "Анна");
     assert!(student.run.has_reference());
     student.start();
+    assert!(student.run.session().unwrap().reference_measure().is_some());
     student.wait_measures();
     assert!(student.run.problems().is_empty(), "{:?}", student.run.problems());
     assert!(student.run.session().unwrap().reference_measure().is_some());
@@ -705,6 +704,125 @@ fn the_teacher_records_the_solution_and_students_are_compared_with_it() {
     assert!(
         page.contains("reference.wav"),
         "в отчёте есть готовый файл преподавателя"
+    );
+}
+
+/// Занятие в самостоятельной Studio: решения, записанные на этом компьютере, лежат в `solutions`.
+fn installed(dir: &Path, lesson_dir: &Path, solutions: &str) -> Class {
+    let options = LessonOptions {
+        lesson: lesson_dir.to_path_buf(),
+        students: Some(dir.join("students")),
+        regime: Some(Regime::Practice),
+        ..Default::default()
+    };
+    let mut setup = prepare(&options, &mock, None, "0.0.0-test").unwrap();
+    setup.solutions = Some(dir.join(solutions));
+    with_setup(dir, lesson_dir, setup)
+}
+
+/// Дойти до шага «Убери лишнее»: на нём работа сравнивается с решением преподавателя.
+fn compared(class: &mut Class, trimmed: f64) -> (Status, String) {
+    assert!(class.run.next(&mut class.editor, true));
+    class.trim(trimmed);
+    class.run.check(&mut class.editor);
+    class.check("like-teacher")
+}
+
+#[test]
+fn an_installed_studio_keeps_the_solution_outside_the_lessons() {
+    let dir = scratch("lesson-own-solution");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    let shipped = ReferenceFiles::in_dir(&lesson_dir);
+    let mut teacher = installed(&dir, &lesson_dir, "solutions");
+    teacher.start();
+    teacher.trim(0.6);
+    teacher.run.save_reference(&mut teacher.editor).unwrap();
+    teacher.wait_export();
+    let own = ReferenceFiles::in_dir(&dir.join("solutions").join(probe::ID));
+    let (kind, text) = teacher.notice();
+    assert_eq!(kind, NoticeKind::Info, "{text}");
+    assert!(
+        own.project.exists() && own.wav.exists() && own.measure.exists(),
+        "{text}"
+    );
+    // папка уроков меняется с обновлением целиком: в неё ничего не записано
+    assert!(!shipped.recorded() && !shipped.wav.exists() && !shipped.measure.exists());
+    assert!(installed(&dir, &lesson_dir, "solutions").run.has_reference());
+    assert!(!installed(&dir, &lesson_dir, "another-computer")
+        .run
+        .has_reference());
+
+    // с выпуском к ученикам уходят проект и измерение, большой готовый файл — нет
+    std::fs::copy(&own.project, &shipped.project).unwrap();
+    std::fs::copy(&own.measure, &shipped.measure).unwrap();
+    let mut student = installed(&dir, &lesson_dir, "another-computer");
+    assert!(student.run.has_reference());
+    student.start();
+    assert!(student.run.problems().is_empty(), "{:?}", student.run.problems());
+    assert!(student.run.session().unwrap().reference_measure().is_some());
+    let (status, told) = compared(&mut student, 0.8);
+    assert_eq!(status, Status::Ok, "{told}");
+    student.trim(0.5);
+    assert!(student.run.next(&mut student.editor, false));
+    student.run.check(&mut student.editor);
+    student.wait_export();
+    let (status, told) = student.check("loud-as-teacher");
+    assert_eq!(status, Status::Ok, "{told}");
+    assert!(student.run.next(&mut student.editor, false));
+    let page = std::fs::read_to_string(student.run.report().unwrap()).unwrap();
+    assert!(
+        !page.contains("reference.wav"),
+        "готового файла преподавателя у ученика нет, и ссылки на него тоже"
+    );
+
+    // преподаватель записал решение заново: на его компьютере оно главнее того, что пришло с уроком
+    let mut again = installed(&dir, &lesson_dir, "solutions");
+    again.start();
+    again.trim(2.0);
+    again.run.save_reference(&mut again.editor).unwrap();
+    again.wait_export();
+    let mut here = installed(&dir, &lesson_dir, "solutions");
+    here.start();
+    assert_eq!(compared(&mut here, 0.8).0, Status::Warn);
+    let mut there = installed(&dir, &lesson_dir, "another-computer");
+    there.start();
+    assert_eq!(compared(&mut there, 0.8).0, Status::Ok);
+}
+
+#[test]
+fn an_unreadable_measurement_is_taken_again_or_told_about() {
+    let dir = scratch("lesson-measure");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    let files = ReferenceFiles::in_dir(&lesson_dir);
+    let mut teacher = class_in(&dir, &lesson_dir, Regime::Practice, "Преподаватель");
+    teacher.start();
+    teacher.run.save_reference(&mut teacher.editor).unwrap();
+    teacher.wait_export();
+
+    // готовый файл рядом: измеряется заново, говорить не о чем
+    std::fs::write(&files.measure, "{}").unwrap();
+    let mut near = class_in(&dir, &lesson_dir, Regime::Practice, "Анна");
+    near.start();
+    assert!(near.run.session().unwrap().reference_measure().is_none());
+    near.wait_measures();
+    assert!(near.run.session().unwrap().reference_measure().is_some());
+    assert!(near.run.problems().is_empty(), "{:?}", near.run.problems());
+
+    // готового файла нет: сравнивать не с чем, и об этом сказано
+    std::fs::remove_file(&files.wav).unwrap();
+    let mut far = class_in(&dir, &lesson_dir, Regime::Practice, "Борис");
+    far.start();
+    far.wait_measures();
+    assert!(far.run.session().unwrap().reference_measure().is_none());
+    let problems = far.run.problems();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("Измерение решения преподавателя не читается: "),
+        "{problems:?}"
+    );
+    assert!(
+        far.run.has_reference(),
+        "с проектом преподавателя сравнивать можно"
     );
 }
 
@@ -1050,7 +1168,7 @@ fn a_lesson_is_not_started_without_a_student() {
     std::fs::write(&yaml, text.replace("bounds: project", "bounds: timesel")).unwrap();
     let said = prepare(&options(None), &mock, None, "0").unwrap_err();
     assert!(
-        said.starts_with("Урок «Пробная обрезка» в редакторе пока пройти нельзя:\n\n— готовый файл урока"),
+        said.starts_with("Урок «Пробная обрезка» в Studio пока пройти нельзя:\n\n— готовый файл урока"),
         "{said}"
     );
 }

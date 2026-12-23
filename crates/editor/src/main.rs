@@ -1,8 +1,15 @@
-//! Редактор звука MixPilot: запуск окна.
+//! MixPilot Studio: запуск программы.
 //!
-//! * `mixpilot-editor [файлы]` — открыть проект или положить записи WAV на ленту;
-//! * `mixpilot-editor --lesson <папка>` — провести урок: справа открывается его панель;
+//! * `mixpilot-editor [файлы]` — Studio: вход через MChat и начальный экран с уроками и проектами;
+//!   названные файлы — проект или записи WAV — откроются сразу после входа;
+//! * `mixpilot-editor --go <урок>` — то же, а в списке раскрыт этот урок;
+//! * `mixpilot-editor --from-setup` — так Studio открывает установщик: он ещё работает, но файлы уже
+//!   на месте;
+//! * `mixpilot-editor --lesson <папка>` — провести один урок без входа и начального экрана: так его
+//!   открывает MixPilot;
 //! * `mixpilot-editor --version` — версия;
+//! * `mixpilot-editor --check-lessons <папка>` — открываются ли уроки этой папки: их проверяет сборка
+//!   установщика;
 //! * `mixpilot-editor --smoke` — проверка сборки: окно само проходит короткий сценарий и
 //!   закрывается, итог уходит в стандартный вывод и в код завершения.
 
@@ -16,24 +23,37 @@ use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
 use mixpilot_editor::prefs;
 use mixpilot_editor::smoke::{Outcome, Smoke};
+use mixpilot_editor::studio::course::Course;
+use mixpilot_editor::studio::settings::Settings;
+use mixpilot_editor::studio::shell::StudioApp;
+use mixpilot_editor::studio::single::{self, Ask};
 use mixpilot_editor_audio::Player;
 use mixpilot_editor_lesson::session::Regime;
-use std::path::PathBuf;
+use mixpilot_mchat::cloud::Cloud;
+use mixpilot_mchat::journal::Journal;
+use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 const TITLE: &str = "MixPilot Studio";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Сколько может идти проверка сборки целиком. Обычно она занимает пару секунд.
 const SMOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Журнал работы: в него пишет и обработчик внутренних ошибок. Есть только у Studio с её папкой
+/// данных.
+static JOURNAL: OnceLock<Arc<Journal>> = OnceLock::new();
 const HELP: &str = "\
-MixPilot Studio — редактор звука MixPilot
+MixPilot Studio — монтаж записей и уроки по нему
 
-  mixpilot-editor [файлы]     открыть проект (.mixproj) или положить записи WAV на ленту
+  mixpilot-editor [файлы]     открыть Studio; проект (.mixproj) или записи WAV откроются сразу
+  mixpilot-editor --go <урок> открыть Studio и раскрыть в списке этот урок
   mixpilot-editor --version   показать версию
+  mixpilot-editor --check-lessons <папка>   проверить, что уроки из этой папки открываются
   mixpilot-editor --smoke     проверить сборку: окно само пройдёт короткий сценарий и закроется
 
-Урок:
+Один урок, без входа и начального экрана (так его открывает MixPilot):
 
   mixpilot-editor --lesson <папка урока>
       --regime learn|practice|exam   режим урока; без ключа его выбирают в окне
@@ -41,12 +61,15 @@ MixPilot Studio — редактор звука MixPilot
       --students <папка>             куда класть работы и отчёты учеников
       --student \"Имя\"               имя ученика в пробном режиме (MIXPILOT_MOCK=1)";
 
-/// Ключи, после которых идёт значение.
+/// Ключи урока; после каждого идёт значение.
 const LESSON_KEYS: [&str; 5] = ["--lesson", "--regime", "--data", "--students", "--student"];
 
 fn main() -> ExitCode {
     let mut paths = Vec::new();
     let mut smoke = false;
+    let mut from_setup = false;
+    let mut course = None;
+    let mut go = None;
     let mut lesson = LessonOptions::default();
     // ключи урока, которые назвали: без `--lesson` остальные ничего не значат
     let mut lesson_keys = Vec::new();
@@ -62,6 +85,21 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--smoke") => smoke = true,
+            Some("--from-setup") => from_setup = true,
+            Some("--check-lessons") => match args.next() {
+                Some(dir) => course = Some(PathBuf::from(dir)),
+                None => {
+                    eprintln!("После ключа --check-lessons нужна папка с уроками\n\n{HELP}");
+                    return ExitCode::from(2);
+                }
+            },
+            Some("--go") => match args.next().and_then(|id| id.into_string().ok()) {
+                Some(id) => go = Some(id),
+                None => {
+                    eprintln!("После ключа --go нужно имя урока\n\n{HELP}");
+                    return ExitCode::from(2);
+                }
+            },
             Some(key) if LESSON_KEYS.contains(&key) => {
                 let Some(value) = args.next() else {
                     eprintln!("После ключа {key} нужно значение\n\n{HELP}");
@@ -94,42 +132,55 @@ fn main() -> ExitCode {
         eprintln!("Ключ {key} работает только вместе с --lesson\n\n{HELP}");
         return ExitCode::from(2);
     }
-    // при проверке сборки за компьютером никого нет: окно с сообщением некому закрыть
-    let quiet = smoke;
+    // при проверках за компьютером никого нет: окно с сообщением некому закрыть
+    let quiet = smoke || course.is_some();
     watch_for_panics(quiet);
     let result = if smoke {
         run_smoke()
+    } else if let Some(dir) = course {
+        Course::read(&dir).check().map(|list| println!("{list}"))
     } else if with_lesson {
-        let program = std::env::current_exe().ok();
-        let program_dir = program.as_deref().and_then(std::path::Path::parent);
-        prepare(&lesson, &|name| std::env::var(name).ok(), program_dir, VERSION)
-            .and_then(|setup| run(paths, Some(setup)))
+        prepare(&lesson, &env, program_dir().as_deref(), VERSION).and_then(|setup| run_lesson(paths, setup))
+    } else if !from_setup && single::being_installed() {
+        message(
+            Message::Note,
+            "Сейчас идёт установка MixPilot Studio. Когда она закончится, откройте программу снова. После \
+             обновления Studio откроется сама.",
+        );
+        Ok(())
     } else {
-        run(paths, None)
+        run_studio(paths, go)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("{why}");
             if !quiet {
-                message(&why);
+                message(Message::Error, &why);
             }
             ExitCode::FAILURE
         }
     }
 }
 
-/// Размер окна редактора и окна с панелью урока: ленте рядом с панелью нужно место.
-const SIZE: [f32; 2] = [1280.0, 760.0];
-const LESSON_SIZE: [f32; 2] = [1500.0, 820.0];
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
 
-/// `maximized` — открыть окно во весь экран: так открывается урок, чтобы панель урока не ушла за
-/// край небольшого экрана.
-fn options(size: [f32; 2], maximized: bool) -> eframe::NativeOptions {
+/// Папка, где лежит программа.
+fn program_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// Размер окна, если его уменьшить: ленте рядом с панелью урока нужно место.
+const SIZE: [f32; 2] = [1500.0, 820.0];
+
+/// `maximized` — открыть окно во весь экран: тогда панель урока не уходит за край небольшого экрана.
+fn options(maximized: bool) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("mixpilot-editor")
-        .with_inner_size(size)
+        .with_inner_size(SIZE)
         .with_min_inner_size([820.0, 420.0])
         .with_maximized(maximized)
         .with_drag_and_drop(true);
@@ -146,45 +197,101 @@ fn options(size: [f32; 2], maximized: bool) -> eframe::NativeOptions {
 /// Почему окно могло не открыться, словами для человека.
 fn window_error(error: eframe::Error) -> String {
     format!(
-        "Окно редактора не открылось: {error}.\n\nРедактору нужна графика DirectX 12 или Vulkan. Обновите \
-         драйвер видеокарты и запустите редактор ещё раз."
+        "Окно MixPilot Studio не открылось: {error}.\n\nПрограмме нужна графика DirectX 12 или Vulkan. \
+         Обновите драйвер видеокарты и откройте Studio ещё раз."
     )
 }
 
-fn run(paths: Vec<PathBuf>, lesson: Option<LessonSetup>) -> Result<(), String> {
-    let with_lesson = lesson.is_some();
+/// Окно редактора со звуком, автосохранением и видом, которые человек выбрал в прошлый раз.
+fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
+    // имя дорожки набирают в окне: без фокуса клавиатуры Windows пищала бы на каждую букву
+    mixpilot_ui::keyboard::hold(cc);
+    let dialogs = Box::new(SystemDialogs::new(cc));
+    let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
+    // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
+    app.editor.follow_output(Player::open_default);
+    app.editor
+        .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
+    // масштаб окна и размер текста урока — как в прошлый раз
+    app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
+    // тема — та же, что у окна MixPilot
+    app.use_theme_file(mixpilot_editor::theme::choice_file(&env), &cc.egui_ctx);
+    app
+}
+
+/// Studio: вход, начальный экран, уроки и свои проекты.
+fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>) -> Result<(), String> {
+    let settings = Settings::read(&env, program_dir().as_deref(), VERSION)?;
+    let full = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+    let ask = Ask {
+        paths: paths.into_iter().map(full).collect(),
+        lesson,
+    };
+    let data = settings.data.clone();
+    let no_data = |e: std::io::Error| format!("Папка данных {} не открылась: {e}.", data.display());
+    let Some(place) = single::enter(&data).map_err(no_data)? else {
+        // Studio уже открыта: просьбу выполнит она
+        return single::ask(&data, &ask).map_err(no_data);
+    };
+    single::tell_installer();
+    // связь начинает работать раньше окна: пока оно открывается, сайт уже отвечает
+    let window: Arc<OnceLock<egui::Context>> = Arc::default();
+    let seen = window.clone();
+    let wake = move || {
+        if let Some(ctx) = seen.get() {
+            ctx.request_repaint();
+        }
+    };
+    let cloud = Cloud::start(settings.cloud(), Arc::new(wake.clone()))
+        .map(Arc::new)
+        .map_err(|why| format!("MixPilot Studio не запустилась: {why}."))?;
+    let _ = JOURNAL.set(cloud.journal());
+    let asks = place.watch(wake);
+    let updating = Arc::new(AtomicBool::new(false));
+    let (link, leaving) = (cloud.clone(), updating.clone());
+    let shown = eframe::run_native(
+        "mixpilot-editor",
+        options(true),
+        Box::new(move |cc| {
+            let _ = window.set(cc.egui_ctx.clone());
+            let mut app = StudioApp::new(editor(cc), link, settings, leaving);
+            app.first(ask);
+            app.listen(asks);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(window_error);
+    if let Err(why) = &shown {
+        cloud.log().say(why);
+        cloud
+            .journal()
+            .fatal(json!({ "stage": "window", "message": why }));
+    }
+    // место освобождаем сразу: пока уходят последние итоги, Studio можно открыть снова
+    drop(place);
+    if let Some(cloud) = Arc::into_inner(cloud) {
+        let update = updating.load(Ordering::SeqCst);
+        cloud.close(if update { "update" } else { "window_closed" });
+    }
+    shown
+}
+
+/// Один урок, без входа и начального экрана.
+fn run_lesson(paths: Vec<PathBuf>, setup: LessonSetup) -> Result<(), String> {
     eframe::run_native(
         "mixpilot-editor",
-        options(if with_lesson { LESSON_SIZE } else { SIZE }, with_lesson),
+        options(true),
         Box::new(move |cc| {
-            // имя дорожки набирают в окне: без фокуса клавиатуры Windows пищала бы на каждую букву
-            mixpilot_ui::keyboard::hold(cc);
-            let dialogs = Box::new(SystemDialogs::new(cc));
-            let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
-            // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
-            app.editor.follow_output(Player::open_default);
-            let env = |name: &str| std::env::var(name).ok();
-            app.editor
-                .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
-            // масштаб окна и размер текста урока — как в прошлый раз
-            app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
-            // тема — та же, что у окна MixPilot
-            app.use_theme_file(mixpilot_editor::theme::choice_file(&env), &cc.egui_ctx);
-            if let Some(setup) = lesson {
-                let wake = cc.egui_ctx.clone();
-                app.set_lesson(LessonRun::new(
-                    setup,
-                    Clock::system(),
-                    Arc::new(move || wake.request_repaint()),
-                ));
-                // «Задать вопрос ИИ» в подсказках: вопросы уходят MixPilot на этом компьютере
-                app.set_ask(ask::from_env(&env));
-            }
+            let mut app = editor(cc);
+            let wake = cc.egui_ctx.clone();
+            app.set_lesson(LessonRun::new(
+                setup,
+                Clock::system(),
+                Arc::new(move || wake.request_repaint()),
+            ));
+            // «Задать вопрос ИИ» в подсказках: вопросы уходят MixPilot на этом компьютере
+            app.set_ask(ask::from_env(&env));
             app.open_paths(&paths, &cc.egui_ctx);
-            // запустили просто так: может быть, после сбоя остался несохранённый проект
-            if paths.is_empty() && !with_lesson {
-                app.offer_leftovers();
-            }
             Ok(Box::new(app))
         }),
     )
@@ -210,7 +317,7 @@ fn run_smoke() -> Result<(), String> {
     // снимок окна тогда одинаков на любой машине
     eframe::run_native(
         "mixpilot-editor",
-        options(LESSON_SIZE, false),
+        options(false),
         Box::new(move |cc| {
             mixpilot_ui::keyboard::hold(cc);
             let graphics = cc.wgpu_render_state.as_ref().map(|state| {
@@ -252,6 +359,11 @@ fn watch_for_panics(quiet: bool) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default(info);
+        if let Some(journal) = JOURNAL.get() {
+            let message = info.payload_as_str().unwrap_or("без описания");
+            let place = info.location().map(|at| format!("{}:{}", at.file(), at.line()));
+            journal.fatal(json!({ "name": "panic", "message": message, "stack": place }));
+        }
         let path = std::env::temp_dir().join("mixpilot-editor-error.txt");
         let saved = std::fs::write(&path, format!("mixpilot-editor {VERSION}\n{info}\n")).is_ok();
         if !quiet {
@@ -260,24 +372,41 @@ fn watch_for_panics(quiet: bool) {
             } else {
                 format!("Ошибка: {info}")
             };
-            message(&format!(
-                "Редактор остановился из-за внутренней ошибки. Несохранённые правки он копирует раз в минуту: \
-                 откройте проект снова, и редактор предложит вернуть копию. Проект, который ни разу не сохраняли, \
-                 он предложит сам при следующем запуске. Правки последней минуты могли пропасть.\n\n{place}"
-            ));
+            let why = format!(
+                "MixPilot Studio остановилась из-за внутренней ошибки. Несохранённые правки она копирует раз в \
+                 минуту: откройте проект снова, и Studio предложит вернуть копию. Проект, который ни разу не \
+                 сохраняли, она предложит сама при следующем запуске. Правки последней минуты могли \
+                 пропасть.\n\n{place}"
+            );
+            message(Message::Error, &why);
         }
     }));
 }
 
-/// Окно с сообщением об ошибке. Вне Windows сообщение уже ушло в стандартный вывод ошибок.
+/// О чём сообщение: что-то сломалось или просто надо знать.
+enum Message {
+    Note,
+    Error,
+}
+
+/// Окно с сообщением.
 #[cfg(windows)]
-fn message(text: &str) {
+fn message(kind: Message, text: &str) {
+    let level = match kind {
+        Message::Note => rfd::MessageLevel::Info,
+        Message::Error => rfd::MessageLevel::Error,
+    };
     rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
+        .set_level(level)
         .set_title(TITLE)
         .set_description(text)
         .show();
 }
 
+/// Окна с сообщением вне Windows нет. Ошибка уже ушла в стандартный вывод ошибок.
 #[cfg(not(windows))]
-fn message(_text: &str) {}
+fn message(kind: Message, text: &str) {
+    if let Message::Note = kind {
+        println!("{text}");
+    }
+}

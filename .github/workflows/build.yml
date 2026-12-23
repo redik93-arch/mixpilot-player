@@ -77,7 +77,7 @@ jobs:
       # Окна рисуются по одному: программная отрисовка падала (SIGSEGV), когда несколько тестов
       # рисовали свои окна одновременно.
       - name: Снимки окна редактора
-        run: cargo test -p mixpilot-editor --test render --locked -- --ignored --test-threads=1
+        run: cargo test -p mixpilot-editor --test render --test studio_render --locked -- --ignored --test-threads=1
 
       - name: Редактор запускается и проходит проверку
         run: xvfb-run -a -s "-screen 0 1600x1000x24" cargo run -p mixpilot-editor --locked -- --smoke

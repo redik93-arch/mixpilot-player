@@ -8,6 +8,10 @@
 //! Урок: [`lesson::LessonRun`] связывает ход занятия из `mixpilot-editor-lesson` с открытым
 //! проектом, экспортом и папкой ученика, тоже без окна. Его показывает панель [`pane::Pane`],
 //! а урок-знакомство с окном — подсказки у мест окна, которые отмечает [`anchor`].
+//!
+//! Программа: [`studio::shell::StudioApp`] ставит вокруг окна редактора вход через MChat, начальный
+//! экран с уроками и своими проектами, обновление и журнал. Что редактор показывает о ней и чего
+//! просит у неё, описано в [`outer`].
 
 pub mod anchor;
 pub mod app;
@@ -24,10 +28,12 @@ pub mod lesson;
 pub mod media;
 pub mod meters;
 pub mod mixer;
+pub mod outer;
 pub mod pane;
 pub mod prefs;
 pub mod probe;
 pub mod smoke;
+pub mod studio;
 pub mod timeline;
 pub mod view;
 

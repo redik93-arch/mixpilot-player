@@ -10,8 +10,8 @@
 use crate::fmt;
 use crate::lesson::{
     effect_type_of, find_param, pattern, BandField, BandSel, Check, CheckKind, Cond, EnvelopeProp, Equals,
-    FxProp, ItemProp, ItemSel, MarkerProp, Near, ParamRef, ProjectProp, RelativeProp, RenderProp, ResultProp,
-    SeenWhat, SourceProp, TrackProp, TrackRef, Versus,
+    FxProp, ItemProp, ItemSel, MarkerProp, Near, ProjectProp, RelativeProp, RenderProp, ResultProp, SeenWhat,
+    SourceProp, TrackProp, TrackRef, Versus,
 };
 use mixpilot_editor_audio::Measure;
 use mixpilot_editor_core::{
@@ -239,15 +239,18 @@ fn human_regex(text: &str) -> String {
         .replace("\\.", ".")
 }
 
-/// Условие словами: «от 50 мс до 1,00 с», «±300 мс от эталона (0:07,2)», «= да».
+/// Условие словами: «от 50 мс до 1,00 с», «±300 мс от решения преподавателя (0:07,2)», «= да».
 fn describe_cond(cond: &Cond, unit: Unit, reference: Option<f64>) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(near) = cond.near {
         let tolerance = unit.span(cond.tolerance.unwrap_or(0.0));
         match near {
             Near::Reference => match reference.filter(|value| value.is_finite()) {
-                Some(value) => parts.push(format!("±{tolerance} от эталона ({})", unit.show(value))),
-                None => parts.push(format!("±{tolerance} от эталона")),
+                Some(value) => parts.push(format!(
+                    "±{tolerance} от решения преподавателя ({})",
+                    unit.show(value)
+                )),
+                None => parts.push(format!("±{tolerance} от решения преподавателя")),
             },
             Near::Value(value) => parts.push(format!("±{tolerance} от {}", unit.show(value))),
         }
@@ -833,7 +836,7 @@ fn eval_track(track_ref: Option<&TrackRef>, prop: TrackProp, cond: &Cond, ctx: &
         _ => Verdict::new(
             false,
             "—",
-            format!("свойства {} у дорожки редактора нет", prop.name()),
+            format!("свойства {} у дорожки в Studio нет", prop.name()),
         ),
     }
 }
@@ -860,7 +863,7 @@ fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
         _ => Verdict::new(
             false,
             "—",
-            format!("свойства {} у мастера редактора нет", prop.name()),
+            format!("свойства {} у мастера в Studio нет", prop.name()),
         ),
     }
 }
@@ -940,7 +943,7 @@ fn band_value(band: &Band, field: BandField) -> Option<(f64, Unit)> {
 struct FxQuery<'a> {
     name: &'a str,
     prop: FxProp,
-    param: Option<&'a ParamRef>,
+    param: Option<&'a str>,
     band: Option<&'a BandSel>,
     field: BandField,
     before: Option<&'a str>,
@@ -1009,8 +1012,8 @@ fn eval_fx(track_ref: &TrackRef, query: &FxQuery, cond: &Cond, ctx: &Context) ->
             ),
         },
         FxProp::Param => {
-            let Some(ParamRef::Name(name)) = query.param else {
-                return Verdict::new(false, "—", "параметр ищется по названию");
+            let Some(name) = query.param else {
+                return Verdict::new(false, "—", "проверка не назвала параметр");
             };
             let params = effect.kind.params();
             let Some(param) = find_param(&params, name) else {
@@ -1140,16 +1143,6 @@ fn comparable(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
-/// Имя файла проекта, каким его называет урок для REAPER: `беседа.mixproj` → `беседа.rpp`.
-/// Урок, написанный для REAPER, ждёт окончание `.rpp`, а тот же проект у редактора — `.mixproj`.
-fn reaper_name(name: &str) -> Option<String> {
-    let at = name.len().checked_sub(".mixproj".len())?;
-    let (stem, extension) = (name.get(..at)?, name.get(at..)?);
-    extension
-        .eq_ignore_ascii_case(".mixproj")
-        .then(|| format!("{stem}.rpp"))
-}
-
 /// Имена записей для ответа ученику: две первые и многоточие, если их больше.
 fn some_names(paths: &[&str]) -> String {
     let names: Vec<&str> = paths.iter().take(2).map(|path| file_name(path)).collect();
@@ -1181,8 +1174,7 @@ fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
         }
         ProjectProp::File => match &file {
             Some(path) => Verdict::new(
-                holds_text(file_name(path), cond)
-                    || reaper_name(file_name(path)).is_some_and(|name| holds_text(&name, cond)),
+                holds_text(file_name(path), cond),
                 file_name(path),
                 describe_cond(cond, Unit::Number, None),
             ),
@@ -1301,7 +1293,7 @@ fn eval_project(prop: ProjectProp, cond: &Cond, ctx: &Context) -> Verdict {
         _ => Verdict::new(
             false,
             "—",
-            format!("свойства {} у проекта редактора нет", prop.name()),
+            format!("свойства {} у проекта в Studio нет", prop.name()),
         ),
     }
 }
@@ -1336,7 +1328,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
             return Err(Verdict::new(false, "—", "в проверке не названа дорожка"));
         };
         if *track_ref == TrackRef::Master {
-            return master.ok_or_else(|| Verdict::new(false, "—", "у мастера редактора этого нет"));
+            return master.ok_or_else(|| Verdict::new(false, "—", "у мастера в Studio этого нет"));
         }
         match find_track(ctx.project, track_ref) {
             Some((_, track)) => Ok(make(track.id)),
@@ -1352,7 +1344,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
         SeenWhat::Solo => (per_track(Seen::Solo, None), "кнопка S горела"),
         SeenWhat::Pan => (per_track(Seen::Pan, None), "панораму сдвигали"),
         SeenWhat::Vol => (per_track(Seen::Vol, Some(Seen::MasterVol)), "громкость меняли"),
-        _ => return Verdict::new(false, "—", format!("редактор не следит за {}", what.name())),
+        _ => return Verdict::new(false, "—", format!("Studio не следит за {}", what.name())),
     };
     let key = match key {
         Ok(key) => key,
@@ -1372,7 +1364,7 @@ fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Ver
 
 // ---------------------------------------------------------------- готовый файл
 
-const NO_RENDER: &str = "нажми «Проверить»: редактор соберёт готовый файл и измерит его";
+const NO_RENDER: &str = "нажми «Проверить»: Studio соберёт готовый файл и измерит его";
 
 fn eval_render(ctx: &Context) -> Verdict {
     let Some(render) = ctx.render else {
@@ -1514,7 +1506,13 @@ fn eval_result(prop: ResultProp, cond: &Cond, ctx: &Context) -> Verdict {
     // разница с записью урока или с решением преподавателя: «−12,3 дБ к записи (−58,1 → −70,4)»
     let (other, with, to, of, inside) = match versus {
         Versus::Material => (ctx.material_measure, "записью", "записи", "записи", "записи"),
-        Versus::Reference => (ctx.reference_measure, "эталоном", "эталону", "эталона", "эталоне"),
+        Versus::Reference => (
+            ctx.reference_measure,
+            "решением преподавателя",
+            "решению преподавателя",
+            "решения преподавателя",
+            "решении преподавателя",
+        ),
     };
     let Some(other) = other else {
         let why = match versus {
@@ -1716,7 +1714,10 @@ fn eval_source(
                 .map(|(_, track)| pieces(reference, track, file))
                 .unwrap_or_default();
             if reference_pieces.is_empty() {
-                let detail = format!("в эталоне {} нет элементов с записью", on_track(track_ref));
+                let detail = format!(
+                    "в решении преподавателя {} нет элементов с записью",
+                    on_track(track_ref)
+                );
                 return Verdict::new(None, "—", detail);
             }
             let reference_cover = merged(reference_pieces.iter().map(|p| (p.from, p.to)).collect());
@@ -1768,7 +1769,7 @@ fn eval_source(
             fmt::seconds(tolerance)
         );
         if targets.is_empty() {
-            return Verdict::new(true, "в эталоне ничего не вырезано", need);
+            return Verdict::new(true, "в решении преподавателя ничего не вырезано", need);
         }
         let left: Vec<((f64, f64), f64)> = targets
             .iter()
@@ -1782,7 +1783,7 @@ fn eval_source(
         };
         return Verdict::new(left.is_empty(), value, need);
     }
-    // оставленное: внутри каждого куска эталона (без запаса по краям) всё должно звучать
+    // оставленное: внутри каждого куска решения преподавателя (без запаса по краям) всё должно звучать
     let tolerance = cond.tolerance.unwrap_or(0.5);
     let missing: Vec<((f64, f64), f64)> = targets
         .iter()
@@ -1815,7 +1816,7 @@ fn eval_source(
 /// Вердикт одной проверки.
 pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
     if let Some(why) = check.unsupported() {
-        return Verdict::new(None, "—", format!("редактор пока не проверяет: {why}"));
+        return Verdict::new(None, "—", format!("Studio пока не проверяет: {why}"));
     }
     let cond = &check.cond;
     match &check.kind {
@@ -1857,7 +1858,7 @@ pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
             &FxQuery {
                 name,
                 prop: *prop,
-                param: param.as_ref(),
+                param: param.as_deref(),
                 band: band.as_ref(),
                 field: *field,
                 before: before.as_deref(),
@@ -1866,7 +1867,7 @@ pub fn evaluate(check: &Check, ctx: &Context) -> Verdict {
             ctx,
         ),
         // настройки готового файла названы непосчитанными выше
-        CheckKind::Render { .. } => Verdict::new(None, "—", "редактор пока не проверяет это"),
+        CheckKind::Render { .. } => Verdict::new(None, "—", "Studio пока не проверяет это"),
     }
 }
 
@@ -2023,9 +2024,12 @@ mod tests {
         };
         assert_eq!(
             describe_cond(&near, Unit::Position, Some(7.2)),
-            "±300 мс от эталона (0:07,2)"
+            "±300 мс от решения преподавателя (0:07,2)"
         );
-        assert_eq!(describe_cond(&near, Unit::Position, None), "±300 мс от эталона");
+        assert_eq!(
+            describe_cond(&near, Unit::Position, None),
+            "±300 мс от решения преподавателя"
+        );
         let loud = Cond {
             near: Some(Near::Value(-16.0)),
             tolerance: Some(1.0),

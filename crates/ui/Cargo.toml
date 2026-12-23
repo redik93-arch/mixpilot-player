@@ -12,6 +12,8 @@ path = "src/lib.rs"
 
 [dependencies]
 egui = "0.37"
+# QR-код для камеры телефона: вход через MChat.
+qrcodegen = "1.8"
 # Ручка окна: по ней `keyboard` держит клавиатуру у окна Windows.
 raw-window-handle = "0.6"
 serde_json.workspace = true

@@ -227,7 +227,7 @@ mod cpal_out {
             SampleFormat::F64 => build::<f64>(&device, config, callback, p),
             SampleFormat::U8 => build::<u8>(&device, config, callback, p),
             SampleFormat::U16 => build::<u16>(&device, config, callback, p),
-            other => return Err(format!("«{name}»: формат сэмплов {other} редактор не умеет")),
+            other => return Err(format!("«{name}»: формат сэмплов {other} Studio не умеет")),
         };
         let stream =
             built.map_err(|e| format!("«{name}»: звуковая карта не открылась ({:?}: {e})", e.kind()))?;

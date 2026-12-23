@@ -164,7 +164,7 @@ impl Channels {
         *self == Channels::Stereo
     }
 
-    /// Номер режима, как в уроках MixPilot и в REAPER.
+    /// Номер режима, как в уроках.
     pub fn number(self) -> u8 {
         match self {
             Channels::Stereo => 0,

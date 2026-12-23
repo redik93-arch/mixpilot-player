@@ -9,6 +9,7 @@ use std::f32::consts::{FRAC_PI_2, PI};
 /// Что нарисовано на кнопке.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    Home,
     New,
     Open,
     Save,
@@ -117,6 +118,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         color,
     };
     match icon {
+        Icon::Home => {
+            // домик: крыша со свесами, стены, дверь
+            pen.line(&[(1.5, 8.0), (8.0, 2.0), (14.5, 8.0)]);
+            pen.line(&[(3.5, 6.5), (3.5, 13.5), (12.5, 13.5), (12.5, 6.5)]);
+            pen.line(&[(6.5, 13.5), (6.5, 9.5), (9.5, 9.5), (9.5, 13.5)]);
+        }
         Icon::New => {
             // лист с загнутым углом и плюсом
             pen.outline(&[(4.0, 1.5), (9.0, 1.5), (12.0, 4.5), (12.0, 14.5), (4.0, 14.5)]);

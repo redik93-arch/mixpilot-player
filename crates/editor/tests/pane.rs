@@ -675,7 +675,7 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
         [dir.join("students").join("Иван Петров")]
     );
 
-    // решение преподавателя: открытый проект и его готовый файл ложатся в папку урока
+    // решение преподавателя: открытый проект, его готовый файл и измерение ложатся в папку урока
     let (project, wav) = (
         lesson_dir.join("reference.mixproj"),
         lesson_dir.join("reference.wav"),
@@ -685,7 +685,7 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
     click(harness, "Преподавателю: записать решение…");
     assert!(!harness.state().lesson_asking());
     settle_lesson(harness);
-    assert!(project.is_file() && wav.is_file());
+    assert!(project.is_file() && wav.is_file() && lesson_dir.join("reference.json").is_file());
     let notice = harness
         .state()
         .editor
@@ -693,9 +693,7 @@ fn the_lesson_menu_serves_the_teacher_behind_the_pin() {
         .expect("редактор сказал, что решение записано");
     assert_eq!(notice.kind, NoticeKind::Info, "{}", notice.text);
     assert!(
-        notice
-            .text
-            .starts_with("Решение преподавателя записано в папку урока: "),
+        notice.text.starts_with("Решение преподавателя записано в папку "),
         "{}",
         notice.text
     );
@@ -865,8 +863,7 @@ fn a_lesson_that_needs_the_solution_says_so_and_waits_for_the_teacher() {
     std::fs::write(&file, hard).unwrap();
     let mut window = lesson_window_in(&dir, &lesson_dir, None, None, SIZE, 1.0);
     let harness = &mut window.harness;
-    harness.get_by_label_contains("в режиме «Обучение» урок дальше них не пойдёт");
-    harness.get_by_label_contains("Преподаватель проходит урок в режиме «Практика»");
+    harness.get_by_label_contains("в режиме «Обучение» урок дальше них не пойдёт, выберите «Практику»");
 
     // обучение: шаг сделан, но сравнить не с чем, и дальше не пускают
     start(harness);

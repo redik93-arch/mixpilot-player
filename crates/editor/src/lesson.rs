@@ -16,7 +16,7 @@ use mixpilot_editor_lesson::session::{
     safe_name, same_path, CheckStart, Hint, LessonSession, Phase, Places, Regime, Setup, World,
 };
 use mixpilot_editor_lesson::stamp::{self, Civil};
-use mixpilot_editor_lesson::Lesson;
+use mixpilot_editor_lesson::{Lesson, ReferenceFiles, Severity};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -30,6 +30,29 @@ pub const MOCK_ENV: &str = "MIXPILOT_MOCK";
 const MOCK_STUDENT: &str = "Пробный ученик";
 /// Что сказать, когда занятие или окно хотят убрать, а решение преподавателя ещё записывается.
 pub const REFERENCE_BUSY: &str = "Решение преподавателя ещё записывается. Дождитесь конца записи.";
+
+/// Что сказать до начала урока, у которого ещё нет решения преподавателя. `None` — урок ни с чем
+/// работу не сравнивает.
+///
+/// Без решения обязательная проверка «как у преподавателя» не считается, и в обучении шаг с ней не
+/// пройти: об этом лучше узнать заранее.
+pub fn without_solution(lesson: &Lesson) -> Option<&'static str> {
+    let mut compared = lesson
+        .steps
+        .iter()
+        .flat_map(|step| &step.checks)
+        .filter(|check| check.uses_reference())
+        .peekable();
+    compared.peek()?;
+    Some(if compared.any(|check| check.severity == Severity::Hard) {
+        "У урока ещё нет решения преподавателя, а с ним сравниваются обязательные проверки: в режиме \
+         «Обучение» урок дальше них не пойдёт, выберите «Практику». Преподаватель проходит урок сам и \
+         записывает решение в меню «Урок»."
+    } else {
+        "У урока ещё нет решения преподавателя: проверки «как у преподавателя» останутся без ответа. \
+         Преподаватель записывает решение в меню «Урок»."
+    })
+}
 
 /// Ключи запуска, которые относятся к уроку.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +78,12 @@ pub struct LessonSetup {
     /// Папка ученика внутри папки учеников.
     pub folder: String,
     pub students_dir: PathBuf,
+    /// Где лежат решения, записанные на этом компьютере, по папке на урок. `None` — решение
+    /// записывается в папку самого урока.
+    ///
+    /// Папка уроков установленной Studio меняется целиком с каждым обновлением: решение, записанное
+    /// в неё, пропало бы.
+    pub solutions: Option<PathBuf>,
     pub regime: Option<Regime>,
     /// Кто ставит итог в очередь MixPilot. В пробном режиме некому: итог никуда не уходит.
     pub sender: Option<Sender>,
@@ -75,7 +104,7 @@ pub fn prepare(
     let blockers = lesson.blockers();
     if !blockers.is_empty() {
         return Err(format!(
-            "Урок «{}» в редакторе пока пройти нельзя:\n\n— {}",
+            "Урок «{}» в Studio пока пройти нельзя:\n\n— {}",
             lesson.title,
             blockers.join("\n— ")
         ));
@@ -143,6 +172,7 @@ pub fn prepare(
         student,
         folder,
         students_dir,
+        solutions: None,
         regime: options.regime,
         sender,
         teacher_pin: config.and_then(|config| config.teacher_pin),
@@ -202,8 +232,9 @@ pub enum Queued {
 
 enum Wanted {
     Check,
-    /// Решение преподавателя: проект в том виде, в каком из него собирается готовый файл.
-    Reference(Arc<Project>),
+    /// Решение преподавателя: проект в том виде, в каком из него собирается готовый файл, и куда
+    /// решение записывается.
+    Reference(Arc<Project>, ReferenceFiles),
 }
 
 struct Waiting {
@@ -281,7 +312,7 @@ fn said(editor: &Editor) -> String {
     editor
         .notice()
         .map(|notice| notice.text.clone())
-        .unwrap_or_else(|| "редактор не сказал почему".into())
+        .unwrap_or_else(|| "Studio не сказала почему".into())
 }
 
 /// Открыт ли в редакторе проект урока. Занятие следит за этим само, но только пока идёт: после
@@ -410,7 +441,7 @@ impl LessonRun {
         let waiting = self.live.as_ref()?.waiting.as_ref()?;
         Some(match waiting.wanted {
             Wanted::Check => Awaiting::Check,
-            Wanted::Reference(_) => Awaiting::Reference,
+            Wanted::Reference(..) => Awaiting::Reference,
         })
     }
 
@@ -449,7 +480,27 @@ impl LessonRun {
     pub fn has_reference(&self) -> bool {
         match &self.live {
             Some(live) => live.session.reference().is_some(),
-            None => self.setup.lesson.reference.project.exists(),
+            None => self.reference().recorded(),
+        }
+    }
+
+    /// Решение, с которым сравнивается работа: записанное на этом компьютере главнее того, что
+    /// пришло с уроком.
+    fn reference(&self) -> ReferenceFiles {
+        let own = self.own_reference();
+        if own.recorded() {
+            own
+        } else {
+            self.setup.lesson.reference.clone()
+        }
+    }
+
+    /// Куда преподаватель записывает своё решение.
+    fn own_reference(&self) -> ReferenceFiles {
+        let lesson = &self.setup.lesson;
+        match &self.setup.solutions {
+            Some(dir) => ReferenceFiles::in_dir(&dir.join(&lesson.id)),
+            None => lesson.reference.clone(),
         }
     }
 
@@ -536,17 +587,29 @@ impl LessonRun {
             },
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let reference = &lesson.reference;
-        if reference.project.exists() {
+        let reference = self.reference();
+        let mut solution = None;
+        if reference.recorded() {
             match file::load(&reference.project) {
-                Ok(project) => session.set_reference(Some(project), None),
+                Ok(project) => solution = Some(project),
                 Err(e) => problems.push(format!("Решение преподавателя не читается. {e}")),
             }
         }
-        let reference_job = reference
-            .wav
-            .exists()
+        // готовый файл преподавателя уже измерен, когда записывали решение; если измерения нет или
+        // оно не читается, а сам файл здесь, он измеряется заново
+        let measured = reference.load_measure();
+        let wav = reference.wav.exists();
+        let reference_job = (wav && !matches!(measured, Some(Ok(_))))
             .then(|| measure_in_background(reference.wav.clone(), stop.clone(), self.wake.clone()));
+        let measure = match measured {
+            Some(Ok(measure)) => Some(measure),
+            Some(Err(why)) if !wav => {
+                problems.push(format!("Измерение решения преподавателя не читается: {why}"));
+                None
+            }
+            _ => None,
+        };
+        session.set_reference(solution, measure);
         let material_job = match &lesson.material {
             Some(material) if lesson.uses_material_measure() => Some(measure_in_background(
                 material.clone(),
@@ -584,7 +647,7 @@ impl LessonRun {
             return;
         };
         live.poll_measures();
-        live.poll_export(editor, now, &self.setup.lesson);
+        live.poll_export(editor, now);
         live.session.observe(&world(editor, now));
         live.flush();
         self.conclude_once(editor, now);
@@ -785,11 +848,11 @@ impl LessonRun {
         free
     }
 
-    /// Записать открытый проект как решение преподавателя: `reference.mixproj` и готовый файл
-    /// `reference.wav` в папке урока. Файл собирается в фоне; с его концом проверки «как у
-    /// преподавателя» начинают считаться.
+    /// Записать открытый проект как решение преподавателя: сам проект, его готовый файл и измерение
+    /// этого файла. Файл собирается в фоне; с его концом проверки «как у преподавателя» начинают
+    /// считаться.
     pub fn save_reference(&mut self, editor: &mut Editor) -> Result<(), String> {
-        let wav = self.setup.lesson.reference.wav.clone();
+        let files = self.own_reference();
         let Some(live) = &mut self.live else {
             return Err("Сначала начните урок: решение записывается из проекта урока.".into());
         };
@@ -799,14 +862,18 @@ impl LessonRun {
         if live.waiting.is_some() || editor.export_progress().is_some() {
             return Err("Идёт экспорт: дождитесь его конца.".into());
         }
+        if let Some(dir) = files.project.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("Папка для решения {} не создалась: {e}", dir.display()))?;
+        }
         let project = editor.session().snapshot();
         let ends = editor.export_ends();
-        if !editor.export_wav(&wav) {
+        if !editor.export_wav(&files.wav) {
             return Err(said(editor));
         }
         live.waiting = Some(Waiting {
-            wanted: Wanted::Reference(project),
-            path: wav,
+            path: files.wav.clone(),
+            wanted: Wanted::Reference(project, files),
             ends,
             since: Instant::now(),
         });
@@ -834,16 +901,16 @@ impl LessonRun {
     /// Записать отчёт и поставить итог урока в очередь MixPilot. После теста по уроку вызывается
     /// ещё раз: отчёт переписывается, в очередь уходит следующая запись того же итога.
     fn conclude(&mut self, now: i64) {
+        let reference_wav = self.reference().wav;
         let Some(live) = &mut self.live else {
             return;
         };
         live.concluded = true;
         let lesson = &self.setup.lesson;
-        let reference_wav = lesson.reference.wav.as_path();
         let info = ReportInfo {
             places: &live.places,
             started_local: live.started_local,
-            reference_wav: reference_wav.exists().then_some(reference_wav),
+            reference_wav: reference_wav.exists().then_some(reference_wav.as_path()),
         };
         match report::write(&live.session, &info) {
             Ok(page) => live.report = Some(page),
@@ -918,7 +985,7 @@ impl Live {
     }
 
     /// Экспорт, которого ждал урок, кончился: отдать готовый файл проверкам или записать решение.
-    fn poll_export(&mut self, editor: &mut Editor, now: i64, lesson: &Lesson) {
+    fn poll_export(&mut self, editor: &mut Editor, now: i64) {
         if !matches!(&self.waiting, Some(waiting) if editor.export_ends() != waiting.ends) {
             return;
         }
@@ -927,7 +994,7 @@ impl Live {
         };
         let end = match editor.export_ended() {
             Some(ended) if same_place(&ended.path, &waiting.path) => ended.end.clone(),
-            _ => ExportEnd::Failed("редактор записал другой файл".into()),
+            _ => ExportEnd::Failed("Studio записала другой файл".into()),
         };
         match waiting.wanted {
             Wanted::Check => {
@@ -953,7 +1020,7 @@ impl Live {
                     self.flash = Some(capitalize(&why));
                 }
             }
-            Wanted::Reference(project) => {
+            Wanted::Reference(project, files) => {
                 let measure = match end {
                     ExportEnd::Cancelled => {
                         return editor.notify(NoticeKind::Info, "Запись решения остановлена");
@@ -966,23 +1033,29 @@ impl Live {
                     }
                     ExportEnd::Written(measure) => measure,
                 };
-                if let Err(e) = file::save(&lesson.reference.project, &project) {
+                // прежнее измерение относилось к прежнему файлу
+                let _ = std::fs::remove_file(&files.measure);
+                if let Err(e) = file::save(&files.project, &project) {
                     return editor.notify(
                         NoticeKind::Error,
                         format!("Решение не записано: проект преподавателя не сохранился. {e}"),
                     );
                 }
-                let place = lesson.dir.display();
-                match &measure {
-                    Ok(_) => editor.notify(
+                let kept = match &measure {
+                    Ok(measure) => files
+                        .save_measure(measure)
+                        .map_err(|e| format!("измерение его готового файла не сохранилось: {e}")),
+                    Err(why) => Err(format!("его готовый файл не измерен: {why}")),
+                };
+                let place = files.project.parent().unwrap_or(&files.project).display();
+                match kept {
+                    Ok(()) => editor.notify(
                         NoticeKind::Info,
-                        format!("Решение преподавателя записано в папку урока: {place}"),
+                        format!("Решение преподавателя записано в папку {place}"),
                     ),
                     Err(why) => editor.notify(
                         NoticeKind::Warning,
-                        format!(
-                            "Решение записано в папку урока {place}, но его готовый файл не измерен: {why}"
-                        ),
+                        format!("Решение записано в папку {place}, но {why}"),
                     ),
                 }
                 // прежнее фоновое измерение относилось к старому файлу

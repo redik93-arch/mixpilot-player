@@ -33,7 +33,7 @@ fn open(name: &str, regime: Regime) -> LessonWindow {
 fn open_with_a_return(name: &str) -> LessonWindow {
     let dir = scratch(name);
     let lesson_dir = probe::write_tour(&dir.join("lessons")).unwrap();
-    let file = lesson_dir.join("lesson.native.yaml");
+    let file = lesson_dir.join("lesson.yaml");
     let text = std::fs::read_to_string(&file).unwrap();
     let state = "      - id: muted\n        type: track\n        track: 1\n        prop: mute\n        \
                  equals: true\n        message: Звук дорожки выключен\n";

@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 pub type Window = Harness<'static, EditorApp>;
 pub type Asked = Rc<RefCell<Vec<String>>>;
 
+// Щелчки и клавиши одинаковы в любом окне — и у редактора, и у Studio вокруг него, — поэтому
+// помощники ниже берут `Harness` с любым содержимым.
+
 pub const CTRL: Modifiers = Modifiers::COMMAND;
 
 /// Окно редактора и список того, что оно спросило у окон выбора файла. `answers` — что в этих
@@ -201,20 +204,20 @@ pub fn settle(harness: &mut Window) {
 
 /// Щёлкнуть по кнопке с надписью `label`. Кнопку, которую панель урока прокрутила из виду,
 /// сначала прокручивают к себе, как сделал бы человек: прокрутка доходит до места на третьем кадре.
-pub fn click(harness: &mut Window, label: &str) {
+pub fn click<S>(harness: &mut Harness<'_, S>, label: &str) {
     harness.get_by_label(label).scroll_to_me();
     harness.run_steps(3);
     harness.get_by_label(label).click();
     harness.run_steps(3);
 }
 
-pub fn key(harness: &mut Window, modifiers: Modifiers, key: Key) {
+pub fn key<S>(harness: &mut Harness<'_, S>, modifiers: Modifiers, key: Key) {
     harness.key_press_modifiers(modifiers, key);
     harness.run_steps(2);
 }
 
 /// Нажать и отпустить левую кнопку мыши в точке окна.
-pub fn press(harness: &mut Window, pos: Pos2, modifiers: Modifiers) {
+pub fn press<S>(harness: &mut Harness<'_, S>, pos: Pos2, modifiers: Modifiers) {
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -230,7 +233,7 @@ pub fn press(harness: &mut Window, pos: Pos2, modifiers: Modifiers) {
 }
 
 /// Нажать и отпустить правую кнопку мыши в точке окна.
-pub fn right_click(harness: &mut Window, pos: Pos2) {
+pub fn right_click<S>(harness: &mut Harness<'_, S>, pos: Pos2) {
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: PointerButton::Secondary,
@@ -244,7 +247,7 @@ pub fn right_click(harness: &mut Window, pos: Pos2) {
 }
 
 /// Одно событие и кадр, в котором окно его увидело.
-pub fn send(harness: &mut Window, event: egui::Event) {
+pub fn send<S>(harness: &mut Harness<'_, S>, event: egui::Event) {
     harness.event(event);
     harness.step();
 }
@@ -258,17 +261,17 @@ pub fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> egui::Event {
     }
 }
 
-pub fn down(harness: &mut Window, pos: Pos2, modifiers: Modifiers) {
+pub fn down<S>(harness: &mut Harness<'_, S>, pos: Pos2, modifiers: Modifiers) {
     send(harness, egui::Event::PointerMoved(pos));
     send(harness, egui::Event::ModifiersChanged(modifiers));
     send(harness, button(pos, true, modifiers));
 }
 
-pub fn move_to(harness: &mut Window, pos: Pos2) {
+pub fn move_to<S>(harness: &mut Harness<'_, S>, pos: Pos2) {
     send(harness, egui::Event::PointerMoved(pos));
 }
 
-pub fn up(harness: &mut Window, pos: Pos2) {
+pub fn up<S>(harness: &mut Harness<'_, S>, pos: Pos2) {
     send(harness, button(pos, false, Modifiers::NONE));
     send(harness, egui::Event::ModifiersChanged(Modifiers::NONE));
     harness.step();
@@ -276,7 +279,7 @@ pub fn up(harness: &mut Window, pos: Pos2) {
 
 /// Двойной щелчок левой кнопкой в точке окна: два нажатия подряд, каждое событие в своём кадре.
 /// Двойным он выходит только в окне с настоящим временем между кадрами (`live_window`).
-pub fn double_click(harness: &mut Window, pos: Pos2) {
+pub fn double_click<S>(harness: &mut Harness<'_, S>, pos: Pos2) {
     // полсекунды покоя: иначе недавний щелчок сложился бы с этими двумя в тройной
     harness.run_steps(30);
     send(harness, egui::Event::PointerMoved(pos));
@@ -289,14 +292,14 @@ pub fn double_click(harness: &mut Window, pos: Pos2) {
 
 /// Клавиша с буквой, как их присылает настоящая клавиатура: нажатие и буква приходят в одном
 /// кадре. У клавиши без буквы (Delete, Home) `text` пустой.
-pub fn stroke(harness: &mut Window, modifiers: Modifiers, key: Key, text: &str) {
+pub fn stroke<S>(harness: &mut Harness<'_, S>, modifiers: Modifiers, key: Key, text: &str) {
     hold(harness, modifiers, key, text, 0);
     release(harness, key);
 }
 
 /// Нажать клавишу и держать её: за нажатием приходит `repeats` повторов, как их шлёт клавиатура,
 /// пока клавишу не отпустили. Отпускает её `release`.
-pub fn hold(harness: &mut Window, modifiers: Modifiers, key: Key, text: &str, repeats: usize) {
+pub fn hold<S>(harness: &mut Harness<'_, S>, modifiers: Modifiers, key: Key, text: &str, repeats: usize) {
     send(harness, egui::Event::ModifiersChanged(modifiers));
     for _ in 0..=repeats {
         harness.input_mut().events.push(egui::Event::Key {
@@ -318,7 +321,7 @@ pub fn hold(harness: &mut Window, modifiers: Modifiers, key: Key, text: &str, re
 }
 
 /// Отпустить клавишу, которую держали.
-pub fn release(harness: &mut Window, key: Key) {
+pub fn release<S>(harness: &mut Harness<'_, S>, key: Key) {
     send(
         harness,
         egui::Event::Key {
@@ -334,13 +337,13 @@ pub fn release(harness: &mut Window, key: Key) {
 }
 
 /// Набрать текст с клавиатуры: он попадает туда, где сейчас стоит ввод.
-pub fn type_text(harness: &mut Window, text: &str) {
+pub fn type_text<S>(harness: &mut Harness<'_, S>, text: &str) {
     send(harness, egui::Event::Text(text.to_string()));
     harness.step();
 }
 
 /// Нажать в `from`, провести указатель в `to` и отпустить.
-pub fn drag(harness: &mut Window, from: Pos2, to: Pos2, modifiers: Modifiers) {
+pub fn drag<S>(harness: &mut Harness<'_, S>, from: Pos2, to: Pos2, modifiers: Modifiers) {
     down(harness, from, modifiers);
     move_to(harness, from + (to - from) * 0.5);
     move_to(harness, to);

@@ -9,6 +9,7 @@ use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::mixer::{Mixer, MIXER_HEIGHT};
+use crate::outer::{Leave, Outer, Wish};
 use crate::pane::{Pane, PaneAction};
 use crate::prefs::{self, Prefs};
 use crate::theme;
@@ -35,9 +36,11 @@ enum Pending {
     Close,
     /// Начать урок: он соберёт и откроет проект ученика.
     Lesson,
+    /// Уйти из редактора: проект закроется.
+    Leave(Leave),
 }
 
-/// Действие преподавателя в уроке. Если в MixPilot задан PIN, сначала спрашивается он.
+/// Действие преподавателя в уроке. Если в настройках задан PIN, сначала спрашивается он.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Teacher {
     /// Записать открытый проект как решение урока.
@@ -60,12 +63,16 @@ enum LessonAsk {
     },
     /// В папке урока уже есть решение: заменить его?
     Replace,
-    /// Закончить урок раньше последнего шага? `close` — после этого закрыть окно.
-    Finish { close: bool },
+    /// Закончить урок раньше последнего шага? `then` — что сделать после этого: закрыть окно или
+    /// уйти из редактора.
+    Finish { then: Option<Pending> },
 }
 
+/// Пункт меню и домик в его строке: уйти из редактора.
+const HOME: &str = "На начальный экран";
+
 /// Открыть файл или папку тем, чем их открывает система: отчёт — в браузере, папку — в проводнике.
-fn open_in_system(path: &Path) {
+pub fn open_in_system(path: &Path) {
     let program = if cfg!(windows) {
         "explorer.exe"
     } else if cfg!(target_os = "macos") {
@@ -148,6 +155,10 @@ pub struct EditorApp {
     prefs_file: Option<PathBuf>,
     /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
     look: theme::Look,
+    /// Программа вокруг окна: начальный экран, вход, обновление. `None` — редактор сам по себе.
+    outer: Option<Outer>,
+    /// Чего захотел человек от программы вокруг. Она забирает это после каждого кадра.
+    wishes: Vec<Wish>,
 }
 
 /// Окно «Параметры проекта» (Alt+Enter).
@@ -209,7 +220,71 @@ impl EditorApp {
             prefs: Prefs::default(),
             prefs_file: None,
             look,
+            outer: None,
+            wishes: Vec::new(),
         }
+    }
+
+    /// Что показать о программе вокруг окна. Она зовёт это перед каждым кадром; без вызова редактор
+    /// работает сам по себе.
+    pub fn set_outer(&mut self, outer: Outer) {
+        self.pane.set_outer(outer.delivery.clone());
+        self.outer = Some(outer);
+    }
+
+    /// Забрать то, чего захотел человек.
+    pub fn take_wishes(&mut self) -> Vec<Wish> {
+        std::mem::take(&mut self.wishes)
+    }
+
+    /// Уйти из редактора: на начальный экран или ради обновления. Идёт урок или есть
+    /// несохранённое — сначала вопрос. Когда уйти можно, программа узнаёт об этом из
+    /// [`EditorApp::take_wishes`].
+    pub fn leave(&mut self, to: Leave, ctx: &egui::Context) {
+        self.part(Pending::Leave(to), ctx);
+    }
+
+    /// Закрыть проект и урок: в окне снова пустой проект. О несохранённом к этому времени спросили.
+    pub fn clear(&mut self) {
+        self.lesson = None;
+        self.pane.reset();
+        self.settings = None;
+        self.clock = None;
+        self.results_open = false;
+        self.editor.new_project();
+        self.editor.set_mixer_open(false);
+    }
+
+    /// Поставить заголовок окна заново: пока был виден другой экран, его сменили.
+    pub fn retitle(&mut self) {
+        self.title.clear();
+    }
+
+    /// Кадр, на котором редактора не видно: тема и масштаб окна всё равно его дело.
+    pub fn idle(&mut self, ctx: &egui::Context) {
+        self.look.follow(ctx);
+        self.keep_view(ctx);
+    }
+
+    /// Спросить окном выбора файла, какой проект открыть. Ошибка — таких окон на этой системе нет.
+    pub fn pick_project(&mut self) -> Result<Option<PathBuf>, String> {
+        if !self.dialogs.available() {
+            return Err(
+                "На этой системе нет окна выбора файла. Перетащите файл проекта в окно Studio.".into(),
+            );
+        }
+        Ok(self.dialogs.open_project())
+    }
+
+    /// Закрыть окно без вопросов: их уже задали.
+    pub fn close_now(&mut self, ctx: &egui::Context) {
+        self.closing = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Поверх редактора открыто окно программы вокруг него.
+    fn covered(&self) -> bool {
+        self.outer.as_ref().is_some_and(|outer| outer.covered)
     }
 
     /// Брать тему из файла `file`, общего с окном MixPilot, и записывать туда выбор из меню
@@ -384,24 +459,17 @@ impl EditorApp {
         self.open_paths(&dropped, &ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
-            if self.recording_reference() {
-                // окно закрылось бы посреди записи решения: в папке урока остались бы готовый
-                // файл от нового решения и проект от старого
+            let busy = self.recording_reference() || self.lesson_running();
+            if busy || self.editor.session().is_dirty() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
-            } else if self.lesson_running() {
-                // урок идёт: закрыть окно значит закончить его раньше времени
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.lesson_ask = Some(LessonAsk::Finish { close: true });
-            } else if self.editor.session().is_dirty() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.question = Some(Pending::Close);
+                self.part(Pending::Close, &ctx);
             }
         }
         if self.question.is_none()
             && self.recovery.is_none()
             && self.lesson_ask.is_none()
             && self.settings.is_none()
+            && !self.covered()
         {
             self.shortcuts(&ctx);
         }
@@ -562,7 +630,7 @@ impl EditorApp {
                 if !paths.is_empty() {
                     self.editor.import_files(&paths);
                 } else {
-                    self.no_dialogs("Перетащите запись WAV в окно редактора.");
+                    self.no_dialogs("Перетащите запись WAV в окно Studio.");
                 }
             }
             Command::Export => {
@@ -657,9 +725,23 @@ impl EditorApp {
         match self.dialogs.save_project(&name) {
             Some(path) => self.editor.save_as(&path),
             None => {
-                self.no_dialogs("Запустите редактор с именем файла проекта, чтобы сохранять в него.");
+                self.no_dialogs("Запустите Studio с именем файла проекта, чтобы сохранять в него.");
                 false
             }
+        }
+    }
+
+    /// Расстаться с открытым проектом и уроком: закрыть окно или уйти на начальный экран. Идущий
+    /// урок сначала заканчивают, а запись решения преподавателя — дожидаются.
+    fn part(&mut self, pending: Pending, ctx: &egui::Context) {
+        if self.recording_reference() {
+            // прервать запись решения нельзя: в папке урока остались бы готовый файл от нового
+            // решения и проект от старого
+            self.editor.notify(NoticeKind::Warning, REFERENCE_BUSY);
+        } else if self.lesson_running() {
+            self.lesson_ask = Some(LessonAsk::Finish { then: Some(pending) });
+        } else {
+            self.guard(pending, ctx);
         }
     }
 
@@ -683,11 +765,13 @@ impl EditorApp {
                         self.editor.open_project(&path);
                     }
                 },
-                None => self.no_dialogs("Перетащите файл проекта в окно редактора."),
+                None => self.no_dialogs("Перетащите файл проекта в окно Studio."),
             },
-            Pending::Close => {
-                self.closing = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+            Pending::Close => self.close_now(ctx),
+            Pending::Leave(to) => {
+                self.wishes.push(Wish::Leave(to));
+                // уходят на следующем кадре: этот уже нарисован
+                ctx.request_repaint();
             }
             Pending::Lesson => {
                 if let Some(lesson) = &mut self.lesson {
@@ -734,7 +818,8 @@ impl EditorApp {
     /// речь. Рисуется после всех частей окна: тогда их места на этом кадре уже известны.
     fn lesson_tour(&mut self, ctx: &egui::Context) {
         // пока окно спрашивает (сохранить ли, закончить ли урок), подсказка вопросу не мешает
-        if self.question.is_some() || self.recovery.is_some() || self.lesson_ask.is_some() {
+        let asks = self.question.is_some() || self.recovery.is_some() || self.lesson_ask.is_some();
+        if asks || self.covered() {
             self.pane.tour_skipped();
             return;
         }
@@ -786,7 +871,7 @@ impl EditorApp {
             PaneAction::AnswerQuiz(answers) => {
                 lesson.answer_quiz(&self.editor, &answers);
             }
-            PaneAction::Finish => self.lesson_ask = Some(LessonAsk::Finish { close: false }),
+            PaneAction::Finish => self.lesson_ask = Some(LessonAsk::Finish { then: None }),
             PaneAction::OpenProject => {
                 let file = lesson
                     .session()
@@ -813,6 +898,8 @@ impl EditorApp {
                 lesson.again();
                 self.pane.reset();
             }
+            // вокруг редактора есть начальный экран: урок закрывают вместе с его проектом
+            PaneAction::Close if self.outer.is_some() => self.leave(Leave::Home, ctx),
             PaneAction::Close => {
                 self.lesson = None;
                 self.pane.reset();
@@ -820,7 +907,7 @@ impl EditorApp {
         }
     }
 
-    /// Действие преподавателя. С PIN-ом в настройках MixPilot сначала спрашивается он.
+    /// Действие преподавателя. С PIN-ом в настройках сначала спрашивается он.
     fn teacher(&mut self, action: Teacher) {
         let Some(lesson) = &mut self.lesson else {
             return;
@@ -886,7 +973,7 @@ impl EditorApp {
                 } => {
                     ui.heading("PIN преподавателя");
                     ui.add_space(4.0);
-                    ui.label("Это действие преподавателя. Наберите PIN из настроек MixPilot.");
+                    ui.label("Это действие преподавателя. Наберите PIN, который он задал в настройках.");
                     ui.add_space(6.0);
                     let field = ui.add(
                         egui::TextEdit::singleline(text)
@@ -976,12 +1063,12 @@ impl EditorApp {
                 }
             }
             LessonAsk::Replace => self.save_reference(),
-            LessonAsk::Finish { close } => {
+            LessonAsk::Finish { then } => {
                 if let Some(lesson) = &mut self.lesson {
                     lesson.finish(&mut self.editor, "урок закрыт");
                 }
-                if close {
-                    self.guard(Pending::Close, ctx);
+                if let Some(then) = then {
+                    self.guard(then, ctx);
                 }
             }
         }
@@ -1138,7 +1225,7 @@ impl EditorApp {
                         .unwrap_or_default();
                     ui.label(format!(
                         "У проекта «{name}» есть автосохранение от {}: в нём правки, которых нет в \
-                         файле проекта. Так бывает, когда редактор закрылся, не сохранив их.",
+                         файле проекта. Так бывает, когда Studio закрылась, не сохранив их.",
                         copy.when()
                     ));
                     ui.add_space(12.0);
@@ -1160,8 +1247,8 @@ impl EditorApp {
                 }
                 Recovery::Unsaved(copy) => {
                     ui.label(format!(
-                        "Осталось автосохранение от {}: проект так и не сохранили, редактор \
-                         закрылся раньше.",
+                        "Осталось автосохранение от {}: проект так и не сохранили, Studio \
+                         закрылась раньше.",
                         copy.when()
                     ));
                     ui.add_space(12.0);
@@ -1174,7 +1261,7 @@ impl EditorApp {
                         }
                         let later = ui
                             .button("Не сейчас")
-                            .on_hover_text("Редактор спросит о нём при следующем запуске");
+                            .on_hover_text("Studio спросит о нём при следующем запуске");
                         if later.clicked() {
                             chosen = Some(Choice::Cancel);
                         }
@@ -1279,6 +1366,9 @@ impl EditorApp {
     /// проекта и выход звука.
     fn menu(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
+            if self.outer.is_some() {
+                self.home_button(ui);
+            }
             let menu = ui.menu_button("Файл", |ui| {
                 for command in [
                     Command::New,
@@ -1294,6 +1384,10 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::Export);
                 ui.separator();
+                if self.outer.is_some() && ui.button(HOME).clicked() {
+                    ui.close();
+                    self.leave(Leave::Home, &ui.ctx().clone());
+                }
                 self.menu_item(ui, Command::Quit);
             });
             anchor::mark(ui.ctx(), Anchor::MenuFile, menu.response.rect);
@@ -1374,7 +1468,11 @@ impl EditorApp {
                 let menu = ui.menu_button("Урок", |ui| self.lesson_menu(ui));
                 anchor::mark(ui.ctx(), Anchor::MenuLesson, menu.response.rect);
             }
+            if self.outer.is_some() {
+                ui.menu_button("Справка", |ui| self.help_menu(ui));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.update_button(ui);
                 let output = self
                     .editor
                     .player()
@@ -1395,6 +1493,61 @@ impl EditorApp {
                 }
             });
         });
+    }
+
+    /// Домик в начале строки меню: обратно к урокам и своим проектам.
+    fn home_button(&mut self, ui: &mut Ui) {
+        let side = ui.spacing().interact_size.y;
+        let (rect, response) = ui.allocate_exact_size(vec2(side + 6.0, side), Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, HOME));
+        let ink = if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, 4.0, theme::button_hover());
+            theme::accent()
+        } else {
+            theme::text_dim()
+        };
+        let place = Rect::from_center_size(rect.center(), vec2(16.0, 16.0));
+        icons::paint(ui.painter(), place, Icon::Home, ink);
+        if response
+            .on_hover_text("На начальный экран: уроки и проекты")
+            .clicked()
+        {
+            self.leave(Leave::Home, &ui.ctx().clone());
+        }
+    }
+
+    /// Меню «Справка»: программа вокруг редактора.
+    fn help_menu(&mut self, ui: &mut Ui) {
+        for (text, wish) in [
+            ("Сообщить о проблеме…", Wish::Report),
+            ("Обновление…", Wish::Updates),
+        ] {
+            if ui.button(text).clicked() {
+                ui.close();
+                self.wishes.push(wish);
+            }
+        }
+        if let Some(outer) = &self.outer {
+            ui.separator();
+            ui.label(RichText::new(&outer.about).small().color(theme::text_dim()));
+        }
+    }
+
+    /// Вышла новая версия: кнопка у правого края строки меню.
+    fn update_button(&mut self, ui: &mut Ui) {
+        let Some(text) = self.outer.as_ref().and_then(|outer| outer.update.as_ref()) else {
+            return;
+        };
+        let button = Button::new(RichText::new(text).color(theme::on_accent()))
+            .fill(theme::accent())
+            .stroke(Stroke::NONE);
+        if ui
+            .add(button)
+            .on_hover_text("Вышла новая версия Studio")
+            .clicked()
+        {
+            self.wishes.push(Wish::Updates);
+        }
     }
 
     /// Кнопка панели инструментов: значок, а в подсказке название команды и клавиши. Экранный
@@ -1998,8 +2151,8 @@ impl EditorApp {
         }
     }
 
-    /// Сообщение редактора: чем кончилась последняя команда. Не влезает — обрезано, целиком
-    /// оно в подсказке.
+    /// Сообщение редактора: чем кончилась последняя команда. Не влезает — обрезано, а целиком его
+    /// показывает подсказка под мышью: у обрезанной надписи egui заводит её сам.
     fn notice(&self, ui: &mut Ui) {
         if let Some(notice) = self.editor.notice() {
             let color = match notice.kind {
@@ -2007,8 +2160,7 @@ impl EditorApp {
                 NoticeKind::Warning => theme::warning(),
                 NoticeKind::Error => theme::error(),
             };
-            ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate())
-                .on_hover_text(&notice.text);
+            ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate());
         }
     }
 

@@ -22,6 +22,7 @@
 
 use crate::fft::fft;
 use crate::wav::WavFile;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::f64::consts::PI;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -70,8 +71,22 @@ impl Default for MeasureOptions {
     }
 }
 
+/// Уровень из JSON. Минус бесконечности там нет: она записана как `null`.
+fn level<'de, D: Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or(f64::NEG_INFINITY))
+}
+
+/// То же для ряда уровней.
+fn levels<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<f64>, D::Error> {
+    let row: Vec<Option<f64>> = Vec::deserialize(from)?;
+    Ok(row
+        .into_iter()
+        .map(|db| db.unwrap_or(f64::NEG_INFINITY))
+        .collect())
+}
+
 /// Звон микрофона: узкий свист, который стоит на одной частоте.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ring {
     /// Частота, Гц.
     pub hz: f64,
@@ -84,25 +99,31 @@ pub struct Ring {
 }
 
 /// Что получилось в звуке. Уровни в децибелах; у тишины они равны минус бесконечности.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Measure {
     pub sample_rate: u32,
     pub channels: u16,
     /// Длина в кадрах.
     pub frames: u64,
     /// Пик по сэмплам, дБFS.
+    #[serde(deserialize_with = "level")]
     pub sample_peak_db: f64,
     /// Истинный пик, dBTP: наибольшее значение волны между сэмплами.
+    #[serde(deserialize_with = "level")]
     pub true_peak_db: f64,
     /// Сэмплов на полной шкале по всем каналам.
     pub clipped_samples: u64,
     /// Перегрузов: пробегов из `CLIP_RUN` и более сэмплов на полной шкале подряд.
     pub clip_runs: u64,
     /// Интегральная громкость, LUFS.
+    #[serde(deserialize_with = "level")]
     pub lufs_integrated: f64,
     /// Наибольшая моментальная громкость (окно 400 мс), LUFS.
+    #[serde(deserialize_with = "level")]
     pub lufs_momentary_max: f64,
     /// Наибольшая кратковременная громкость (окно 3 с), LUFS.
+    #[serde(deserialize_with = "level")]
     pub lufs_short_term_max: f64,
     /// Диапазон громкости LRA, LU.
     pub loudness_range: f64,
@@ -112,25 +133,30 @@ pub struct Measure {
     pub trailing_silence: f64,
     /// Уровень фона, дБFS: десятая часть самых тихих окон по 100 мс между началом и концом
     /// сигнала.
+    #[serde(deserialize_with = "level")]
     pub noise_floor_db: f64,
     /// Постоянная составляющая каждого канала, доля полной шкалы.
     pub dc_offset: Vec<f64>,
     /// Уровень по секундам (все каналы вместе), дБFS.
+    #[serde(deserialize_with = "levels")]
     pub segment_rms_db: Vec<f64>,
     /// Щелчков по всем каналам; разрывы ближе 5 мс друг к другу считаются одним.
     pub clicks: usize,
     /// Где они, секунды от начала (первые пятьдесят).
     pub click_times: Vec<f64>,
     /// Уровень каждого канала за всю запись, дБFS.
+    #[serde(deserialize_with = "levels")]
     pub channel_rms_db: Vec<f64>,
     /// Похожесть первых двух каналов от −1 до 1: единица — каналы одинаковые. У записи с
     /// одним каналом единица.
     pub correlation: f64,
     /// Доля полосы речи 1–4 кГц во всём звуке, дБ: ноль — весь звук в этой полосе. Здесь живёт
     /// разборчивость: если доля просела, голос стал глухим.
+    #[serde(deserialize_with = "level")]
     pub speech_band_db: f64,
     /// Гул сети в паузах, дБFS: 50 или 60 Гц с призвуками до 400 Гц в самых тихих окнах
     /// (тех же, по которым считается фон).
+    #[serde(deserialize_with = "level")]
     pub hum_db: f64,
     /// Частота гула: 50 или 60 Гц, какой из двух в паузах громче.
     pub hum_hz: u32,
@@ -139,6 +165,7 @@ pub struct Measure {
     /// Сколько всего звонов.
     pub ring_count: usize,
     /// Самый громкий звон, дБFS.
+    #[serde(deserialize_with = "level")]
     pub ring_db: f64,
 }
 

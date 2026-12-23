@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "mixpilot-editor"
-version = "0.1.0-alpha.3"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2298,9 +2298,11 @@ dependencies = [
  "mixpilot-editor-audio",
  "mixpilot-editor-core",
  "mixpilot-editor-lesson",
+ "mixpilot-mchat",
  "mixpilot-ui",
  "rfd",
  "serde_json",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
@@ -2311,6 +2313,7 @@ dependencies = [
  "cpal",
  "mixpilot-editor-core",
  "rtrb",
+ "serde",
 ]
 
 [[package]]
@@ -2399,6 +2402,7 @@ name = "mixpilot-ui"
 version = "0.1.0-alpha.1"
 dependencies = [
  "egui",
+ "qrcodegen",
  "raw-window-handle",
  "serde_json",
  "windows-sys 0.61.2",

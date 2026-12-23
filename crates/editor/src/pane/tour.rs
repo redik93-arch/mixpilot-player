@@ -105,7 +105,7 @@ impl Pane {
                         .auto_shrink([false, true])
                         .show(ui, |ui| self.finished(ui, run, session, &mut actions));
                     ui.separator();
-                    finish_footer(ui, run, &mut actions);
+                    finish_footer(ui, run, self.home, &mut actions);
                 });
             }
         }

@@ -22,7 +22,7 @@ description: Выдуманный урок, по которому редакто
 module: Проба
 order: 9.2
 material: media/talk.wav
-template: template.rpp
+template: template.mixproj
 render:
   format: wav
   bounds: project
@@ -79,7 +79,7 @@ steps:
         message: Начало там же, где у преподавателя
   - id: export
     title: Собери готовый файл
-    text: Нажми «Проверить» — редактор соберёт готовый файл и измерит его.
+    text: Нажми «Проверить» — Studio соберёт готовый файл и измерит его.
     checks:
       - id: built
         type: render
@@ -118,9 +118,8 @@ const THEORY: &str = "# Маркеры и края\n\n\
 /// Имя пробного урока подсказками.
 pub const TOUR_ID: &str = "probe-tour-01";
 
-/// Пробный урок подсказками: свой текст урока для редактора (`lesson.native.yaml`). Первый шаг
-/// только объясняет, второй объясняет и даёт задание с проверкой, подсказкой и мини-тестом,
-/// третий объясняет и закрывает урок.
+/// Пробный урок подсказками. Первый шаг только объясняет, второй объясняет и даёт задание с
+/// проверкой, подсказкой и мини-тестом, третий объясняет и закрывает урок.
 const TOUR: &str = r#"version: 2
 kind: editor
 id: probe-tour-01
@@ -130,7 +129,7 @@ module: Проба
 order: 9.1
 view: tour
 material: media/talk.wav
-template: template.rpp
+template: template.mixproj
 steps:
   - id: window
     title: Окно редактора
@@ -172,35 +171,18 @@ steps:
         text: Здесь видно, где курсор.
 "#;
 
-/// Тот же урок для другой программы (`lesson.yaml`): редактор его не берёт, пока рядом лежит свой.
-const TOUR_ELSEWHERE: &str = r#"version: 2
-kind: editor
-id: probe-tour-01
-title: Пробное знакомство с другой программой
-steps:
-  - id: window
-    title: Окно другой программы
-"#;
-
 /// Записать пробный урок в папку `dir`: файл урока, запись, теорию и схему. Возвращает папку урока.
 pub fn write(dir: &Path) -> std::io::Result<PathBuf> {
-    let lesson = write_files(dir, ID)?;
-    // файл урока пишется последним: пока его нет, урока нет
-    std::fs::write(lesson.join("lesson.yaml"), LESSON)?;
-    Ok(lesson)
+    write_lesson(dir, ID, LESSON)
 }
 
-/// Записать пробный урок подсказками в папку `dir`: оба текста урока, запись, теорию и схему.
-/// Возвращает папку урока.
+/// Записать пробный урок подсказками в папку `dir`. Возвращает папку урока.
 pub fn write_tour(dir: &Path) -> std::io::Result<PathBuf> {
-    let lesson = write_files(dir, TOUR_ID)?;
-    std::fs::write(lesson.join("lesson.yaml"), TOUR_ELSEWHERE)?;
-    std::fs::write(lesson.join("lesson.native.yaml"), TOUR)?;
-    Ok(lesson)
+    write_lesson(dir, TOUR_ID, TOUR)
 }
 
-/// Папка пробного урока `id` в `dir` со всем, кроме файла урока: запись, теория и схема.
-fn write_files(dir: &Path, id: &str) -> std::io::Result<PathBuf> {
+/// Папка пробного урока `id` в `dir`: запись, теория, схема и файл урока с текстом `text`.
+fn write_lesson(dir: &Path, id: &str, text: &str) -> std::io::Result<PathBuf> {
     let lesson = dir.join(id);
     std::fs::create_dir_all(lesson.join("media"))?;
     std::fs::create_dir_all(lesson.join("theory").join("img"))?;
@@ -210,6 +192,8 @@ fn write_files(dir: &Path, id: &str) -> std::io::Result<PathBuf> {
     wave_picture()
         .save_with_format(&picture, image::ImageFormat::Png)
         .map_err(std::io::Error::other)?;
+    // файл урока пишется последним: пока его нет, урока нет
+    std::fs::write(lesson.join("lesson.yaml"), text)?;
     Ok(lesson)
 }
 
