@@ -8,7 +8,7 @@
 //! у реверберации — спад хвоста на низах, серединах и верхах, у дилея — повторы, у хоруса — два
 //! голоса, один выше звука, другой ниже.
 
-use crate::channel::{self, toggle, Dial, Head, Heading, Knobs, Live, Need, Open};
+use crate::channel::{self, toggle_sized, Dial, Head, Heading, Knobs, Live, Need, Open};
 use crate::mirror::{db_text, Knob};
 use crate::model::{FxDetail, FxEffect, FxTempo};
 use egui::{
@@ -266,12 +266,19 @@ fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) -> f32 {
     });
     ui.data_mut(|d| d.insert_temp(taps_id, times));
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        ui.label(dim("доля такта"));
-        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.x = RATIO_GAP;
+        let least = match ratio_padding(ui, tempo) {
+            Some(padding) => {
+                ui.spacing_mut().button_padding.x = padding;
+                RATIO_LEAST
+            }
+            None => channel::TOGGLE,
+        };
+        ui.label(dim(RATIO_TITLE));
+        ui.add_space(RATIO_SPACE);
         for r in &tempo.ratios {
             let label = format!("FX{fx}: доля такта {}", r.name);
-            if toggle(ui, &r.name, &label, r.on, true) && !r.on {
+            if toggle_sized(ui, &r.name, &label, r.on, true, least) && !r.on {
                 knob.command(json!({ "type": "mixer-fx-ratio", "fx": fx, "ratio": r.name }));
             }
         }
@@ -285,6 +292,40 @@ fn tempo_rows(ui: &mut Ui, knob: &mut Knobs, fx: u32, tempo: &FxTempo) -> f32 {
     };
     channel::note(ui, &line);
     height
+}
+
+/// Ряд долей такта: подпись, зазор после неё, промежуток между кнопками и самая маленькая кнопка.
+const RATIO_TITLE: &str = "доля такта";
+const RATIO_SPACE: f32 = 2.0;
+const RATIO_GAP: f32 = 3.0;
+const RATIO_LEAST: egui::Vec2 = vec2(22.0, 22.0);
+/// Поле кнопки доли такта слева и справа — не уже этого.
+const RATIO_PADDING: f32 = 4.0;
+
+/// Поле у кнопок долей такта, с которым они все встают в один ряд. `None` — кнопки обычные: они и так
+/// помещаются в ряд или места мало и для узких — тогда рядов будет два.
+fn ratio_padding(ui: &Ui, tempo: &FxTempo) -> Option<f32> {
+    let width = |text: &str, size: f32| {
+        let font = FontId::proportional(size);
+        ui.painter()
+            .layout_no_wrap(text.into(), font, Color32::WHITE)
+            .size()
+            .x
+    };
+    let texts: Vec<f32> = tempo
+        .ratios
+        .iter()
+        .map(|r| width(&r.name, channel::TOGGLE_TEXT))
+        .collect();
+    let n = texts.len() as f32;
+    let room = ui.available_width() - width(RATIO_TITLE, 12.5) - RATIO_SPACE - RATIO_GAP * n;
+    let usual = ui.spacing().button_padding.x;
+    let taken: f32 = texts
+        .iter()
+        .map(|w| (w + 2.0 * usual).max(channel::TOGGLE.x))
+        .sum();
+    let padding = ((room - texts.iter().sum::<f32>()) / (2.0 * n)).floor();
+    (taken > room && padding >= RATIO_PADDING).then(|| padding.min(usual))
 }
 
 /// Удар TAP в момент `now`, секунды: как у пульта — пауза больше [`TAP_GAP`] начинает счёт
@@ -570,7 +611,8 @@ fn echoes(painter: &egui::Painter, rect: Rect, e: &FxEffect) {
     let feedback = if hold {
         "удержание: повторы по кругу".to_string()
     } else {
-        format!("обратная связь {:.0} %", e.feedback * 100.0)
+        // без округления вверх, как у подписи ручки
+        format!("обратная связь {:.0} %", (e.feedback * 100.0 + 1e-6).floor())
     };
     legend(
         painter,

@@ -1287,7 +1287,8 @@ fn the_panel_on_a_laptop() {
     mirror["channels"][6]["deesserGr"] = json!(0.25);
     test.message(json!({ "type": "state", "status": status, "session": session, "mirror": mirror }));
     test.click("Вокал 2: панель канала");
-    test.message(common::channel_detail(7));
+    let effects = [(1, "Plate"), (2, "Large Hall"), (4, "")];
+    test.message(common::with_sends(common::channel_detail(7), &effects));
     for (letter, tab) in ["EQ", "Гейт", "Компрессор", "Де-эссер", "Посылы"]
         .iter()
         .enumerate()
@@ -1298,6 +1299,9 @@ fn the_panel_on_a_laptop() {
             &format!("75-{}-панель-на-ноутбуке-{tab}.png", letter + 1),
         );
     }
+    let effects = [(1, "Plate"), (2, "Large Hall"), (3, "Ping Pong Delay"), (4, "")];
+    test.message(common::with_sends(common::channel_detail(7), &effects));
+    shoot(&mut test, "75-6-панель-на-ноутбуке-четыре-посыла.png");
     test.click("Мастер: панель мастера");
     test.message(tuned_master(false));
     for (letter, tab) in ["EQ", "Компрессор"].iter().enumerate() {

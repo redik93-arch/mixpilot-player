@@ -6,7 +6,7 @@ mod common;
 
 use common::{
     channel_detail, chorus_detail, fx_detail, master_detail, stage_lesson, stage_running, thirteen_channels,
-    ui24_status, window_with_pages, Test,
+    ui24_status, window_with_pages, with_sends, Test,
 };
 use egui::{Rect, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -64,6 +64,13 @@ fn open(test: &mut Test, name: &str, detail: Value) {
     test.window.run_steps(3);
 }
 
+/// Эффекты урока: на сцене их обычно три, а бывает и четыре.
+const EFFECTS: [&[(u32, &str)]; 3] = [
+    &[(1, "Plate")],
+    &[(1, "Plate"), (2, "Large Hall"), (4, "")],
+    &[(1, "Plate"), (2, "Large Hall"), (3, "Ping Pong"), (4, "")],
+];
+
 const VOICE: &str = "Вокал 2: панель канала";
 const MASTER: &str = "Мастер: панель мастера";
 const EFFECT: &str = "FX1 · Plate: панель эффекта";
@@ -93,6 +100,10 @@ fn every_page_fits(screen: Screen) {
     for tab in TABS {
         test.click(tab);
         fits(&mut test, tab);
+    }
+    for effects in EFFECTS {
+        test.message(with_sends(channel_detail(7), effects));
+        fits(&mut test, &format!("посылы на {} эффекта", effects.len()));
     }
     for linked in [true, false] {
         open(&mut test, MASTER, master_detail(linked));
@@ -175,19 +186,115 @@ fn on_a_laptop_the_step_stays_above_the_knobs() {
     assert!(test.shows_part("Опускай порог, пока метр не покажет"));
 }
 
+/// Команды пульту с прошлого раза, без запросов самой панели.
+fn commands(test: &Test) -> Vec<Value> {
+    let ours = |c: &Value| {
+        c["type"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("mixer-") && t != "mixer-detail")
+    };
+    test.sent().into_iter().filter(ours).collect()
+}
+
+fn same_line(a: Rect, b: Rect) -> bool {
+    (a.center().y - b.center().y).abs() < 6.0
+}
+
+/// На большом экране посыл — плашкой в две строки, а где три посыла так не помещаются, — в одну: имя,
+/// фейдер, уровень и кнопки.
+#[test]
+fn the_sends_stand_in_one_line_each_on_a_laptop() {
+    let effects = EFFECTS[1];
+    let mut quiet = with_sends(channel_detail(7), effects);
+    for send in quiet["units"]["sends"].as_array_mut().unwrap() {
+        send["db"] = Value::Null;
+    }
+    for (size, line) in [(BIG, false), (LAPTOP, true)] {
+        let mut test = lesson_in(size);
+        open(&mut test, VOICE, quiet.clone());
+        test.click("Посылы");
+        let fader = |test: &Test, fx: u32| rect(test, &format!("FX{fx}: уровень"));
+        let before = [1, 2, 4].map(|fx| fader(&test, fx));
+        for (k, (fx, name)) in effects.iter().enumerate() {
+            let title = if name.is_empty() {
+                format!("FX{fx}")
+            } else {
+                format!("FX{fx} · {name}")
+            };
+            // то же имя стоит и на полосе эффекта внизу: нужное — в панели, у своего фейдера
+            let near =
+                |label: &egui_kittest::Node| (label.rect().center().y - before[k].center().y).abs() < 40.0;
+            let title = test.window.get_all_by_label(&title).find(near).unwrap().rect();
+            assert_eq!(
+                same_line(title, before[k]),
+                line,
+                "{size:?}: {title:?} и {:?}",
+                before[k]
+            );
+            let buttons = ["вкл/выкл", "после фейдера", "до фейдера"];
+            let buttons = buttons.map(|what| rect(&test, &format!("FX{fx}: {what}")));
+            assert!(before[k].width() >= 80.0, "{size:?}: {:?}", before[k]);
+            assert!(before[k].right() < buttons[0].left(), "{size:?}: по порядку");
+            assert!(
+                buttons.iter().all(|button| same_line(*button, before[k])),
+                "{size:?}"
+            );
+            assert!(
+                k == 0 || before[k - 1].bottom() <= before[k].top() + 0.5,
+                "{size:?}: {before:?}"
+            );
+        }
+        // фейдер и кнопки работают
+        commands(&test);
+        test.press(before[1].center());
+        let sent = commands(&test);
+        let last = sent.last().unwrap();
+        assert_eq!(last["key"], "i.6.fx.1.value");
+        assert!((last["value"].as_f64().unwrap() - 0.5).abs() < 0.02, "{last}");
+        test.click("FX4: до фейдера");
+        assert_eq!(
+            commands(&test),
+            [json!({ "type": "mixer-set", "key": "i.6.fx.3.post", "value": 0.0 })]
+        );
+        // посылы открыли, а возвраты FX2 и FX4 закрыты: окно говорит об этом, и фейдеры в одну строку
+        // остаются на местах
+        assert!(!test.shows_part("на пульте закрыт"));
+        test.message(with_sends(channel_detail(7), effects));
+        test.window.run_steps(3);
+        if line {
+            assert!(test.shows("Возвраты FX2, FX4 на пульте закрыты: эффектов не слышно."));
+            assert_eq!([1, 2, 4].map(|fx| fader(&test, fx)), before);
+        } else {
+            assert!(test.shows_part("Возврат FX2 на пульте закрыт"));
+            assert!(test.shows_part("Возврат FX4 на пульте закрыт"));
+        }
+    }
+}
+
+/// Все доли такта дилея на ноутбуке стоят в один ряд: на второй ряд панели не хватило бы высоты.
+#[test]
+fn the_beat_fractions_of_the_delay_stand_in_one_row_on_a_laptop() {
+    let mut test = lesson_in(LAPTOP);
+    open(&mut test, EFFECT, fx_detail(1, true));
+    let button = |test: &Test, name: &str| rect(test, &format!("FX1: доля такта {name}"));
+    let (first, last) = (button(&test, "4/1"), button(&test, "1/32"));
+    assert!(same_line(first, last), "{first:?} и {last:?}");
+    assert!(
+        first.width() >= 24.0 && first.height() >= 22.0,
+        "мышью не промахнуться: {first:?}"
+    );
+    assert!(rect(&test, "FX1: TAP").bottom() <= first.top(), "{first:?}");
+    commands(&test);
+    test.click("FX1: доля такта 1/32");
+    assert_eq!(
+        commands(&test),
+        [json!({ "type": "mixer-fx-ratio", "fx": 1, "ratio": "1/32" })]
+    );
+}
+
 #[test]
 fn the_row_under_the_title_moves_beside_it() {
     let sides = "Компрессор мастера: стороны L и R связаны";
-    let commands = |test: &Test| -> Vec<Value> {
-        let sent = test.sent().into_iter();
-        sent.filter(|c| {
-            c["type"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("mixer-") && t != "mixer-detail")
-        })
-        .collect()
-    };
-    let same_line = |a: Rect, b: Rect| (a.center().y - b.center().y).abs() < 6.0;
     // на большом экране ряд — под заголовком, на ноутбуке — рядом
     for (size, beside) in [(BIG, false), (LAPTOP, true)] {
         let mut test = lesson_in(size);

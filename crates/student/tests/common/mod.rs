@@ -552,9 +552,28 @@ pub fn thirteen_channels() -> Value {
         .collect();
     json!({
         "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
-        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 }],
+        // как в уроках на сцене: три эффекта, возвраты второго и четвёртого ещё закрыты
+        "fx": [
+            { "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 },
+            { "index": 2, "preset": "Large Hall", "type": "реверб", "fader": -200, "mute": true, "meter": -200 },
+            { "index": 4, "preset": "", "type": "room", "fader": -200, "mute": true, "meter": -200 },
+        ],
         "channels": channels,
     })
+}
+
+/// Панель канала `detail` с открытыми посылами на эффекты `fx`: номер и пресет.
+pub fn with_sends(mut detail: Value, fx: &[(u32, &str)]) -> Value {
+    let channel = detail["channel"].as_u64().unwrap_or(1);
+    let mut sends = Vec::new();
+    for (fx, name) in fx {
+        for (part, value) in [("value", 0.6), ("mute", 0.0), ("post", 1.0)] {
+            detail["raw"][format!("i.{}.fx.{}.{part}", channel - 1, fx - 1)] = json!(value);
+        }
+        sends.push(json!({ "fx": fx, "name": name, "db": -12.5, "on": true, "post": true }));
+    }
+    detail["units"]["sends"] = json!(sends);
+    detail
 }
 
 /// Панель канала, как её присылает программа (числа выдуманы для теста).
@@ -699,10 +718,13 @@ pub fn fx_detail(fx: u32, delay: bool) -> Value {
     };
     let kinds = json!([{ "kind": 0, "name": "реверб" }, { "kind": 1, "name": "дилей" }]);
     if delay {
-        let ratios: Vec<Value> = ["2/1", "1/1", "3/4", "1/2", "1/4"]
-            .iter()
-            .map(|r| json!({ "name": r, "on": *r == "1/1" }))
-            .collect();
+        // долей столько же, сколько присылает программа
+        let ratios: Vec<Value> = [
+            "4/1", "2/1", "1/1", "3/4", "1/2", "3/8", "1/3", "1/4", "1/8", "1/16", "1/32",
+        ]
+        .iter()
+        .map(|r| json!({ "name": r, "on": *r == "1/1" }))
+        .collect();
         return json!({
             "type": "mixer-detail", "fx": fx, "kind": 1, "kindName": "дилей", "kinds": kinds,
             "preset": "Шлепок", "changed": true, "presets": ["Шлепок", "Эхо"],

@@ -711,15 +711,27 @@ pub(crate) fn power(ui: &mut Ui, label: &str, on: bool) -> bool {
 
 /// Кнопка-переключатель: подсвечена, когда включена.
 pub(crate) fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
-    toggle_sized(ui, text, label, on, enabled, vec2(36.0, 22.0))
+    toggle_sized(ui, text, label, on, enabled, TOGGLE)
 }
 
-fn toggle_sized(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool, least: Vec2) -> bool {
+/// Обычный размер кнопки-переключателя и её букв.
+pub(crate) const TOGGLE: Vec2 = vec2(36.0, 22.0);
+pub(crate) const TOGGLE_TEXT: f32 = 12.0;
+
+/// Кнопка-переключатель не меньше `least`.
+pub(crate) fn toggle_sized(
+    ui: &mut Ui,
+    text: &str,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    least: Vec2,
+) -> bool {
     let fill = if on { theme::toggle_on() } else { theme::button() };
     let response = ui.add_enabled(
         enabled,
         // на бирюзовой заливке включённой кнопки — светлые буквы в обеих темах
-        egui::Button::new(RichText::new(text).size(12.0).color(if on {
+        egui::Button::new(RichText::new(text).size(TOGGLE_TEXT).color(if on {
             Color32::WHITE
         } else {
             theme::text_dim()
@@ -1826,13 +1838,20 @@ fn transfer(ui: &mut Ui, side: f32, t: &Transfer) {
             3.0,
         ));
         let left = x > plot.area.center().x;
-        inside.text(
-            pos2(x + if left { -4.0 } else { 4.0 }, plot.area.top() + 16.0),
-            if left { Align2::RIGHT_TOP } else { Align2::LEFT_TOP },
-            "порог",
-            font,
-            theme::text_dim(),
-        );
+        let word = inside.layout_no_wrap("порог".into(), font, theme::text_dim());
+        let size = word.size();
+        let start = if left { x - 4.0 - size.x } else { x + 4.0 };
+        // при пороге у самого верха кривая идёт как раз через подпись: тогда она внизу, над
+        // словами «вход, дБ»
+        let top = plot.area.top() + 16.0;
+        let line = [start, start + size.x].map(|x| plot.y((t.law)(plot.db_at_x(x))));
+        let crossed = line[0].min(line[1]) < top + size.y + 2.0 && line[0].max(line[1]) > top - 2.0;
+        let top = if crossed {
+            plot.area.bottom() - 18.0 - size.y
+        } else {
+            top
+        };
+        inside.galley(pos2(start, top), word, theme::text_dim());
     }
     inside.add(Shape::line(curve, Stroke::new(2.0, color)));
     if plot.area.x_range().contains(x) {
@@ -2580,7 +2599,7 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
     let list = units.sends.clone();
     let units = units.clone();
     if !wide {
-        send_rows(ui, knob, &list, live);
+        send_rows(ui, knob, &list, live, SEND_CARDS);
         ui.add_space(8.0);
         channel_knobs(ui, knob, &units);
         return;
@@ -2603,7 +2622,10 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
             .response
             .rect
         };
-        let first = column(ui, left, &mut |ui| send_rows(ui, knob, &list, live));
+        let first = column(ui, left, &mut |ui| {
+            let form = SendForm::of(ui, list.len());
+            send_rows(ui, knob, &list, live, form);
+        });
         column(ui, right, &mut |ui| channel_knobs(ui, knob, &units));
         first.right() + gap / 2.0
     });
@@ -2615,54 +2637,200 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
     );
 }
 
+/// Как стоят плашки посылов.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SendForm {
+    /// Посыл в одну строку, а не в две.
+    line: bool,
+    /// Поле плашки сверху и снизу и промежуток между плашками.
+    pad: i8,
+    gap: f32,
+    /// Есть ли место заголовку.
+    title: bool,
+}
+
+/// Посыл в две строки: имя и уровень, под ними фейдер и кнопки.
+const SEND_CARDS: SendForm = SendForm {
+    line: false,
+    pad: 8,
+    gap: 12.0,
+    title: true,
+};
+/// Поле плашки слева и справа.
+const SEND_SIDE: i8 = 12;
+/// В одну строку: поле плашки сверху и снизу — от и до — и промежуток между плашками.
+const SEND_LINE_PAD: [i8; 2] = [0, 5];
+const SEND_LINE_GAP: f32 = 3.0;
+/// В одной строке: место под уровень, самый короткий фейдер, самое короткое имя и зазор между ними.
+const SEND_LEVEL_W: f32 = 58.0;
+const SEND_FADER_LEAST: f32 = 80.0;
+const SEND_NAME_LEAST: f32 = 64.0;
+const SEND_SPACE: f32 = 8.0;
+/// Кнопки посыла «вкл», «после», «до» и промежуток между ними.
+const SEND_BUTTONS: [f32; 3] = [40.0, 56.0, 36.0];
+const SEND_BUTTON_GAP: f32 = 3.0;
+const SEND_BUTTONS_W: f32 = SEND_BUTTONS[0] + SEND_BUTTONS[1] + SEND_BUTTONS[2] + 2.0 * SEND_BUTTON_GAP;
+/// Всё, что стоит в строке рядом с именем, при самом коротком фейдере.
+const SEND_BESIDE_NAME: f32 = SEND_FADER_LEAST + SEND_LEVEL_W + SEND_BUTTONS_W + 3.0 * SEND_SPACE;
+/// Зазор под заголовком посылов и ручек канала.
+const SEND_TITLE_GAP: f32 = 4.0;
+
+impl SendForm {
+    /// Плашки для `count` посылов на месте, которое осталось в `ui`: в две строки, а не помещаются
+    /// все по высоте — в одну. Место под слова о закрытых возвратах считается всегда: появятся они,
+    /// пока фейдер под рукой, — плашки не сдвинутся.
+    fn of(ui: &Ui, count: usize) -> SendForm {
+        let spacing = ui.spacing().item_spacing.y;
+        let text = |font: FontId| {
+            let galley = ui.painter().layout_no_wrap("Ё".into(), font, Color32::WHITE);
+            galley.size().y + spacing
+        };
+        let (room, n) = (ui.available_height(), count.max(1) as f32);
+        let title = text(theme::strong(13.5)) + SEND_TITLE_GAP;
+        let shut = text(FontId::proportional(12.0));
+        let height = |inside: f32, pad: i8, gap: f32| n * (inside + 2.0 * f32::from(pad)) + (n - 1.0) * gap;
+        let inside = ui.spacing().interact_size.y + spacing + FADER_H + shut;
+        let cards = title + height(inside, SEND_CARDS.pad, SEND_CARDS.gap);
+        let least = SEND_NAME_LEAST + SEND_BESIDE_NAME + 2.0 * f32::from(SEND_SIDE);
+        if cards <= room || ui.available_width() < least {
+            return SEND_CARDS;
+        }
+        let [pad, most] = SEND_LINE_PAD;
+        let lines = height(FADER_H, pad, SEND_LINE_GAP) + shut;
+        let titled = title + lines <= room;
+        let spare = room - lines - if titled { title } else { 0.0 };
+        // лишнее — полям плашек, чтобы они не жались кверху
+        let more = (spare / (2.0 * n)).floor().clamp(0.0, f32::from(most - pad));
+        SendForm {
+            line: true,
+            pad: pad + more as i8,
+            gap: SEND_LINE_GAP,
+            title: titled,
+        }
+    }
+}
+
 /// Посылы канала на эффекты: у каждого имя эффекта, фейдер, уровень, «вкл» и «до или после
 /// фейдера».
-fn send_rows(ui: &mut Ui, knob: &mut Knobs, list: &[SendUnits], live: &Live) {
-    ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
-    ui.add_space(4.0);
+fn send_rows(ui: &mut Ui, knob: &mut Knobs, list: &[SendUnits], live: &Live, form: SendForm) {
+    if form.title {
+        ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
+        ui.add_space(SEND_TITLE_GAP);
+    }
     if list.is_empty() {
         ui.label(RichText::new("в этом уроке эффектов нет").color(theme::text_faint()));
+        return;
     }
-    for send in list {
+    let spacing = ui.spacing().item_spacing.y;
+    let name_w = send_names_width(ui, list, ui.available_width() - 2.0 * f32::from(SEND_SIDE));
+    for (k, send) in list.iter().enumerate() {
+        if k > 0 {
+            ui.add_space(form.gap - spacing);
+        }
         // посыл — плашкой того же цвета, что полоса его эффекта на пульте урока
         egui::Frame::new()
             .fill(theme::fx_panel())
             .corner_radius(theme::RADIUS)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(SEND_SIDE, form.pad))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                send_row(ui, knob, send, live);
+                if form.line {
+                    send_line(ui, knob, send, name_w);
+                } else {
+                    send_card(ui, knob, send, live);
+                }
             });
-        ui.add_space(6.0);
     }
-    if !list.is_empty() {
-        note(
-            ui,
-            "Посыл подмешивает канал в эффект. «После» — посыл идёт за фейдером канала, «до» — \
-             не зависит от него.",
-        );
+    if form.line {
+        shut_returns(ui, list, live);
+    }
+    if ui.available_height() >= SEND_TITLE_GAP {
+        ui.add_space(SEND_TITLE_GAP);
+    }
+    note(
+        ui,
+        "Посыл подмешивает канал в эффект. «После» — посыл идёт за фейдером канала, «до» — \
+         не зависит от него.",
+    );
+}
+
+/// Под плашками в одну строку — у каких открытых посылов закрыт возврат эффекта, одной строкой.
+fn shut_returns(ui: &mut Ui, list: &[SendUnits], live: &Live) {
+    let shut: Vec<String> = list
+        .iter()
+        .filter(|send| send_is_shut(send, live))
+        .map(|send| format!("FX{}", send.fx.max(1)))
+        .collect();
+    let words = match shut.len() {
+        0 => return,
+        1 => format!("Возврат {} на пульте закрыт: эффекта не слышно.", shut[0]),
+        _ => format!(
+            "Возвраты {} на пульте закрыты: эффектов не слышно.",
+            shut.join(", ")
+        ),
+    };
+    ui.add(egui::Label::new(RichText::new(words).color(theme::warning()).size(12.0)).truncate());
+}
+
+/// Имя эффекта посыла: «FX1 · Plate».
+fn send_name(send: &SendUnits) -> String {
+    let fx = send.fx.max(1);
+    if send.name.is_empty() {
+        format!("FX{fx}")
+    } else {
+        format!("FX{fx} · {}", send.name)
     }
 }
 
-/// Один посыл: имя эффекта и уровень, под ними фейдер и кнопки.
-fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
+/// Уровень посыла: «−12.5 дБ», «−∞».
+fn send_db(send: &SendUnits) -> String {
+    let db = |db| format!("{} дБ", db_text(db));
+    send.db.map_or_else(|| "−∞".to_string(), db)
+}
+
+/// Посыл открыт, а возврат эффекта на пульте закрыт: эффекта не слышно.
+fn send_is_shut(send: &SendUnits, live: &Live) -> bool {
+    let back = live.fx.iter().find(|strip| strip.index == send.fx.max(1));
+    send.on && send.db.is_some() && back.is_some_and(|strip| strip.mute || strip.fader < -90.0)
+}
+
+/// Сколько места в строке шириной `inside` взять именам эффектов: по самому длинному, но не больше,
+/// чем остаётся рядом с самым коротким фейдером.
+fn send_names_width(ui: &Ui, list: &[SendUnits], inside: f32) -> f32 {
+    let width = |send: &SendUnits| {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(send_name(send), theme::strong(12.5), Color32::WHITE);
+        galley.size().x.ceil() + 1.0
+    };
+    let widest = list.iter().map(width).fold(0.0, f32::max);
+    widest.min(inside - SEND_BESIDE_NAME).max(SEND_NAME_LEAST)
+}
+
+/// Имя эффекта и уровень посыла: слова одного размера; уровень выключенного посыла бледный.
+fn send_words(send: &SendUnits) -> (RichText, RichText) {
+    let color = if send.on {
+        theme::text()
+    } else {
+        theme::text_faint()
+    };
+    let font = theme::strong(12.5);
+    (
+        RichText::new(send_name(send)).font(font.clone()),
+        RichText::new(send_db(send)).font(font).color(color),
+    )
+}
+
+/// Посыл плашкой в две строки: имя эффекта и уровень, под ними фейдер и кнопки.
+fn send_card(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
     let fx = send.fx.max(1);
-    let part = |what: &str| format!("fx.{}.{what}", fx - 1);
-    let back = live.fx.iter().find(|strip| strip.index == fx);
-    let level = send
-        .db
-        .map_or_else(|| "−∞".to_string(), |db| format!("{} дБ", db_text(db)));
-    // имя эффекта и уровень посыла
+    let (name, level) = send_words(send);
     egui::containers::Sides::new().shrink_left().truncate().show(
         ui,
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let title = if send.name.is_empty() {
-                format!("FX{fx}")
-            } else {
-                format!("FX{fx} · {}", send.name)
-            };
-            ui.label(RichText::new(title).font(theme::strong(12.5)));
+            ui.label(name);
+            let back = live.fx.iter().find(|strip| strip.index == fx);
             if let Some(kind) = back.map(|strip| strip.kind.as_str()).filter(|k| !k.is_empty()) {
                 ui.add(
                     egui::Label::new(RichText::new(kind).color(theme::text_faint()).size(12.0)).truncate(),
@@ -2670,65 +2838,17 @@ fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
             }
         },
         |ui| {
-            ui.label(RichText::new(&level).font(theme::strong(12.5)).color(if send.on {
-                theme::text()
-            } else {
-                theme::text_faint()
-            }));
+            ui.label(level);
         },
     );
-    // фейдер посыла и его кнопки
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let buttons = 40.0 + 56.0 + 36.0 + 3.0 * 3.0 + 8.0;
-        let width = (ui.available_width() - buttons).max(80.0);
-        fader(
-            ui,
-            knob,
-            width,
-            &format!("FX{fx}: уровень"),
-            &part("value"),
-            &level,
-            theme::envelope(),
-            send.on,
-        );
-        ui.add_space(8.0);
-        if toggle_sized(
-            ui,
-            if send.on { "вкл" } else { "выкл" },
-            &format!("FX{fx}: вкл/выкл"),
-            send.on,
-            true,
-            vec2(40.0, 22.0),
-        ) {
-            knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
-        }
-        if toggle_sized(
-            ui,
-            "после",
-            &format!("FX{fx}: после фейдера"),
-            send.post,
-            true,
-            vec2(56.0, 22.0),
-        ) && !send.post
-        {
-            knob.set(&part("post"), 1.0, true);
-        }
-        if toggle_sized(
-            ui,
-            "до",
-            &format!("FX{fx}: до фейдера"),
-            !send.post,
-            true,
-            vec2(36.0, 22.0),
-        ) && send.post
-        {
-            knob.set(&part("post"), 0.0, true);
-        }
+        ui.spacing_mut().item_spacing.x = SEND_BUTTON_GAP;
+        let width = ui.available_width() - SEND_BUTTONS_W - SEND_SPACE - SEND_BUTTON_GAP;
+        send_fader(ui, knob, send, width.max(SEND_FADER_LEAST));
+        ui.add_space(SEND_SPACE);
+        send_buttons(ui, knob, send);
     });
-    // посыл открыт, а возврат эффекта на пульте закрыт — эффекта не слышно
-    let shut = back.is_some_and(|strip| strip.mute || strip.fader < -90.0);
-    if shut && send.on && send.db.is_some() {
+    if send_is_shut(send, live) {
         ui.label(
             RichText::new(format!(
                 "Возврат FX{fx} на пульте закрыт: посыл не слышно, пока не поднят его фейдер."
@@ -2739,10 +2859,71 @@ fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
     }
 }
 
+/// Посыл в одну строку: имя эффекта (место под него — `name_w`), фейдер, уровень и кнопки.
+fn send_line(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, name_w: f32) {
+    let (name, level) = send_words(send);
+    let place = |ui: &mut Ui, width: f32, layout: egui::Layout, text: RichText| {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, FADER_H), Sense::hover());
+        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout))
+            .add(egui::Label::new(text).truncate());
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SEND_SPACE;
+        place(ui, name_w, egui::Layout::left_to_right(egui::Align::Center), name);
+        let width = ui.available_width() - SEND_LEVEL_W - SEND_BUTTONS_W - 2.0 * SEND_SPACE;
+        send_fader(ui, knob, send, width.max(SEND_FADER_LEAST));
+        place(
+            ui,
+            SEND_LEVEL_W,
+            egui::Layout::right_to_left(egui::Align::Center),
+            level,
+        );
+        ui.spacing_mut().item_spacing.x = SEND_BUTTON_GAP;
+        send_buttons(ui, knob, send);
+    });
+}
+
+/// Фейдер посыла шириной `width`.
+fn send_fader(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, width: f32) {
+    let fx = send.fx.max(1);
+    fader(
+        ui,
+        knob,
+        width,
+        &format!("FX{fx}: уровень"),
+        &format!("fx.{}.value", fx - 1),
+        &send_db(send),
+        theme::envelope(),
+        send.on,
+    );
+}
+
+/// Кнопки посыла: включён ли он, до фейдера канала или после.
+fn send_buttons(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits) {
+    let fx = send.fx.max(1);
+    let [on, post, pre] = SEND_BUTTONS.map(|width| vec2(width, 22.0));
+    let mut button = |text: &str, what: &str, now: bool, size: Vec2| {
+        toggle_sized(ui, text, &format!("FX{fx}: {what}"), now, true, size)
+    };
+    let switched = button(if send.on { "вкл" } else { "выкл" }, "вкл/выкл", send.on, on);
+    let after = button("после", "после фейдера", send.post, post);
+    let before = button("до", "до фейдера", !send.post, pre);
+    let part = |what: &str| format!("fx.{}.{what}", fx - 1);
+    if switched {
+        knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
+    }
+    if after && !send.post {
+        knob.set(&part("post"), 1.0, true);
+    }
+    if before && send.post {
+        knob.set(&part("post"), 0.0, true);
+    }
+}
+
 /// Ручки самого канала на вкладке «Посылы»: панорама и фаза.
 fn channel_knobs(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits) {
     ui.label(RichText::new("Канал").font(theme::strong(13.5)));
-    ui.add_space(4.0);
+    ui.add_space(SEND_TITLE_GAP);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let text = pan_text(units.pan);
