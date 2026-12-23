@@ -53,6 +53,8 @@ pub struct Setup {
     pub gain_offset: f64,
     /// Программа присылает панель канала: щелчок по имени канала её открывает.
     pub panel: bool,
+    /// В панели канала есть де-эссер: он назван и в подсказке у имени канала.
+    pub deesser: bool,
     /// Программа присылает панели эффектов: щелчок по имени эффекта открывает его панель.
     pub fx_panel: bool,
     /// Программа присылает панель мастера: щелчок по «Мастер» её открывает.
@@ -165,38 +167,174 @@ pub fn strip_width(width: f32, count: usize) -> f32 {
     ((width - fixed) / count).floor().clamp(STRIP_LEAST, STRIP_MOST)
 }
 
+/// Кнопка полного пульта в правом нижнем углу, рядом с полосами.
+const DOOR: egui::Vec2 = egui::Vec2::new(236.0, 64.0);
+/// Она же поменьше: значок и под ним надпись в две строки.
+const DOOR_SMALL: egui::Vec2 = egui::Vec2::new(112.0, 84.0);
+/// А когда места рядом с полосами нет — узкая полоска во всю высоту пульта.
+const DOOR_TAB: f32 = 40.0;
+const DOOR_GAP: f32 = 12.0;
+
+/// Какая кнопка полного пульта помещается рядом с полосами.
+#[derive(Clone, Copy, PartialEq)]
+enum Door {
+    Wide,
+    Small,
+    Tab,
+}
+
+impl Door {
+    /// `spare` — сколько места остаётся справа от самых широких полос.
+    fn of(spare: f32) -> Door {
+        if spare >= DOOR.x + DOOR_GAP {
+            Door::Wide
+        } else if spare >= DOOR_SMALL.x + DOOR_GAP {
+            Door::Small
+        } else {
+            Door::Tab
+        }
+    }
+
+    /// Место кнопки в пульте, который занимает `whole`.
+    fn place(self, whole: Rect) -> Rect {
+        let corner = whole.right_bottom();
+        match self {
+            Door::Wide => Rect::from_min_max(corner - DOOR, corner),
+            Door::Small => Rect::from_min_max(corner - DOOR_SMALL, corner),
+            Door::Tab => whole.with_min_x(corner.x - DOOR_TAB),
+        }
+    }
+}
+
 /// Нарисовать пульт во всю ширину со столбиками высотой `bars`. Полосы каналов сужаются под
-/// ширину окна, пока не дойдут до самых узких, дальше пульт прокручивается вбок. Возвращает, что
-/// сделали с ручками.
-pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, bars: f32) -> Vec<Knob> {
+/// ширину окна, пока не дойдут до самых узких, дальше пульт прокручивается вбок. `door` — надпись
+/// на кнопке полного пульта в правом нижнем углу, если он есть. Возвращает, что сделали с ручками, и
+/// нажали ли эту кнопку.
+pub fn show(ui: &mut Ui, mirror: &Mirror, setup: Setup, bars: f32, door: Option<&str>) -> (Vec<Knob>, bool) {
     let bars = bars.clamp(BARS_LEAST, BARS_MOST);
     let mut knobs = Vec::new();
+    let mut open = false;
     theme::tile_frame()
         .inner_margin(egui::Margin::symmetric(10, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let count = mirror.channels.len() + mirror.fx.len() + 1;
-            let width = strip_width(ui.available_width(), count);
-            egui::ScrollArea::horizontal()
-                .id_salt("lesson-mixer")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = STRIP_GAP;
-                        ruler(ui, bars);
-                        for channel in &mirror.channels {
-                            channel_strip(ui, channel, setup, width, bars, &mut knobs);
-                        }
-                        ui.add_space(GROUP_GAP);
-                        for fx in &mirror.fx {
-                            fx_strip(ui, fx, setup, width, bars, &mut knobs);
-                        }
-                        ui.add_space(GROUP_GAP);
-                        master_strip(ui, &mirror.master, setup, width, bars, &mut knobs);
+            let whole = ui.available_rect_before_wrap();
+            // полосы дальше самых широких не растут, и справа от «Мастера» остаётся место
+            let widest = strips_width(count, strip_width(whole.width(), count));
+            let form = Door::of(whole.width() - widest);
+            let room = whole.width()
+                - if door.is_some() && form == Door::Tab {
+                    DOOR_TAB + DOOR_GAP
+                } else {
+                    0.0
+                };
+            let width = strip_width(room, count);
+            let below = whole.top() + height(bars);
+            let strips = Rect::from_min_max(whole.min, pos2(whole.left() + room, below));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(strips), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("lesson-mixer")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = STRIP_GAP;
+                            ruler(ui, bars);
+                            for channel in &mirror.channels {
+                                channel_strip(ui, channel, setup, width, bars, &mut knobs);
+                            }
+                            ui.add_space(GROUP_GAP);
+                            for fx in &mirror.fx {
+                                fx_strip(ui, fx, setup, width, bars, &mut knobs);
+                            }
+                            ui.add_space(GROUP_GAP);
+                            master_strip(ui, &mirror.master, setup, width, bars, &mut knobs);
+                        });
                     });
-                });
+            });
+            if let Some(name) = door {
+                let place = form.place(whole.with_max_y(below));
+                open = full_mixer_door(ui, place, name, form);
+            }
         });
-    knobs
+    (knobs, open)
+}
+
+/// Ширина всех полос с линейкой и промежутками.
+fn strips_width(count: usize, width: f32) -> f32 {
+    let count = count.max(1) as f32;
+    RULER_W + (STRIP_GAP + width) * count + 2.0 * GROUP_GAP + 2.0
+}
+
+/// Кнопка, которая открывает полный пульт: справа внизу, а на его экране там же — «К видео».
+fn full_mixer_door(ui: &mut Ui, rect: Rect, name: &str, form: Door) -> bool {
+    let response = ui.interact(rect, Id::unique("full-mixer-door"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let painter = ui.painter();
+    let (fill, edge) = if response.is_pointer_button_down_on() {
+        (theme::button_down(), theme::accent())
+    } else if response.hovered() {
+        (theme::accent_tint(), theme::accent())
+    } else {
+        (theme::accent_tint(), theme::info_edge())
+    };
+    painter.rect_filled(rect, theme::RADIUS_CARD, fill);
+    painter.rect_stroke(
+        rect,
+        theme::RADIUS_CARD,
+        Stroke::new(1.0, edge),
+        StrokeKind::Inside,
+    );
+    let size = theme::body_size(ui.style());
+    let icon = |x: f32, y: f32, side: f32| Rect::from_center_size(pos2(x, y), vec2(side, side));
+    if form == Door::Wide {
+        faders_icon(painter, icon(rect.left() + 30.0, rect.center().y, 26.0));
+        let left = rect.left() + 56.0;
+        let title = painter.layout_no_wrap(name.into(), theme::strong(size + 1.0), theme::text());
+        let note = painter.layout_no_wrap(
+            "весь пульт, как на планшете".into(),
+            FontId::proportional(size - 1.5),
+            theme::text_dim(),
+        );
+        let top = rect.center().y - (title.size().y + note.size().y) / 2.0;
+        let below = top + title.size().y;
+        painter.galley(pos2(left, top), title, theme::text());
+        painter.galley(pos2(left, below), note, theme::text_dim());
+        return response.clicked();
+    }
+    if form == Door::Small {
+        let mut title = LayoutJob::simple(
+            name.into(),
+            theme::strong(size + 0.5),
+            theme::text(),
+            rect.width() - 12.0,
+        );
+        title.halign = egui::Align::Center;
+        let title = painter.layout_job(title);
+        // значок и надпись — одной стопкой посередине кнопки
+        let (side, gap) = (22.0, 6.0);
+        let top = rect.center().y - (side + gap + title.size().y) / 2.0;
+        faders_icon(painter, icon(rect.center().x, top + side / 2.0, side));
+        painter.galley(pos2(rect.center().x, top + side + gap), title, theme::text());
+    } else {
+        faders_icon(painter, icon(rect.center().x, rect.top() + 24.0, 20.0));
+        crate::lesson::upright_text(ui, rect, 44.0, name);
+    }
+    response
+        .on_hover_text("Весь пульт во всё окно, как на планшете")
+        .clicked()
+}
+
+/// Значок пульта: три фейдера.
+fn faders_icon(painter: &Painter, rect: Rect) {
+    let color = theme::accent();
+    for (k, knob) in [0.62, 0.3, 0.5].into_iter().enumerate() {
+        let x = rect.left() + rect.width() * (k as f32 + 0.5) / 3.0;
+        painter.vline(x, rect.y_range(), Stroke::new(1.5, color));
+        let cap = vec2(rect.width() * 0.26, rect.height() * 0.2);
+        let at = pos2(x, rect.top() + rect.height() * knob);
+        painter.rect_filled(Rect::from_center_size(at, cap), 2.0, color);
+    }
 }
 
 /// Где что в полосе по высоте.
@@ -237,6 +375,12 @@ fn strip_rect(ui: &mut Ui, width: f32, bars: f32, fill: Color32) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height(bars)), Sense::hover());
     ui.painter().rect_filled(rect, 10.0, fill);
     rect
+}
+
+/// Ширина текста одной строкой.
+fn line_width(painter: &Painter, text: &str, font: &FontId) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    galley.size().x
 }
 
 /// Текст в одну строку по центру ряда; не влез — обрезается многоточием.
@@ -410,9 +554,28 @@ fn halves(row: Rect) -> (Rect, Rect) {
     )
 }
 
+/// Имя канала, которое не влезло целиком (`fits` — влезает ли такой текст): начало, многоточие и
+/// последний знак. «Оркес… L» и «Оркес… R» различаются, два «Оркестр…» — нет. `None` — отдельного
+/// конца из одного-двух знаков у имени нет или не влезло и так.
+fn short_name(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    let (head, tail) = name.trim_end().rsplit_once(' ')?;
+    if tail.chars().count() > 2 {
+        return None;
+    }
+    let head: Vec<char> = head.trim_end().chars().collect();
+    (2..head.len())
+        .rev()
+        .map(|n| format!("{}… {tail}", head[..n].iter().collect::<String>()))
+        .find(|text| fits(text))
+}
+
 /// Подпись полосы без кнопки: эффект, мастер, канал на стенде.
 fn strip_title(painter: &Painter, row: Rect, name: &str, color: Color32) {
-    let mut job = LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.5), color));
+    let font = theme::strong(11.5);
+    let fits = |text: &str| line_width(painter, text, &font) <= row.width() - 6.0;
+    let short = if fits(name) { None } else { short_name(name, fits) };
+    let text = short.unwrap_or_else(|| name.to_string());
+    let mut job = LayoutJob::single_section(text, TextFormat::simple(font.clone(), color));
     job.wrap = TextWrapping::truncate_at_width(row.width() - 6.0);
     job.halign = Align::Center;
     let galley = painter.layout_job(job);
@@ -424,7 +587,7 @@ fn strip_title(painter: &Painter, row: Rect, name: &str, color: Color32) {
 }
 
 /// Имя канала. Дома у новой программы — кнопка со стрелкой, как поле выбора: открывает панель
-/// канала (EQ, гейт, компрессор, посылы).
+/// канала (EQ, гейт, компрессор, де-эссер, посылы).
 fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
     let color = dim(theme::text(), ch.mute);
     if !(setup.control && setup.panel) {
@@ -432,7 +595,11 @@ fn channel_name(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Se
         return;
     }
     let target = Target::Channel(ch.index);
-    let hint = "EQ, гейт, компрессор и посылы на эффекты";
+    let hint = if setup.deesser {
+        "EQ, гейт, компрессор, де-эссер и посылы на эффекты"
+    } else {
+        "EQ, гейт, компрессор и посылы на эффекты"
+    };
     if panel_name(ui, row, target, name, color, setup, "панель канала", hint) {
         knobs.push(Knob::Open(target));
     }
@@ -483,19 +650,26 @@ fn panel_name(
     let color = if open { theme::on_accent() } else { color };
     // у узкой полосы стрелки нет: всё место — имени; и у широкой стрелка уступает место имени,
     // если без неё имя влезает целиком («Оркестр R», а не «Оркестр…»)
-    let layout = |room: f32| {
+    let layout = |name: &str, room: f32| {
         let mut job =
             LayoutJob::single_section(name.to_string(), TextFormat::simple(theme::strong(11.0), color));
         job.wrap = TextWrapping::truncate_at_width(room);
         painter.layout_job(job)
     };
     let mut arrow = rect.width() >= 60.0;
-    let mut galley = layout(rect.width() - if arrow { 13.0 } else { 6.0 });
+    let mut galley = layout(name, rect.width() - if arrow { 13.0 } else { 6.0 });
     if arrow && galley.elided {
-        let whole = layout(rect.width() - 6.0);
+        let whole = layout(name, rect.width() - 6.0);
         if !whole.elided {
             arrow = false;
             galley = whole;
+        }
+    }
+    if galley.elided {
+        let room = rect.width() - if arrow { 13.0 } else { 6.0 };
+        let font = theme::strong(11.0);
+        if let Some(short) = short_name(name, |text| line_width(painter, text, &font) <= room) {
+            galley = layout(&short, room);
         }
     }
     let wide = galley.size().x + if arrow { 9.0 } else { 0.0 };
@@ -521,14 +695,17 @@ fn panel_name(
     response.clicked()
 }
 
-/// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, COMP (жёлтая,
-/// пока компрессор сжимает), GATE. Не влезли в строку — переносятся на вторую.
+/// Что включено в канале — мелко, как метки на полосе страницы `/mixer`: HPF, EQ, DS (жёлтая, пока
+/// убавляет де-эссер), COMP (жёлтая, пока компрессор сжимает), GATE. Не влезли в строку —
+/// переносятся на вторую.
 fn processing(painter: &Painter, row: Rect, ch: &ChannelStrip, muted: bool) {
-    let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate);
-    let list: Vec<(&str, bool, bool)> = names
-        .iter()
-        .map(|name| (*name, true, *name == "COMP" && ch.gr > 0.05))
-        .collect();
+    let names = crate::channel::flags(ch.hpf, ch.eq, ch.comp, ch.gate, ch.deesser);
+    let works = |name: &str| match name {
+        "COMP" => ch.gr > 0.05,
+        "DS" => ch.deesser_gr > 0.05,
+        _ => false,
+    };
+    let list: Vec<(&str, bool, bool)> = names.iter().map(|name| (*name, true, works(name))).collect();
     marks(painter, row, &list, muted);
 }
 
@@ -1143,6 +1320,19 @@ mod tests {
         assert_eq!(meter_share(0.0), 1.0);
         assert_eq!(meter_share(-40.0), 0.5);
         assert_eq!(meter_share(-90.0), 0.0);
+    }
+
+    #[test]
+    fn a_long_name_keeps_the_end_that_tells_it_apart() {
+        let up_to = |most: usize| move |text: &str| text.chars().count() <= most;
+        assert_eq!(short_name("Оркестр L", up_to(8)).unwrap(), "Оркес… L");
+        assert_eq!(short_name("Оркестр R", up_to(6)).unwrap(), "Орк… R");
+        assert_eq!(short_name("Бэк-вокал 12", up_to(8)).unwrap(), "Бэк-… 12");
+        // конец — слово, а не номер: такое имя режется, как обычно
+        assert_eq!(short_name("Large Hall", up_to(8)), None);
+        assert_eq!(short_name("Барабаны", up_to(5)), None);
+        // от имени осталась бы одна буква
+        assert_eq!(short_name("Оркестр L", up_to(4)), None);
     }
 
     #[test]

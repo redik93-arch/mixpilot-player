@@ -10,8 +10,8 @@ use crate::model::{Lesson, LessonListItem, Mirror, ServerMessage, Session, Setti
 use crate::prefs::{Prefs, Regime, StartState};
 use crate::video::{self, LessonVideo};
 use crate::{
-    bar, channel, courses, editor_lesson, issue, lesson, listen, media, report, rf, ribbon, screens,
-    selfcheck, slides, stand, steps, tablet, update,
+    bar, channel, courses, editor_lesson, full_mixer, issue, lesson, listen, media, report, rf, ribbon,
+    screens, selfcheck, slides, stand, steps, tablet, update,
 };
 use egui::{Key, Modifiers, Ui};
 use mixpilot_ui::{markdown, theme};
@@ -187,6 +187,12 @@ pub(crate) enum Action {
     Calibrate(i32),
     /// Развернуть видео урока или свернуть его в полоску.
     VideoShown(bool),
+    /// Полный пульт (интерфейс Ui24R) вместо экрана урока или назад к видео.
+    FullMixer(bool),
+    /// Полоса урока под полным пультом: подробная или короткая.
+    FullMixerMore(bool),
+    /// Открыть полный пульт ещё раз: не открылся или остановился.
+    FullMixerRetry,
     /// Тема окна: «Как в системе», «Светлая» или «Тёмная».
     Theme(theme::Choice),
     /// Кнопка входа через MChat.
@@ -306,6 +312,8 @@ pub struct StudentApp {
     pub(crate) last_mode: Option<String>,
     /// Панель канала виртуального пульта (дома), пока она открыта.
     pub(crate) channel_panel: Option<channel::Panel>,
+    /// Полный пульт: интерфейс Ui24R во всё окно.
+    pub(crate) full: full_mixer::Board,
     /// Сводка закончившегося урока для экрана «Урок закончен».
     pub(crate) report: Option<Report>,
     /// Окно закрывается само: программа остановилась, чтобы поставить новую версию, или урок
@@ -406,6 +414,7 @@ impl StudentApp {
             issue: None,
             rf: None,
             channel_panel: None,
+            full: full_mixer::Board::default(),
             report: None,
             quit: false,
             handoff: Handoff::default(),
@@ -439,6 +448,12 @@ impl StudentApp {
     /// Чем открывать отчёт и страницы в браузере. Тесты подставляют сюда своё.
     pub fn set_opener(&mut self, opener: Box<dyn FnMut(&str)>) {
         self.opener = opener;
+    }
+
+    /// Чем показывать в окне страницу пульта и где ей держать своё. Не задано — вместо страницы окно
+    /// предлагает браузер.
+    pub fn set_mixer_pages(&mut self, folder: PathBuf, open: full_mixer::OpenPage) {
+        self.full.use_pages(folder, open);
     }
 
     /// Окно запустили без MixPilot: если за `after` после открытия связи так и не было, окно
@@ -1216,6 +1231,13 @@ impl StudentApp {
                 }
             }
             Action::VideoShown(open) => self.video_open = Some(open),
+            Action::FullMixer(open) => {
+                // панель канала — тот же пульт, вместе им делать нечего
+                self.close_panel();
+                self.full.show(open);
+            }
+            Action::FullMixerMore(more) => self.full.more(more),
+            Action::FullMixerRetry => self.full.retry(),
             Action::Calibrate(by) => {
                 self.calib_ms = (self.calib_ms + by).clamp(-2000, 2000);
                 if let Some(file) = &self.prefs_file {
@@ -1383,6 +1405,7 @@ impl StudentApp {
             faders: control && self.status.as_ref().is_some_and(|s| s.mixer_set_db),
             gain_offset: if control { 24.0 } else { 0.0 },
             panel: control && self.status.as_ref().is_some_and(|s| s.mixer_detail),
+            deesser: control && self.status.as_ref().is_some_and(|s| s.mixer_deesser),
             fx_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_fx),
             master_panel: control && self.status.as_ref().is_some_and(|s| s.mixer_master),
             open: self.channel_panel.as_ref().map(|p| p.target),
@@ -1567,21 +1590,26 @@ impl StudentApp {
         self.start_program_if_alone(&ctx);
         self.send_waiting_knobs(&ctx);
         let mut actions = self.keys(&ctx);
+        self.hear_the_full_mixer(&mut actions);
+        self.full.begin();
 
-        // строка состояния — стеклянная полоса над экраном, как шапка сайта Malitta
-        egui::Panel::top("status")
-            .show_separator_line(false)
-            .frame(
-                theme::glass_frame()
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .outer_margin(egui::Margin {
-                        left: 10,
-                        right: 10,
-                        top: 8,
-                        bottom: 2,
-                    }),
-            )
-            .show(ui, |ui| bar::show(self, ui, &mut actions));
+        // строка состояния — стеклянная полоса над экраном, как шапка сайта Malitta. Полному пульту
+        // нужна вся высота окна, и строки над ним нет, пока есть связь с программой
+        if !(self.full_mixer_on() && self.connected) {
+            egui::Panel::top("status")
+                .show_separator_line(false)
+                .frame(
+                    theme::glass_frame()
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .outer_margin(egui::Margin {
+                            left: 10,
+                            right: 10,
+                            top: 8,
+                            bottom: 2,
+                        }),
+                )
+                .show(ui, |ui| bar::show(self, ui, &mut actions));
+        }
         // ошибка от программы — полосой под верхней строкой, пока её не закроют
         if let Some(error) = self.error.clone() {
             egui::Panel::top("error")
@@ -1634,6 +1662,12 @@ impl StudentApp {
         for path in std::mem::take(&mut self.pictures.wanted) {
             self.server.request(Request::Image(path));
         }
+        if !self.running() || !self.leads() {
+            self.full.close();
+        }
+        // страница пульта лежит поверх окна: пока открыто окно или список, она спрятана
+        let covered = self.dialog_open() || egui::Popup::is_any_open(&ctx);
+        self.full.settle(&ctx, covered);
         self.listen.tick();
         if self.listen.playing() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1643,6 +1677,34 @@ impl StudentApp {
         }
         if self.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Планшетов с открытым пультом. Страницу пульта в этом окне программа считает вместе с ними.
+    pub fn tablets(&self) -> u32 {
+        let clients = self
+            .status
+            .as_ref()
+            .and_then(|s| s.ui24.filter(|ui24| ui24.ready))
+            .map_or(0, |ui24| ui24.clients);
+        clients.saturating_sub(u32::from(self.home() && self.full.connected()))
+    }
+
+    /// Полный пульт вместо экрана урока.
+    fn full_mixer_on(&self) -> bool {
+        self.full.open && self.running() && self.leads()
+    }
+
+    /// Клавиши урока, нажатые на странице пульта, и ссылки с неё.
+    fn hear_the_full_mixer(&mut self, actions: &mut Vec<Action>) {
+        for heard in self.full.hear() {
+            let ours = self.full_mixer_on() && !self.dialog_open();
+            match heard {
+                full_mixer::Heard::Play if ours => actions.push(Action::TogglePlay),
+                full_mixer::Heard::Step(by) if ours => actions.push(Action::Step(by)),
+                full_mixer::Heard::Play | full_mixer::Heard::Step(_) => {}
+                full_mixer::Heard::Link(url) => (self.opener)(&url),
+            }
         }
     }
 
@@ -1789,9 +1851,17 @@ impl StudentApp {
     }
 
     /// Экран урока ([`lesson`]): видео и шаг сверху, транспорт с полосой урока одной строкой, пульт
-    /// урока во всю ширину внизу.
+    /// урока во всю ширину внизу. По кнопке в углу пульта вместо всего этого — полный пульт
+    /// ([`full_mixer`]).
     fn lesson_screen(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         self.open_video(ui.ctx());
+        let door = self.status.as_ref().and_then(full_mixer::Target::of);
+        if self.full.open && door.is_some() {
+            // видео остаётся открытым: назад оно придёт сразу
+            self.video_shown = true;
+            full_mixer::screen(self, ui, session, actions);
+            return;
+        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1813,8 +1883,12 @@ impl StudentApp {
                 let mut mixer = 0.0;
                 if let Some(mirror) = &self.mirror {
                     let above = ui.cursor().top();
-                    let knobs = mirror::show(ui, mirror, self.mixer_setup(), bars);
+                    let door = door.as_ref().map(full_mixer::Target::name);
+                    let (knobs, open) = mirror::show(ui, mirror, self.mixer_setup(), bars, door);
                     actions.extend(knobs.into_iter().map(Action::Knob));
+                    if open {
+                        actions.push(Action::FullMixer(true));
+                    }
                     mixer = ui.cursor().top() - above;
                 } else {
                     lesson::no_mixer(self, ui, actions);
@@ -1880,11 +1954,9 @@ impl StudentApp {
     fn step_or_panel(&self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
         if let Some(panel) = &self.channel_panel {
             let mirror = self.mirror.as_ref();
+            let strip = |n| mirror.and_then(|m| m.channels.iter().find(|c| c.index == n));
             let (gr, pre) = match panel.target {
-                channel::Target::Channel(n) => {
-                    let strip = mirror.and_then(|m| m.channels.iter().find(|c| c.index == n));
-                    (strip.map_or(0.0, |c| c.gr), strip.map(|c| c.pre))
-                }
+                channel::Target::Channel(n) => (strip(n).map_or(0.0, |c| c.gr), strip(n).map(|c| c.pre)),
                 channel::Target::Master => {
                     (mirror.map_or(0.0, |m| m.master.gr), mirror.map(|m| m.master.pre))
                 }
@@ -1893,6 +1965,7 @@ impl StudentApp {
             let live = channel::Live {
                 gr,
                 pre: pre.filter(|pre| *pre > -150.0),
+                deesser: panel.channel().and_then(strip).map_or(0.0, |c| c.deesser_gr),
                 fx: mirror.map_or(&[], |m| m.fx.as_slice()),
             };
             let step = steps::brief(session);
@@ -1909,6 +1982,11 @@ impl StudentApp {
             .as_ref()
             .and_then(|lesson| lesson.video.clone())
             .filter(|video| !video.url.is_empty())
+    }
+
+    /// У урока есть видео.
+    pub(crate) fn has_video(&self) -> bool {
+        self.video_spec().is_some()
     }
 
     /// Открыть видео урока, если оно ещё не открыто; у урока другое видео — другой плеер.
@@ -1970,6 +2048,13 @@ impl StudentApp {
 }
 
 impl eframe::App for StudentApp {
+    /// Окно свёрнуто: eframe его не рисует, а страница пульта рисовала бы дальше.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.full.hide();
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }

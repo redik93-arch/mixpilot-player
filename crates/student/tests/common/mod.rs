@@ -8,9 +8,11 @@ use egui::{Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mixpilot_student::app::StudentApp;
+use mixpilot_student::full_mixer::MixerPage;
 use mixpilot_student::link::{Event, Request, Server, VideoOpener};
 use mixpilot_student::model::ServerMessage;
 use mixpilot_video::{Frame, Source};
+use mixpilot_webview::{Place, Setup};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -130,6 +132,56 @@ impl Server for Fake {
             }
         })
     }
+}
+
+/// Страница полного пульта в тестах: какую открывали, где она стоит и что скажет в следующем кадре.
+#[derive(Default)]
+pub struct Pages {
+    /// Какие страницы открывали, по порядку.
+    pub opened: Vec<Setup>,
+    /// Где страница сейчас; `None` — закрыта.
+    pub place: Option<Place>,
+    pub inbox: Vec<mixpilot_webview::Event>,
+    /// Сколько раз страницу возвращали на её адрес.
+    pub returned: usize,
+}
+
+struct FakePage(Rc<RefCell<Pages>>);
+
+impl MixerPage for FakePage {
+    fn place(&mut self, place: Place) {
+        self.0.borrow_mut().place = Some(place);
+    }
+
+    fn come_back(&mut self) {
+        self.0.borrow_mut().returned += 1;
+    }
+
+    fn events(&mut self) -> Vec<mixpilot_webview::Event> {
+        std::mem::take(&mut self.0.borrow_mut().inbox)
+    }
+}
+
+impl Drop for FakePage {
+    fn drop(&mut self) {
+        self.0.borrow_mut().place = None;
+    }
+}
+
+/// Окно, которому есть чем показать страницу пульта: вместо WebView2 её играет сам тест.
+pub fn window_with_pages(size: Vec2, scale: f32) -> (Test, Rc<RefCell<Pages>>) {
+    let pages: Rc<RefCell<Pages>> = Rc::default();
+    let theirs = pages.clone();
+    let test = build(None, size, scale, move |app| {
+        let open = move |setup: Setup, _wake: Box<dyn Fn()>| -> Box<dyn MixerPage> {
+            let mut pages = theirs.borrow_mut();
+            pages.opened.push(setup);
+            pages.place = Some(Place::Hidden);
+            Box::new(FakePage(theirs.clone()))
+        };
+        app.set_mixer_pages(PathBuf::from("WebView2"), Box::new(open));
+    });
+    (test, pages)
 }
 
 /// Окно в тесте, провод к нему и адреса, которые окно открывало в браузере.
@@ -464,6 +516,66 @@ pub fn mixer() -> Value {
     })
 }
 
+/// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):
+/// оркестр, ритм-группа, четыре вокала, хор, рояль, реверберация и мастер.
+pub fn thirteen_channels() -> Value {
+    let names = [
+        "Оркестр L",
+        "Оркестр R",
+        "Барабаны",
+        "Бас",
+        "Гитара",
+        "Вокал 1",
+        "Вокал 2",
+        "Вокал 3",
+        "Вокал 4",
+        "Хор L",
+        "Хор R",
+        "Рояль L",
+        "Рояль R",
+    ];
+    let channels: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(k, name)| {
+            let quiet = matches!(k, 9 | 10);
+            json!({
+                "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
+                "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
+                "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
+                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
+                "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
+                "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
+                "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
+            })
+        })
+        .collect();
+    json!({
+        "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
+        // как в уроках на сцене: три эффекта, возвраты второго и четвёртого ещё закрыты
+        "fx": [
+            { "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 },
+            { "index": 2, "preset": "Large Hall", "type": "реверб", "fader": -200, "mute": true, "meter": -200 },
+            { "index": 4, "preset": "", "type": "room", "fader": -200, "mute": true, "meter": -200 },
+        ],
+        "channels": channels,
+    })
+}
+
+/// Панель канала `detail` с открытыми посылами на эффекты `fx`: номер и пресет.
+pub fn with_sends(mut detail: Value, fx: &[(u32, &str)]) -> Value {
+    let channel = detail["channel"].as_u64().unwrap_or(1);
+    let mut sends = Vec::new();
+    for (fx, name) in fx {
+        for (part, value) in [("value", 0.6), ("mute", 0.0), ("post", 1.0)] {
+            detail["raw"][format!("i.{}.fx.{}.{part}", channel - 1, fx - 1)] = json!(value);
+        }
+        sends.push(json!({ "fx": fx, "name": name, "db": -12.5, "on": true, "post": true }));
+    }
+    detail["units"]["sends"] = json!(sends);
+    detail
+}
+
 /// Панель канала, как её присылает программа (числа выдуманы для теста).
 pub fn channel_detail(channel: u32) -> Value {
     let p = format!("i.{}.", channel - 1);
@@ -500,6 +612,10 @@ pub fn channel_detail(channel: u32) -> Value {
         ("dyn.release", 0.4),
         ("dyn.outgain", 0.36),
         ("dyn.softknee", 0.0),
+        ("deesser.enabled", 1.0),
+        ("deesser.freq", 0.6),
+        ("deesser.threshold", 0.5),
+        ("deesser.ratio", 0.5),
         ("fx.0.value", 0.0),
         ("fx.0.mute", 0.0),
         ("fx.0.post", 1.0),
@@ -517,6 +633,8 @@ pub fn channel_detail(channel: u32) -> Value {
                 { "hz": 4000, "db": -6, "q": 1 }, { "hz": 10000, "db": 0, "q": 0.62 } ] },
             "gate": { "on": false, "threshold": -42, "depth": -30, "attack": 2.6, "hold": 120, "release": 300 },
             "comp": { "on": true, "threshold": -18, "ratio": 4, "attack": 10, "release": 120, "out": 2, "soft": false },
+            "deesser": { "on": true, "hz": 7000, "threshold": -30, "ratio": 2, "q": 0.2, "range": [2500, 14_000],
+                         "reset": [0.7, 0.4, 0.25] },
             "sends": [ { "fx": 1, "name": "Plate", "db": null, "on": true, "post": true } ],
             "pan": 0, "invert": false,
         },
@@ -600,10 +718,13 @@ pub fn fx_detail(fx: u32, delay: bool) -> Value {
     };
     let kinds = json!([{ "kind": 0, "name": "реверб" }, { "kind": 1, "name": "дилей" }]);
     if delay {
-        let ratios: Vec<Value> = ["2/1", "1/1", "3/4", "1/2", "1/4"]
-            .iter()
-            .map(|r| json!({ "name": r, "on": *r == "1/1" }))
-            .collect();
+        // долей столько же, сколько присылает программа
+        let ratios: Vec<Value> = [
+            "4/1", "2/1", "1/1", "3/4", "1/2", "3/8", "1/3", "1/4", "1/8", "1/16", "1/32",
+        ]
+        .iter()
+        .map(|r| json!({ "name": r, "on": *r == "1/1" }))
+        .collect();
         return json!({
             "type": "mixer-detail", "fx": fx, "kind": 1, "kindName": "дилей", "kinds": kinds,
             "preset": "Шлепок", "changed": true, "presets": ["Шлепок", "Эхо"],
@@ -915,6 +1036,49 @@ pub fn stage_session() -> Value {
         "checks": checks,
         "reportFile": "C:\\ProgramData\\MixPilot\\students\\Аня Смирнова\\2026-12-17T23-47_stage-1_practice.html",
     })
+}
+
+/// Урок на сцене идёт: шаг `active`, позиция `pos`. Прошлые шаги решены, следующие ещё ждут, а у
+/// нынешнего часть проверок не в норме, часть ещё идёт.
+pub fn stage_running(active: usize, pos: f64) -> Value {
+    let mut session = stage_session();
+    session["status"] = json!("running");
+    session["pos"] = json!(pos);
+    session["atEnd"] = json!(false);
+    session["activeStep"] = json!(active);
+    session["reportFile"] = Value::Null;
+    session["steps"][active]["text"] = json!(
+        "Открой всех, кто звучит с первой ноты: **оркестр**, ритм-группу, хор, рояль и обоих солистов. \
+         Запасные микрофоны закрой: MUTE или фейдер до низа.\n\nСрежь низ на гитаре, хоре и вокалах и \
+         поставь мастер около нуля."
+    );
+    let id = |k: usize| STAGE_STEPS[k].0;
+    let past: Vec<&str> = (0..active).map(id).collect();
+    for check in session["checks"].as_array_mut().unwrap() {
+        let step = check["stepId"].as_str().unwrap().to_string();
+        if past.contains(&step.as_str()) {
+            continue;
+        }
+        check["decidedAt"] = Value::Null;
+        check["reaction"] = Value::Null;
+        if step != id(active) {
+            check["status"] = json!("pending");
+            check["value"] = json!("");
+            check["detail"] = json!("");
+        } else if check["status"] == "ok" {
+            check["status"] = json!("watching");
+        }
+    }
+    session
+}
+
+/// Состояние программы дома, когда интерфейс Ui24R раздаётся на порту 3001 и его открыли на
+/// `clients` экранах.
+pub fn ui24_status(lesson: &str, clients: u32) -> Value {
+    status_with(json!({
+        "lesson": lesson, "session": "running", "mixerSetDb": true, "mixerDetail": true,
+        "ui24": { "port": 3001, "ready": true, "clients": clients },
+    }))
 }
 
 /// Окно размером `size` при масштабе `scale`, в котором урок на сцене только что закончился.

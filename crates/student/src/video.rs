@@ -18,6 +18,8 @@ use std::time::Duration;
 const FRAME: Duration = Duration::from_millis(33);
 /// И не чаще этого: кадр видео ждёт своего времени не точнее.
 const SOONEST: Duration = Duration::from_millis(4);
+/// Цвета надписей поверх видео: оно чёрное в обеих темах, и тёмный текст светлой темы на нём не виден.
+const ON_FILM: &theme::Palette = &theme::DARK;
 
 /// Видео урока, открытое в окне.
 pub struct LessonVideo {
@@ -115,12 +117,12 @@ pub(crate) fn show(
         let galley = painter.layout(
             note.clone(),
             FontId::proportional(14.0),
-            theme::text(),
+            ON_FILM.text,
             (rect.width() - 48.0).max(80.0),
         );
         let band = Rect::from_center_size(rect.center(), galley.size() + vec2(24.0, 14.0));
         painter.rect_filled(band, 6.0, Color32::from_black_alpha(170));
-        painter.galley(band.min + vec2(12.0, 7.0), galley, theme::text());
+        painter.galley(band.min + vec2(12.0, 7.0), galley, ON_FILM.text);
     }
     if calib_ms != 0 {
         painter.text(
@@ -128,7 +130,7 @@ pub(crate) fn show(
             Align2::RIGHT_BOTTOM,
             format!("калибровка {}{calib_ms} мс", if calib_ms > 0 { "+" } else { "" }),
             FontId::proportional(11.0),
-            theme::text_dim(),
+            ON_FILM.text_dim,
         );
     }
     let mut value = note.clone().unwrap_or_else(|| match video.player.shown() {
@@ -156,9 +158,9 @@ pub(crate) fn show(
         // видео в браузере показывает страница ученика
         let link = Rect::from_center_size(rect.center_bottom() + vec2(0.0, -22.0), vec2(220.0, 20.0));
         if ui
-            .put(
+            .place(
                 link,
-                egui::Link::new(egui::RichText::new("открыть урок в браузере").color(theme::accent())),
+                egui::Link::new(egui::RichText::new("открыть урок в браузере").color(ON_FILM.accent)),
             )
             .clicked()
         {

@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     at_start, courses_reply, home_status, in_lesson, lesson, lessons_event, mixer, session, signed_status,
-    status_with, window, window_sized, window_with, Test,
+    status_with, thirteen_channels, window, window_sized, window_with, Test,
 };
 use egui::{Color32, Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -868,6 +868,68 @@ fn the_channel_panel() {
     test.click("EQ");
 }
 
+/// Вкладка «Де-эссер»: `units` — что в нём стоит, `cut` — на сколько он сейчас убавляет, дБ.
+fn deesser_tab(size: Vec2, scale: f32, units: &Value, cut: f64) -> Test {
+    let mut test = window_sized(None, size, scale);
+    let status = status_with(
+        json!({ "lesson": "probe-1", "session": "running", "mixerSetDb": true, "mixerDetail": true }),
+    );
+    test.hello(status.clone(), lesson(), session("running", 1, 52.0));
+    let mut mirror = mixer();
+    for key in ["eq", "comp", "gate", "deesser"] {
+        mirror["channels"][0][key] = json!(true);
+    }
+    mirror["channels"][0]["deesserGr"] = json!(cut / 20.0);
+    test.message(json!({ "type": "state", "status": status, "session": session("running", 1, 52.0), "mirror": mirror }));
+    test.click("Голос: панель канала");
+    let mut detail = tuned_channel();
+    detail["units"]["deesser"] = units.clone();
+    detail["raw"]["i.0.deesser.freq"] = json!(0.6);
+    detail["raw"]["i.0.deesser.threshold"] = json!(0.5);
+    detail["raw"]["i.0.deesser.ratio"] = json!(units["ratio"].as_f64().map_or(0.0, |ratio| 1.0 / ratio));
+    test.message(detail);
+    test.click("Де-эссер");
+    test.window.run_steps(4);
+    test
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_deesser() {
+    let units = json!({
+        "on": true, "hz": 7000, "threshold": -30, "ratio": 2.5, "q": 0.2, "range": [2500, 14_000],
+        "reset": [0.7, 0.4, 0.25],
+    });
+    let mut test = deesser_tab(Vec2::new(1280.0, 800.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55-де-эссер-ноутбук.png");
+    // указатель над ручкой: её числа и что с ней делать
+    let handle = test.window.get_by_label("Де-эссер на графике").rect().center();
+    test.window.hover_at(handle);
+    test.window.run_steps(4);
+    shoot(&mut test, "55б-де-эссер-ручка.png");
+    let mut test = deesser_tab(Vec2::new(1280.0, 720.0), 1.0, &units, 0.0);
+    shoot(&mut test, "55в-де-эссер-молчит.png");
+    let mut hard = units.clone();
+    hard["ratio"] = Value::Null;
+    let mut test = deesser_tab(Vec2::new(1920.0, 1080.0), 1.0, &hard, 11.0);
+    shoot(&mut test, "55г-де-эссер-1920.png");
+    let mut off = units.clone();
+    off["on"] = json!(false);
+    let mut test = deesser_tab(Vec2::new(1280.0, 800.0), 1.0, &off, 0.0);
+    shoot(&mut test, "55д-де-эссер-выключен.png");
+    // узкое окно: пять вкладок в ряд, ручки под экраном
+    let mut test = deesser_tab(Vec2::new(900.0, 800.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55е-де-эссер-узкое.png");
+    let mut test = deesser_tab(Vec2::new(900.0, 1100.0), 1.0, &units, 4.5);
+    shoot(&mut test, "55ж-де-эссер-узкое-высокое.png");
+    // ноутбук 1920×1080 при 150 %: ручки под экраном мельче, шаг урока на виду
+    let mut test = deesser_tab(Vec2::new(1280.0, 649.0), 1.5, &units, 4.5);
+    shoot(&mut test, "55и-де-эссер-ноутбук-150-процентов.png");
+    // экран 1280×800 с масштабом 150 %: экран, метр и ручки — в один ряд
+    let mut test = deesser_tab(Vec2::new(853.0, 533.0), 1.5, &units, 4.5);
+    shoot(&mut test, "55з-де-эссер-150-процентов.png");
+}
+
 /// Панель канала, который уже настроили.
 fn tuned_panel(size: Vec2) -> Test {
     let mut test = window_sized(None, size, 1.0);
@@ -1004,47 +1066,6 @@ fn the_report_of_a_stage_lesson() {
     test.window.get_by_label("Тишина между частями").scroll_to_me();
     test.window.run_steps(3);
     shoot(&mut test, "54з-отчёт-сцена-853x533-150-проверки.png");
-}
-
-/// Пульт урока на 13 каналах, как у настоящих уроков на сцене (имена выдуманы для снимка):
-/// оркестр, ритм-группа, четыре вокала, хор, рояль, реверберация и мастер.
-fn thirteen_channels() -> Value {
-    let names = [
-        "Оркестр L",
-        "Оркестр R",
-        "Барабаны",
-        "Бас",
-        "Гитара",
-        "Вокал 1",
-        "Вокал 2",
-        "Вокал 3",
-        "Вокал 4",
-        "Хор L",
-        "Хор R",
-        "Рояль L",
-        "Рояль R",
-    ];
-    let channels: Vec<Value> = names
-        .iter()
-        .enumerate()
-        .map(|(k, name)| {
-            let quiet = matches!(k, 9 | 10);
-            json!({
-                "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
-                "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
-                "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
-                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
-                "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
-                "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
-                "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
-            })
-        })
-        .collect();
-    json!({
-        "master": { "fader": -3.5, "mute": false, "meter": -10, "peak": -5.5, "clip": false },
-        "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -12.5, "mute": false, "meter": -30 }],
-        "channels": channels,
-    })
 }
 
 /// Урок на 13 каналах размером `size` при масштабе `scale`: идёт второй шаг.
@@ -1241,4 +1262,110 @@ fn the_master_and_effect_panels() {
     test.click("FX1 · Plate: панель эффекта");
     test.message(common::fx_detail(1, false));
     shoot(&mut test, "65а-панель-эффекта-узкое.png");
+}
+
+/// Все страницы панели на ноутбуке 1920×1080 при 150 %: видео открыто, пульт на 13 каналов с кнопкой
+/// «Интерфейс Ui24R» — шапка панели плотная, прокрутки нет.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_panel_on_a_laptop() {
+    let (mut test, _pages) = common::window_with_pages(Vec2::new(1280.0, 649.0), 1.5);
+    let mut status = common::ui24_status("stage-1", 0);
+    for key in [
+        "mixerSetDb",
+        "mixerDetail",
+        "mixerDeesser",
+        "mixerFx",
+        "mixerMaster",
+    ] {
+        status[key] = json!(true);
+    }
+    let session = common::stage_running(0, 47.0);
+    test.hello(status.clone(), common::stage_lesson(), session.clone());
+    let mut mirror = thirteen_channels();
+    mirror["channels"][6]["deesser"] = json!(true);
+    mirror["channels"][6]["deesserGr"] = json!(0.25);
+    test.message(json!({ "type": "state", "status": status, "session": session, "mirror": mirror }));
+    test.click("Вокал 2: панель канала");
+    let effects = [(1, "Plate"), (2, "Large Hall"), (4, "")];
+    test.message(common::with_sends(common::channel_detail(7), &effects));
+    for (letter, tab) in ["EQ", "Гейт", "Компрессор", "Де-эссер", "Посылы"]
+        .iter()
+        .enumerate()
+    {
+        test.click(tab);
+        shoot(
+            &mut test,
+            &format!("75-{}-панель-на-ноутбуке-{tab}.png", letter + 1),
+        );
+    }
+    let effects = [(1, "Plate"), (2, "Large Hall"), (3, "Ping Pong Delay"), (4, "")];
+    test.message(common::with_sends(common::channel_detail(7), &effects));
+    shoot(&mut test, "75-6-панель-на-ноутбуке-четыре-посыла.png");
+    test.click("Мастер: панель мастера");
+    test.message(tuned_master(false));
+    for (letter, tab) in ["EQ", "Компрессор"].iter().enumerate() {
+        test.click(tab);
+        shoot(
+            &mut test,
+            &format!("76-{}-мастер-на-ноутбуке-{tab}.png", letter + 1),
+        );
+    }
+    test.click("FX1 · Plate: панель эффекта");
+    for (letter, name, detail) in [
+        (1, "реверб", common::fx_detail(1, false)),
+        (2, "дилей", common::fx_detail(1, true)),
+        (3, "хорус", common::chorus_detail(1)),
+    ] {
+        test.message(detail);
+        shoot(&mut test, &format!("77-{letter}-эффект-на-ноутбуке-{name}.png"));
+    }
+}
+
+/// Интерфейс Ui24R на экране урока: кнопка в углу пульта урока, сама страница (её место на снимке —
+/// ровный тёмный фон) и полоса с шагом, проверками, всей песней и «К видео» под ней.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_full_mixer_in_a_lesson() {
+    // окно на весь экран 1920×1080 при 100 %, 125 % и 150 %, ноутбук 1280×800 при 150 %
+    let screens = [
+        ("1920x1000", Vec2::new(1920.0, 1000.0), 1.0),
+        ("1536x800", Vec2::new(1536.0, 800.0), 1.25),
+        ("1280x667", Vec2::new(1280.0, 667.0), 1.5),
+        ("853x533", Vec2::new(853.0, 533.0), 1.5),
+    ];
+    for (name, size, scale) in screens {
+        let (mut test, pages) = common::window_with_pages(size, scale);
+        let status = common::ui24_status("stage-1", 0);
+        let session = common::stage_running(0, 47.0);
+        test.hello(status.clone(), common::stage_lesson(), session.clone());
+        test.message(json!({
+            "type": "state", "status": status, "session": session, "mirror": thirteen_channels(),
+        }));
+        test.message(json!({ "type": "pos", "pos": 47.0, "play": true }));
+        shoot(&mut test, &format!("70-урок-с-кнопкой-пульта-{name}.png"));
+
+        test.click("Интерфейс Ui24R");
+        shoot(&mut test, &format!("71-пульт-открывается-{name}.png"));
+        pages
+            .borrow_mut()
+            .inbox
+            .push(mixpilot_webview::Event::Message("ready".into()));
+        test.window.run_steps(3);
+        shoot(&mut test, &format!("72-полный-пульт-{name}.png"));
+
+        let more = if test.shows("подробнее") {
+            "подробнее"
+        } else {
+            "короче"
+        };
+        test.click(more);
+        shoot(&mut test, &format!("73-полный-пульт-{more}-{name}.png"));
+
+        pages.borrow_mut().inbox.push(mixpilot_webview::Event::Failed(
+            mixpilot_webview::Failure::NoRuntime,
+        ));
+        test.window.run_steps(3);
+        shoot(&mut test, &format!("74-нет-WebView2-{name}.png"));
+    }
 }
