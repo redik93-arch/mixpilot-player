@@ -1242,3 +1242,51 @@ fn the_master_and_effect_panels() {
     test.message(common::fx_detail(1, false));
     shoot(&mut test, "65а-панель-эффекта-узкое.png");
 }
+
+/// Интерфейс Ui24R на экране урока: кнопка в углу пульта урока, сама страница (её место на снимке —
+/// ровный тёмный фон) и полоса с шагом, проверками, всей песней и «К видео» под ней.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_full_mixer_in_a_lesson() {
+    // окно на весь экран 1920×1080 при 100 %, 125 % и 150 %, ноутбук 1280×800 при 150 %
+    let screens = [
+        ("1920x1000", Vec2::new(1920.0, 1000.0), 1.0),
+        ("1536x800", Vec2::new(1536.0, 800.0), 1.25),
+        ("1280x667", Vec2::new(1280.0, 667.0), 1.5),
+        ("853x533", Vec2::new(853.0, 533.0), 1.5),
+    ];
+    for (name, size, scale) in screens {
+        let (mut test, pages) = common::window_with_pages(size, scale);
+        let status = common::ui24_status("stage-1", 0);
+        let session = common::stage_running(0, 47.0);
+        test.hello(status.clone(), common::stage_lesson(), session.clone());
+        test.message(json!({
+            "type": "state", "status": status, "session": session, "mirror": thirteen_channels(),
+        }));
+        test.message(json!({ "type": "pos", "pos": 47.0, "play": true }));
+        shoot(&mut test, &format!("70-урок-с-кнопкой-пульта-{name}.png"));
+
+        test.click("Интерфейс Ui24R");
+        shoot(&mut test, &format!("71-пульт-открывается-{name}.png"));
+        pages
+            .borrow_mut()
+            .inbox
+            .push(mixpilot_webview::Event::Message("ready".into()));
+        test.window.run_steps(3);
+        shoot(&mut test, &format!("72-полный-пульт-{name}.png"));
+
+        let more = if test.shows("подробнее") {
+            "подробнее"
+        } else {
+            "короче"
+        };
+        test.click(more);
+        shoot(&mut test, &format!("73-полный-пульт-{more}-{name}.png"));
+
+        pages.borrow_mut().inbox.push(mixpilot_webview::Event::Failed(
+            mixpilot_webview::Failure::NoRuntime,
+        ));
+        test.window.run_steps(3);
+        shoot(&mut test, &format!("74-нет-WebView2-{name}.png"));
+    }
+}

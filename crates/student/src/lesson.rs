@@ -12,7 +12,7 @@ use crate::mirror;
 use crate::model::Session;
 use crate::timeline::{self, mmss};
 use egui::{
-    pos2, vec2, Button, Color32, FontId, Label, Rect, RichText, Role, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2, Button, Color32, FontId, Label, Painter, Rect, RichText, Role, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo,
 };
 use mixpilot_ui::icons::{self, Icon};
@@ -86,35 +86,42 @@ pub(crate) fn video_tab(ui: &mut Ui, height: f32) -> bool {
     );
     // значок «кадр с треугольником» и надпись снизу вверх
     let icon = Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(20.0, 15.0));
-    painter.rect_stroke(icon, 3.0, Stroke::new(1.4, theme::accent()), StrokeKind::Inside);
-    let c = icon.center();
+    video_icon(painter, icon, theme::accent());
+    if rect.height() > 90.0 {
+        upright_text(ui, rect, 40.0, "Видео");
+    }
+    response.clicked()
+}
+
+/// Значок видео: кадр с треугольником.
+pub(crate) fn video_icon(painter: &Painter, rect: Rect, color: Color32) {
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.4, color), StrokeKind::Inside);
+    let c = rect.center();
     painter.add(egui::Shape::convex_polygon(
         vec![
             pos2(c.x - 2.5, c.y - 4.0),
             pos2(c.x + 4.0, c.y),
             pos2(c.x - 2.5, c.y + 4.0),
         ],
-        theme::accent(),
+        color,
         Stroke::NONE,
     ));
-    if rect.height() > 90.0 {
-        let galley = painter.layout_no_wrap(
-            "Видео".into(),
-            theme::strong(theme::body_size(ui.style())),
-            theme::accent(),
-        );
-        let size = galley.size();
-        // повёрнутая надпись: её левый верхний угол — внизу слева
-        let at = pos2(
-            rect.center().x - size.y / 2.0,
-            (rect.top() + 40.0 + size.x).max(rect.center().y + size.x / 2.0),
-        );
-        painter.add(
-            egui::epaint::TextShape::new(at, galley, theme::accent())
-                .with_angle(-std::f32::consts::FRAC_PI_2),
-        );
-    }
-    response.clicked()
+}
+
+/// Надпись снизу вверх посреди узкой полоски `rect`; верхние `icon` точек заняты значком.
+pub(crate) fn upright_text(ui: &Ui, rect: Rect, icon: f32, text: &str) {
+    let painter = ui.painter();
+    let font = theme::strong(theme::body_size(ui.style()));
+    let galley = painter.layout_no_wrap(text.into(), font, theme::accent());
+    let size = galley.size();
+    // повёрнутая надпись: её левый верхний угол — внизу слева
+    let at = pos2(
+        rect.center().x - size.y / 2.0,
+        (rect.top() + icon + size.x).max(rect.center().y + size.x / 2.0),
+    );
+    painter.add(
+        egui::epaint::TextShape::new(at, galley, theme::accent()).with_angle(-std::f32::consts::FRAC_PI_2),
+    );
 }
 
 /// Кнопка транспорта со значком, как в редакторе. `name` — имя для экранного диктора и тестов.
@@ -155,7 +162,30 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, icon: Icon) -> bool {
 /// Ряд транспорта: соседние шаги, старт и стоп, часы, полоса урока и «Закончить урок» — одной
 /// строкой.
 pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
-    let mut finish = false;
+    song_row(app, ui, session, actions, finish_button);
+}
+
+/// «Закончить урок».
+pub(crate) fn finish_button(ui: &mut Ui, actions: &mut Vec<Action>) {
+    if ui
+        .add(Button::new("Закончить урок").min_size(vec2(0.0, TRANSPORT_ROW)))
+        .on_hover_text("Урок закончится, отчёт — по пройденному")
+        .clicked()
+    {
+        actions.push(Action::Finish);
+    }
+}
+
+/// Соседние шаги, старт и стоп, часы и полоса урока, а справа — что нарисует `right` (справа
+/// налево).
+pub(crate) fn song_row(
+    app: &StudentApp,
+    ui: &mut Ui,
+    session: &Session,
+    actions: &mut Vec<Action>,
+    right: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
+    let mut from_right = Vec::new();
     egui::containers::Sides::new()
         .shrink_left()
         .height(TRANSPORT_ROW)
@@ -196,19 +226,9 @@ pub(crate) fn transport(app: &StudentApp, ui: &mut Ui, session: &Session, action
                     actions.push(Action::Seek(pos));
                 }
             },
-            |ui| {
-                if ui
-                    .add(Button::new("Закончить урок").min_size(vec2(0.0, TRANSPORT_ROW)))
-                    .on_hover_text("Урок закончится, отчёт — по пройденному")
-                    .clicked()
-                {
-                    finish = true;
-                }
-            },
+            |ui| right(ui, &mut from_right),
         );
-    if finish {
-        actions.push(Action::Finish);
-    }
+    actions.append(&mut from_right);
 }
 
 /// Часы урока: «1:22 / 3:45».
@@ -339,8 +359,8 @@ pub(crate) fn foot(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.add_space(8.0);
         ui.add(
             Label::new(faint(
-                "Пульт урока показывает Ui24R: фейдеры, MUTE, EQ и эффекты — на самом пульте, а здесь \
-                 крутится только гейн дорожек записи.",
+                "Пульт урока показывает Ui24R: фейдеры, MUTE, EQ и эффекты — на самом пульте или по кнопке \
+                 «Интерфейс Ui24R», а здесь крутится только гейн дорожек записи.",
             ))
             .wrap(),
         );

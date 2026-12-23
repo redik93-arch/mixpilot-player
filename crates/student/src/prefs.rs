@@ -148,6 +148,16 @@ pub fn default_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     file_for(cfg!(windows), env)
 }
 
+/// Папка, где WebView2 держит своё — кэш и настройки страницы пульта:
+/// `%LOCALAPPDATA%\MixPilot\WebView2`. Рядом с программой нельзя: в Program Files писать нельзя.
+pub fn web_folder(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    env("LOCALAPPDATA")
+        .filter(|dir| !dir.trim().is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("MixPilot")
+        .join("WebView2")
+}
+
 fn file_for(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let named = |name: &str| {
         env(name)

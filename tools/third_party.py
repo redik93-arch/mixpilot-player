@@ -59,10 +59,14 @@ SETS = {
         "notes": [
             "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
             "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+            "Полный пульт в уроке показывает Microsoft Edge WebView2 — часть Windows. В программе только его загрузчик",
+            "из WebView2 SDK.",
         ],
         "extra": [
             ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
             ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+            ("Загрузчик WebView2 из Microsoft Edge WebView2 SDK 1.0.3800.47", "BSD-3-Clause",
+             "https://www.nuget.org/packages/Microsoft.Web.WebView2", "crates/webview/assets/WebView2-SDK-LICENSE.txt"),
         ],
     },
 }
