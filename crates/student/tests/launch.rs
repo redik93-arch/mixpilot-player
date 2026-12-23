@@ -1,54 +1,32 @@
-//! Окно, которое MixPilot открывает вместо страницы в браузере: стенд и курс «Звукоредактор» окно
-//! ведёт само (а страницу открывает, только если ученик попросил, и уступает ей место), второй
-//! запуск MixPilot показывает уже открытое окно, а окно, запущенное само по себе, запускает
-//! MixPilot.
+//! Окно, которое MixPilot открывает вместо страницы в браузере: стенд окно ведёт само (а страницу
+//! открывает, только если ученик попросил, и уступает ей место), второй запуск MixPilot показывает
+//! уже открытое окно, а окно, запущенное само по себе, запускает MixPilot.
 
 mod common;
 
 use common::{status_with, window, window_with};
 use egui::{ViewportCommand, ViewportId};
+use mixpilot_student::app::StudentApp;
 use mixpilot_student::link::{Call, Event, Request};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// Состояние программы в курсе «Звукоредактор»; `windows` — сколько окон ученика она видит.
-fn editor(windows: u32) -> Value {
-    status_with(json!({ "mode": "editor", "home": false, "editor": true, "audio": null, "windows": windows }))
-}
-
-/// Состояние программы на стенде: записи играет свой плеер.
+/// Состояние программы на стенде; `windows` — сколько окон ученика она видит.
 fn stand(windows: u32) -> Value {
     status_with(json!({
-        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "mode": "stand", "home": false, "mixerHost": "192.168.0.101",
         "windows": windows,
     }))
 }
 
 #[test]
-fn the_editor_course_stays_in_the_window() {
-    let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
-    assert_eq!(
-        test.requests(),
-        [Request::Lessons],
-        "окно ведёт курс само и спрашивает его уроки, страница не нужна"
-    );
-    assert_eq!(test.mode(), "Звукоредактор");
-    test.state(editor(2), Value::Null);
-    assert!(
-        !test.window.state().quitting(),
-        "вторая страница с курсом окно не закрывает"
-    );
-}
-
-#[test]
 fn a_page_that_does_not_open_leaves_the_button() {
     let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
+    test.hello(stand(1), Value::Null, Value::Null);
     test.requests();
-    test.click("открой его на странице в браузере");
+    test.click("открой урок на странице в браузере");
     assert_eq!(test.requests(), [Request::Call(Call::OpenPage)]);
     assert!(test.shows("Открываю страницу ученика в браузере…"));
     assert!(test.shows("Это окно закроется само, когда страница откроется."));
@@ -64,32 +42,8 @@ fn a_page_that_does_not_open_leaves_the_button() {
     test.click("Открыть страницу в браузере");
     assert_eq!(*test.opened.borrow(), ["http://127.0.0.1:3000/"]);
     // страницу открыли кнопкой: окно на месте, его закрывают как обычно
-    test.state(editor(2), Value::Null);
+    test.state(stand(2), Value::Null);
     assert!(!test.window.state().quitting());
-}
-
-#[test]
-fn choosing_the_editor_course_again_brings_it_back_to_the_window() {
-    let mut test = window(None);
-    test.hello(editor(1), Value::Null, Value::Null);
-    test.requests();
-    test.click("открой его на странице в браузере");
-    assert_eq!(test.requests(), [Request::Call(Call::OpenPage)]);
-    test.arrive(vec![Event::Done(
-        Request::Call(Call::OpenPage),
-        Err("не вышло".into()),
-    )]);
-    test.click("Сменить режим");
-    assert_eq!(test.requests(), [Request::Mode(None)]);
-    test.arrive(vec![Event::Saved(Ok(()))]);
-    test.state(status_with(json!({ "mode": null, "windows": 1 })), Value::Null);
-    assert!(test.shows("Как занимаемся сегодня?"));
-    test.state(editor(1), Value::Null);
-    assert!(
-        !test.requests().contains(&Request::Call(Call::OpenPage)),
-        "«Звукоредактор» выбрали снова — курс снова в окне"
-    );
-    assert_eq!(test.mode(), "Звукоредактор");
 }
 
 #[test]
@@ -196,36 +150,33 @@ fn a_second_start_brings_the_open_window_forward() {
     );
 }
 
-/// Крутить кадры, пока не выйдет время или не случится `done`.
-fn wait_until(test: &mut common::Test, limit: Duration, done: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !done() && start.elapsed() < limit {
-        test.window.step();
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[test]
-fn a_window_started_alone_starts_mixpilot_once() {
-    let started = Rc::new(Cell::new(0));
+/// Дать окну запускать MixPilot через `after` после открытия; `started` — сколько раз оно это сделало.
+/// Сроки в тестах — «час» и «сразу»: на медленной машине короткий срок вышел бы раньше первой проверки.
+fn starter(started: &Rc<Cell<u32>>, after: Duration) -> impl FnOnce(&mut StudentApp) + 'static {
     let count = started.clone();
-    let mut test = window_with(move |app| {
+    move |app| {
         app.set_starter(
-            Duration::from_millis(300),
+            after,
             Box::new(move || {
                 count.set(count.get() + 1);
                 true
             }),
         )
-    });
+    }
+}
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[test]
+fn a_window_started_alone_starts_mixpilot_once() {
+    let started = Rc::new(Cell::new(0));
+    let mut test = window_with(starter(&started, HOUR));
     assert!(test.shows("Связываемся с программой MixPilot…"));
-    let seen = started.clone();
-    wait_until(&mut test, Duration::from_secs(5), move || seen.get() > 0);
-    assert_eq!(started.get(), 1);
+    assert_eq!(started.get(), 0, "срок ещё не вышел");
+    starter(&started, Duration::ZERO)(test.window.state_mut());
     test.window.run_steps(2);
+    assert_eq!(started.get(), 1);
     assert!(test.shows("Запускаю программу MixPilot…"));
     assert!(test.shows("Обычно это несколько секунд: окно подключится само."));
-    std::thread::sleep(Duration::from_millis(400));
     test.window.run_steps(3);
     assert_eq!(started.get(), 1, "запускает один раз");
     test.hello(status_with(json!({ "windows": 1 })), Value::Null, Value::Null);
@@ -235,20 +186,14 @@ fn a_window_started_alone_starts_mixpilot_once() {
 #[test]
 fn a_window_that_finds_mixpilot_starts_nothing() {
     let started = Rc::new(Cell::new(0));
-    let count = started.clone();
-    let mut test = window_with(move |app| {
-        app.set_starter(
-            Duration::from_millis(300),
-            Box::new(move || {
-                count.set(count.get() + 1);
-                true
-            }),
-        )
-    });
+    let mut test = window_with(starter(&started, HOUR));
     test.hello(status_with(json!({ "windows": 1 })), Value::Null, Value::Null);
+    // срок выходит, когда программа уже нашлась
+    starter(&started, Duration::ZERO)(test.window.state_mut());
+    test.window.run_steps(2);
+    assert_eq!(started.get(), 0);
     // программа потом остановилась: окно не поднимает её назад
     test.arrive(vec![Event::Link(false)]);
-    std::thread::sleep(Duration::from_millis(500));
     test.window.run_steps(4);
     assert_eq!(started.get(), 0);
 }

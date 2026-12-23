@@ -6,8 +6,8 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-/// Сколько ждать ответа на обычный запрос. Долгим делам программы (рендер проекта, точка доступа
-/// Windows) окно даёт свой срок: `post_json_within`.
+/// Сколько ждать ответа на обычный запрос. Долгим делам программы (точка доступа Windows) окно даёт
+/// свой срок: `post_json_within`.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Запрос остался без ответа за отведённое время: программа приняла соединение и молчит. Она
@@ -74,19 +74,13 @@ impl Response {
 }
 
 pub fn get(address: &Address, path: &str) -> io::Result<Response> {
-    get_within(address, path, TIMEOUT)
-}
-
-/// `GET`, который ждёт ответа дольше обычного: большой файл.
-pub fn get_within(address: &Address, path: &str, timeout: Duration) -> io::Result<Response> {
-    exchange_within(
+    exchange(
         address,
         &format!(
             "GET {path} HTTP/1.1\r\nHost: {}:{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             address.host, address.port
         ),
         &[],
-        timeout,
     )
 }
 
@@ -121,7 +115,7 @@ pub fn post_json(address: &Address, path: &str, body: &str) -> io::Result<Respon
     post(address, path, "application/json", body, TIMEOUT)
 }
 
-/// JSON, ответ ждём до `timeout`: рендер проекта в REAPER идёт минутами.
+/// JSON, ответ ждём до `timeout`: точка доступа Windows включается минутами.
 pub fn post_json_within(
     address: &Address,
     path: &str,

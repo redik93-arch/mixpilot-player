@@ -1,7 +1,7 @@
 [package]
 name = "mixpilot-student"
 description = "Окно ученика MixPilot: урок звукооператора дома — шаги и проверки, полоса урока, транспорт. Говорит с программой MixPilot, как страница ученика"
-version = "0.1.0-beta.15"
+version = "0.1.0-beta.16"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -40,11 +40,8 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 qrcodegen = "1.8"
 # Время по часам компьютера: «на 14:05», «сдано 5 декабря».
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# Картинки экскурсий курса «Звукоредактор» (PNG из папки урока).
-image = { version = "0.25", default-features = false, features = ["png"] }
-# Послушать свой файл и эталон в уроке «Звукоредактора»: чтение WAV и воспроизведение, как у
-# редактора MixPilot Studio.
-mixpilot-editor-core = { path = "../editor-core" }
+# Запись для звука тренажёра «Радиосистемы» приводится к частоте звуковой карты тем же способом,
+# что в MixPilot Studio.
 mixpilot-editor-audio = { path = "../editor-audio" }
 # Тренажёр «Радиосистемы»: модель радиосистем ew 500 G3 и её звук. Площадки и запись присылает
 # программа MixPilot.
@@ -61,4 +58,5 @@ winresource = { version = "0.1.34", default-features = false }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }
-# Снимки окна в PNG (тест `render`) — та же библиотека, что читает картинки уроков.
+# Снимки окна в PNG (тест `render`).
+image = { version = "0.25", default-features = false, features = ["png"] }

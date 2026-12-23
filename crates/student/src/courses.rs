@@ -8,7 +8,7 @@ use crate::app::{Action, StudentApp};
 use crate::model::CheckStatus;
 use crate::model::{Course, CourseTask, CoursesReply, LessonListItem};
 use crate::screens::{small, tinted};
-use crate::steps;
+use crate::{steps, studio};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 use egui::{vec2, Align, Button, Label, Layout, RichText, Role, Sense, Ui, WidgetInfo};
 use mixpilot_ui::theme;
@@ -78,19 +78,11 @@ pub(crate) fn hhmm(ms: f64) -> String {
         .map_or_else(String::new, |t| format!("{:02}:{:02}", t.hour(), t.minute()))
 }
 
-/// Название курса урока программы.
-fn course_name(kind: Option<&str>) -> Option<&'static str> {
-    match kind {
-        Some("editor") => Some("Звукоредактор"),
-        Some("operator") => Some("Звукооператор"),
-        _ => None,
-    }
-}
-
-/// Карточка «Задания из курсов MChat». `kind` — курс этого экрана: «Выбрать» есть у его уроков;
-/// `None` — первый экран, выбирать там нечего. Ничего не показывает, пока сайт не ответил и когда
-/// курсов с практикой нет.
-pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &mut Vec<Action>) {
+/// Карточка «Задания из курсов MChat». `pick` — на этом экране есть список уроков, и у заданий стоит
+/// «Выбрать»; на первом экране выбирать не из чего. Задание курса «Звукоредактор» открывается в
+/// MixPilot Studio с любого экрана. Ничего не показывает, пока сайт не ответил и когда курсов с
+/// практикой нет.
+pub(crate) fn card(app: &StudentApp, ui: &mut Ui, pick: bool, actions: &mut Vec<Action>) {
     let Some(status) = &app.status else {
         return;
     };
@@ -146,7 +138,7 @@ pub(crate) fn card(app: &StudentApp, ui: &mut Ui, kind: Option<&str>, actions: &
             });
             for course in list {
                 ui.add_space(6.0);
-                course_block(app, ui, course, lessons, kind, actions);
+                course_block(app, ui, course, lessons, pick, actions);
             }
             ui.add_space(6.0);
             small(
@@ -181,7 +173,7 @@ fn course_block(
     ui: &mut Ui,
     course: &Course,
     lessons: &[LessonListItem],
-    kind: Option<&str>,
+    pick: bool,
     actions: &mut Vec<Action>,
 ) {
     let percent = course.progress.percent.clamp(0.0, 100.0);
@@ -229,7 +221,7 @@ fn course_block(
         },
     );
     for task in &course.practice {
-        task_row(app, ui, task, lessons, kind, actions);
+        task_row(app, ui, task, lessons, pick, actions);
     }
 }
 
@@ -238,7 +230,7 @@ fn task_row(
     ui: &mut Ui,
     task: &CourseTask,
     lessons: &[LessonListItem],
-    kind: Option<&str>,
+    pick: bool,
     actions: &mut Vec<Action>,
 ) {
     let local = lessons.iter().find(|l| l.id == task.lesson);
@@ -290,6 +282,10 @@ fn task_row(
                 tinted(ui, format!("сдано{at}"), theme::ok());
                 return;
             }
+            if task.course == "editor" {
+                studio::task(app, ui, &task.lesson, &name, actions);
+                return;
+            }
             let Some(local) = local else {
                 tinted(
                     ui,
@@ -300,22 +296,15 @@ fn task_row(
             };
             if local.error.is_some() {
                 tinted(ui, "урок с ошибкой на этом компьютере", theme::warning());
-            } else if kind.is_none() || local.kind.as_deref().unwrap_or("operator") != kind.unwrap_or("") {
-                if let Some(course) = course_name(local.kind.as_deref().or(Some("operator"))) {
-                    small(ui, format!("курс «{course}»"));
-                }
-            } else if local.id
-                == *if local.for_editor() {
-                    &app.form.editor_lesson
-                } else {
-                    &app.form.lesson
-                }
-            {
+            } else if !pick {
+                // первый экран: список уроков — на следующем
+            } else if local.id == app.form.lesson {
                 small(ui, "выбран ниже");
             } else {
-                let pick = ui.add_enabled(!app.busy, Button::new("Выбрать"));
-                pick.widget_info(|| WidgetInfo::labeled(Role::Button, !app.busy, format!("Выбрать: {name}")));
-                if pick.clicked() {
+                let button = ui.add_enabled(!app.busy, Button::new("Выбрать"));
+                button
+                    .widget_info(|| WidgetInfo::labeled(Role::Button, !app.busy, format!("Выбрать: {name}")));
+                if button.clicked() {
                     actions.push(Action::PickLesson(local.id.clone()));
                 }
             }

@@ -1,4 +1,4 @@
-//! Стенд с пультом Ui24R в окне: стартовый экран стенда (адрес пульта, чем играть записи), огни
+//! Стенд с пультом Ui24R в окне: стартовый экран стенда (адрес пульта и его звуковая карта), огни
 //! пульта и плеера, тревога USB, урок, где пульт урока только показывает настоящий пульт, кроме
 //! гейна дорожки записи.
 
@@ -7,13 +7,13 @@ mod common;
 use common::{lesson, lessons_event, mixer, session, status_with, window, Test};
 use egui::{Key, Modifiers, Pos2};
 use egui_kittest::kittest::{NodeT, Queryable};
-use mixpilot_student::link::{Event, Request, StandCall};
+use mixpilot_student::link::{Event, Request};
 use serde_json::{json, Value};
 
-/// Состояние программы на стенде: пульт на связи, записи играет свой плеер.
+/// Состояние программы на стенде: пульт на связи, плеер MixPilot готов играть записи.
 fn stand_status() -> Value {
     status_with(json!({
-        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": "192.168.0.101",
+        "mode": "stand", "home": false, "mixerHost": "192.168.0.101",
         "audio": { "ready": true, "device": "Soundcraft USB Audio ASIO", "version": "0.1.0-beta.4", "problem": null },
     }))
 }
@@ -79,14 +79,15 @@ fn selected(test: &Test, label: &str) -> bool {
 }
 
 #[test]
-fn the_stand_start_screen_has_the_mixer_and_the_player() {
+fn the_stand_start_screen_has_the_mixer() {
     let mut test = at_stand_start();
     assert_eq!(test.mode(), "Со стендом");
     assert!(test.shows("192.168.0.101"));
     assert!(test.shows("на связи"));
-    assert!(test.shows("свой плеер MixPilot"));
-    assert!(test.shows("вернуть REAPER"));
-    // огни строки состояния: пульт и свой плеер, звука дома здесь нет
+    // в какую звуковую карту играет плеер
+    assert!(test.shows("Soundcraft USB Audio ASIO"));
+    assert!(test.shows("открыта"));
+    // огни строки состояния: пульт и плеер, звука дома здесь нет
     assert!(test.shows("пульт: в порядке"));
     assert!(test.shows("плеер: в порядке"));
     assert!(
@@ -121,14 +122,11 @@ fn the_mixer_address_is_changed_on_the_start_screen() {
     test.window.run_steps(3);
     field(&test, "  192.168.0.50 ");
     test.click("Сохранить");
-    assert_eq!(
-        test.requests(),
-        [Request::Stand(StandCall::MixerHost("192.168.0.50".into()))]
-    );
+    assert_eq!(test.requests(), [Request::MixerHost("192.168.0.50".into())]);
     assert!(test.shows("Сохраняю…"));
     // программа не приняла адрес: поле остаётся, слова программы под ним
     test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::MixerHost("192.168.0.50".into())),
+        Request::MixerHost("192.168.0.50".into()),
         Err("«192.168.0.50» не похоже на адрес пульта".into()),
     )]);
     assert!(test.shows("«192.168.0.50» не похоже на адрес пульта"));
@@ -136,12 +134,9 @@ fn the_mixer_address_is_changed_on_the_start_screen() {
     // курсор снова в поле: опечатку правят сразу, а Enter в поле — то же, что «Сохранить»
     assert!(field(&test, "  192.168.0.50 ").is_focused());
     test.key(Modifiers::NONE, Key::Enter);
-    assert_eq!(
-        test.requests(),
-        [Request::Stand(StandCall::MixerHost("192.168.0.50".into()))]
-    );
+    assert_eq!(test.requests(), [Request::MixerHost("192.168.0.50".into())]);
     test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::MixerHost("192.168.0.50".into())),
+        Request::MixerHost("192.168.0.50".into()),
         Ok(json!({ "mixerHost": "192.168.0.50" })),
     )]);
     test.state(
@@ -160,64 +155,6 @@ fn the_mixer_address_is_changed_on_the_start_screen() {
 }
 
 #[test]
-fn the_player_is_switched_on_the_start_screen() {
-    let mut test = at_stand_start();
-    test.click("вернуть REAPER");
-    assert_eq!(
-        test.requests(),
-        [Request::Stand(StandCall::Player("reaper".into()))]
-    );
-    // выбор виден сразу, пока программа переключает плеер
-    assert!(test.shows("REAPER"));
-    assert!(test.shows_part("переключаю"));
-    test.state(stand_status(), Value::Null);
-    assert!(
-        test.shows_part("переключаю"),
-        "старое состояние выбор не сбрасывает"
-    );
-    test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::Player("reaper".into())),
-        Ok(json!({ "reaperOpen": false })),
-    )]);
-    test.state(
-        stand_with(json!({ "standPlayer": "reaper", "audio": null })),
-        Value::Null,
-    );
-    assert!(test.shows("играть своим плеером, без REAPER"));
-    assert!(test.shows("REAPER: в порядке"), "огонёк — REAPER, а не плеер");
-    // обратно на свой плеер, а REAPER открыт и держит звуковую карту пульта
-    test.click("играть своим плеером, без REAPER");
-    assert_eq!(
-        test.requests(),
-        [Request::Stand(StandCall::Player("native".into()))]
-    );
-    test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::Player("native".into())),
-        Ok(json!({ "reaperOpen": true })),
-    )]);
-    test.state(stand_status(), Value::Null);
-    assert!(test.shows_part("REAPER сейчас открыт: закрой его"));
-    assert!(test.shows("вернуть REAPER"));
-}
-
-#[test]
-fn a_refused_player_switch_shows_why_and_keeps_the_player() {
-    let mut test = at_stand_start();
-    test.click("вернуть REAPER");
-    test.requests();
-    test.arrive(vec![Event::Done(
-        Request::Stand(StandCall::Player("reaper".into())),
-        Err("идёт урок — закончи его, потом меняй настройки стенда".into()),
-    )]);
-    assert!(test.shows("идёт урок — закончи его, потом меняй настройки стенда"));
-    assert!(
-        test.shows("свой плеер MixPilot"),
-        "выбор вернулся к тому, что у программы"
-    );
-    assert!(test.shows("вернуть REAPER"));
-}
-
-#[test]
 fn the_usb_alarm_says_to_power_cycle_the_mixer() {
     let mut test = at_stand_start();
     assert!(!test.shows("Пульт не получает звук с компьютера"));
@@ -226,12 +163,6 @@ fn the_usb_alarm_says_to_power_cycle_the_mixer() {
     assert!(test.shows("Пульт не получает звук с компьютера"));
     assert!(test.shows_part("а входы пульта на USB молчат"));
     assert!(test.shows_part("Выключи и включи пульт по питанию"));
-    // REAPER: сначала проверить, что в нём открыта карта пульта
-    test.state(
-        stand_with(json!({ "usbSilent": silent, "standPlayer": "reaper", "audio": null })),
-        Value::Null,
-    );
-    assert!(test.shows_part("Проверь, что в REAPER открыта звуковая карта Soundcraft"));
     // звук снова доходит
     test.state(stand_status(), Value::Null);
     assert!(!test.shows("Пульт не получает звук с компьютера"));
@@ -240,6 +171,9 @@ fn the_usb_alarm_says_to_power_cycle_the_mixer() {
 #[test]
 fn the_player_light_tells_what_is_wrong() {
     let mut test = at_stand_start();
+    test.window.get_by_label("плеер: в порядке").hover();
+    test.window.run_steps(4);
+    assert!(test.shows_part("записи играет плеер MixPilot · Soundcraft USB Audio ASIO"));
     let broken = json!({
         "player": false,
         "audio": { "ready": false, "device": null, "version": "0.1.0-beta.4",
@@ -247,11 +181,28 @@ fn the_player_light_tells_what_is_wrong() {
     });
     test.state(stand_with(broken), Value::Null);
     assert!(test.shows("плеер: нет"));
-    test.state(
-        stand_with(json!({ "player": false, "audio": null, "standPlayer": "reaper" })),
-        Value::Null,
-    );
-    assert!(test.shows("REAPER: нет"));
+    // причина — в подсказке огонька и в карточке «Стенд»
+    let why = "звуковая карта не открылась: Soundcraft USB Audio ASIO занята";
+    assert_eq!(test.window.query_all_by_label_contains(why).count(), 2);
+}
+
+#[test]
+fn a_closed_sound_card_is_explained_before_the_lesson() {
+    let mut test = at_stand_start();
+    let opening = json!({
+        "player": false,
+        "audio": { "ready": false, "device": null, "version": null, "problem": null },
+    });
+    test.state(stand_with(opening), Value::Null);
+    assert!(test.shows("открывается…"));
+    let busy = "звуковая карта не открылась: Soundcraft USB Audio ASIO занята";
+    let broken = json!({
+        "player": false,
+        "audio": { "ready": false, "device": null, "version": "0.1.0-beta.4", "problem": busy },
+    });
+    test.state(stand_with(broken), Value::Null);
+    assert!(test.shows("не открыта"));
+    assert!(test.shows(busy), "причина видна без подсказки огонька");
 }
 
 #[test]
@@ -265,12 +216,11 @@ fn a_trial_stand_has_nothing_to_set_up() {
     test.arrive(vec![lessons_event()]);
     assert_eq!(test.mode(), "Пробный режим");
     assert!(test.shows("пульт (пробный): в порядке"));
-    assert!(test.shows("REAPER (пробный): в порядке"));
+    assert!(test.shows("плеер (пробный): в порядке"));
     assert!(
         !test.shows("изменить адрес"),
         "адреса пульта у пробного режима нет"
     );
-    assert!(!test.shows_part("Записи играет"));
     test.type_in("Аня");
     test.click("Начать урок");
     assert_eq!(test.sent().len(), 1, "урок начинается");

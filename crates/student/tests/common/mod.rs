@@ -2,8 +2,6 @@
 //! сообщения, какие она присылает. Урок в них пробный, придуманный для тестов.
 #![allow(dead_code)]
 
-pub mod reaper_lesson;
-
 use egui::{Pos2, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
@@ -274,7 +272,7 @@ impl Test {
         self.arrive(vec![Event::Link(true)]);
         self.message(json!({
             "type": "hello", "status": status, "lesson": lesson, "session": session,
-            "mirror": null, "project": null, "pos": 0, "play": false,
+            "mirror": null, "pos": 0, "play": false,
         }));
     }
 
@@ -416,8 +414,7 @@ impl Test {
         self.window.query_all_by_label(label).next().is_some()
     }
 
-    /// Режим в верхней строке: «Со стендом», «Дома, без пульта», «Звукоредактор». Пусто — режим
-    /// не выбран.
+    /// Режим в верхней строке: «Со стендом», «Дома, без пульта». Пусто — режим не выбран.
     pub fn mode(&self) -> String {
         ["сменить режим", "режим"]
             .into_iter()
@@ -445,15 +442,24 @@ pub fn in_lesson(active: i64, pos: f64) -> Test {
     test
 }
 
-/// Состояние программы дома: пульт виртуальный, звук считает своя программа.
+/// Состояние программы дома: пульт виртуальный, звук считает своя программа, MixPilot Studio на
+/// этом компьютере стоит.
 pub fn home_status() -> Value {
     json!({
-        "mock": false, "mode": "home", "modes": ["stand", "home", "editor"], "home": true,
-        "editor": false, "mixer": true, "player": true, "playing": false, "pos": 0,
-        "homeSound": "native", "editorApp": "reaper",
+        "mock": false, "mode": "home", "modes": ["stand", "home"], "home": true,
+        "mixer": true, "player": true, "playing": false, "pos": 0,
+        "homeSound": "native",
         "audio": { "ready": true, "device": "Динамики (Realtek)", "version": "0.1.0-beta.3", "problem": null },
-        "lesson": null, "session": null, "version": "0.9.0", "port": 3000,
+        "lesson": null, "session": null, "version": "0.9.0", "port": 3000, "studio": studio(true),
     })
+}
+
+/// Страница загрузки MixPilot Studio, как её называет программа.
+pub const STUDIO_PAGE: &str = "https://mchat-ai.com/downloads/mixpilot/#studio";
+
+/// Что программа говорит о MixPilot Studio: стоит на этом компьютере или нет.
+pub fn studio(installed: bool) -> Value {
+    json!({ "installed": installed, "version": installed.then_some("0.2.0"), "url": STUDIO_PAGE })
 }
 
 /// То же состояние с изменениями.
@@ -465,15 +471,13 @@ pub fn status_with(changes: Value) -> Value {
     status
 }
 
-/// Список уроков, как его отдаёт программа: два урока звукооператора, урок с ошибкой и урок
-/// курса «Звукоредактор», которого окно не показывает.
+/// Список уроков, как его отдаёт программа: два урока и урок с ошибкой.
 pub fn lessons() -> Value {
     json!([
-        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1", "kind": "operator" },
-        { "id": "probe-2", "title": "Пробный урок: реверберация", "dir": "probe-2", "kind": "operator" },
-        { "id": "broken", "title": "Урок с ошибкой", "dir": "broken", "kind": "operator",
+        { "id": "probe-1", "title": "Пробный урок: громкость и баланс", "dir": "probe-1" },
+        { "id": "probe-2", "title": "Пробный урок: реверберация", "dir": "probe-2" },
+        { "id": "broken", "title": "Урок с ошибкой", "dir": "broken",
           "error": "шаг 2, проверка 1: нет поля target" },
-        { "id": "edit-1", "title": "Монтаж", "dir": "edit-1", "kind": "editor" },
     ])
 }
 
@@ -506,10 +510,10 @@ pub fn mixer() -> Value {
         "fx": [{ "index": 1, "preset": "Plate", "type": "реверб", "fader": -200, "mute": true, "meter": -200 }],
         "channels": [
             { "index": 1, "name": "Голос", "mixerName": "Vox", "fader": -6, "mute": false, "solo": false,
-              "hpf": 80, "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": "usb.1", "meter": -20,
+              "hpf": 80, "pan": 0.5, "gain": 0, "gainKind": "track", "source": "usb.1", "meter": -20,
               "post": -18, "pre": -14, "peak": -9, "clip": false, "quiet": false, "gr": 0 },
             { "index": 2, "name": "Музыка", "mixerName": "Mus", "fader": -200, "mute": true, "gain": 0,
-              "gainKind": "reaper", "source": "usb.2", "meter": -200, "pre": -30, "peak": -24, "clip": false },
+              "gainKind": "track", "source": "usb.2", "meter": -200, "pre": -30, "peak": -24, "clip": false },
             { "index": 3, "name": "Бас", "mixerName": "Bass", "fader": 0, "mute": false, "gain": null,
               "gainKind": null, "source": "usb.3", "meter": -8, "pre": -2, "peak": -0.5, "clip": true },
         ],
@@ -543,7 +547,7 @@ pub fn thirteen_channels() -> Value {
                 "index": k + 1, "name": name, "mixerName": name, "fader": if quiet { -200.0 } else { -6.0 + (k % 4) as f64 },
                 "mute": quiet, "solo": false, "hpf": if (5..=8).contains(&k) { 100 } else { 0 },
                 "eq": k == 6, "comp": (5..=8).contains(&k), "gr": if k == 6 { 0.15 } else { 0.0 },
-                "pan": 0.5, "gain": 0, "gainKind": "reaper", "source": format!("usb.{}", k + 1),
+                "pan": 0.5, "gain": 0, "gainKind": "track", "source": format!("usb.{}", k + 1),
                 "meter": if quiet { -200 } else { -24 + (k % 5) as i64 * 2 },
                 "pre": if quiet { -60 } else { -16 + (k % 3) as i64 * 2 },
                 "peak": if quiet { -200 } else { -10 - (k % 4) as i64 }, "clip": false, "quiet": quiet,
@@ -881,8 +885,8 @@ pub fn signed_status(active: Option<(&str, &str)>) -> Value {
     }))
 }
 
-/// Задания из курсов, как их отдаёт программа: курс звукооператора с тремя заданиями и урок
-/// звукоредактора; одного урока в этой версии программы нет.
+/// Задания из курсов, как их отдаёт программа: курс звукооператора с тремя заданиями, одного урока
+/// в этой версии программы нет, и урок звукоредактора — он в MixPilot Studio.
 pub fn courses_reply() -> Event {
     Event::Courses(Ok(serde_json::from_value(json!({
         "userId": "u-1", "at": 1765000000000.0_f64,
@@ -890,13 +894,14 @@ pub fn courses_reply() -> Event {
             "id": "c1", "title": "Звукооператор с нуля", "url": "https://mchat-ai.com/courses/c1",
             "completed": false, "progress": { "done": 3, "total": 12, "percent": 25 },
             "practice": [
-                { "lesson": "probe-1", "title": "Громкость", "state": "passed", "passedAt": "2026-12-05T12:00:00Z",
+                { "lesson": "probe-1", "title": "Громкость", "course": "operator", "state": "passed",
+                  "passedAt": "2026-12-05T12:00:00Z",
                   "courseLesson": { "id": "l1", "title": "Громкость и баланс", "url": "https://mchat-ai.com/l/1" } },
-                { "lesson": "probe-2", "title": null, "state": "open", "passedAt": null,
+                { "lesson": "probe-2", "title": null, "course": "operator", "state": "open", "passedAt": null,
                   "courseLesson": { "id": "l2", "title": "Реверберация", "url": null } },
-                { "lesson": "edit-1", "title": "Монтаж", "state": "locked", "passedAt": null,
+                { "lesson": "edit-1", "title": "Монтаж", "course": "editor", "state": "locked", "passedAt": null,
                   "courseLesson": { "id": "l3", "title": "Монтаж голоса", "url": null } },
-                { "lesson": "old-9", "title": "Старый урок", "state": "open", "passedAt": null,
+                { "lesson": "old-9", "title": "Старый урок", "course": "operator", "state": "open", "passedAt": null,
                   "courseLesson": { "id": "l9", "title": "Архив", "url": null } },
             ],
         }],

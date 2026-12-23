@@ -364,7 +364,7 @@ fn a_page_that_says_nothing_is_shown_anyway() {
 /// Состояние программы на стенде: пульт по адресу `host`.
 fn stand(host: &str, mock: bool) -> Value {
     status_with(json!({
-        "mode": "stand", "home": false, "standPlayer": "native", "mixerHost": host, "mock": mock,
+        "mode": "stand", "home": false, "mixerHost": host, "mock": mock,
         "lesson": "probe-1", "session": "running",
         "audio": { "ready": true, "device": "Soundcraft USB Audio ASIO", "version": "0.1.0-beta.4", "problem": null },
     }))

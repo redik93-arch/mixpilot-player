@@ -154,7 +154,7 @@ pub struct ItemRequest {
     /// Длина, секунды. Нет — до конца файла.
     #[serde(default)]
     pub length: Option<f64>,
-    /// Громкость куска, дБ (в Reaper это громкость элемента). Нет — 0, как в файле.
+    /// Громкость куска, дБ. Нет — 0, как в файле.
     #[serde(default, deserialize_with = "db_or_silence")]
     pub gain_db: f32,
 }

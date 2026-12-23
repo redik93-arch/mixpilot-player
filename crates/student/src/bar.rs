@@ -5,7 +5,7 @@
 
 use crate::app::{Action, StudentApp};
 use crate::model::Status;
-use crate::{account, editor_lesson, issue, media, tablet, update};
+use crate::{account, issue, media, tablet, update};
 use egui::{vec2, Button, Color32, Label, Pos2, Rect, RichText, Role, Sense, Stroke, Ui, WidgetInfo};
 use mixpilot_ui::theme;
 
@@ -95,7 +95,6 @@ fn mode_name(mode: &str, short: bool) -> &str {
         ("stand", true) => "Стенд",
         ("home", false) => "Дома, без пульта",
         ("home", true) => "Дома",
-        ("editor", _) => "Звукоредактор",
         ("mock", false) => "Пробный режим",
         ("mock", true) => "Пробный",
         (other, _) => other,
@@ -165,9 +164,6 @@ fn path(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             RichText::new(&session.lesson_title).color(theme::text_dim()),
         ))
         .on_hover_text(&session.lesson_title);
-        if let Some(editor) = &session.editor {
-            editor_lesson::status_line(ui, editor);
-        }
     } else if app.check.open {
         chevron(ui);
         let title = if status.home {
@@ -205,8 +201,7 @@ fn mode_button(app: &StudentApp, ui: &mut Ui, status: &Status, name: &str, actio
         }
         return;
     }
-    // пока открыто окно MixPilot Studio с уроком, режим не меняется
-    let enabled = app.connected && !app.saving && !app.busy && !status.editor_open();
+    let enabled = app.connected && !app.saving && !app.busy;
     // место справа — под треугольник «раскрыть»: в шрифтах окна такого знака нет
     let text = RichText::new(format!("{name}    "))
         .font(theme::strong(size))
@@ -276,9 +271,8 @@ fn theme_button(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// Точки состояния: связь, пульт, звук (на стенде — плеер, в курсе «Звукоредактор» — редактор).
-/// Слово стоит рядом, только если точка жёлтая или красная; по наведению видны все строки и
-/// версия программы.
+/// Точки состояния: связь, пульт, звук (на стенде — плеер). Слово стоит рядом, только если точка
+/// жёлтая или красная; по наведению видны все строки и версия программы.
 fn lights(app: &StudentApp, ui: &mut Ui) {
     let lamps = lamps(app);
     const DOT: f32 = 9.0;
@@ -357,31 +351,27 @@ fn lamps(app: &StudentApp) -> Vec<Lamp> {
     if status.mode.is_none() {
         return lamps;
     }
-    if !status.editor {
-        let name = if status.mock {
-            "пульт (пробный)"
-        } else if status.home {
-            "пульт (виртуальный)"
+    let name = if status.mock {
+        "пульт (пробный)"
+    } else if status.home {
+        "пульт (виртуальный)"
+    } else {
+        "пульт"
+    };
+    lamps.push(if status.mixer {
+        let hint = if status.home {
+            "пульт урока на связи"
         } else {
-            "пульт"
+            "пульт Ui24R на связи"
         };
-        lamps.push(if status.mixer {
-            let hint = if status.home {
-                "пульт урока на связи"
-            } else {
-                "пульт Ui24R на связи"
-            };
-            Lamp::new(Light::Ok, name, hint, "")
-        } else {
-            Lamp::new(Light::Bad, name, "пульта нет на связи", "пульт не отвечает")
-        });
-    }
+        Lamp::new(Light::Ok, name, hint, "")
+    } else {
+        Lamp::new(Light::Bad, name, "пульта нет на связи", "пульт не отвечает")
+    });
     if status.home {
         lamps.push(sound(status));
     } else if status.stand() {
         lamps.push(player(status));
-    } else if status.editor {
-        lamps.extend(editor(status));
     }
     lamps
 }
@@ -412,89 +402,25 @@ fn sound(status: &Status) -> Lamp {
     }
 }
 
-/// Стенд: чем играют записи — свой плеер MixPilot (в подсказке звуковая карта или почему она не
-/// открылась) или REAPER.
+/// Стенд: записи играет плеер MixPilot. В подсказке — звуковая карта или почему она не открылась.
 fn player(status: &Status) -> Lamp {
     let light = if status.player { Light::Ok } else { Light::Bad };
-    match &status.audio {
-        Some(audio) => {
-            let hint = match (&audio.problem, &audio.device) {
-                (Some(problem), _) => problem.clone(),
-                (None, Some(device)) => format!("записи играет свой плеер MixPilot · {device}"),
-                (None, None) => "записи играет свой плеер MixPilot".into(),
-            };
-            Lamp::new(light, "плеер", hint, "плеер не готов")
-        }
-        None => {
-            let (name, hint) = if status.mock {
-                ("REAPER (пробный)", "пробный режим: REAPER ненастоящий")
-            } else if status.player {
-                ("REAPER", "записи играет REAPER")
-            } else {
-                (
-                    "REAPER",
-                    "REAPER не отвечает: он запускается, закрыт или в нём нет проекта урока",
-                )
-            };
-            Lamp::new(light, name, hint, "REAPER не отвечает")
-        }
+    let problem = "плеер не готов";
+    if status.mock {
+        return Lamp::new(
+            light,
+            "плеер (пробный)",
+            "пробный режим: плеер ненастоящий",
+            problem,
+        );
     }
-}
-
-/// Курс «Звукоредактор»: в MixPilot Studio — есть ли программа редактора, в REAPER — отвечает ли
-/// он и пишет ли инспектор снимки проекта.
-fn editor(status: &Status) -> Vec<Lamp> {
-    if status.own_editor() {
-        let exe = status.editor_exe.clone().unwrap_or_default();
-        let hint = if exe.path.is_empty() {
-            "MixPilot Studio, свой редактор MixPilot".to_string()
-        } else {
-            exe.path
-        };
-        return vec![if exe.found {
-            Lamp::new(Light::Ok, "свой редактор", hint, "")
-        } else {
-            Lamp::new(
-                Light::Bad,
-                "свой редактор (нет программы)",
-                hint,
-                "нет MixPilot Studio",
-            )
-        }];
-    }
-    let name = if status.mock {
-        "REAPER (пробный)"
-    } else {
-        "REAPER"
+    let audio = status.audio.clone().unwrap_or_default();
+    let hint = match (audio.problem, audio.device) {
+        (Some(problem), _) => problem,
+        (None, Some(device)) => format!("записи играет плеер MixPilot · {device}"),
+        (None, None) => "записи играет плеер MixPilot".into(),
     };
-    let reaper = if status.player {
-        Lamp::new(Light::Ok, name, "REAPER отвечает по OSC", "")
-    } else {
-        Lamp::new(
-            Light::Bad,
-            name,
-            "REAPER не отвечает по OSC: он запускается или закрыт",
-            "REAPER не отвечает",
-        )
-    };
-    let inspector = status.inspector.clone().unwrap_or_default();
-    let name = if inspector.alive {
-        "инспектор".to_string()
-    } else if let Some(age) = inspector.age_seconds {
-        format!("инспектор (молчит {} с)", age.round())
-    } else {
-        "инспектор (нет снимков)".to_string()
-    };
-    let hint = inspector
-        .file
-        .unwrap_or_else(|| "инспектор проекта в REAPER пишет снимки проекта для проверок".into());
-    let inspector = Lamp::new(
-        if inspector.alive { Light::Ok } else { Light::Bad },
-        &name,
-        hint,
-        "инспектор молчит",
-    );
-    vec![reaper, inspector]
+    Lamp::new(light, "плеер", hint, problem)
 }
 
 /// Значок в верхней строке: рисунок, короткая надпись его цветом и полное имя для экранного
@@ -592,6 +518,5 @@ mod tests {
         assert_eq!(mode_name("home", false), "Дома, без пульта");
         assert_eq!(mode_name("home", true), "Дома");
         assert_eq!(mode_name("stand", true), "Стенд");
-        assert_eq!(mode_name("editor", true), "Звукоредактор");
     }
 }

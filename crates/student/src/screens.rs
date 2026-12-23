@@ -3,9 +3,9 @@
 //! они складывают в список действий, а выполняет его окно.
 
 use crate::app::{Action, LessonList, StudentApp};
-use crate::model::{Session, Setting, Status};
+use crate::model::{Session, Status, Studio};
 use crate::prefs::StartState;
-use crate::{account, courses, journal, media, rf, stand, tablet};
+use crate::{account, courses, journal, media, rf, stand, studio, tablet};
 use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, Vec2, WidgetInfo,
@@ -13,27 +13,17 @@ use egui::{
 use mixpilot_ui::theme;
 
 /// Режим на карточке первого экрана: курс, название, что это.
-fn mode_card_text(mode: &str, editor_app: Option<&str>) -> (&'static str, &'static str, &'static str) {
-    match (mode, editor_app) {
-        ("stand", _) => (
+fn mode_card_text(mode: &str) -> (&'static str, &'static str, &'static str) {
+    match mode {
+        "stand" => (
             "Звукооператор",
             "Со стендом",
             "Пульт Ui24R по сети, записи идут в него с компьютера через USB.",
         ),
-        ("home", _) => (
+        "home" => (
             "Звукооператор",
             "Дома, без пульта",
             "Пульт в окне MixPilot или на планшете, звук — в колонки или наушники компьютера.",
-        ),
-        ("editor", Some("native")) => (
-            "Звукоредактор",
-            "Монтаж, запись и сведение",
-            "В MixPilot Studio: задание, проверки и подсказки прямо в окне редактора.",
-        ),
-        ("editor", _) => (
-            "Звукоредактор",
-            "Монтаж, запись и сведение в REAPER",
-            "Работаешь в самом REAPER: MixPilot видит проект, проверяет результат и подсказывает.",
         ),
         _ => ("", "Другой режим", ""),
     }
@@ -44,7 +34,6 @@ fn mode_title(mode: &str) -> &str {
     match mode {
         "stand" => "со стендом Ui24R",
         "home" => "дома, без пульта",
-        "editor" => "звукоредактор",
         "mock" => "пробный режим",
         other => other,
     }
@@ -224,134 +213,80 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
     });
 }
 
-/// Цвет курса на карточке первого экрана: у курса «Звукоредактор» — зелёный, у радиосистем —
-/// рыжий, у звукооператора — акцент. Им написан курс над названием и точка перед ним.
+/// Цвет курса на карточке первого экрана: у MixPilot Studio — зелёный, у радиосистем — рыжий, у
+/// звукооператора — акцент. Им написан курс над названием и точка перед ним.
 #[derive(Debug, Clone, Copy)]
 enum Tint {
     Plain,
-    Editor,
+    Studio,
     Rf,
 }
 
 impl Tint {
-    fn of(mode: &str) -> Tint {
-        if mode == "editor" {
-            Tint::Editor
-        } else {
-            Tint::Plain
-        }
-    }
-
     fn color(self) -> Color32 {
         match self {
             Tint::Plain => theme::accent(),
-            Tint::Editor => theme::ok(),
+            Tint::Studio => theme::ok(),
             Tint::Rf => theme::warning(),
         }
     }
 }
 
-/// Выбор на первом экране: подпись, какая это настройка программы и два варианта — значение,
-/// название, пояснение. Слова те же, что у выборов первого экрана страницы ученика
-/// (`StandPlayerChoice`, `HomeSoundChoice`, `EditorAppChoice` программы MixPilot); где страница
-/// говорит о браузере, а дело в окне, сказано про окно.
-struct Choice {
-    legend: &'static str,
-    setting: Setting,
-    options: [(&'static str, &'static str, &'static str); 2],
-}
+/// «Дома звук считает»: значение, название и пояснение каждого варианта. Слова те же, что на первом
+/// экране страницы ученика (`HomeSoundChoice` программы MixPilot); где страница говорит о браузере, а
+/// дело в окне, сказано про окно.
+const HOME_SOUND: [(&str, &str, &str); 2] = [
+    (
+        "native",
+        "Своя программа MixPilot",
+        "стемы, пульт и эффекты считает та же программа, что играет записи на стенде; окно только \
+         показывает урок. Проверочный срок: если звук не тот, верни браузер здесь же",
+    ),
+    ("browser", "Браузер", "как раньше: звук считает страница ученика"),
+];
 
-const STAND_PLAYER: Choice = Choice {
-    legend: "На стенде записи играет",
-    setting: Setting::StandPlayer,
-    options: [
-        (
-            "native",
-            "Свой плеер MixPilot, без REAPER",
-            "записи идут прямо в USB пульта, REAPER не запускается. Проверочный срок: если что-то не \
-             так, верни REAPER здесь же",
-        ),
-        ("reaper", "REAPER", "как раньше: MixPilot запускает REAPER сам"),
-    ],
-};
-
-const HOME_SOUND: Choice = Choice {
-    legend: "Дома звук считает",
-    setting: Setting::HomeSound,
-    options: [
-        (
-            "native",
-            "Своя программа MixPilot",
-            "стемы, пульт и эффекты считает та же программа, что играет записи на стенде; окно только \
-             показывает урок. Проверочный срок: если звук не тот, верни браузер здесь же",
-        ),
-        ("browser", "Браузер", "как раньше: звук считает страница ученика"),
-    ],
-};
-
-const EDITOR_APP: Choice = Choice {
-    legend: "В курсе «Звукоредактор» работаем",
-    setting: Setting::EditorApp,
-    options: [
-        (
-            "native",
-            "В MixPilot Studio",
-            "свой редактор MixPilot: задание, проверки и подсказки прямо в его окне, REAPER не нужен. \
-             Проверочный срок: если что-то не так, верни REAPER здесь же",
-        ),
-        (
-            "reaper",
-            "В REAPER",
-            "как раньше: MixPilot запускает REAPER и следит за проектом",
-        ),
-    ],
-};
-
-/// Выбор на первом экране: кружок с названием и пояснение под ним, как `<label class="radio">`
+/// Кто считает звук дома: кружок с названием и пояснение под ним, как `<label class="radio">`
 /// страницы; щелчок по пояснению тоже выбирает. Выбранное видно сразу, пока программа его
 /// сохраняет.
-fn choice(app: &StudentApp, ui: &mut Ui, choice: &Choice, actions: &mut Vec<Action>) {
-    let shown = app.shown(choice.setting);
+fn home_sound_choice(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let enabled = app.connected && !app.saving;
     let size = theme::body_size(ui.style());
-    ui.label(RichText::new(choice.legend).font(theme::strong(size)));
+    ui.label(RichText::new("Дома звук считает").font(theme::strong(size)));
     ui.add_space(2.0);
-    {
-        ui.add_enabled_ui(enabled, |ui| {
-            let indent = (ui.spacing().icon_width + ui.spacing().icon_spacing).round() as i8;
-            let size = theme::body_size(ui.style()) - 1.5;
-            for (k, (value, name, text)) in choice.options.iter().enumerate() {
-                if k > 0 {
-                    ui.add_space(4.0);
-                }
-                let checked = shown == Some(*value);
-                // пояснение — сразу под названием, как `<small>` в `<label>` страницы
-                let spacing = ui.spacing().item_spacing.y;
-                ui.spacing_mut().item_spacing.y = 1.0;
-                let radio = theme::radio(ui, checked, *name);
-                ui.spacing_mut().item_spacing.y = spacing;
-                let note = egui::Frame::NONE
-                    .inner_margin(egui::Margin {
-                        left: indent,
-                        right: 0,
-                        top: 0,
-                        bottom: 0,
-                    })
-                    .show(ui, |ui| {
-                        ui.add(
-                            Label::new(RichText::new(*text).color(theme::text_faint()).size(size))
-                                .wrap()
-                                .selectable(false)
-                                .sense(Sense::click()),
-                        )
-                    })
-                    .inner;
-                if (radio.clicked() || note.clicked()) && !checked {
-                    actions.push(Action::Setting(choice.setting, (*value).to_string()));
-                }
+    ui.add_enabled_ui(enabled, |ui| {
+        let indent = (ui.spacing().icon_width + ui.spacing().icon_spacing).round() as i8;
+        let size = theme::body_size(ui.style()) - 1.5;
+        for (k, (value, name, text)) in HOME_SOUND.iter().enumerate() {
+            if k > 0 {
+                ui.add_space(4.0);
             }
-        });
-    }
+            let checked = app.native_sound() == (*value == "native");
+            // пояснение — сразу под названием, как `<small>` в `<label>` страницы
+            let spacing = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let radio = theme::radio(ui, checked, *name);
+            ui.spacing_mut().item_spacing.y = spacing;
+            let note = egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: indent,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(RichText::new(*text).color(theme::text_faint()).size(size))
+                            .wrap()
+                            .selectable(false)
+                            .sense(Sense::click()),
+                    )
+                })
+                .inner;
+            if (radio.clicked() || note.clicked()) && !checked {
+                actions.push(Action::HomeSound((*value).to_string()));
+            }
+        }
+    });
 }
 
 /// Маленький треугольник: вниз (раскрыть список) или вправо (раскрыть раздел). В шрифтах окна
@@ -449,51 +384,6 @@ pub(crate) fn tile<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) 
         .inner;
     ui.add_space(GAP - ui.spacing().item_spacing.y);
     inner
-}
-
-/// Свёрнутая плитка: заголовок с треугольником (вправо — закрыта, вниз — открыта), щелчок по
-/// заголовку открывает и закрывает её; пока открыта, под заголовком — `add`. Возвращает щелчок по
-/// заголовку: что открыто, помнит вызывающий.
-pub(crate) fn fold_tile(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui)) -> bool {
-    let clicked = theme::tile_frame()
-        .inner_margin(egui::Margin::symmetric(18, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            // заголовок — во всю ширину плитки, название там же, где у остальных плиток, а
-            // треугольник у правого края, как у раскрывающегося списка
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(title.to_string(), theme::strong(TILE_TITLE), theme::text());
-            let size = vec2(ui.available_width(), galley.size().y + 8.0);
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), title));
-            if response.hovered() {
-                ui.set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter()
-                    .rect_filled(rect.expand2(vec2(8.0, 2.0)), theme::RADIUS, theme::button_hover());
-            }
-            let color = if response.hovered() {
-                theme::accent()
-            } else {
-                theme::text()
-            };
-            ui.painter().galley_with_override_text_color(
-                egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
-                galley,
-                color,
-            );
-            let at = egui::pos2(rect.right() - 8.0, rect.center().y);
-            triangle(ui.painter(), at, open, theme::text_dim());
-            if open {
-                ui.add_space(6.0);
-                add(ui);
-                ui.add_space(4.0);
-            }
-            response.clicked()
-        })
-        .inner;
-    ui.add_space(GAP - ui.spacing().item_spacing.y);
-    clicked
 }
 
 /// Плитка своего цвета: жёлтая «Записи уроков», красная ошибка.
@@ -729,10 +619,21 @@ fn paint_mode_icon(painter: &egui::Painter, rect: Rect, icon: ModeIcon, color: C
     }
 }
 
-/// Режим на первом экране: курс, название, пояснение, цвет и значок.
+/// Куда ведёт карточка первого экрана.
+enum Door {
+    /// Режим программы: дальше — его стартовый экран.
+    Mode(String),
+    /// Тренажёр радиосистем — свой экран окна.
+    Rf,
+    /// MixPilot Studio — отдельная программа.
+    Studio(Studio),
+}
+
+/// Карточка первого экрана: курс, название, пояснение, цвет и значок.
 struct ModeCard {
-    /// Что выбирает карточка: режим программы или тренажёр радиосистем (`None`).
-    mode: Option<String>,
+    door: Door,
+    /// Что будет по щелчку, внизу карточки: «Выбрать».
+    act: &'static str,
     course: &'static str,
     name: &'static str,
     text: &'static str,
@@ -740,8 +641,8 @@ struct ModeCard {
     icon: ModeIcon,
 }
 
-/// Карточка режима: курс мелкими заглавными, название, пояснение, «Выбрать →» внизу и значок
-/// справа. Нажимается вся карточка. Режим прошлого раза обведён и подписан «в прошлый раз».
+/// Карточка: курс мелкими заглавными, название, пояснение, «Выбрать →» внизу и значок справа.
+/// Нажимается вся карточка. Режим прошлого раза обведён и подписан «в прошлый раз».
 fn mode_card(ui: &mut Ui, card: &ModeCard, last: bool, enabled: bool, height: f32) -> bool {
     let wide = ui.available_width() >= 420.0;
     let icon_side = if wide { 112.0 } else { 72.0 };
@@ -792,7 +693,7 @@ fn mode_card(ui: &mut Ui, card: &ModeCard, last: bool, enabled: bool, height: f3
                     ui.add_space((inner_height - used - 22.0).max(8.0));
                     ui.add(
                         Label::new(
-                            RichText::new("Выбрать →")
+                            RichText::new(format!("{} →", card.act))
                                 .font(theme::strong(14.0))
                                 .color(theme::accent()),
                         )
@@ -833,46 +734,63 @@ fn mode_card(ui: &mut Ui, card: &ModeCard, last: bool, enabled: bool, height: f3
     enabled && response.clicked()
 }
 
-/// Карточки режимов, какие поставлены, и тренажёр радиосистем.
-fn mode_cards(status: &Status, editor_app: Option<&str>) -> Vec<ModeCard> {
-    let modes = if status.modes.is_empty() {
+/// Режимы, какие поставлены на этом компьютере. Программа их не назвала — стенд и дом.
+fn installed_modes(status: &Status) -> Vec<String> {
+    if status.modes.is_empty() {
         vec!["stand".to_string(), "home".to_string()]
     } else {
         status.modes.clone()
-    };
-    let mut cards: Vec<ModeCard> = modes
-        .iter()
+    }
+}
+
+/// Карточки режимов, какие поставлены, тренажёр радиосистем и MixPilot Studio.
+fn mode_cards(app: &StudentApp, status: &Status) -> Vec<ModeCard> {
+    let mut cards: Vec<ModeCard> = installed_modes(status)
+        .into_iter()
         .map(|mode| {
-            let (course, name, text) = mode_card_text(mode, editor_app);
-            let icon = match mode.as_str() {
-                "stand" => ModeIcon::Console,
-                "home" => ModeIcon::House,
-                _ => ModeIcon::Wave,
+            let (course, name, text) = mode_card_text(&mode);
+            let icon = if mode == "stand" {
+                ModeIcon::Console
+            } else {
+                ModeIcon::House
             };
             ModeCard {
-                mode: Some(mode.clone()),
+                door: Door::Mode(mode),
+                act: "Выбрать",
                 course,
                 name,
                 text,
-                tint: Tint::of(mode),
+                tint: Tint::Plain,
                 icon,
             }
         })
         .collect();
-    // тренажёр радиосистем — свой экран окна
     cards.push(ModeCard {
-        mode: None,
+        door: Door::Rf,
+        act: "Выбрать",
         course: "Радиосистемы",
         name: "Настройка радиомикрофонов",
         text: "Sennheiser ew 500 G3: базы, передатчики, антенны в зале и звук.",
         tint: Tint::Rf,
         icon: ModeIcon::Antenna,
     });
+    if let Some(studio) = &status.studio {
+        cards.push(ModeCard {
+            act: studio::word(app, studio),
+            door: Door::Studio(studio.clone()),
+            course: "Звукоредактор",
+            name: "MixPilot Studio",
+            text: "Монтаж, запись и сведение: уроки и свои проекты. Отдельная программа.",
+            tint: Tint::Studio,
+            icon: ModeIcon::Wave,
+        });
+    }
     cards
 }
 
-/// Режим занятий ещё не выбран: первый экран. Режимы и тренажёр радиосистем — карточками в два
-/// столбца, под ними задания из курсов и свёрнутое «Дополнительно» с выборами проверочного срока.
+/// Режим занятий ещё не выбран: первый экран. Режимы, тренажёр радиосистем и MixPilot Studio —
+/// карточками в два столбца, под ними задания из курсов и свёрнутое «Дополнительно» с выбором
+/// проверочного срока.
 pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     page(ui, |ui| {
         journal::notice_box(app, ui, actions);
@@ -886,7 +804,7 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
         );
         ui.add_space(12.0);
         let enabled = app.connected && !app.saving;
-        let cards = mode_cards(status, app.shown(Setting::EditorApp));
+        let cards = mode_cards(app, status);
         let width = ui.available_width();
         let two = width >= 760.0;
         // две строки карточек помещаются в окно 1280×720 вместе с «Дополнительно»
@@ -907,11 +825,11 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.x = spacing;
                         ui.set_width(w);
-                        let was_last = card.mode.is_some() && card.mode.as_deref() == last;
-                        let open = if card.mode.is_some() {
-                            enabled
-                        } else {
-                            app.connected
+                        let was_last = matches!(&card.door, Door::Mode(mode) if last == Some(mode.as_str()));
+                        let open = match &card.door {
+                            Door::Mode(_) => enabled,
+                            Door::Rf => app.connected,
+                            Door::Studio(studio) => studio::ready(app, studio),
                         };
                         if mode_card(ui, card, was_last, open, height) {
                             picked = Some(card);
@@ -922,35 +840,22 @@ pub(crate) fn mode_picker(app: &StudentApp, ui: &mut Ui, status: &Status, action
             ui.add_space(GAP - ui.spacing().item_spacing.y);
         }
         if let Some(card) = picked {
-            match &card.mode {
-                Some(mode) => actions.push(Action::PickMode(Some(mode.clone()))),
-                None => actions.push(Action::Rf(rf::Call::Open)),
-            }
+            actions.push(match &card.door {
+                Door::Mode(mode) => Action::PickMode(Some(mode.clone())),
+                Door::Rf => Action::Rf(rf::Call::Open),
+                Door::Studio(studio) => studio::action(studio, None),
+            });
         }
-        courses::card(app, ui, None, actions);
+        courses::card(app, ui, false, actions);
         extras(app, ui, status, actions);
         journal::line(app, ui, actions, false);
     });
 }
 
-/// «Дополнительно: проверочный срок» под карточками режимов: свёрнутые выборы свой плеер или
-/// REAPER на стенде, своя программа или браузер дома, MixPilot Studio или REAPER.
+/// «Дополнительно: проверочный срок» под карточками режимов: свёрнутый выбор, кто считает звук
+/// дома — своя программа или браузер.
 fn extras(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
-    let modes = if status.modes.is_empty() {
-        vec!["stand".to_string(), "home".to_string()]
-    } else {
-        status.modes.clone()
-    };
-    let installed: Vec<&Choice> = [
-        ("stand", &STAND_PLAYER),
-        ("home", &HOME_SOUND),
-        ("editor", &EDITOR_APP),
-    ]
-    .into_iter()
-    .filter(|(mode, _)| modes.iter().any(|m| m == mode))
-    .map(|(_, choice)| choice)
-    .collect();
-    if installed.is_empty() {
+    if !installed_modes(status).iter().any(|mode| mode == "home") {
         return;
     }
     let id = ui.make_persistent_id("extras-open");
@@ -977,36 +882,17 @@ fn extras(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Acti
                     open = !open;
                     ui.data_mut(|d| d.insert_temp(id, open));
                 }
-                small(
-                    ui,
-                    "— свой плеер на стенде, своя программа звука дома, MixPilot Studio вместо REAPER",
-                );
+                small(ui, "— своя программа звука дома или браузер");
             });
             if open {
                 ui.add_space(6.0);
-                let n = if ui.available_width() >= 900.0 {
-                    installed.len()
-                } else {
-                    1
-                };
-                if n > 1 {
-                    ui.columns(n, |columns| {
-                        for (column, choice_set) in columns.iter_mut().zip(&installed) {
-                            choice(app, column, choice_set, actions);
-                        }
-                    });
-                } else {
-                    for choice_set in &installed {
-                        choice(app, ui, choice_set, actions);
-                        ui.add_space(6.0);
-                    }
-                }
+                home_sound_choice(app, ui, actions);
             }
         });
     ui.add_space(GAP - ui.spacing().item_spacing.y);
 }
 
-/// Урок ведёт страница ученика в браузере: курс «Звукоредактор», а стенд — если ученик попросил.
+/// Стенд ведёт страница ученика в браузере: ученик сам попросил.
 pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     centered(ui, 560.0, |ui| {
         title(ui);
@@ -1017,13 +903,9 @@ pub(crate) fn elsewhere(app: &StudentApp, ui: &mut Ui, status: &Status, actions:
             ui.label(RichText::new(mode_title(mode)).font(theme::strong(14.0)));
         });
         ui.add_space(10.0);
-        let why = if status.editor {
-            "По твоей просьбе курс «Звукоредактор» на этот раз ведёт страница ученика в браузере: там всё как \
-             раньше. В следующий запуск MixPilot снова откроет курс в своём окне."
-        } else {
+        let why =
             "По твоей просьбе стенд на этот раз ведёт страница ученика в браузере: там всё как раньше. В \
-             следующий запуск MixPilot снова откроет урок стенда в своём окне."
-        };
+                   следующий запуск MixPilot снова откроет урок стенда в своём окне.";
         ui.add(Label::new(why).wrap());
         ui.add_space(10.0);
         let handoff = &app.handoff;
@@ -1077,7 +959,7 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
         columns(ui, 0.6, |ui, column| {
             if column == 0 {
                 lesson_tile(app, ui, status, gate.is_some(), actions);
-                spaced(ui, |ui| courses::card(app, ui, Some("operator"), actions));
+                spaced(ui, |ui| courses::card(app, ui, true, actions));
             } else {
                 match &gate {
                     Some(account) => spaced(ui, |ui| account::panel(app, ui, account, actions)),
@@ -1094,7 +976,10 @@ pub(crate) fn start(app: &mut StudentApp, ui: &mut Ui, status: &Status, actions:
                     tile(ui, "Планшет", |ui| tablet::block(app, ui, status, actions));
                 } else if status.mode.as_deref() == Some("stand") {
                     // строки стенда — только у настоящего стенда, не в пробном режиме
-                    tile(ui, "Стенд", |ui| stand::lines(app, ui, status, actions));
+                    tile(ui, "Стенд", |ui| {
+                        stand::mixer_address(app, ui, status, actions);
+                        stand::sound_card(ui, status);
+                    });
                 }
                 media_tile(app, ui, actions);
                 tools(app, ui, status, actions);
@@ -1117,16 +1002,10 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
     let connected = app.connected;
     let busy = app.busy;
     let saving = app.saving;
-    // дома урок идёт только со своей программой звука; на стенде записи играет плеер или REAPER
-    let sound_ready = !status.home || app.shown(Setting::HomeSound) == Some("native");
+    // дома урок идёт только со своей программой звука; на стенде записи играет плеер
+    let sound_ready = !status.home || app.native_sound();
     tile(ui, "Урок", |ui| {
-        let list: Vec<_> = app
-            .lessons
-            .all()
-            .iter()
-            .filter(|l| l.for_operator())
-            .cloned()
-            .collect();
+        let list = app.lessons.all().to_vec();
         let chosen = list.iter().find(|l| l.id == app.form.lesson).cloned();
         // поле выбора урока — крупное, во всю ширину плитки
         ui.scope(|ui| {
@@ -1158,7 +1037,7 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
                         });
                 }
                 LessonList::Ready(_) => {
-                    muted(ui, "В этой установке нет уроков звукооператора.");
+                    muted(ui, "В этой установке нет уроков.");
                 }
                 LessonList::Loading => {
                     ui.horizontal(|ui| {
@@ -1206,7 +1085,7 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
             && !name.is_empty()
             && chosen.as_ref().is_some_and(|l| l.error.is_none());
         let text = if busy {
-            "Открываем проект…"
+            "Открываем урок…"
         } else if signed && name.is_empty() {
             "Сначала войди через MChat"
         } else {
@@ -1226,10 +1105,9 @@ fn lesson_tile(app: &mut StudentApp, ui: &mut Ui, status: &Status, signed: bool,
 
 /// Плитка «Звук» дома: кто считает звук и на каком устройстве.
 fn sound_tile(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
-    let native = app.shown(Setting::HomeSound) == Some("native");
     let enabled = app.connected && !app.saving;
     tile(ui, "Звук", |ui| {
-        if !native {
+        if !app.native_sound() {
             ui.add(
                 Label::new(
                     RichText::new(
@@ -1245,7 +1123,7 @@ fn sound_tile(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<
                 .add_enabled(enabled, primary("Считать своей программой"))
                 .clicked()
             {
-                actions.push(Action::Setting(Setting::HomeSound, "native".into()));
+                actions.push(Action::HomeSound("native".into()));
             }
             return;
         }
@@ -1301,24 +1179,24 @@ fn media_tile(app: &StudentApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// Под плитками справа: проверка компьютера или стенда, тренажёр радиосистем, строки о странице в
-/// браузере и журнале работы.
+/// Под плитками справа: проверка компьютера или стенда, тренажёр радиосистем, MixPilot Studio, строки
+/// о странице в браузере и журнале работы.
 fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Action>) {
     let (label, checks) = if status.home {
         (
             "Проверить компьютер",
             "пульт, своя программа звука, устройство вывода, уроки, видео — до 20 секунд",
         )
-    } else if status.own_player() {
+    } else {
         (
             "Проверить стенд",
             "пульт, плеер, звуковая карта, уроки, видео — до 20 секунд",
         )
-    } else {
-        ("Проверить стенд", "пульт, Reaper, уроки, видео — до 15 секунд")
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 14.0;
+        // ссылка, которой не хватило места, целиком уходит на следующую строку, а не рвётся посередине
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         if ui
             .add_enabled(
                 app.connected && !app.busy,
@@ -1339,6 +1217,7 @@ fn tools(app: &StudentApp, ui: &mut Ui, status: &Status, actions: &mut Vec<Actio
         {
             actions.push(Action::Rf(rf::Call::Open));
         }
+        studio::line(app, ui, actions);
     });
     if status.mode.as_deref() == Some("stand") {
         ui.add_space(6.0);

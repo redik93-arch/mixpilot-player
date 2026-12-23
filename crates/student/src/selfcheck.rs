@@ -21,16 +21,7 @@ const GROUP: &str = "Окно";
 /// Сколько ждать, пока откроется видео урока.
 const VIDEO_WAIT: Duration = Duration::from_secs(8);
 /// Разделы по порядку, как на странице: остальные — в конце.
-const ORDER: [&str; 8] = [
-    "Пульт",
-    "Reaper",
-    "Плеер",
-    "Редактор",
-    "Звук",
-    "Уроки",
-    "Приложение",
-    GROUP,
-];
+const ORDER: [&str; 7] = ["Пульт", "Плеер", "Редактор", "Звук", "Уроки", "Приложение", GROUP];
 
 /// Проверка: идёт или прошла.
 #[derive(Debug, Default)]
@@ -224,7 +215,7 @@ pub(crate) fn latency_item(ms: Option<f64>) -> CheckItem {
     }
 }
 
-/// Открывается ли видео урока: первое из уроков звукооператора без ошибок. Проверка идёт в своём
+/// Открывается ли видео урока: первого урока без ошибок. Проверка идёт в своём
 /// потоке, итог — в возвращённой ячейке; `wake` будит окно, когда он готов.
 pub(crate) fn check_video(
     lessons: &[LessonListItem],
@@ -232,12 +223,12 @@ pub(crate) fn check_video(
     wake: impl Fn() + Send + 'static,
 ) -> Arc<Mutex<Option<CheckItem>>> {
     const TITLE: &str = "Видео урока в окне";
-    let Some(lesson) = lessons.iter().find(|l| l.for_operator() && l.error.is_none()) else {
+    let Some(lesson) = lessons.iter().find(|l| l.error.is_none()) else {
         let skip = item(
             "video",
             TITLE,
             "skip",
-            "уроков звукооператора с видео нет — проверять нечего".into(),
+            "уроков с видео нет — проверять нечего".into(),
             None,
         );
         return Arc::new(Mutex::new(Some(skip)));

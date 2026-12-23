@@ -804,12 +804,12 @@ fn item_gain_and_stereo_file_summed_to_mono() {
         json!({
             "cmd": "load", "song": "урок", "activate": true,
             "tracks": [
-                // REAPER сводит стереодорожку в моно-выход как (L + R) / 2: оба канала, каждый вполовину
+                // стереофайл сводится в моно-выход как (L + R) / 2: оба канала, каждый вполовину
                 { "id": 1, "out": 1, "items": [
                     { "file": &stereo, "channel": 0, "gainDb": half },
                     { "file": &stereo, "channel": 1, "gainDb": half },
                 ]},
-                // громкость элемента в проекте: первый кусок как есть, второй тише, третий молчит
+                // громкость куска в описании песни: первый как есть, второй тише, третий молчит
                 { "id": 2, "out": 2, "items": [
                     { "file": &mono, "length": 0.25 },
                     { "file": &mono, "position": 0.25, "length": 0.25, "gainDb": quiet },

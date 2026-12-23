@@ -7,8 +7,7 @@
 
 use crate::http::{self, Address};
 use crate::model::{
-    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Setting,
-    Summary,
+    CheckItem, CheckResult, CoursesReply, IssueDraft, IssueState, LessonListItem, ServerMessage, Summary,
 };
 use crate::rf::song::{self, Loaded, SongAsk};
 use mixpilot_rf::Pack;
@@ -17,7 +16,6 @@ use mixpilot_video::Source;
 use serde_json::{json, Value};
 use std::io;
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -38,12 +36,11 @@ pub enum Request {
     Lessons,
     /// Выбрать режим занятий; `None` — вернуться к выбору.
     Mode(Option<String>),
-    /// Настройка с первого экрана: кто считает звук дома, чем стенд играет записи, в чём работать
-    /// в курсе «Звукоредактор».
-    Setting(Setting, String),
-    /// Настройка со стартового экрана стенда. Ответ — состояние программы и `reaperOpen`:
-    /// открыт ли REAPER, который не пустит свой плеер к звуковой карте пульта.
-    Stand(StandCall),
+    /// Кто считает звук дома: `native` — своя программа MixPilot, `browser` — браузер.
+    HomeSound(String),
+    /// Адрес пульта Ui24R стенда в сети: программа записывает его в свой config.json и сразу
+    /// переподключает пульт.
+    MixerHost(String),
     /// Текст теории урока.
     Theory { lesson: String, file: String },
     /// Кнопка входа через MChat.
@@ -66,85 +63,12 @@ pub enum Request {
     SelfCheck,
     /// Задержка до программы: лучший из трёх запросов.
     Latency,
-    /// Курс «Звукоредактор» в REAPER: кнопка урока, преподавателя или пробы стенда.
-    Editor(EditorCall),
-    /// Картинка урока по её адресу у программы: экскурсия шага.
-    Image(String),
-    /// Скачать звук по адресу у программы в файл, чтобы послушать: результат ученика или эталон.
-    Clip { path: String, to: PathBuf },
     /// Площадки тренажёра «Радиосистемы» и запись, которую поют певцы.
     RfPack,
     /// Голоса и фон для звука тренажёра: ход приходит событиями, в конце — готовые дорожки.
     RfSong(SongAsk),
     /// Сводка закончившегося урока: уровни по метрам и пульт в конце урока.
     Summary,
-}
-
-/// Кнопки курса «Звукоредактор» в REAPER, как у страницы ученика (`EditorHome.tsx` и
-/// `EditorLesson.tsx` программы MixPilot). Действия преподавателя несут PIN, если программа его
-/// требует: сверяет его программа.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EditorCall {
-    /// «Проверить»: свежий снимок проекта, а если шаг смотрит на результат — рендер и измерение.
-    Check,
-    /// Следующая подсказка шага; кончились — теория.
-    Hint,
-    /// «Показать решение»: эталон преподавателя во вкладке REAPER рядом. `force` — преподаватель
-    /// показывает его сразу, не дожидаясь неудач.
-    Solution { force: bool, pin: Option<String> },
-    /// Вернуться на вкладку своего проекта в REAPER.
-    Back,
-    /// «Дальше» (или конец урока). `force` — преподаватель пропускает шаг.
-    Next { force: bool, pin: Option<String> },
-    /// Ответы мини-теста шага (`step`) или теста после урока: номер варианта или `None`.
-    Quiz {
-        step: Option<String>,
-        answers: Vec<Option<usize>>,
-    },
-    /// «Сохранить как эталон»: проект, открытый сейчас в REAPER, — эталон урока.
-    Reference { lesson: String, pin: String },
-    /// Проба стенда: инспектор записывает снимок прямо сейчас.
-    Snapshot,
-    /// Проба стенда: рендер открытого проекта и измерение двумя способами.
-    Render,
-}
-
-/// Сколько ждать ответа на кнопку курса «Звукоредактор»: «Проверить», эталон и рендер-проба
-/// рендерят проект в REAPER, а это минуты (программа сама ждёт рендер до трёх минут).
-const EDITOR_WAIT: Duration = Duration::from_secs(200);
-
-/// Сколько ждать звука, который скачивается послушать: запись урока бывает на десятки мегабайт.
-const CLIP_WAIT: Duration = Duration::from_secs(60);
-
-impl EditorCall {
-    /// Куда и что отправить.
-    fn post(&self) -> (&'static str, Value) {
-        let pin = |pin: &Option<String>| pin.clone().map_or(Value::Null, Value::String);
-        match self {
-            EditorCall::Check => ("/api/editor/check", json!({})),
-            EditorCall::Hint => ("/api/editor/hint", json!({})),
-            EditorCall::Solution { force, pin: code } => (
-                "/api/editor/solution",
-                json!({ "force": force, "pin": pin(code) }),
-            ),
-            EditorCall::Back => ("/api/editor/back", json!({})),
-            EditorCall::Next { force, pin: code } => {
-                ("/api/editor/next", json!({ "force": force, "pin": pin(code) }))
-            }
-            EditorCall::Quiz { step, answers } => {
-                let mut body = json!({ "answers": answers });
-                if let Some(step) = step {
-                    body["step"] = json!(step);
-                }
-                ("/api/editor/quiz", body)
-            }
-            EditorCall::Reference { lesson, pin } => {
-                ("/api/editor/reference", json!({ "lessonId": lesson, "pin": pin }))
-            }
-            EditorCall::Snapshot => ("/api/inspector/cmd", json!({ "cmd": "snapshot" })),
-            EditorCall::Render => ("/api/inspector/render", json!({ "bounds": "project" })),
-        }
-    }
 }
 
 /// Кнопки, на которые программа отвечает своим состоянием.
@@ -170,8 +94,10 @@ pub enum Call {
     /// Сохранить обращение папкой на рабочий стол.
     SaveIssue(String),
     /// Открыть страницу ученика в браузере так же, как это делает MixPilot при запуске: окном без
-    /// адресной строки. Курс «Звукоредактор» пока ведёт она, а стенд — когда ученик сам попросил.
+    /// адресной строки. Она ведёт стенд, когда ученик сам попросил.
     OpenPage,
+    /// Открыть MixPilot Studio, а если урок назван — сразу на нём.
+    OpenStudio(Option<String>),
 }
 
 /// Сколько ждать ответа на кнопки прямого подключения планшета. Программа отвечает на них, когда
@@ -207,27 +133,12 @@ impl Call {
             }
             Call::SaveIssue(id) => return (format!("/api/issue/{}/save", http::component(id)), json!({})),
             Call::OpenPage => "/api/window/page",
+            Call::OpenStudio(None) => "/api/studio/open",
+            Call::OpenStudio(Some(lesson)) => {
+                return ("/api/studio/open".into(), json!({ "lesson": lesson }));
+            }
         };
         (path.into(), json!({}))
-    }
-}
-
-/// Настройки стенда со стартового экрана стенда, как у страницы ученика: программа записывает
-/// их в свой config.json и сразу переподключает пульт или плеер.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StandCall {
-    /// Чем играть записи: `native` — свой плеер MixPilot, `reaper` — REAPER.
-    Player(String),
-    /// Адрес пульта Ui24R в сети.
-    MixerHost(String),
-}
-
-impl StandCall {
-    fn body(&self) -> Value {
-        match self {
-            StandCall::Player(player) => json!({ "standPlayer": player }),
-            StandCall::MixerHost(host) => json!({ "mixerHost": host }),
-        }
     }
 }
 
@@ -294,7 +205,7 @@ pub enum Event {
     Link(bool),
     Message(ServerMessage),
     Lessons(Result<Vec<LessonListItem>, String>),
-    /// Режим или настройка звука сохранены (или нет, и почему).
+    /// Режим или выбор звука сохранены (или нет, и почему).
     Saved(Result<(), String>),
     Theory(Result<String, String>),
     /// Задания из курсов MChat.
@@ -309,10 +220,6 @@ pub enum Event {
     Check(CheckEvent),
     /// Задержка до программы, мс; `None` — программа не ответила.
     Latency(Option<f64>),
-    /// Картинка урока: адрес и сама картинка (или почему её нет).
-    Image(String, Result<Picture, String>),
-    /// Звук скачан: адрес и файл (или почему не вышло).
-    Clip(String, Result<PathBuf, String>),
     /// Площадки тренажёра «Радиосистемы» (или почему их нет).
     RfPack(Result<Pack, String>),
     /// Сводка закончившегося урока (или почему её нет).
@@ -321,26 +228,6 @@ pub enum Event {
     RfSongProgress(u32, u32),
     /// Голоса тренажёра готовы (что не загрузилось, поёт синтезатор).
     RfSong(Loaded),
-}
-
-/// Картинка, готовая к показу: ширина, высота и точки RGBA по строкам.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Picture {
-    pub size: [usize; 2],
-    pub rgba: Vec<u8>,
-}
-
-impl Picture {
-    /// Разобрать PNG (или JPEG) из ответа программы.
-    pub fn decode(bytes: &[u8]) -> Result<Picture, String> {
-        let image = image::load_from_memory(bytes).map_err(|e| format!("картинка не читается: {e}"))?;
-        let rgba = image.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        Ok(Picture {
-            size,
-            rgba: rgba.into_raw(),
-        })
-    }
 }
 
 /// Чем открывать видео урока: путь на сервере программы → кадры. Вызывается в потоке видео.
@@ -529,12 +416,10 @@ fn answer(address: &Address, request: Request) -> Event {
                 }),
         ),
         Request::Mode(mode) => Event::Saved(post("/api/mode", json!({ "mode": mode }))),
-        Request::Setting(setting, value) => {
-            Event::Saved(post(setting.path(), json!({ setting.key(): value })))
-        }
-        Request::Stand(what) => {
-            let result = call("/api/stand-settings", what.body());
-            done(Request::Stand(what), result)
+        Request::HomeSound(sound) => Event::Saved(post("/api/home-settings", json!({ "homeSound": sound }))),
+        Request::MixerHost(host) => {
+            let result = call("/api/stand-settings", json!({ "mixerHost": host }));
+            done(Request::MixerHost(host), result)
         }
         Request::Theory { lesson, file } => Event::Theory(
             http::get(
@@ -580,6 +465,10 @@ fn answer(address: &Address, request: Request) -> Event {
             call("/api/account/courses/refresh", json!({})),
         ),
         Request::Call(what) => {
+            // Studio запустит программа MixPilot, а выйти вперёд её окну разрешает то, в котором щёлкнули
+            if matches!(what, Call::OpenStudio(_)) {
+                mixpilot_ui::front::give_way();
+            }
             let (path, body) = what.post();
             let result = call_within(&path, body, what.wait());
             done(Request::Call(what), result)
@@ -623,40 +512,6 @@ fn answer(address: &Address, request: Request) -> Event {
         }
         // идёт потоком: см. self_check
         Request::SelfCheck => Event::Check(CheckEvent::Failed("самопроверка идёт потоком".into())),
-        Request::Editor(what) => {
-            let (path, body) = what.post();
-            let result = call_within(path, body, EDITOR_WAIT);
-            done(Request::Editor(what), result)
-        }
-        Request::Image(path) => {
-            let picture = http::get(address, &path)
-                .map_err(|e| unanswered(&e))
-                .and_then(|response| {
-                    if response.ok() {
-                        Picture::decode(&response.body)
-                    } else {
-                        Err("нет картинки".to_string())
-                    }
-                });
-            Event::Image(path, picture)
-        }
-        Request::Clip { path, to } => {
-            let file = http::get_within(address, &path, CLIP_WAIT)
-                .map_err(|e| unanswered(&e))
-                .and_then(|response| {
-                    if !response.ok() {
-                        return Err("файла нет: его ещё не записали".to_string());
-                    }
-                    if let Some(dir) = to.parent() {
-                        std::fs::create_dir_all(dir)
-                            .map_err(|e| format!("не создаётся папка {}: {e}", dir.display()))?;
-                    }
-                    std::fs::write(&to, &response.body)
-                        .map_err(|e| format!("не записывается {}: {e}", to.display()))?;
-                    Ok(to)
-                });
-            Event::Clip(path, file)
-        }
         Request::RfPack => Event::RfPack(read(address, "/api/rf/pack", "площадки тренажёра")),
         Request::Summary => Event::Summary(read(address, "/api/report/summary", "сводка урока")),
         // ход загрузки идёт событиями: см. `Remote::request`
@@ -869,6 +724,7 @@ mod tests {
             Call::CancelMedia,
             Call::SaveIssue("x".into()),
             Call::OpenPage,
+            Call::OpenStudio(Some("edit-cut-01".into())),
         ];
         for call in quick {
             assert_eq!(call.wait(), http::TIMEOUT, "{call:?}");

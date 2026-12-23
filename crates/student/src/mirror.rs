@@ -1202,11 +1202,11 @@ fn gain_label(value: String, width: f32) -> String {
     }
 }
 
-/// Гейн канала. Дорожки записи (`reaper`) крутят здесь; преамп пульта только показываем.
+/// Гейн канала. Дорожки записи (`track`) крутят здесь; преамп пульта только показываем.
 fn gain(ui: &mut Ui, row: Rect, ch: &ChannelStrip, name: &str, setup: Setup, knobs: &mut Vec<Knob>) {
     let muted = ch.mute;
     match ch.gain_kind.as_deref() {
-        Some("reaper") => {}
+        Some("track") => {}
         Some("preamp") => {
             let value = ch.gain.unwrap_or(SILENCE_DB);
             text(
