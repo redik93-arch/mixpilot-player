@@ -10,6 +10,7 @@ members = [
     "crates/editor-lesson",
     "crates/ui",
     "crates/video",
+    "crates/webview",
     "crates/editor",
     "crates/student",
     "crates/rf",
@@ -17,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.8"
+version = "0.1.0-beta.9"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/redik93-arch/mixpilot-player"

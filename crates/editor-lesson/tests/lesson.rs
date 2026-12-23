@@ -1162,13 +1162,14 @@ fn recordings_can_lie_apart_from_the_lesson() {
     assert_eq!(lesson.reference.wav, lesson_dir().join("reference.wav"));
     assert_eq!(lesson.theory_dir, lesson_dir().join("theory"));
     // записи нет: названо то место, где её искали
+    let place = Path::new("/storage").join("talk.wav");
     let missing = Apart(FakeDisk {
-        missing: vec![PathBuf::from("/storage/talk.wav")],
+        missing: vec![place.clone()],
         ..FakeDisk::default()
     });
     let error = Lesson::parse(&lesson_dir(), LESSON, &missing).unwrap_err().0;
     assert!(
-        error.starts_with("нет записи урока: /storage/talk.wav"),
+        error.starts_with(&format!("нет записи урока: {}", place.display())),
         "{error}"
     );
 }

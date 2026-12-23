@@ -1054,3 +1054,43 @@ fn home_console_with_a_clock_sends_meters_and_spectrum_events() {
     let n = p.take("meters").len();
     assert!((5..=15).contains(&n), "за полсекунды {n} кадров метров");
 }
+
+#[test]
+fn home_console_has_a_deesser_on_each_channel() {
+    let dir = TempDir::new("console-deesser");
+    let file = dir.path("voice.wav");
+    write_wav(&file, RATE, 3 * RATE as usize, |i| {
+        let phase = std::f64::consts::TAU * 6_000.0 * i as f64 / RATE as f64;
+        (0.5 * 8_388_608.0 * phase.sin()) as i32
+    });
+
+    let mut p = Proc::start(&[]);
+    let hello = p.ok(json!({ "cmd": "hello" }));
+    assert!(hello["features"].as_array().unwrap().contains(&json!("deesser")));
+    open_console(&mut p);
+    p.ok(json!({ "cmd": "load", "song": "s", "activate": true, "tracks": [track(1, 1, &file)] }));
+    p.ok(json!({ "cmd": "console", "set": [
+        { "ch": 0, "fader": 1, "mute": false },
+        { "ch": 0, "strip": { "deessOn": true, "deessHz": 9500, "deessThreshDb": -26.94, "deessRatio": 2.5 } },
+    ] }));
+    p.ok(json!({ "cmd": "play" }));
+    p.render(CONSOLE_SETTLES);
+    // настоящий Ui24R приглушает такой тон на 6,3 дБ
+    let rms = p.ok(json!({ "cmd": "render", "frames": 9_600 }))["rms"][0]
+        .as_f64()
+        .unwrap();
+    let db = 20.0 * (rms / (0.5 * std::f64::consts::FRAC_1_SQRT_2)).log10();
+    assert!((db + 6.3).abs() < 0.1, "{db} дБ");
+    let meters = p.ok(json!({ "cmd": "meters" }));
+    let channel = meters["inputs"][0].as_array().unwrap();
+    assert_eq!(channel.len(), 8);
+    assert!((channel[7].as_f64().unwrap() - 0.33).abs() < 0.011, "{channel:?}");
+
+    p.ok(json!({ "cmd": "console", "set": [{ "ch": 0, "strip": { "deessOn": false } }] }));
+    p.render(9_600);
+    assert!(close_to(p.render(9_600)[0], 0.5), "выключен — тон прежний");
+    p.fail(
+        json!({ "cmd": "console", "set": [{ "ch": 0, "strip": { "deesser": true } }] }),
+        "bad-request",
+    );
+}

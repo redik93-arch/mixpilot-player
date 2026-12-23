@@ -440,6 +440,12 @@ pub fn reduction(painter: &Painter, rect: Rect, db: f32, most: f32) {
         painter.rect_filled(fill, 3.0, theme::warning());
     }
     let font = label_font();
+    // деления через 5 дБ, а в низком метре — через 10: крайние числа сдвинуты внутрь
+    let step = if bar.height() * 5.0 / most < 17.0 {
+        10.0
+    } else {
+        5.0
+    };
     let mut mark = 0.0;
     while mark <= most + 0.01 {
         let y = bar.top() + mark / most * bar.height();
@@ -462,7 +468,7 @@ pub fn reduction(painter: &Painter, rect: Rect, db: f32, most: f32) {
             font.clone(),
             theme::text_faint(),
         );
-        mark += 5.0;
+        mark += step;
     }
 }
 

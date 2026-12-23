@@ -1,10 +1,11 @@
-//! Панель канала виртуального пульта дома: EQ с кривой, гейт, компрессор, посылы на эффекты,
-//! панорама и фаза одного канала — то же, что на странице `/mixer`, но в окне. Открывается
-//! щелчком по имени канала на пульте урока и встаёт в боковую колонку на место шагов урока.
+//! Панель канала виртуального пульта дома: EQ с кривой, гейт, компрессор, де-эссер, посылы на
+//! эффекты, панорама и фаза одного канала — то же, что на странице `/mixer`, но в окне.
+//! Открывается щелчком по имени канала на пульте урока и встаёт в боковую колонку на место шагов
+//! урока.
 //!
 //! Выглядит панель как экран цифрового пульта: у EQ — кривая с цветными полосами, ручки полос
-//! на ней тянут мышью; у компрессора и гейта — график «вход и выход» и метр сжатия; под графиками
-//! — ручки-крутилки с подписью и значением.
+//! на ней тянут мышью; у компрессора и гейта — график «вход и выход» и метр сжатия; у де-эссера —
+//! вырез, который он делает на «с» и «ш»; под графиками — ручки-крутилки с подписью и значением.
 //!
 //! Ручки ходят положениями 0…1, как ручки пульта Ui24R, и уходят программе командой `mixer-set`.
 //! Подписи в единицах (Гц, дБ, мс) и кривую EQ окно берёт из панели, которую присылает программа:
@@ -13,12 +14,13 @@
 
 use crate::mirror::{db_text, Knob};
 use crate::model::{
-    Band, ChannelDetail, CheckStatus, CompUnits, Detail, DetailUnits, EqUnits, FxStrip, GateUnits, SendUnits,
+    Band, ChannelDetail, CheckStatus, CompUnits, DeesserUnits, Detail, DetailUnits, EqUnits, FxStrip,
+    GateUnits, SendUnits,
 };
 use crate::steps;
 use egui::{
-    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Rect, Response, RichText, Role, Sense,
-    Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelUnit, Pos2, Rect, Response, RichText, Role,
+    Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
 use mixpilot_ui::{knob, theme};
@@ -90,6 +92,8 @@ pub struct Live<'a> {
     pub gr: f64,
     /// Уровень на входе канала (у мастера — до его обработки) сейчас, дБFS; `None` — сигнала нет.
     pub pre: Option<f64>,
+    /// На сколько де-эссер канала сейчас убавляет середину своей полосы, доля 0…1 (×20 дБ).
+    pub deesser: f64,
     /// Возвраты эффектов пульта: по ним видно, слышен ли посыл.
     pub fx: &'a [FxStrip],
 }
@@ -98,22 +102,59 @@ pub struct Live<'a> {
 /// пришлёт новое.
 const HOLD_SECONDS: f64 = 0.6;
 
-/// Вкладка панели, как на Ui24R: EQ, гейт, компрессор, посылы (с панорамой и фазой канала).
+/// Вкладка панели, как на Ui24R: EQ, гейт, компрессор, де-эссер, посылы (с панорамой и фазой
+/// канала).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
     Eq,
     Gate,
     Comp,
+    Deesser,
     Sends,
 }
 
 /// Панель шире этого — график и ручки рядом, уже — столбиком.
 const WIDE: f32 = 520.0;
 
-/// Панель ниже этого (низкое окно, крупный текст) — шапка одной строкой: назад, канал и вкладки;
-/// шаг урока тогда в подсказке у «← К шагам урока», а место — ручкам.
-const LOW: f32 = 200.0;
+/// Сколько высоты нужно странице панели вместе с шапкой: от этого шапка плотнее или короче, а
+/// место остаётся ручкам.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Need {
+    /// Панель ниже этого — ряды шапки ближе друг к другу, а ряд страницы, который стоял под
+    /// заголовком, встаёт рядом с ним ([`Head::beside`]). Так на ноутбуке 1920×1080 при 150 %.
+    pub roomy: f32,
+    /// Ниже этого (низкое окно, крупный текст) — шапка одной строкой: назад, заголовок и вкладки;
+    /// шаг урока тогда в подсказке у «← К шагам урока».
+    pub tight: f32,
+}
+
+impl Need {
+    /// То же для страницы с компрессором на панели шириной `width`: где пять его ручек рядом с
+    /// графиком в один ряд не встают, плотной шапке нужно место для двух.
+    pub fn with_comp(self, width: f32) -> Need {
+        let two_rows = if width >= COMP_ABREAST { 0.0 } else { 256.0 };
+        Need {
+            tight: self.tight.max(two_rows),
+            ..self
+        }
+    }
+}
+
+/// Канал: в обычной шапке помещается компрессор с ручками в два ряда, в плотной — кривая EQ
+/// высотой 70 с ручками под ней.
+const NEED: Need = Need {
+    roomy: 274.0,
+    tight: 222.0,
+};
+
+/// Вкладке осталось меньше этого — её график ниже обычного.
+const LOW: f32 = 156.0;
+
+/// Высота строки шапки с заголовком и вкладками.
+const HEAD_ROW: f32 = 32.0;
+/// Зазор между заголовком, рядом страницы рядом с ним и вкладками.
+const BESIDE_GAP: f32 = 14.0;
 
 /// Края поля кривой EQ: ход ручки частоты (20 Гц…22 кГц) лежит по ширине поля, ход ручки
 /// усиления (±20 дБ) — по его высоте.
@@ -168,7 +209,7 @@ const SCROLL_ROOM: f32 = 12.0;
 /// Нарисовать панель на месте шага урока. `live` — метры канала (мастера) сейчас; `step` — шаг
 /// урока, который идёт сейчас, одной строкой и итоги его проверок ([`steps::brief`]), чтобы
 /// видеть, засчитано ли то, что крутишь. У канала ручки — на вкладках EQ, Гейт, Компрессор,
-/// Посылы, у мастера — EQ и Компрессор, у эффекта — одна страница: каждая помещается без
+/// Де-эссер, Посылы, у мастера — EQ и Компрессор, у эффекта — одна страница: каждая помещается без
 /// прокрутки. Возвращает, что сделали с ручками; закрыли панель — [`Knob::Close`].
 pub fn show(ui: &mut Ui, panel: &Panel, live: &Live, step: Option<&(String, Vec<CheckStatus>)>) -> Vec<Knob> {
     let mut knobs = Vec::new();
@@ -224,21 +265,47 @@ pub(crate) struct Open<'a> {
     pub fits: bool,
 }
 
+/// Что написано в шапке панели.
+pub(crate) struct Heading<'a> {
+    pub title: &'a str,
+    /// Заголовок, рядом с которым встал ряд страницы: того, что видно в самом ряду, в нём нет.
+    pub short: &'a str,
+    /// Под этим именем помнится выбранная вкладка.
+    pub id: &'a str,
+    pub need: Need,
+    /// Ширина ряда страницы, который в плотной шапке встаёт рядом с заголовком; 0 — такого нет.
+    pub row: f32,
+}
+
 /// Шапка панели, как она встала.
 pub(crate) struct Head {
     /// Панель шире [`WIDE`]: график и ручки рядом.
     pub wide: bool,
-    /// Панель ниже [`LOW`]: шапка одной строкой.
+    /// Вкладке осталось мало высоты ([`LOW`]).
     pub low: bool,
+    /// Место рядом с заголовком для ряда страницы ([`Heading::row`]), если шапка плотная и ряд там
+    /// помещается; иначе он стоит под шапкой.
+    pub beside: Option<Rect>,
+}
+
+/// Как стоит шапка панели.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// Два ряда с обычными промежутками.
+    Roomy,
+    /// Два ряда поближе.
+    Tight,
+    /// Одна строка.
+    Line,
 }
 
 /// Шапка панели: «← К шагам урока» и шаг урока строкой, под ними — заголовок и вкладки `tabs`
-/// (в низкой панели — всё одной строкой). Вкладка, выбранная под именем `id`, — в `tab`; нажали
-/// «назад» — в `knobs` [`Knob::Close`].
+/// (в низкой панели — всё одной строкой, см. [`Need`]). Вкладка, выбранная под именем
+/// `heading.id`, — в `tab`; если её сейчас нет среди `tabs`, `tab` остаётся, каким был, а выбор
+/// помнится. Нажали «назад» — в `knobs` [`Knob::Close`].
 pub(crate) fn head<T>(
     ui: &mut Ui,
-    title: &str,
-    id: &str,
+    heading: &Heading,
     tabs: &[(T, &str)],
     tab: &mut T,
     open: &Open,
@@ -249,11 +316,22 @@ where
 {
     let room = ui.available_height();
     let wide = ui.available_width() >= WIDE;
-    let low = wide && room < LOW;
+    let form = if !wide || room >= heading.need.roomy {
+        Form::Roomy
+    } else if room >= heading.need.tight {
+        Form::Tight
+    } else {
+        Form::Line
+    };
+    let beside = heading.row > 0.0 && form != Form::Roomy;
     let step = open.step;
+    let spacing = ui.spacing().item_spacing.y;
+    if form == Form::Tight {
+        ui.spacing_mut().item_spacing.y = 4.0;
+    }
     // ряд 1: назад к шагу и сам шаг одной строкой
     let mut back = false;
-    if !low {
+    if form != Form::Line {
         egui::containers::Sides::new().shrink_right().truncate().show(
             ui,
             |ui| back = ui.button("← К шагам урока").clicked(),
@@ -270,48 +348,55 @@ where
                 }
             },
         );
-        ui.add_space(8.0);
+        if form == Form::Roomy {
+            ui.add_space(8.0);
+        }
     }
     // ряд 2: заголовок и вкладки
-    let id = ui.make_persistent_id(id);
-    if let Some(saved) = ui.data(|d| d.get_temp::<T>(id)) {
+    let id = ui.make_persistent_id(heading.id);
+    let saved = ui.data(|d| d.get_temp::<T>(id));
+    if let Some(saved) = saved.filter(|saved| tabs.iter().any(|(t, _)| t == saved)) {
         *tab = saved;
     }
+    let title = if beside { heading.short } else { heading.title };
     let title = RichText::new(title).font(theme::strong(17.0));
-    let segmented = |ui: &mut Ui, tab: &mut T| {
+    let mut chosen = false;
+    let mut segmented = |ui: &mut Ui, tab: &mut T| {
         if !tabs.is_empty() {
-            crate::screens::segmented(ui, tab, tabs, true);
+            let width = ui.available_width();
+            chosen = crate::screens::segmented_within(ui, tab, tabs, width);
         }
     };
-    if low {
-        // всё одной строкой: «← К шагам урока», заголовок, вкладки справа
-        egui::containers::Sides::new()
-            .height(32.0)
+    let mut place = None;
+    if wide {
+        let (title, tabs) = egui::containers::Sides::new()
+            .height(HEAD_ROW)
             .shrink_left()
             .truncate()
             .show(
                 ui,
                 |ui| {
-                    let button = ui.button("← К шагам урока");
-                    let button = match step {
-                        Some((text, _)) => button.on_hover_text(format!("Сейчас: {text}")),
-                        None => button,
-                    };
-                    back = button.clicked();
-                    ui.add(egui::Label::new(title).truncate());
+                    // всё одной строкой: «← К шагам урока», заголовок, вкладки справа
+                    if form == Form::Line {
+                        let button = ui.button("← К шагам урока");
+                        let button = match step {
+                            Some((text, _)) => button.on_hover_text(format!("Сейчас: {text}")),
+                            None => button,
+                        };
+                        back = button.clicked();
+                    }
+                    ui.add(egui::Label::new(title).truncate()).rect
                 },
-                |ui| segmented(ui, tab),
+                |ui| {
+                    segmented(ui, tab);
+                    ui.min_rect()
+                },
             );
-    } else if wide {
-        egui::containers::Sides::new()
-            .height(32.0)
-            .shrink_left()
-            .truncate()
-            .show(
-                ui,
-                |ui| ui.add(egui::Label::new(title).truncate()),
-                |ui| segmented(ui, tab),
-            );
+        // ряд страницы — от заголовка до вкладок
+        let line = Rect::from_center_size(title.center(), Vec2::splat(HEAD_ROW)).y_range();
+        let between = title.right() + BESIDE_GAP..=tabs.left() - BESIDE_GAP;
+        place =
+            Some(Rect::from_x_y_ranges(between, line)).filter(|place| beside && place.width() >= heading.row);
     } else {
         ui.label(title);
         if !tabs.is_empty() {
@@ -319,12 +404,28 @@ where
             segmented(ui, tab);
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, *tab));
+    if chosen {
+        ui.data_mut(|d| d.insert_temp(id, *tab));
+    }
     if back {
         knobs.push(Knob::Close);
     }
-    ui.add_space(8.0);
-    Head { wide, low }
+    ui.spacing_mut().item_spacing.y = spacing;
+    ui.add_space(match form {
+        Form::Roomy => 8.0,
+        Form::Tight | Form::Line => 2.0,
+    });
+    Head {
+        wide,
+        low: wide && ui.available_height() < LOW,
+        beside: place,
+    }
+}
+
+/// Ряд страницы на месте `place` рядом с заголовком ([`Head::beside`]).
+pub(crate) fn row_beside(ui: &mut Ui, place: Rect) -> Ui {
+    let row = egui::Layout::left_to_right(egui::Align::Center);
+    ui.new_child(egui::UiBuilder::new().max_rect(place).layout(row))
 }
 
 /// Панель ещё не пришла от программы: крутилка и слова.
@@ -344,14 +445,32 @@ fn channel_panel(
     open: &Open,
     knobs: &mut Vec<Knob>,
 ) {
-    let tabs = [
+    // есть ли у программы звука де-эссер, видно по панели; пока её нет — как в прошлый раз
+    let has_id = Id::unique("channel-has-deesser");
+    let has = match detail {
+        Some(detail) => detail.units.deesser.is_some(),
+        None => ui.data(|d| d.get_temp(has_id)).unwrap_or(false),
+    };
+    ui.data_mut(|d| d.insert_temp(has_id, has));
+    let tabs: Vec<_> = [
         (Tab::Eq, "EQ"),
         (Tab::Gate, "Гейт"),
         (Tab::Comp, "Компрессор"),
+        (Tab::Deesser, "Де-эссер"),
         (Tab::Sends, "Посылы"),
-    ];
+    ]
+    .into_iter()
+    .filter(|(tab, _)| *tab != Tab::Deesser || has)
+    .collect();
     let mut tab = Tab::default();
-    let Head { wide, low } = head(ui, title, "channel-tab", &tabs, &mut tab, open, knobs);
+    let heading = Heading {
+        title,
+        short: title,
+        id: "channel-tab",
+        need: NEED.with_comp(ui.available_width()),
+        row: 0.0,
+    };
+    let Head { wide, low, .. } = head(ui, &heading, &tabs, &mut tab, open, knobs);
     let Some(detail) = detail else {
         waiting(ui, "панель канала");
         return;
@@ -361,9 +480,14 @@ fn channel_panel(
     let mut knob = Knobs::new(&detail.raw, &detail.limits, prefix, knobs, open.fits);
     let units = &detail.units;
     match tab {
-        Tab::Eq => eq(ui, &mut knob, &units.eq, low),
+        Tab::Eq => eq(ui, &mut knob, &units.eq, wide),
         Tab::Gate => gate(ui, &mut knob, &units.gate, live, wide, low),
         Tab::Comp => comp(ui, &mut knob, &units.comp, "", live, wide, low),
+        Tab::Deesser => {
+            if let Some(units) = &units.deesser {
+                deesser(ui, &mut knob, units, live, wide);
+            }
+        }
         Tab::Sends => sends(ui, &mut knob, units, live, wide),
     }
 }
@@ -448,6 +572,15 @@ impl<'a> Knobs<'a> {
         self.set(part, value, last);
     }
 
+    /// Ручку ведут за графиком: сказать программе, если она сдвинулась или жест кончился.
+    fn lead(&mut self, ui: &Ui, part: &str, to: f64, last: bool) {
+        let [min, max] = self.limits(part);
+        let to = to.clamp(min, max);
+        if last || to != self.shown(ui, part) {
+            self.turn(ui, part, to, last);
+        }
+    }
+
     /// Сказать программе что-то, кроме положения ручки (пресет эффекта, темп).
     pub fn command(&mut self, command: Value) {
         self.list.push(Knob::Command(command));
@@ -484,6 +617,41 @@ pub(crate) fn wheel_steps(ui: &Ui) -> f64 {
             })
             .sum()
     })
+}
+
+/// Ручку на графике ведут мышью: где теперь обе ручки пульта, которые она крутит (вбок и вверх), и
+/// отпустили ли её. `from` — где они были, когда её взяли, `travel` — сколько точек графика занимает
+/// ход каждой. С Shift — точнее. `None` — ручку не держат.
+fn dragged(ui: &Ui, response: &Response, from: [f64; 2], travel: Vec2) -> Option<([f64; 2], bool)> {
+    let grip_id = response.id.with("grip");
+    let moved = |[x, y]: [f64; 2], by: Vec2| {
+        let share = by / travel.max(Vec2::splat(1.0));
+        [x + f64::from(share.x), y - f64::from(share.y)]
+    };
+    if response.drag_started() {
+        // то, что мышь прошла до того, как окно поняло, что это протяжка, тоже в счёт
+        let start = response.total_drag_delta().unwrap_or_default() - response.drag_delta();
+        ui.data_mut(|d| d.insert_temp(grip_id, moved(from, start)));
+    }
+    let last = response.drag_stopped();
+    if !last && !response.dragged() {
+        return None;
+    }
+    let grip = ui.data(|d| d.get_temp::<[f64; 2]>(grip_id))?;
+    let slow = if ui.input(|i| i.modifiers.shift) {
+        knob::FINE
+    } else {
+        1.0
+    };
+    let to = moved(grip, response.drag_delta() * slow);
+    ui.data_mut(|d| {
+        if last {
+            d.remove::<[f64; 2]>(grip_id);
+        } else {
+            d.insert_temp(grip_id, to);
+        }
+    });
+    Some((to, last))
 }
 
 /// Подпись ручки без раздела: «Полоса 1: частота» → «частота».
@@ -543,15 +711,27 @@ pub(crate) fn power(ui: &mut Ui, label: &str, on: bool) -> bool {
 
 /// Кнопка-переключатель: подсвечена, когда включена.
 pub(crate) fn toggle(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool) -> bool {
-    toggle_sized(ui, text, label, on, enabled, vec2(36.0, 22.0))
+    toggle_sized(ui, text, label, on, enabled, TOGGLE)
 }
 
-fn toggle_sized(ui: &mut Ui, text: &str, label: &str, on: bool, enabled: bool, least: Vec2) -> bool {
+/// Обычный размер кнопки-переключателя и её букв.
+pub(crate) const TOGGLE: Vec2 = vec2(36.0, 22.0);
+pub(crate) const TOGGLE_TEXT: f32 = 12.0;
+
+/// Кнопка-переключатель не меньше `least`.
+pub(crate) fn toggle_sized(
+    ui: &mut Ui,
+    text: &str,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    least: Vec2,
+) -> bool {
     let fill = if on { theme::toggle_on() } else { theme::button() };
     let response = ui.add_enabled(
         enabled,
         // на бирюзовой заливке включённой кнопки — светлые буквы в обеих темах
-        egui::Button::new(RichText::new(text).size(12.0).color(if on {
+        egui::Button::new(RichText::new(text).size(TOGGLE_TEXT).color(if on {
             Color32::WHITE
         } else {
             theme::text_dim()
@@ -668,25 +848,32 @@ const DIAL_SIZES: [f32; 3] = [64.0, 56.0, 48.0];
 /// Самый мелкий: когда места мало.
 const DIAL_SMALL: f32 = 38.0;
 /// Ширина места под ручку гейта и компрессора: не меньше подписи «восстановление» и не шире этого.
-const DIAL_CELL_LEAST: f32 = 96.0;
+const DIAL_CELL_LEAST: f32 = 90.0;
 const DIAL_CELL_MOST: f32 = 150.0;
 /// Столько высоты крупные ручки оставляют под пояснение.
 const NOTE_ROOM: f32 = 44.0;
 
-/// Какого диаметра ручки встанут в `lines` рядов на месте высотой `room` при ширине места под
-/// ручку `cell`: чем просторнее, тем крупнее. Самые крупные оставляют место пояснению под собой.
-fn dial_size(lines: usize, cell: f32, room: f32) -> f32 {
-    let fits =
-        |d: f32, spare: f32| d + 40.0 <= cell && lines as f32 * (knob::height(d) + 8.0) + spare <= room;
-    DIAL_SIZES
-        .into_iter()
-        .find(|d| fits(*d, if *d > 48.0 { NOTE_ROOM } else { 0.0 }))
-        .unwrap_or(DIAL_SMALL)
+/// Промежуток между рядами ручек и под ними, сверх обычного.
+const DIAL_LINE_GAP: f32 = 4.0;
+
+/// Какого диаметра ручки встанут в `lines` рядов с промежутком `gap` на месте высотой `room` при
+/// ширине места под ручку `cell`: чем просторнее, тем крупнее. Под ними останется место высотой
+/// `under`, а под самыми крупными — ещё и пояснению.
+fn dial_size(lines: usize, cell: f32, room: f32, gap: f32, under: f32) -> f32 {
+    let fits = |d: f32| {
+        let note = if d > 48.0 { NOTE_ROOM } else { 0.0 };
+        let below = under + note;
+        // под последним рядом промежуток нужен, только если там что-то стоит
+        let gaps = if below > 0.0 { lines } else { lines - 1 };
+        d + 40.0 <= cell && lines as f32 * knob::height(d) + gaps as f32 * gap + below <= room
+    };
+    DIAL_SIZES.into_iter().find(|d| fits(*d)).unwrap_or(DIAL_SMALL)
 }
 
 /// Ручки рядами, как они собраны в `rows` (уровни в одном ряду, времена в другом); все в один
-/// ряд, если каждой хватает места на подпись.
-pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
+/// ряд, если каждой хватает места на подпись. `under` — высота того, что встанет под ними: ручки
+/// оставят ему место.
+pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]], under: f32) {
     let width = ui.available_width();
     let count: usize = rows.iter().map(|row| row.len()).sum();
     let longest = rows.iter().map(|row| row.len()).max().unwrap_or(0);
@@ -696,13 +883,34 @@ pub(crate) fn dial_rows(ui: &mut Ui, knob: &mut Knobs, rows: &[&[Dial]]) {
     let one = width / count as f32 >= DIAL_CELL_LEAST;
     let (per_row, lines) = if one { (count, 1) } else { (longest, rows.len()) };
     let cell = (width / per_row as f32).floor().min(DIAL_CELL_MOST);
-    let diameter = dial_size(lines, cell, ui.available_height());
+    let gap = DIAL_LINE_GAP + ui.spacing().item_spacing.y;
+    let diameter = dial_size(lines, cell, ui.available_height(), gap, under);
     if one {
         dial_line(ui, knob, diameter, cell, rows.iter().flat_map(|row| row.iter()));
     } else {
-        for row in rows {
+        for (k, row) in rows.iter().enumerate() {
+            if k > 0 {
+                ui.add_space(DIAL_LINE_GAP);
+            }
             dial_line(ui, knob, diameter, cell, row.iter());
         }
+    }
+    // под последним рядом — пока есть место: панели впритык он добавил бы прокрутку
+    if ui.available_height() >= DIAL_LINE_GAP {
+        ui.add_space(DIAL_LINE_GAP);
+    }
+}
+
+/// Сторона графика `side` рядом с ручками, которых `dials` (`between` — ширина того, что стоит
+/// между ними): не помещаются ручки в два ряда по высоте — график меньше, и они встают в один.
+fn side_by_dials(ui: &Ui, side: f32, between: f32, dials: usize) -> f32 {
+    let spacing = ui.spacing().item_spacing.y;
+    let two_rows = POWER.y + 6.0 + DIAL_LINE_GAP + 2.0 * (knob::height(DIAL_SMALL) + spacing);
+    let one_row = ui.available_width() - between - BESIDE_GRAPH - dials as f32 * DIAL_CELL_LEAST;
+    if ui.available_height() < two_rows && one_row >= LEVEL_SIDE_LOW {
+        side.min(one_row)
+    } else {
+        side
     }
 }
 
@@ -720,7 +928,6 @@ fn dial_line<'a, 'b: 'a>(
             dial(ui, knob, diameter, cell, d);
         }
     });
-    ui.add_space(4.0);
 }
 
 /// Высота места под фейдер посыла и размер его ручки.
@@ -866,8 +1073,15 @@ fn filter_text(hz: f64) -> String {
     }
 }
 
+/// Кривая EQ не ниже этого: в широкой панели, где ручки под ней видны всегда, и в узкой, где до них
+/// доходят прокруткой.
+const CURVE_LEAST_WIDE: f32 = 70.0;
+const CURVE_LEAST: f32 = 120.0;
+/// Кривая ниже этого — выключатель EQ на ней закрыл бы ручку LPF и стоит справа.
+const CURVE_WITH_POWER: f32 = 98.0;
+
 /// Вкладка EQ: кривая с цветными полосами и ручками на ней, под кривой — ручки-крутилки.
-fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, low: bool) {
+fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, wide: bool) {
     let units = units.clone();
     let width = ui.available_width();
     let band_id = Id::unique("channel-eq-band");
@@ -877,26 +1091,34 @@ fn eq(ui: &mut Ui, knob: &mut Knobs, units: &EqUnits, low: bool) {
         .min(units.bands.len().clamp(1, 4) - 1);
     // под кривой — ряд ручек: его высота намерена в прошлом кадре, кривой — остальное
     let rows_id = Id::unique("channel-eq-rows");
-    let gap = 8.0 + 2.0 * ui.spacing().item_spacing.y;
+    let spacing = ui.spacing().item_spacing.y;
     let below = ui
         .data(|d| d.get_temp::<f32>(rows_id))
         .unwrap_or(knob::height(DIAL))
-        + gap;
-    let least = if low { 70.0 } else { 120.0 };
+        + 8.0
+        + spacing;
+    let least = if wide { CURVE_LEAST_WIDE } else { CURVE_LEAST };
     // в просторной панели ручки под кривой крупнее; ручки всех полос сразу важнее их размера
     let all = units.bands.len() >= 4 && width >= all_bands(DIAL);
     let fit = if all { all_bands(DIAL_BIG) } else { ROOMY.x };
-    let roomy = !low && width >= fit && ui.available_height() >= ROOMY.y;
+    let roomy = width >= fit && ui.available_height() >= ROOMY.y;
     let row = EqRow {
         dial: if roomy { DIAL_BIG } else { DIAL },
         all,
     };
-    let height = (ui.available_height() - below).clamp(least, 460.0);
+    // под ручками — ещё промежуток, пока высоты хватает
+    let room = ui.available_height() - below;
+    let height = if room - spacing >= CURVE_LEAST {
+        room - spacing
+    } else {
+        room
+    };
+    // целое число точек: лишняя доля точки показала бы полосу прокрутки
+    let height = height.floor().clamp(least, 460.0);
     let (place, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Кривая EQ"));
-    // выключатель EQ — в правом верхнем углу экрана; в низкой панели он закрыл бы ручку LPF и
-    // стоит справа от экрана
-    let (screen, corner) = if low {
+    // выключатель EQ — в правом верхнем углу экрана, у низкого — справа от него
+    let (screen, corner) = if height < CURVE_WITH_POWER {
         let screen = place.with_max_x(place.right() - POWER.x - 8.0);
         let at = pos2(place.right() - POWER.x / 2.0, place.center().y);
         (screen, Rect::from_center_size(at, POWER))
@@ -962,7 +1184,7 @@ fn eq_shown(ui: &Ui, knob: &Knobs, units: &EqUnits, plot: &FreqPlot) -> EqUnits 
 
 /// Где на поле графика стоит ручка: фильтры — на линии нуля у своего среза (выключенные — у
 /// края), полосы — на своей частоте и своём усилении.
-fn handle_center(plot: &FreqPlot, eq: &EqUnits, grab: Grab) -> egui::Pos2 {
+fn handle_center(plot: &FreqPlot, eq: &EqUnits, grab: Grab) -> Pos2 {
     match grab {
         Grab::Hpf => pos2(
             if eq.hpf > 0.0 {
@@ -1043,50 +1265,24 @@ fn eq_handles(
                 *selected = k;
             }
         }
-        let grip_id = id.with("grip");
-        let (w, h) = (plot.area.width(), plot.area.height());
-        if response.drag_started() {
-            // то, что мышь прошла до того, как окно поняло, что это протяжка, тоже в счёт
-            let start = response.total_drag_delta().unwrap_or_default() - response.drag_delta();
-            let f = knob.shown(ui, &freq) + f64::from(start.x / w);
-            let g = gain.as_ref().map_or(0.5, |gain| knob.shown(ui, gain)) - f64::from(start.y / h);
-            ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
-        }
-        let grip = ui.data(|d| d.get_temp::<[f64; 2]>(grip_id));
+        let from = [
+            knob.shown(ui, &freq),
+            gain.as_ref().map_or(0.5, |gain| knob.shown(ui, gain)),
+        ];
+        let drag = dragged(ui, &response, from, plot.area.size());
         if let (true, Some(gain)) = (response.double_clicked(), &gain) {
             knob.turn(ui, gain, 0.5, true);
-        } else if let (true, Some([mut f, mut g])) = (response.dragged() || response.drag_stopped(), grip) {
-            let slow = if ui.input(|i| i.modifiers.shift) {
-                knob::FINE
-            } else {
-                1.0
-            };
-            let delta = response.drag_delta() * slow;
-            f += f64::from(delta.x / w);
-            g -= f64::from(delta.y / h);
-            let last = response.drag_stopped();
-            if last {
-                ui.data_mut(|d| d.remove::<[f64; 2]>(grip_id));
-            } else {
-                ui.data_mut(|d| d.insert_temp(grip_id, [f, g]));
-            }
+        } else if let Some(([mut f, g], last)) = drag {
             let [min, max] = knob.limits(&freq);
-            let mut to = f.clamp(min, max);
             // фильтр у самого края хода — выключен
             match grab {
-                Grab::Hpf if to < min + FILTER_SNAP => to = min,
-                Grab::Lpf if to > max - FILTER_SNAP => to = max,
+                Grab::Hpf if f < min + FILTER_SNAP => f = min,
+                Grab::Lpf if f > max - FILTER_SNAP => f = max,
                 _ => {}
             }
-            if last || to != knob.shown(ui, &freq) {
-                knob.turn(ui, &freq, to, last);
-            }
+            knob.lead(ui, &freq, f, last);
             if let Some(gain) = &gain {
-                let [min, max] = knob.limits(gain);
-                let to = g.clamp(min, max);
-                if last || to != knob.shown(ui, gain) {
-                    knob.turn(ui, gain, to, last);
-                }
+                knob.lead(ui, gain, g, last);
             }
         } else if let (true, true, Some(q)) = (knob.wheel, response.hovered(), &q) {
             let steps = wheel_steps(ui);
@@ -1128,10 +1324,10 @@ fn eq_screen(
     let zero = plot.y(0.0);
     let stages = Stages::of(&eq);
     // кривая идёт от края экрана до края: за полем графика — с тем же наклоном, что у его края
-    let to_edges = |mut points: Vec<egui::Pos2>| {
+    let to_edges = |mut points: Vec<Pos2>| {
         let n = points.len();
         if n >= 2 {
-            let reach = |from: egui::Pos2, next: egui::Pos2, x: f32| {
+            let reach = |from: Pos2, next: Pos2, x: f32| {
                 pos2(x, from.y + (from.y - next.y) / (from.x - next.x) * (x - from.x))
             };
             let first = reach(points[0], points[1], screen.left());
@@ -1558,11 +1754,17 @@ fn slope(ui: &mut Ui, knob: &mut Knobs, enabled: bool, dial: f32) {
 
 // ---------------------------------------------------------------- гейт и компрессор
 
+/// Сторона графика «вход и выход» в широкой панели не меньше этого: в низкой и в остальных.
+const LEVEL_SIDE_LOW: f32 = 120.0;
+const LEVEL_SIDE: f32 = 150.0;
+
 /// Сторона квадратного графика «вход и выход» на вкладке.
 pub(crate) fn level_side(ui: &Ui, wide: bool, low: bool) -> f32 {
     if wide {
-        let least = if low { 120.0 } else { 150.0 };
+        let least = if low { LEVEL_SIDE_LOW } else { LEVEL_SIDE };
+        // целое число точек: лишняя доля точки показала бы полосу прокрутки
         ui.available_height()
+            .floor()
             .clamp(least, 380.0)
             .min(ui.available_width() * 0.42)
     } else {
@@ -1636,13 +1838,20 @@ fn transfer(ui: &mut Ui, side: f32, t: &Transfer) {
             3.0,
         ));
         let left = x > plot.area.center().x;
-        inside.text(
-            pos2(x + if left { -4.0 } else { 4.0 }, plot.area.top() + 16.0),
-            if left { Align2::RIGHT_TOP } else { Align2::LEFT_TOP },
-            "порог",
-            font,
-            theme::text_dim(),
-        );
+        let word = inside.layout_no_wrap("порог".into(), font, theme::text_dim());
+        let size = word.size();
+        let start = if left { x - 4.0 - size.x } else { x + 4.0 };
+        // при пороге у самого верха кривая идёт как раз через подпись: тогда она внизу, над
+        // словами «вход, дБ»
+        let top = plot.area.top() + 16.0;
+        let line = [start, start + size.x].map(|x| plot.y((t.law)(plot.db_at_x(x))));
+        let crossed = line[0].min(line[1]) < top + size.y + 2.0 && line[0].max(line[1]) > top - 2.0;
+        let top = if crossed {
+            plot.area.bottom() - 18.0 - size.y
+        } else {
+            top
+        };
+        inside.galley(pos2(start, top), word, theme::text_dim());
     }
     inside.add(Shape::line(curve, Stroke::new(2.0, color)));
     if plot.area.x_range().contains(x) {
@@ -1711,16 +1920,26 @@ fn comp_input(squeeze: f64, threshold: f64, ratio: Option<f64>, knee: f64) -> Op
     }
 }
 
-/// Метр сжатия рядом с графиком компрессора: столбик сверху вниз и число под ним.
-fn reduction(ui: &mut Ui, height: f32, db: f64) {
+/// Чем подписан метр «на сколько тише сейчас».
+struct Reduction<'a> {
+    /// Имя для экранного диктора: «Компрессор: сжатие».
+    label: &'a str,
+    /// Слово над столбиком.
+    title: &'a str,
+    hint: &'a str,
+}
+
+/// Метр сжатия рядом с графиком компрессора и такой же у де-эссера: столбик сверху вниз и число под
+/// ним.
+fn reduction(ui: &mut Ui, height: f32, db: f64, words: &Reduction) {
     let (screen, response) = ui.allocate_exact_size(vec2(METER_W, height), Sense::hover());
     response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(Role::Meter, true, "Компрессор: сжатие");
+        let mut info = WidgetInfo::labeled(Role::Meter, true, words.label);
         info.value = Some(db);
         info.current_text_value = Some(format!("{db:.0} дБ"));
         info
     });
-    let response = response.on_hover_text("Сжатие: на сколько децибел компрессор сейчас делает тише");
+    let response = response.on_hover_text(words.hint);
     if !ui.is_rect_visible(screen) {
         return;
     }
@@ -1729,16 +1948,21 @@ fn reduction(ui: &mut Ui, height: f32, db: f64) {
         .animate_value_with_time(response.id.with("gr"), db as f32, GLIDE);
     let painter = ui.painter_at(screen);
     graph::screen(&painter, screen);
-    painter.text(
-        pos2(screen.center().x, screen.top() + 5.0),
-        Align2::CENTER_TOP,
-        "сжатие",
-        FontId::proportional(10.0),
-        theme::text_faint(),
-    );
+    // в низком метре место — столбику, а что он показывает, говорит подсказка
+    let titled = height >= 110.0;
+    if titled {
+        painter.text(
+            pos2(screen.center().x, screen.top() + 5.0),
+            Align2::CENTER_TOP,
+            words.title,
+            FontId::proportional(10.0),
+            theme::text_faint(),
+        );
+    }
+    let (above, below) = if titled { (22.0, 28.0) } else { (8.0, 22.0) };
     let bar = Rect::from_min_max(
-        pos2(screen.left() + 11.0, screen.top() + 22.0),
-        pos2(screen.right() - 6.0, screen.bottom() - 28.0),
+        pos2(screen.left() + 11.0, screen.top() + above),
+        pos2(screen.right() - 6.0, screen.bottom() - below),
     );
     graph::reduction(&painter, bar, shown, REDUCTION_MOST_DB);
     let squeezing = db >= 0.5;
@@ -1759,13 +1983,32 @@ fn reduction(ui: &mut Ui, height: f32, db: f64) {
     );
 }
 
-/// Пояснение под ручками, если для него осталось место.
+/// Пояснение под ручками, если оно помещается целиком.
 pub(crate) fn note(ui: &mut Ui, text: &str) {
-    if ui.available_height() >= 30.0 {
+    let (text, size) = note_text(ui, text);
+    if ui.available_height() >= size.y + 2.0 {
         ui.add_space(2.0);
-        ui.label(RichText::new(text).color(theme::text_faint()).size(12.5));
+        ui.label(text);
     }
 }
+
+/// Текст пояснения и сколько места он займёт на ширине панели.
+fn note_text(ui: &Ui, text: &str) -> (RichText, Vec2) {
+    let text = RichText::new(text).color(theme::text_faint()).size(12.5);
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    (text, galley.size())
+}
+
+/// Промежуток между графиком и метром и между ними и тем, что справа.
+const GRAPH_GAP: f32 = 8.0;
+const BESIDE_GRAPH: f32 = GRAPH_GAP + 6.0;
+/// На панели шире этого пять ручек компрессора встают в один ряд рядом с графиком и метром.
+const COMP_ABREAST: f32 = LEVEL_SIDE_LOW + GRAPH_GAP + METER_W + BESIDE_GRAPH + 5.0 * DIAL_CELL_LEAST;
 
 /// График слева, всё остальное (`rest`) справа; в узкой панели — график, под ним остальное.
 pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui), rest: impl FnOnce(&mut Ui)) {
@@ -1776,9 +2019,9 @@ pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui),
         return;
     }
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.x = GRAPH_GAP;
         graph(ui);
-        ui.add_space(6.0);
+        ui.add_space(BESIDE_GRAPH - GRAPH_GAP);
         let size = ui.available_size();
         ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_width(size.x);
@@ -1792,7 +2035,10 @@ pub(crate) fn beside_graph(ui: &mut Ui, wide: bool, graph: impl FnOnce(&mut Ui),
 fn gate(ui: &mut Ui, knob: &mut Knobs, gate: &GateUnits, live: &Live, wide: bool, low: bool) {
     let gate: GateUnits = gate.clone();
     let on = gate.on;
-    let side = level_side(ui, wide, low);
+    let mut side = level_side(ui, wide, low);
+    if wide {
+        side = side_by_dials(ui, side, 0.0, 5);
+    }
     let law = |input: f64| {
         if input >= gate.threshold {
             input
@@ -1872,7 +2118,7 @@ fn gate(ui: &mut Ui, knob: &mut Knobs, gate: &GateUnits, live: &Live, wide: bool
                 ),
             ];
             // уровни — в верхнем ряду, времена — в нижнем
-            dial_rows(ui, knob, &[&dials[..2], &dials[2..]]);
+            dial_rows(ui, knob, &[&dials[..2], &dials[2..]], 0.0);
             note(
                 ui,
                 "Гейт закрывает канал, пока сигнал тише порога: шум и подзвук между фразами.",
@@ -1900,7 +2146,10 @@ pub(crate) fn comp(
         0.0
     };
     let knee = if comp.soft { SOFT_KNEE_DB } else { 0.0 };
-    let graph_side = level_side(ui, wide, low);
+    let mut graph_side = level_side(ui, wide, low);
+    if wide {
+        graph_side = side_by_dials(ui, graph_side, METER_W + GRAPH_GAP, 5);
+    }
     let law = |input: f64| input + comp_gain(input, comp.threshold, comp.ratio, knee) + comp.out;
     // где сейчас уровень: когда компрессор сжимает — там, где кривая даёт такое сжатие; иначе —
     // уровень на входе, но не выше начала сжатия
@@ -1941,7 +2190,16 @@ pub(crate) fn comp(
                     squeeze,
                 },
             );
-            reduction(ui, graph_side, squeeze);
+            reduction(
+                ui,
+                graph_side,
+                squeeze,
+                &Reduction {
+                    label: "Компрессор: сжатие",
+                    title: "сжатие",
+                    hint: "Сжатие: на сколько децибел компрессор сейчас делает тише",
+                },
+            );
         },
         |ui| {
             ui.horizontal(|ui| {
@@ -1998,13 +2256,340 @@ pub(crate) fn comp(
                 ),
             ];
             // уровни — в верхнем ряду, времена — в нижнем
-            dial_rows(ui, knob, &[&dials[..3], &dials[3..]]);
+            dial_rows(ui, knob, &[&dials[..3], &dials[3..]], 0.0);
             note(
                 ui,
                 "Сжимает громкое выше порога: ratio — во сколько раз, выход — вернуть громкость.",
             );
         },
     );
+}
+
+// ---------------------------------------------------------------- де-эссер
+
+/// Ручки де-эссера: частота, порог, ratio.
+const DEESSER: [&str; 3] = ["deesser.freq", "deesser.threshold", "deesser.ratio"];
+/// Экран де-эссера не ниже этого: тогда он помещается вместе с ручками и в узкой панели; в широкой,
+/// где тесно, ручки под ним мельче и ближе, а в низкой он стоит с ними в ряд, вровень с их высотой.
+const DIP_LEAST: f32 = 86.0;
+const DIP_LEAST_TIGHT: f32 = 80.0;
+const DIP_LEAST_LOW: f32 = 70.0;
+/// Ширина места под ручку де-эссера: в низкой панели и в остальных.
+const DEESSER_CELL_LOW: f32 = 66.0;
+const DEESSER_CELL: f32 = 80.0;
+/// Столько высоты узкая панель оставляет пояснению под ручками де-эссера, если экрану над ними
+/// хватает остального.
+const DEESSER_NOTE_ROOM: f32 = 72.0;
+/// Линии на экране де-эссера: на сколько тише стало в полосе, дБ.
+const DIP_GRID: [(f64, &str); 5] = [
+    (0.0, "0"),
+    (3.0, "−3"),
+    (6.0, "−6"),
+    (12.0, "−12"),
+    (f64::INFINITY, "−∞"),
+];
+
+/// Вкладка «Де-эссер»: экран с вырезом, который он делает на «с» и «ш», и метр ослабления, под ними
+/// выключатель, ручки и пояснение; в низкой панели всё это — в один ряд.
+fn deesser(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, live: &Live, wide: bool) {
+    let most = f64::from(REDUCTION_MOST_DB);
+    let cut = if units.on {
+        (live.deesser * most).clamp(0.0, most)
+    } else {
+        0.0
+    };
+    let meter = Reduction {
+        label: "Де-эссер: ослабление",
+        title: "тише на",
+        hint: "На сколько децибел де-эссер сейчас убавляет середину своей полосы. На самом Ui24R \
+               такого метра нет.",
+    };
+    let gap = 8.0;
+    let spacing = ui.spacing().item_spacing.y;
+    let room = ui.available_height();
+    let tight = wide && room < DIP_LEAST + spacing + gap + knob::height(DIAL_BIG);
+    let (dial, least, below) = if tight {
+        (DIAL, DIP_LEAST_TIGHT, 4.0)
+    } else {
+        (DIAL_BIG, DIP_LEAST, gap)
+    };
+    let row = knob::height(dial);
+    if tight && room < least + spacing + below + row {
+        // целое число точек: лишняя доля точки показала бы полосу прокрутки
+        let height = ui.available_height().floor().clamp(DIP_LEAST_LOW, 160.0);
+        let controls = POWER.x + gap + 3.0 * DEESSER_CELL_LOW;
+        let size = vec2(ui.available_width(), height);
+        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let width = ui.available_width() - METER_W - controls - 2.0 * gap;
+            dip(ui, knob, units, cut, vec2(width, height));
+            reduction(ui, height, cut, &meter);
+            deesser_dials(ui, knob, units, DIAL, DEESSER_CELL_LOW);
+        });
+        return;
+    }
+    let room = room - row - below - if tight { spacing } else { 2.0 * spacing };
+    let spare = if wide { 0.0 } else { DEESSER_NOTE_ROOM };
+    let height = if room - spare >= 150.0 { room - spare } else { room };
+    let height = height.floor().clamp(least, 460.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let width = ui.available_width() - METER_W - gap;
+        dip(ui, knob, units, cut, vec2(width, height));
+        reduction(ui, height, cut, &meter);
+    });
+    ui.add_space(below);
+    let words = "Убавляет полосу «с» и «ш», только пока они громче порога. Опускай порог, пока метр не \
+                 покажет 3–6 дБ на «с»: больше — и голос шепелявит.";
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let cell = ((ui.available_width() - POWER.x - gap) / 3.0).min(DEESSER_CELL);
+        deesser_dials(ui, knob, units, dial, cell);
+        if wide {
+            ui.add_space(gap);
+            note_beside(ui, words, row);
+        }
+    });
+    if !wide {
+        note(ui, words);
+    }
+}
+
+/// Пояснение справа от ряда ручек высотой `height`, посередине его высоты, если помещается.
+fn note_beside(ui: &mut Ui, text: &str, height: f32) {
+    let width = ui.available_width();
+    let (text, size) = note_text(ui, text);
+    if width < 160.0 || size.y > height {
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let at = Rect::from_center_size(rect.center(), vec2(width, size.y));
+    let column = egui::Layout::top_down(egui::Align::Min);
+    ui.new_child(egui::UiBuilder::new().max_rect(at).layout(column))
+        .label(text);
+}
+
+/// Выключатель де-эссера и его ручки в ряду.
+fn deesser_dials(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, diameter: f32, cell: f32) {
+    let on = units.on;
+    // выключатель — на высоте ручек
+    let (place, _) = ui.allocate_exact_size(vec2(POWER.x, knob::height(diameter)), Sense::hover());
+    let center = pos2(place.center().x, place.top() + knob::center(diameter));
+    if power_at(
+        ui,
+        Rect::from_center_size(center, POWER),
+        "Де-эссер: вкл/выкл",
+        on,
+    ) {
+        knob.set("deesser.enabled", if on { 0.0 } else { 1.0 }, true);
+    }
+    let texts = [
+        hz(units.hz),
+        format!("{} дБ", db_text(units.threshold)),
+        ratio(units.ratio),
+    ];
+    let words = [
+        (
+            "Де-эссер: частота",
+            "Частота: середина полосы, которую де-эссер убавляет. «С» режет слух обычно на 5–9 кГц, «ш» — \
+             ниже. Полоса широкая: стоит она на 6 кГц — тише станет и на 2 кГц.",
+        ),
+        (
+            "Де-эссер: порог",
+            "Порог: пока в полосе громче этого уровня, она становится тише. Ui24R срабатывает на 18 дБ \
+             выше, чем пишет: −45 дБ на ручке — это −27 дБ в полосе.",
+        ),
+        (
+            "Де-эссер: ratio",
+            "Ratio: самый глубокий вырез. 2:1 — не больше 6 дБ, 4:1 — 12 дБ, ∞:1 — сколько понадобится.",
+        ),
+    ];
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for (k, (label, hint)) in words.into_iter().enumerate() {
+        let mut d = Dial::new(label, DEESSER[k], &texts[k], hint, on);
+        d.reset = units.reset.map(|reset| reset[k]);
+        dial(ui, knob, diameter, cell, &d);
+    }
+}
+
+/// Поле экрана де-эссера: по ширине — частоты, те же, что у EQ, по высоте — сколько звука осталось
+/// в полосе. Верх поля (нуль) — весь, низ — ничего: ход ручки ratio лежит по высоте.
+fn dip_plot(screen: Rect) -> FreqPlot {
+    let zero = screen.top() + (screen.height() * 0.12).clamp(14.0, 24.0);
+    let half = screen.bottom() - 20.0 - zero;
+    FreqPlot {
+        area: Rect::from_min_max(
+            pos2(screen.left() + 14.0, zero - half),
+            pos2(screen.right() - 14.0, zero + half),
+        ),
+        low: EQ_LOW_HZ,
+        high: EQ_HIGH_HZ,
+        span: 1.0,
+    }
+}
+
+/// Место на поле экрана де-эссера, где в полосе осталась доля звука `left`.
+fn dip_share(left: f64) -> f64 {
+    left - 1.0
+}
+
+/// Экран де-эссера размером `size`: вырез, глубже которого он не убавляет (пунктир), вырез сейчас —
+/// `cut` дБ (жёлтый) — и ручка на самой глубокой точке. Её тянут вбок — частота, вверх и вниз —
+/// ratio; колесо — порог, двойной щелчок — всё как после сброса.
+fn dip(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, cut: f64, size: Vec2) {
+    let (screen, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, "График де-эссера"));
+    let plot = dip_plot(screen);
+    // какую долю ширины поля занимает ход ручки частоты: концы хода присылает программа
+    let run = plot.share(units.range[1]) - plot.share(units.range[0]);
+    // ручки, которые держат, увели от положений, которые знает программа: на столько же долей хода
+    // сдвинут вырез (как у EQ, [`eq_shown`])
+    let moved =
+        |ui: &Ui, knob: &Knobs, part: &str| knob.held(ui, part).map_or(0.0, |raw| raw - knob.raw(part));
+    let [freq, threshold, depth] = DEESSER;
+    let shown = |ui: &Ui, knob: &Knobs| {
+        let left = units.ratio.map_or(0.0, |ratio| 1.0 / ratio.max(1.0));
+        (
+            plot.hz_at(plot.share(units.hz) + moved(ui, knob, freq) * run),
+            (left + moved(ui, knob, depth)).clamp(0.0, 1.0),
+        )
+    };
+    let place = |(hz, left): (f64, f64)| pos2(plot.x(hz), plot.y(dip_share(left)));
+    let grab = Rect::from_center_size(place(shown(ui, knob)), Vec2::splat(2.0 * graph::HANDLE_GRAB));
+    let sense = if units.on {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let handle = ui.interact(grab, Id::unique("channel-deesser-handle"), sense);
+    let text = format!(
+        "{} · {} · до {} дБ",
+        hz(units.hz),
+        ratio(units.ratio),
+        units
+            .ratio
+            .map_or_else(|| "−∞".into(), |ratio| db_text(-20.0 * ratio.max(1.0).log10())),
+    );
+    handle.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::Slider, units.on, "Де-эссер на графике");
+        info.current_text_value = Some(text.clone());
+        info
+    });
+    if units.on {
+        // поле графика — только нижняя половина поля [`FreqPlot`]
+        let travel = vec2(run as f32 * plot.area.width(), plot.area.height() / 2.0);
+        let from = [knob.shown(ui, freq), knob.shown(ui, depth)];
+        if let (true, Some(reset)) = (handle.double_clicked(), units.reset) {
+            for (part, value) in DEESSER.into_iter().zip(reset) {
+                knob.turn(ui, part, value, true);
+            }
+        } else if let Some(([f, left], last)) = dragged(ui, &handle, from, travel) {
+            knob.lead(ui, freq, f, last);
+            knob.lead(ui, depth, left, last);
+        } else if knob.wheel && handle.hovered() {
+            let steps = wheel_steps(ui);
+            if steps != 0.0 {
+                let to = knob.shown(ui, threshold) + steps * knob::WHEEL_STEP;
+                knob.lead(ui, threshold, to, true);
+            }
+        }
+    }
+    if !ui.is_rect_visible(screen) {
+        return;
+    }
+    let hot = handle.hovered() || handle.dragged() || handle.is_pointer_button_down_on();
+    let (hz, left) = shown(ui, knob);
+    let now = f64::from(
+        ui.ctx()
+            .animate_value_with_time(response.id.with("cut"), cut as f32, GLIDE),
+    );
+    let painter = ui.painter_at(screen);
+    graph::screen(&painter, screen);
+    plot.freq_grid(&painter, screen);
+    dip_grid(&painter, screen, &plot);
+    let zero = plot.y(0.0);
+    // вырез — от края экрана до края, по точке на два пикселя; выше половины частоты дискретизации
+    // звука нет
+    let steps = (screen.width() / 2.0).max(2.0) as usize;
+    let curve = |left: f64| -> Vec<Pos2> {
+        let stage = notch(hz, units.q, left).map(|c| (c, 1));
+        let at = |k: usize| {
+            let x = screen.left() + screen.width() * k as f32 / steps as f32;
+            let octaves = f64::from((x - plot.area.left()) / plot.area.width());
+            let hz = plot.low * (plot.high / plot.low).powf(octaves);
+            let left = 10f64.powf(level(stage.as_slice(), hz.min(SR / 2.0)) / 20.0);
+            pos2(x, plot.y(dip_share(left)))
+        };
+        (0..=steps).map(at).collect()
+    };
+    let ink = if units.on {
+        theme::text_dim()
+    } else {
+        theme::text_faint()
+    };
+    let deepest = curve(left);
+    if units.on {
+        graph::fill(&painter, &deepest, zero, theme::accent(), 0.22, 0.05);
+    }
+    painter.extend(Shape::dashed_line(&deepest, Stroke::new(1.2, ink), 4.0, 3.0));
+    if now > 0.2 {
+        let points = curve(10f64.powf(-now / 20.0));
+        graph::fill(&painter, &points, zero, theme::warning(), 0.45, 0.12);
+        painter.add(Shape::line(points, Stroke::new(2.0, theme::warning())));
+    } else {
+        let color = if units.on {
+            theme::text()
+        } else {
+            theme::text_faint()
+        };
+        painter.hline(screen.x_range(), zero, Stroke::new(2.0, color));
+    }
+    let center = place((hz, left));
+    graph::handle(
+        &painter,
+        &Handle {
+            center,
+            color: theme::accent(),
+            mark: Mark::Text("DS"),
+            selected: false,
+            hot: hot && units.on,
+            active: units.on,
+        },
+    );
+    if hot {
+        graph::bubble(&painter, center, &text, screen);
+    }
+    response.on_hover_text(
+        "Пунктир — самый глубокий вырез при этом ratio, жёлтый — что де-эссер убирает сейчас. Ручку DS \
+         тяни вбок — частота, вверх и вниз — ratio, колесо над ней — порог. На самом Ui24R де-эссер \
+         открывается из EQ.",
+    );
+}
+
+/// Сетка экрана де-эссера по высоте: на сколько тише стало, дБ. В низком экране подписаны не все
+/// линии.
+fn dip_grid(painter: &egui::Painter, screen: Rect, plot: &FreqPlot) {
+    // «−3» и «−6» ближе всех: между ними пятая часть высоты
+    let dense = plot.area.height() / 2.0 < 60.0;
+    for (k, (db, label)) in DIP_GRID.into_iter().enumerate() {
+        let y = plot.y(dip_share(10f64.powf(-db / 20.0)));
+        let color = if db == 0.0 {
+            theme::text_faint().gamma_multiply(0.55)
+        } else {
+            theme::screen_grid()
+        };
+        painter.hline(screen.x_range(), y, Stroke::new(1.0, color));
+        if dense && k % 2 == 1 {
+            continue;
+        }
+        painter.text(
+            pos2(screen.left() + 5.0, y - 1.0),
+            Align2::LEFT_BOTTOM,
+            label,
+            FontId::proportional(10.0),
+            theme::text_faint(),
+        );
+    }
 }
 
 // ---------------------------------------------------------------- посылы
@@ -2014,7 +2599,7 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
     let list = units.sends.clone();
     let units = units.clone();
     if !wide {
-        send_rows(ui, knob, &list, live);
+        send_rows(ui, knob, &list, live, SEND_CARDS);
         ui.add_space(8.0);
         channel_knobs(ui, knob, &units);
         return;
@@ -2037,7 +2622,10 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
             .response
             .rect
         };
-        let first = column(ui, left, &mut |ui| send_rows(ui, knob, &list, live));
+        let first = column(ui, left, &mut |ui| {
+            let form = SendForm::of(ui, list.len());
+            send_rows(ui, knob, &list, live, form);
+        });
         column(ui, right, &mut |ui| channel_knobs(ui, knob, &units));
         first.right() + gap / 2.0
     });
@@ -2049,54 +2637,200 @@ fn sends(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits, live: &Live, wide: 
     );
 }
 
+/// Как стоят плашки посылов.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SendForm {
+    /// Посыл в одну строку, а не в две.
+    line: bool,
+    /// Поле плашки сверху и снизу и промежуток между плашками.
+    pad: i8,
+    gap: f32,
+    /// Есть ли место заголовку.
+    title: bool,
+}
+
+/// Посыл в две строки: имя и уровень, под ними фейдер и кнопки.
+const SEND_CARDS: SendForm = SendForm {
+    line: false,
+    pad: 8,
+    gap: 12.0,
+    title: true,
+};
+/// Поле плашки слева и справа.
+const SEND_SIDE: i8 = 12;
+/// В одну строку: поле плашки сверху и снизу — от и до — и промежуток между плашками.
+const SEND_LINE_PAD: [i8; 2] = [0, 5];
+const SEND_LINE_GAP: f32 = 3.0;
+/// В одной строке: место под уровень, самый короткий фейдер, самое короткое имя и зазор между ними.
+const SEND_LEVEL_W: f32 = 58.0;
+const SEND_FADER_LEAST: f32 = 80.0;
+const SEND_NAME_LEAST: f32 = 64.0;
+const SEND_SPACE: f32 = 8.0;
+/// Кнопки посыла «вкл», «после», «до» и промежуток между ними.
+const SEND_BUTTONS: [f32; 3] = [40.0, 56.0, 36.0];
+const SEND_BUTTON_GAP: f32 = 3.0;
+const SEND_BUTTONS_W: f32 = SEND_BUTTONS[0] + SEND_BUTTONS[1] + SEND_BUTTONS[2] + 2.0 * SEND_BUTTON_GAP;
+/// Всё, что стоит в строке рядом с именем, при самом коротком фейдере.
+const SEND_BESIDE_NAME: f32 = SEND_FADER_LEAST + SEND_LEVEL_W + SEND_BUTTONS_W + 3.0 * SEND_SPACE;
+/// Зазор под заголовком посылов и ручек канала.
+const SEND_TITLE_GAP: f32 = 4.0;
+
+impl SendForm {
+    /// Плашки для `count` посылов на месте, которое осталось в `ui`: в две строки, а не помещаются
+    /// все по высоте — в одну. Место под слова о закрытых возвратах считается всегда: появятся они,
+    /// пока фейдер под рукой, — плашки не сдвинутся.
+    fn of(ui: &Ui, count: usize) -> SendForm {
+        let spacing = ui.spacing().item_spacing.y;
+        let text = |font: FontId| {
+            let galley = ui.painter().layout_no_wrap("Ё".into(), font, Color32::WHITE);
+            galley.size().y + spacing
+        };
+        let (room, n) = (ui.available_height(), count.max(1) as f32);
+        let title = text(theme::strong(13.5)) + SEND_TITLE_GAP;
+        let shut = text(FontId::proportional(12.0));
+        let height = |inside: f32, pad: i8, gap: f32| n * (inside + 2.0 * f32::from(pad)) + (n - 1.0) * gap;
+        let inside = ui.spacing().interact_size.y + spacing + FADER_H + shut;
+        let cards = title + height(inside, SEND_CARDS.pad, SEND_CARDS.gap);
+        let least = SEND_NAME_LEAST + SEND_BESIDE_NAME + 2.0 * f32::from(SEND_SIDE);
+        if cards <= room || ui.available_width() < least {
+            return SEND_CARDS;
+        }
+        let [pad, most] = SEND_LINE_PAD;
+        let lines = height(FADER_H, pad, SEND_LINE_GAP) + shut;
+        let titled = title + lines <= room;
+        let spare = room - lines - if titled { title } else { 0.0 };
+        // лишнее — полям плашек, чтобы они не жались кверху
+        let more = (spare / (2.0 * n)).floor().clamp(0.0, f32::from(most - pad));
+        SendForm {
+            line: true,
+            pad: pad + more as i8,
+            gap: SEND_LINE_GAP,
+            title: titled,
+        }
+    }
+}
+
 /// Посылы канала на эффекты: у каждого имя эффекта, фейдер, уровень, «вкл» и «до или после
 /// фейдера».
-fn send_rows(ui: &mut Ui, knob: &mut Knobs, list: &[SendUnits], live: &Live) {
-    ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
-    ui.add_space(4.0);
+fn send_rows(ui: &mut Ui, knob: &mut Knobs, list: &[SendUnits], live: &Live, form: SendForm) {
+    if form.title {
+        ui.label(RichText::new("Посылы на эффекты").font(theme::strong(13.5)));
+        ui.add_space(SEND_TITLE_GAP);
+    }
     if list.is_empty() {
         ui.label(RichText::new("в этом уроке эффектов нет").color(theme::text_faint()));
+        return;
     }
-    for send in list {
+    let spacing = ui.spacing().item_spacing.y;
+    let name_w = send_names_width(ui, list, ui.available_width() - 2.0 * f32::from(SEND_SIDE));
+    for (k, send) in list.iter().enumerate() {
+        if k > 0 {
+            ui.add_space(form.gap - spacing);
+        }
         // посыл — плашкой того же цвета, что полоса его эффекта на пульте урока
         egui::Frame::new()
             .fill(theme::fx_panel())
             .corner_radius(theme::RADIUS)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(SEND_SIDE, form.pad))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                send_row(ui, knob, send, live);
+                if form.line {
+                    send_line(ui, knob, send, name_w);
+                } else {
+                    send_card(ui, knob, send, live);
+                }
             });
-        ui.add_space(6.0);
     }
-    if !list.is_empty() {
-        note(
-            ui,
-            "Посыл подмешивает канал в эффект. «После» — посыл идёт за фейдером канала, «до» — \
-             не зависит от него.",
-        );
+    if form.line {
+        shut_returns(ui, list, live);
+    }
+    if ui.available_height() >= SEND_TITLE_GAP {
+        ui.add_space(SEND_TITLE_GAP);
+    }
+    note(
+        ui,
+        "Посыл подмешивает канал в эффект. «После» — посыл идёт за фейдером канала, «до» — \
+         не зависит от него.",
+    );
+}
+
+/// Под плашками в одну строку — у каких открытых посылов закрыт возврат эффекта, одной строкой.
+fn shut_returns(ui: &mut Ui, list: &[SendUnits], live: &Live) {
+    let shut: Vec<String> = list
+        .iter()
+        .filter(|send| send_is_shut(send, live))
+        .map(|send| format!("FX{}", send.fx.max(1)))
+        .collect();
+    let words = match shut.len() {
+        0 => return,
+        1 => format!("Возврат {} на пульте закрыт: эффекта не слышно.", shut[0]),
+        _ => format!(
+            "Возвраты {} на пульте закрыты: эффектов не слышно.",
+            shut.join(", ")
+        ),
+    };
+    ui.add(egui::Label::new(RichText::new(words).color(theme::warning()).size(12.0)).truncate());
+}
+
+/// Имя эффекта посыла: «FX1 · Plate».
+fn send_name(send: &SendUnits) -> String {
+    let fx = send.fx.max(1);
+    if send.name.is_empty() {
+        format!("FX{fx}")
+    } else {
+        format!("FX{fx} · {}", send.name)
     }
 }
 
-/// Один посыл: имя эффекта и уровень, под ними фейдер и кнопки.
-fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
+/// Уровень посыла: «−12.5 дБ», «−∞».
+fn send_db(send: &SendUnits) -> String {
+    let db = |db| format!("{} дБ", db_text(db));
+    send.db.map_or_else(|| "−∞".to_string(), db)
+}
+
+/// Посыл открыт, а возврат эффекта на пульте закрыт: эффекта не слышно.
+fn send_is_shut(send: &SendUnits, live: &Live) -> bool {
+    let back = live.fx.iter().find(|strip| strip.index == send.fx.max(1));
+    send.on && send.db.is_some() && back.is_some_and(|strip| strip.mute || strip.fader < -90.0)
+}
+
+/// Сколько места в строке шириной `inside` взять именам эффектов: по самому длинному, но не больше,
+/// чем остаётся рядом с самым коротким фейдером.
+fn send_names_width(ui: &Ui, list: &[SendUnits], inside: f32) -> f32 {
+    let width = |send: &SendUnits| {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(send_name(send), theme::strong(12.5), Color32::WHITE);
+        galley.size().x.ceil() + 1.0
+    };
+    let widest = list.iter().map(width).fold(0.0, f32::max);
+    widest.min(inside - SEND_BESIDE_NAME).max(SEND_NAME_LEAST)
+}
+
+/// Имя эффекта и уровень посыла: слова одного размера; уровень выключенного посыла бледный.
+fn send_words(send: &SendUnits) -> (RichText, RichText) {
+    let color = if send.on {
+        theme::text()
+    } else {
+        theme::text_faint()
+    };
+    let font = theme::strong(12.5);
+    (
+        RichText::new(send_name(send)).font(font.clone()),
+        RichText::new(send_db(send)).font(font).color(color),
+    )
+}
+
+/// Посыл плашкой в две строки: имя эффекта и уровень, под ними фейдер и кнопки.
+fn send_card(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
     let fx = send.fx.max(1);
-    let part = |what: &str| format!("fx.{}.{what}", fx - 1);
-    let back = live.fx.iter().find(|strip| strip.index == fx);
-    let level = send
-        .db
-        .map_or_else(|| "−∞".to_string(), |db| format!("{} дБ", db_text(db)));
-    // имя эффекта и уровень посыла
+    let (name, level) = send_words(send);
     egui::containers::Sides::new().shrink_left().truncate().show(
         ui,
         |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let title = if send.name.is_empty() {
-                format!("FX{fx}")
-            } else {
-                format!("FX{fx} · {}", send.name)
-            };
-            ui.label(RichText::new(title).font(theme::strong(12.5)));
+            ui.label(name);
+            let back = live.fx.iter().find(|strip| strip.index == fx);
             if let Some(kind) = back.map(|strip| strip.kind.as_str()).filter(|k| !k.is_empty()) {
                 ui.add(
                     egui::Label::new(RichText::new(kind).color(theme::text_faint()).size(12.0)).truncate(),
@@ -2104,65 +2838,17 @@ fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
             }
         },
         |ui| {
-            ui.label(RichText::new(&level).font(theme::strong(12.5)).color(if send.on {
-                theme::text()
-            } else {
-                theme::text_faint()
-            }));
+            ui.label(level);
         },
     );
-    // фейдер посыла и его кнопки
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let buttons = 40.0 + 56.0 + 36.0 + 3.0 * 3.0 + 8.0;
-        let width = (ui.available_width() - buttons).max(80.0);
-        fader(
-            ui,
-            knob,
-            width,
-            &format!("FX{fx}: уровень"),
-            &part("value"),
-            &level,
-            theme::envelope(),
-            send.on,
-        );
-        ui.add_space(8.0);
-        if toggle_sized(
-            ui,
-            if send.on { "вкл" } else { "выкл" },
-            &format!("FX{fx}: вкл/выкл"),
-            send.on,
-            true,
-            vec2(40.0, 22.0),
-        ) {
-            knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
-        }
-        if toggle_sized(
-            ui,
-            "после",
-            &format!("FX{fx}: после фейдера"),
-            send.post,
-            true,
-            vec2(56.0, 22.0),
-        ) && !send.post
-        {
-            knob.set(&part("post"), 1.0, true);
-        }
-        if toggle_sized(
-            ui,
-            "до",
-            &format!("FX{fx}: до фейдера"),
-            !send.post,
-            true,
-            vec2(36.0, 22.0),
-        ) && send.post
-        {
-            knob.set(&part("post"), 0.0, true);
-        }
+        ui.spacing_mut().item_spacing.x = SEND_BUTTON_GAP;
+        let width = ui.available_width() - SEND_BUTTONS_W - SEND_SPACE - SEND_BUTTON_GAP;
+        send_fader(ui, knob, send, width.max(SEND_FADER_LEAST));
+        ui.add_space(SEND_SPACE);
+        send_buttons(ui, knob, send);
     });
-    // посыл открыт, а возврат эффекта на пульте закрыт — эффекта не слышно
-    let shut = back.is_some_and(|strip| strip.mute || strip.fader < -90.0);
-    if shut && send.on && send.db.is_some() {
+    if send_is_shut(send, live) {
         ui.label(
             RichText::new(format!(
                 "Возврат FX{fx} на пульте закрыт: посыл не слышно, пока не поднят его фейдер."
@@ -2173,10 +2859,71 @@ fn send_row(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, live: &Live) {
     }
 }
 
+/// Посыл в одну строку: имя эффекта (место под него — `name_w`), фейдер, уровень и кнопки.
+fn send_line(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, name_w: f32) {
+    let (name, level) = send_words(send);
+    let place = |ui: &mut Ui, width: f32, layout: egui::Layout, text: RichText| {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, FADER_H), Sense::hover());
+        ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout))
+            .add(egui::Label::new(text).truncate());
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SEND_SPACE;
+        place(ui, name_w, egui::Layout::left_to_right(egui::Align::Center), name);
+        let width = ui.available_width() - SEND_LEVEL_W - SEND_BUTTONS_W - 2.0 * SEND_SPACE;
+        send_fader(ui, knob, send, width.max(SEND_FADER_LEAST));
+        place(
+            ui,
+            SEND_LEVEL_W,
+            egui::Layout::right_to_left(egui::Align::Center),
+            level,
+        );
+        ui.spacing_mut().item_spacing.x = SEND_BUTTON_GAP;
+        send_buttons(ui, knob, send);
+    });
+}
+
+/// Фейдер посыла шириной `width`.
+fn send_fader(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits, width: f32) {
+    let fx = send.fx.max(1);
+    fader(
+        ui,
+        knob,
+        width,
+        &format!("FX{fx}: уровень"),
+        &format!("fx.{}.value", fx - 1),
+        &send_db(send),
+        theme::envelope(),
+        send.on,
+    );
+}
+
+/// Кнопки посыла: включён ли он, до фейдера канала или после.
+fn send_buttons(ui: &mut Ui, knob: &mut Knobs, send: &SendUnits) {
+    let fx = send.fx.max(1);
+    let [on, post, pre] = SEND_BUTTONS.map(|width| vec2(width, 22.0));
+    let mut button = |text: &str, what: &str, now: bool, size: Vec2| {
+        toggle_sized(ui, text, &format!("FX{fx}: {what}"), now, true, size)
+    };
+    let switched = button(if send.on { "вкл" } else { "выкл" }, "вкл/выкл", send.on, on);
+    let after = button("после", "после фейдера", send.post, post);
+    let before = button("до", "до фейдера", !send.post, pre);
+    let part = |what: &str| format!("fx.{}.{what}", fx - 1);
+    if switched {
+        knob.set(&part("mute"), if send.on { 1.0 } else { 0.0 }, true);
+    }
+    if after && !send.post {
+        knob.set(&part("post"), 1.0, true);
+    }
+    if before && send.post {
+        knob.set(&part("post"), 0.0, true);
+    }
+}
+
 /// Ручки самого канала на вкладке «Посылы»: панорама и фаза.
 fn channel_knobs(ui: &mut Ui, knob: &mut Knobs, units: &DetailUnits) {
     ui.label(RichText::new("Канал").font(theme::strong(13.5)));
-    ui.add_space(4.0);
+    ui.add_space(SEND_TITLE_GAP);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let text = pan_text(units.pan);
@@ -2324,6 +3071,14 @@ pub(crate) fn peak(hz: f64, q: f64, gain_db: f64) -> Option<Coef> {
     ]))
 }
 
+/// Вырез де-эссера: из звука вычли долю его полосы с серединой `hz` и добротностью `q`, и в середине
+/// осталась доля `left`. Это тот же «колокол», что у полосы EQ, только ширина задана полосой, какой
+/// бы глубины вырез ни был. `None` — осталось всё.
+fn notch(hz: f64, q: f64, left: f64) -> Option<Coef> {
+    let left = left.clamp(1e-4, 1.0);
+    peak(hz.max(20.0), q.max(0.05) / left.sqrt(), 20.0 * left.log10())
+}
+
 /// |H(e^jw)|² биквада.
 fn mag2(Coef([b0, b1, b2, a1, a2]): Coef, w: f64) -> f64 {
     let (cw, c2w, sw, s2w) = (w.cos(), (2.0 * w).cos(), w.sin(), (2.0 * w).sin());
@@ -2395,16 +3150,23 @@ pub fn response_points(eq: &EqUnits, points: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// Метки обработки на полосе пульта: что включено в канале.
-pub fn flags(hpf: f64, eq: bool, comp: bool, gate: bool) -> Vec<&'static str> {
-    [("HPF", hpf > 0.0), ("EQ", eq), ("COMP", comp), ("GATE", gate)]
-        .into_iter()
-        .filter(|(_, on)| *on)
-        .map(|(name, _)| name)
-        .collect()
+/// Метки обработки на полосе пульта: что включено в канале. Де-эссер (DS) — сразу за EQ: на Ui24R он
+/// открывается оттуда же.
+pub fn flags(hpf: f64, eq: bool, comp: bool, gate: bool, deesser: bool) -> Vec<&'static str> {
+    [
+        ("HPF", hpf > 0.0),
+        ("EQ", eq),
+        ("DS", deesser),
+        ("COMP", comp),
+        ("GATE", gate),
+    ]
+    .into_iter()
+    .filter(|(_, on)| *on)
+    .map(|(name, _)| name)
+    .collect()
 }
 
-/// Цвет метки COMP, когда компрессор сейчас сжимает.
+/// Цвет метки COMP, когда компрессор сейчас сжимает, и DS, когда убавляет де-эссер.
 pub fn squeezing() -> Color32 {
     theme::warning()
 }
@@ -2476,6 +3238,35 @@ mod tests {
     }
 
     #[test]
+    fn the_deesser_cuts_a_wide_band() {
+        let (hz, q) = (9500.0, 0.15);
+        let at = |left: f64, f: f64| level(&[(notch(hz, q, left).unwrap(), 1)], f);
+        for left in [0.9, 0.5, 0.25] {
+            assert!((at(left, hz) - 20.0 * left.log10()).abs() < 1e-6, "{left}");
+        }
+        // так полосу убавляет настоящий пульт: и вдвое, и впятеро ниже середины ещё заметно
+        for (f, db) in [(3000.0, -4.4), (2000.0, -3.2), (1000.0, -1.3), (500.0, -0.4)] {
+            assert!((at(0.5, f) - db).abs() < 0.06, "{f} Гц: {}", at(0.5, f));
+        }
+        // звук минус доля его полосы: ширина полосы от глубины не зависит
+        let w = 2.0 * PI * hz / SR;
+        let alpha = w * (2.0 * PI - w) / (q * (4.0 * PI - w));
+        for left in [0.75, 0.1] {
+            let n = 1.0 / (1.0 + alpha);
+            let (b1, a2) = (-2.0 * w.cos() * n, (1.0 - alpha) * n);
+            let want = Coef([(1.0 + alpha * left) * n, b1, (1.0 - alpha * left) * n, b1, a2]);
+            for f in [300.0, 4000.0, 15_000.0] {
+                assert!(
+                    (at(left, f) - level(&[(want, 1)], f)).abs() < 1e-6,
+                    "{left}: {f} Гц"
+                );
+            }
+        }
+        assert!(notch(hz, q, 1.0).is_none(), "ratio 1:1 — выреза нет");
+        assert!(at(0.0, hz) < -60.0, "∞:1 — в середине ничего не осталось");
+    }
+
+    #[test]
     fn the_compressor_curve_and_its_way_back() {
         // жёсткое колено: ниже порога не трогает, выше — по ratio
         assert_eq!(comp_gain(-30.0, -18.0, Some(4.0), 0.0), 0.0);
@@ -2530,14 +3321,27 @@ mod tests {
 
     #[test]
     fn knobs_grow_with_the_room() {
+        let size = |lines, cell, room| dial_size(lines, cell, room, 10.0, 0.0);
         // просторно — ручки крупные, и пояснению под ними остаётся место
-        assert_eq!(dial_size(2, 140.0, 300.0), 64.0);
+        assert_eq!(size(2, 140.0, 300.0), 64.0);
         // место под ручку поуже — ручка по нему
-        assert_eq!(dial_size(2, 100.0, 300.0), 56.0);
+        assert_eq!(size(2, 100.0, 300.0), 56.0);
         // тесно по высоте — мельче, до самой мелкой
-        assert_eq!(dial_size(2, 140.0, 190.0), 48.0);
-        assert_eq!(dial_size(2, 140.0, 150.0), DIAL_SMALL);
-        assert_eq!(dial_size(1, 80.0, 400.0), DIAL_SMALL);
+        assert_eq!(size(2, 140.0, 190.0), 48.0);
+        assert_eq!(size(2, 140.0, 150.0), DIAL_SMALL);
+        assert_eq!(size(1, 80.0, 400.0), DIAL_SMALL);
+        // впритык: под последним рядом промежутка нет
+        assert_eq!(size(2, 140.0, 2.0 * knob::height(48.0) + 10.0), 48.0);
+    }
+
+    #[test]
+    fn knobs_leave_room_for_what_is_under_them() {
+        // те же ручки, а под ними ряды темпа дилея: ручки мельче на столько, чтобы и они поместились
+        assert_eq!(dial_size(1, 140.0, 200.0, 10.0, 0.0), 64.0);
+        assert_eq!(dial_size(1, 140.0, 200.0, 10.0, 64.0), 48.0);
+        let snug = knob::height(48.0) + 10.0 + 64.0;
+        assert_eq!(dial_size(1, 140.0, snug, 10.0, 64.0), 48.0);
+        assert_eq!(dial_size(1, 140.0, snug - 1.0, 10.0, 64.0), DIAL_SMALL);
     }
 
     #[test]
@@ -2554,7 +3358,8 @@ mod tests {
         assert_eq!(pan_text(0.0), "центр");
         assert_eq!(pan_text(-50.0), "L 50");
         assert_eq!(pan_text(30.0), "R 30");
-        assert_eq!(flags(80.0, true, false, true), ["HPF", "EQ", "GATE"]);
-        assert!(flags(0.0, false, false, false).is_empty());
+        assert_eq!(flags(80.0, true, false, true, false), ["HPF", "EQ", "GATE"]);
+        assert_eq!(flags(0.0, false, true, false, true), ["DS", "COMP"]);
+        assert!(flags(0.0, false, false, false, false).is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! Обработка входного канала: преамп → HPF и LPF → гейт → компрессор → 4 полосы EQ.
+//! Обработка входного канала: преамп → HPF и LPF → гейт → компрессор → 4 полосы EQ → де-эссер.
 //!
 //! Порядок и поведение — как у канала настоящего Ui24R (замер 22.12.2026):
 //!
@@ -6,15 +6,17 @@
 //!   касается только полос, HPF и LPF работают всегда;
 //! - формы фильтров — те, что рисует интерфейс пульта (`designHP`, `designLP`, `designPeak`);
 //! - компрессор — [`crate::comp`]: пик по блокам в 4 отсчёта и кривая в линейной шкале;
+//! - де-эссер — [`crate::deess`]: последний перед фейдером, слышит звук уже после полос EQ. Обход
+//!   EQ его не касается, у него своя кнопка;
 //! - гейт открывает каждый отсчёт выше порога; удержание и спад — у огибающей, а атака сглаживает
 //!   и открытие, и закрытие. Глубина 0 — полная тишина.
 //!
 //! Своё, не как у пульта, — ходы ручек и кнопок без щелчков:
 //!
-//! - гейн, частоты, добротности и усиления полос, пороги, отношение, входное и выходное усиление
+//! - гейн, частоты, добротности и усиления полос, пороги, отношения, входное и выходное усиление
 //!   компрессора идут двумя ступенями сглаживания по 5 мс на каждом отсчёте, без ступенек;
 //! - кнопки включаются и выключаются за 20 мс по S-образной кривой: обход EQ, HPF и LPF, гейт,
-//!   компрессор, переворот фазы (гейн проходит через ноль);
+//!   компрессор, де-эссер, переворот фазы (гейн проходит через ноль);
 //! - фильтры посчитаны как SVF (Simper, «trapezoidal integrated SVF»): передаточная функция та
 //!   же, что у биквада с формулами Ui24R, но коэффициенты можно менять на каждом отсчёте.
 //!
@@ -25,6 +27,7 @@
 //! управляющем потоке ([`StripParams::settings`]); звуковой поток только идёт к целям.
 
 use crate::comp::{follow, pace, squeeze_db, Law, BLOCK};
+use crate::deess::{DeessSettings, Deesser};
 use crate::QUANTUM;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_10, PI};
@@ -89,7 +92,7 @@ pub fn biquad_lp(sr: f64, hz: f64, q: f64) -> Option<Coefs> {
 }
 
 /// Ширина полосы в `designPeak`: своя формула через q (это α у формул RBJ).
-fn peak_alpha(w: f64, q: f64) -> f64 {
+pub(crate) fn peak_alpha(w: f64, q: f64) -> f64 {
     w * (2.0 * PI - w) / (q * (4.0 * PI - w))
 }
 
@@ -123,7 +126,7 @@ pub struct Svf {
 }
 
 /// Частота, выше которой у SVF кончается запас: чуть ниже Найквиста.
-fn below_nyquist(sr: f64, hz: f64) -> f64 {
+pub(crate) fn below_nyquist(sr: f64, hz: f64) -> f64 {
     hz.min(0.49 * sr)
 }
 
@@ -626,6 +629,15 @@ pub struct StripUpdate {
     pub comp_in_gain_db: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comp_soft_knee: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deess_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deess_hz: Option<f64>,
+    /// Уровень звука в полосе де-эссера, дБFS, с которого он работает.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deess_thresh_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deess_ratio: Option<f64>,
 }
 
 /// Все настройки канала в единицах. По умолчанию — как у только что созданного
@@ -657,6 +669,10 @@ pub struct StripParams {
     pub comp_out_gain_db: f64,
     pub comp_in_gain_db: f64,
     pub comp_soft_knee: bool,
+    pub deess_on: bool,
+    pub deess_hz: f64,
+    pub deess_thresh_db: f64,
+    pub deess_ratio: f64,
 }
 
 impl Default for StripParams {
@@ -684,6 +700,10 @@ impl Default for StripParams {
             comp_out_gain_db: 0.0,
             comp_in_gain_db: 0.0,
             comp_soft_knee: false,
+            deess_on: false,
+            deess_hz: 9500.0,
+            deess_thresh_db: 0.0,
+            deess_ratio: 1.0,
         }
     }
 }
@@ -742,6 +762,12 @@ impl StripParams {
         if let Some(v) = u.comp_soft_knee {
             self.comp_soft_knee = v;
         }
+        if let Some(v) = u.deess_on {
+            self.deess_on = v;
+        }
+        take(&mut self.deess_hz, u.deess_hz);
+        take(&mut self.deess_thresh_db, u.deess_thresh_db);
+        take(&mut self.deess_ratio, u.deess_ratio);
         *self != before
     }
 
@@ -792,6 +818,13 @@ impl StripParams {
             comp_out: db_to_lin(self.comp_out_gain_db),
             comp_soft: if self.comp_soft_knee { 1.0 } else { 0.0 },
             comp_in: db_to_lin(self.comp_in_gain_db),
+            deess: DeessSettings::new(
+                sr,
+                self.deess_on,
+                self.deess_hz,
+                self.deess_thresh_db,
+                self.deess_ratio,
+            ),
         }
     }
 }
@@ -823,6 +856,7 @@ pub struct StripSettings {
     comp_out: f64,
     comp_soft: f64,
     comp_in: f64,
+    deess: DeessSettings,
 }
 
 /// Показания метров канала за последнее окно (около 50 мс), как сообщение `ChannelProcessor`.
@@ -840,6 +874,8 @@ pub struct StripMeter {
     pub gr: f64,
     /// 1 — гейт закрывался за окно.
     pub gate: f64,
+    /// На сколько де-эссер приглушал середину своей полосы, наибольшее за окно, дБ (≥ 0).
+    pub deess: f64,
 }
 
 impl Default for StripMeter {
@@ -851,6 +887,7 @@ impl Default for StripMeter {
             dout: -200.0,
             gr: 0.0,
             gate: 0.0,
+            deess: 0.0,
         }
     }
 }
@@ -1118,6 +1155,8 @@ pub struct Strip {
     eq_on: Switch,
     gate: Gate,
     comp: Comp,
+    /// Де-эссер: после полос EQ.
+    deess: Deesser,
     meter_every: i64,
     meter_left: i64,
     pk_pre: f64,
@@ -1126,6 +1165,7 @@ pub struct Strip {
     pk_dout: f64,
     gr_max: f64,
     gate_was_closed: bool,
+    deess_max: f64,
     meter: StripMeter,
 }
 
@@ -1142,6 +1182,7 @@ impl Strip {
             eq_on: Switch::new(s.eq_on, sr),
             gate: Gate::new(sr),
             comp: Comp::new(sr),
+            deess: Deesser::new(sr),
             meter_every,
             meter_left: meter_every,
             pk_pre: 0.0,
@@ -1150,6 +1191,7 @@ impl Strip {
             pk_dout: 0.0,
             gr_max: 0.0,
             gate_was_closed: false,
+            deess_max: 0.0,
             meter: StripMeter::default(),
         };
         strip.configure(&s);
@@ -1176,6 +1218,7 @@ impl Strip {
         }
         self.gate.set(s, snap);
         self.comp.set(s, snap);
+        self.deess.set(&s.deess, snap);
     }
 
     /// Звука нет: всё сразу на свои места, ходить плавно некому.
@@ -1188,6 +1231,7 @@ impl Strip {
         let s = self.s;
         self.gate.set(&s, true);
         self.comp.snap(&s);
+        self.deess.set(&s.deess, true);
         self.fresh = true;
     }
 
@@ -1260,6 +1304,10 @@ impl Strip {
                 }
             }
         }
+        let deess = self.deess.run(x);
+        if s.deess.on && deess > self.deess_max {
+            self.deess_max = deess;
+        }
         self.pk_post = peak_of(x, self.pk_post);
         let mut any = false;
         for (y, &v) in out.iter_mut().zip(x.iter()) {
@@ -1290,6 +1338,7 @@ impl Strip {
             } else {
                 0.0
             },
+            deess: self.deess_max,
         };
         self.pk_pre = 0.0;
         self.pk_post = 0.0;
@@ -1297,6 +1346,7 @@ impl Strip {
         self.pk_dout = 0.0;
         self.gr_max = 0.0;
         self.gate_was_closed = false;
+        self.deess_max = 0.0;
     }
 }
 
@@ -1692,6 +1742,53 @@ mod tests {
     }
 
     #[test]
+    fn deesser_works_after_the_bands_and_has_its_own_button() {
+        // запись настоящего Ui24R: тон 6 кГц −30 дБFS, полоса поднимает его на 12 дБ, де-эссер
+        // (∞:1, порог −45 на пульте) убирает из них 6,6
+        let u = StripUpdate {
+            bands: Some(vec![Some(Band {
+                hz: 6000.0,
+                q: 1.0,
+                gain_db: 12.0,
+            })]),
+            deess_on: Some(true),
+            deess_hz: Some(9500.0),
+            deess_thresh_db: Some(-26.94),
+            deess_ratio: Some(1e6),
+            ..Default::default()
+        };
+        let amp = 10f64.powf(-30.0 / 20.0);
+        let tone = sine(6000.0, amp, 24_000);
+        let rms = |x: &[f32]| {
+            10.0 * x[12_000..]
+                .iter()
+                .map(|&v| v as f64 * v as f64)
+                .sum::<f64>()
+                .log10()
+        };
+        let (mut p, mut strip) = with(u);
+        let up = rms(&run(&mut strip, &tone)) - rms(&tone);
+        assert!((up - 5.43).abs() < 0.2, "{up}");
+        assert!((5.0..12.0).contains(&strip.meter().deess), "{:?}", strip.meter());
+        assert_eq!(strip.meter().gr, 0.0, "компрессор тут ни при чём");
+        // обход EQ: тон снова тише порога, и де-эссер его не трогает
+        p.eq_bypass = true;
+        let mut strip = Strip::new(SR);
+        strip.configure(&p.settings(SR));
+        assert_eq!(run(&mut strip, &tone), tone);
+        assert_eq!(strip.meter().deess, 0.0);
+        // а громкий тон приглушает и при обходе EQ
+        let loud = sine(6000.0, 0.5, 24_000);
+        let down = rms(&run(&mut strip, &loud)) - rms(&loud);
+        assert!(down < -10.0, "{down}");
+        // без звука его кнопка действует сразу
+        p.deess_on = false;
+        strip.process(None, &mut [0.0; 128]);
+        strip.configure(&p.settings(SR));
+        assert_eq!(run(&mut strip, &loud), loud);
+    }
+
+    #[test]
     fn eq_bypass_leaves_the_cuts_working() {
         let (_, mut strip) = with(StripUpdate {
             hpf_hz: Some(200.0),
@@ -1798,6 +1895,24 @@ mod tests {
             },
         );
         assert!(hpf < -80.0, "HPF: {hpf} дБ");
+        // де-эссер с самым низким порогом слышит и бас: кнопка и ручки на нём
+        let deess = |on: bool, hz: f64, ratio: f64| StripUpdate {
+            deess_on: Some(on),
+            deess_hz: Some(hz),
+            deess_thresh_db: Some(-72.0),
+            deess_ratio: Some(ratio),
+            ..Default::default()
+        };
+        let from = || deess(true, 2000.0, 1e6);
+        for (what, first, then) in [
+            ("включили", deess(false, 2000.0, 1e6), from()),
+            ("выключили", from(), deess(false, 2000.0, 1e6)),
+            ("частота", from(), deess(true, 4000.0, 1e6)),
+            ("отношение", from(), deess(true, 2000.0, 1.5)),
+        ] {
+            let v = click(100.0, first, then);
+            assert!(v < -80.0, "де-эссер, {what}: {v} дБ");
+        }
     }
 
     #[test]

@@ -8,7 +8,8 @@
 //! программа): окно двигает положение ручки пульта 0…1, а число в децибелах считает программа.
 
 use crate::channel::{
-    self, hz, level, peak, power, wheel_steps, Dial, Head, Knobs, Live, Open, Stage, EQ_HIGH_HZ, EQ_LOW_HZ,
+    self, hz, level, peak, power, wheel_steps, Dial, Head, Heading, Knobs, Live, Need, Open, Stage,
+    EQ_HIGH_HZ, EQ_LOW_HZ,
 };
 use crate::mirror::{db_text, Knob};
 use crate::model::{CompUnits, GeqSide, MasterComp, MasterDetail, MasterEq};
@@ -52,8 +53,22 @@ const DIAL_W: f32 = 70.0;
 const SIDE_COLUMN: f32 = 480.0;
 /// Зазор между экраном EQ и столбиком ручек.
 const COLUMN_GAP: f32 = 10.0;
+/// Экран EQ рядом с ручками не ниже этого. Столбику у низкого экрана тесно: HPF и LPF встают в ряд,
+/// и место под каждую — такой ширины.
+const SCREEN_LEAST: f32 = 70.0;
+const DIAL_W_LOW: f32 = 60.0;
 /// Высота тонкого ряда под экраном, пока его не намерили.
 const ROW_H: f32 = 26.0;
+
+/// Ширина ряда «стороны», когда они врозь.
+const SIDES_W: f32 = 222.0;
+
+/// В обычной шапке у мастера помещается компрессор с рядом «стороны» над ним и ручками в два ряда,
+/// в плотной «стороны» стоят рядом с заголовком, а ручки — в один ряд.
+const NEED: Need = Need {
+    roomy: 310.0,
+    tight: 194.0,
+};
 
 /// Нарисовать панель мастера: шапку с вкладками EQ и Компрессор и саму вкладку.
 pub(crate) fn show(
@@ -65,15 +80,23 @@ pub(crate) fn show(
 ) {
     let tabs = [(Tab::Eq, "EQ"), (Tab::Comp, "Компрессор")];
     let mut tab = Tab::default();
-    let Head { wide, low } = channel::head(ui, "Мастер", "master-tab", &tabs, &mut tab, open, knobs);
+    let title = "Мастер";
+    let heading = Heading {
+        title,
+        short: title,
+        id: "master-tab",
+        need: NEED.with_comp(ui.available_width()),
+        row: SIDES_W,
+    };
+    let Head { wide, low, beside } = channel::head(ui, &heading, &tabs, &mut tab, open, knobs);
     let Some(detail) = detail else {
         channel::waiting(ui, "панель мастера");
         return;
     };
     let mut knob = Knobs::new(&detail.raw, &detail.limits, "m.".into(), knobs, open.fits);
     match tab {
-        Tab::Eq => geq(ui, &mut knob, &detail.units.eq, low),
-        Tab::Comp => comp(ui, &mut knob, &detail.units.comp, live, wide, low),
+        Tab::Eq => geq(ui, &mut knob, &detail.units.eq),
+        Tab::Comp => comp(ui, &mut knob, &detail.units.comp, live, wide, low, beside),
     }
 }
 
@@ -118,9 +141,9 @@ fn sides(ui: &mut Ui, knob: &mut Knobs, what: &str, linked_part: &str, linked: b
 // ---------------------------------------------------------------- графический EQ
 
 /// Вкладка EQ: экран с полосами-столбиками и кривой; на широкой панели справа от экрана —
-/// HPF и LPF столбиком, под экраном — выключатель, стороны и «Все полосы в 0». На узкой ручки
-/// встают под экран.
-fn geq(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, low: bool) {
+/// HPF и LPF столбиком (у низкого экрана — в ряд), под экраном — выключатель, стороны и «Все
+/// полосы в 0». На узкой ручки встают под экран.
+fn geq(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq) {
     let mut side: usize = ui.data(|d| d.get_temp(side_id())).unwrap_or(0).min(1);
     let shown = if eq.linked { 0 } else { side };
     let units = eq.sides.get(shown).cloned().unwrap_or_default();
@@ -130,18 +153,25 @@ fn geq(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, low: bool) {
     let column = width >= SIDE_COLUMN;
     // под экраном — ряд или два: их высота намерена в прошлом кадре, экрану — остальное
     let rows_id = Id::unique("master-eq-rows");
-    let gap = 8.0 + 2.0 * ui.spacing().item_spacing.y;
+    let spacing = ui.spacing().item_spacing.y;
     let first = if column { ROW_H } else { ROW_H + knob::height(DIAL) };
-    let below = ui.data(|d| d.get_temp::<f32>(rows_id)).unwrap_or(first) + gap;
-    let dials = 2.0 * knob::height(DIAL) + ui.spacing().item_spacing.y;
-    let least = match (column, low) {
-        (true, _) => dials,
-        (false, true) => 90.0,
-        (false, false) => 120.0,
+    let below = ui.data(|d| d.get_temp::<f32>(rows_id)).unwrap_or(first) + 8.0 + spacing;
+    // под рядом — ещё промежуток, пока высоты хватает
+    let dials = 2.0 * knob::height(DIAL) + spacing;
+    let room = ui.available_height() - below;
+    let room = if room - spacing >= dials {
+        room - spacing
+    } else {
+        room
     };
-    let height = (ui.available_height() - below).clamp(least, 440.0);
+    let least = if column { SCREEN_LEAST } else { 120.0 };
+    let height = room.floor().clamp(least, 440.0);
     let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let place = if column {
+    // ручки столбиком не помещаются — встанут в ряд
+    let abreast = column && height < dials;
+    let place = if abreast {
+        row.with_max_x(row.right() - 2.0 * DIAL_W_LOW - COLUMN_GAP)
+    } else if column {
         row.with_max_x(row.right() - DIAL_W - COLUMN_GAP)
     } else {
         row
@@ -164,7 +194,17 @@ fn geq(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, low: bool) {
         &parts,
         hot,
     );
-    if column {
+    if abreast {
+        let top = row.center().y - knob::height(DIAL) / 2.0;
+        let rect = Rect::from_min_max(pos2(place.right() + COLUMN_GAP, top), row.max);
+        let mut beside = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::left_to_right(Align::Min)),
+        );
+        beside.spacing_mut().item_spacing.x = 0.0;
+        filters(&mut beside, knob, eq, &units, shown, DIAL, DIAL_W_LOW);
+    } else if column {
         // столбик ручек — посередине высоты экрана, с зазором по росту экрана; у высокого
         // экрана ручки крупнее
         let words = knob::height(0.0);
@@ -179,7 +219,7 @@ fn geq(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, low: bool) {
                 .layout(Layout::top_down(Align::Center)),
         );
         col.spacing_mut().item_spacing.y = gap;
-        filters(&mut col, knob, eq, &units, shown, diameter);
+        filters(&mut col, knob, eq, &units, shown, diameter, DIAL_W);
     }
     ui.add_space(8.0);
     let rows = ui
@@ -425,9 +465,17 @@ fn screen(
     }
 }
 
-/// Ручки HPF и LPF стороны на экране диаметром `diameter`: столбиком справа от экрана или рядом
-/// под ним — как стоит `ui`.
-fn filters(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, units: &GeqSide, shown: usize, diameter: f32) {
+/// Ручки HPF и LPF стороны на экране диаметром `diameter`, место под каждую шириной `width`:
+/// столбиком или рядом справа от экрана или рядом под ним — как стоит `ui`.
+fn filters(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    eq: &MasterEq,
+    units: &GeqSide,
+    shown: usize,
+    diameter: f32,
+    width: f32,
+) {
     let who = if eq.linked {
         "EQ мастера".to_string()
     } else {
@@ -447,7 +495,7 @@ fn filters(ui: &mut Ui, knob: &mut Knobs, eq: &MasterEq, units: &GeqSide, shown:
     ];
     for k in 0..2 {
         let dial = Dial::new(&labels[k], &parts[k], &texts[k], hints[k], true);
-        channel::dial(ui, knob, diameter, DIAL_W, &dial);
+        channel::dial(ui, knob, diameter, width, &dial);
     }
 }
 
@@ -489,7 +537,7 @@ fn controls(
     if !column {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            filters(ui, knob, eq, units, shown, DIAL);
+            filters(ui, knob, eq, units, shown, DIAL, DIAL_W);
             ui.add_space(4.0);
             flat(ui, knob);
         });
@@ -523,20 +571,28 @@ fn filter_text(hz: f64) -> String {
 
 // ---------------------------------------------------------------- компрессор
 
-/// Вкладка «Компрессор»: стороны, а под ними — компрессор стороны, как у канала.
-fn comp(ui: &mut Ui, knob: &mut Knobs, comp: &MasterComp, live: &Live, wide: bool, low: bool) {
+/// Вкладка «Компрессор»: стороны (на месте `beside` рядом с заголовком, если шапка плотная), а под
+/// ними — компрессор стороны, как у канала.
+fn comp(
+    ui: &mut Ui,
+    knob: &mut Knobs,
+    comp: &MasterComp,
+    live: &Live,
+    wide: bool,
+    low: bool,
+    beside: Option<Rect>,
+) {
     let mut side: usize = ui.data(|d| d.get_temp(side_id())).unwrap_or(0).min(1);
-    ui.horizontal(|ui| {
-        sides(
-            ui,
-            knob,
-            "Компрессор мастера",
-            "dyn.linked",
-            comp.linked,
-            &mut side,
-        )
-    });
-    ui.add_space(6.0);
+    let mut sides = |ui: &mut Ui| {
+        let what = "Компрессор мастера";
+        sides(ui, knob, what, "dyn.linked", comp.linked, &mut side);
+    };
+    if let Some(place) = beside {
+        sides(&mut channel::row_beside(ui, place));
+    } else {
+        ui.horizontal(sides);
+        ui.add_space(6.0);
+    }
     let shown = if comp.linked { 0 } else { side };
     let units: CompUnits = comp.sides.get(shown).cloned().unwrap_or_default();
     let units = CompUnits { on: comp.on, ..units };

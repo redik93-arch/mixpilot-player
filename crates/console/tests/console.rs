@@ -380,11 +380,49 @@ fn meters_in_engine_format() {
     assert_eq!(c[1], -12.0);
     assert_eq!(c[2], -12.0, "после фейдера 0 дБ");
     assert_eq!(&c[3..5], &[0.0, 0.0]);
-    assert_eq!(m.inputs[0], [-200.0, -200.0, -200.0, 0.0, 0.0, -200.0, -200.0]);
+    assert_eq!(
+        m.inputs[0],
+        [-200.0, -200.0, -200.0, 0.0, 0.0, -200.0, -200.0, 0.0]
+    );
     // канал в центре идёт в обе стороны как есть
     assert_eq!(m.master[0], -12.0);
     assert_eq!(m.master[2], -12.0);
     assert_eq!(m.fx[0], [-200.0; 4]);
+}
+
+#[test]
+fn deesser_works_on_its_channel_and_shows_on_the_meter() {
+    let (mut console, mut control) = new_console(SR);
+    mute_fx_returns(&mut control);
+    open(&mut control, 0);
+    open(&mut control, 1);
+    let hiss = |_: usize, i: usize| 0.5 * (std::f32::consts::TAU * 6000.0 * i as f32 / SR as f32).sin();
+    run(&mut console, SETTLE, &[1], hiss);
+    let loud = control.meters().inputs[1];
+    assert_eq!((loud[1], loud[7]), (-6.0, 0.0), "выключен — провод");
+    control
+        .apply(&Change {
+            strip: Some(StripUpdate {
+                deess_on: Some(true),
+                deess_hz: Some(9500.0),
+                deess_thresh_db: Some(-26.94),
+                deess_ratio: Some(2.5),
+                ..Default::default()
+            }),
+            ..ch(1)
+        })
+        .unwrap();
+    run(&mut console, SETTLE, &[1], hiss);
+    let m = control.meters();
+    // у настоящего Ui24R такой тон становится тише на 6,3 дБ, а середина полосы — на 6,6
+    assert_eq!(m.inputs[1][0], -6.0);
+    assert!((m.inputs[1][1] + 12.3).abs() < 0.11, "{:?}", m.inputs[1]);
+    assert!((m.inputs[1][7] - 0.33).abs() < 0.011, "{:?}", m.inputs[1]);
+    assert_eq!(m.inputs[0][7], 0.0);
+    // новая карта — новый звуковой пульт с тем же де-эссером
+    let mut console = control.rebuild(SR);
+    run(&mut console, SETTLE, &[1], hiss);
+    assert!((control.meters().inputs[1][1] + 12.3).abs() < 0.11);
 }
 
 #[test]
@@ -475,6 +513,21 @@ fn changes_come_as_json() {
             .unwrap();
     assert_eq!(c.ch, Some(3));
     assert_eq!(c.strip.unwrap().hpf_hz, Some(80.0));
+    // де-эссер канала (0.1.0-beta.9)
+    let c: Change = serde_json::from_str(
+        r#"{"ch":3,"strip":{"deessOn":true,"deessHz":6300,"deessThreshDb":-26.9,"deessRatio":2.5}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        c.strip,
+        Some(StripUpdate {
+            deess_on: Some(true),
+            deess_hz: Some(6300.0),
+            deess_thresh_db: Some(-26.9),
+            deess_ratio: Some(2.5),
+            ..Default::default()
+        })
+    );
     let c: Change = serde_json::from_str(
         r#"{"fx":1,"effect":{"kind":"reverb","seconds":1.6,"damp":0.6,"predelay":0.008,"dense":true}}"#,
     )
