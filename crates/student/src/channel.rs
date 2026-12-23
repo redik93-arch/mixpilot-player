@@ -19,11 +19,12 @@ use crate::model::{
 };
 use crate::steps;
 use egui::{
-    pos2, vec2, Align2, Color32, Event, FontId, Id, MouseWheelSource, MouseWheelUnit, Pos2, Rect, Response,
-    RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+    pos2, vec2, Align2, Color32, FontId, Id, Pos2, Rect, Response, RichText, Role, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use mixpilot_ui::graph::{self, FreqPlot, Handle, LevelPlot, Mark};
-use mixpilot_ui::{knob, theme};
+use mixpilot_ui::knob::{self, wheel_steps};
+use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, SQRT_2};
@@ -600,28 +601,6 @@ fn hold(ui: &Ui, id: Id, value: f64, seconds: f64) {
     ui.data_mut(|d| d.insert_temp(id, (value, until)));
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
-}
-
-/// Сколько шагов прошло колесо мыши в этом кадре: от себя — плюс. Инерция трекпада Mac, когда пальцы
-/// уже подняли, ручку не крутит.
-pub(crate) fn wheel_steps(ui: &Ui) -> f64 {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .map(|event| match event {
-                Event::MouseWheel {
-                    source: MouseWheelSource::Momentum,
-                    ..
-                } => 0.0,
-                Event::MouseWheel { unit, delta, .. } => match unit {
-                    MouseWheelUnit::Point => f64::from(delta.y) / 40.0,
-                    MouseWheelUnit::Line => f64::from(delta.y),
-                    MouseWheelUnit::Page => f64::from(delta.y) * 10.0,
-                },
-                _ => 0.0,
-            })
-            .sum()
-    })
 }
 
 /// Ручку на графике ведут мышью: где теперь обе ручки пульта, которые она крутит (вбок и вверх), и
@@ -1290,7 +1269,7 @@ fn eq_handles(
                 knob.lead(ui, gain, g, last);
             }
         } else if let (true, true, Some(q)) = (knob.wheel, response.hovered(), &q) {
-            let steps = wheel_steps(ui);
+            let steps = f64::from(wheel_steps(ui).y);
             if steps != 0.0 {
                 let [min, max] = knob.limits(q);
                 let to = (knob.shown(ui, q) + steps * Q_WHEEL_STEP).clamp(min, max);
@@ -2492,7 +2471,7 @@ fn dip(ui: &mut Ui, knob: &mut Knobs, units: &DeesserUnits, cut: f64, size: Vec2
             knob.lead(ui, freq, f, last);
             knob.lead(ui, depth, left, last);
         } else if knob.wheel && handle.hovered() {
-            let steps = wheel_steps(ui);
+            let steps = f64::from(wheel_steps(ui).y);
             if steps != 0.0 {
                 let to = knob.shown(ui, threshold) + steps * knob::WHEEL_STEP;
                 knob.lead(ui, threshold, to, true);

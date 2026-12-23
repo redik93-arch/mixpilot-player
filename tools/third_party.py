@@ -6,22 +6,35 @@
 #   python tools/third_party.py dist/THIRD-PARTY.txt                    программы плеера
 #   python tools/third_party.py --editor dist-editor/THIRD-PARTY.txt    редактор
 #   python tools/third_party.py --student dist-student/THIRD-PARTY.txt  окно ученика
-# Берёт у cargo те библиотеки, которые попадают в программы при сборке для Windows (инструменты
-# сборки и тестов в программы не входят и в список не идут), и складывает их файлы лицензий.
-# Одинаковые тексты печатаются один раз.
+# Ключ --mac впереди — те же программы для Mac.
+# Берёт у cargo те библиотеки, которые попадают в программы при сборке для Windows или для Mac
+# (инструменты сборки и тестов в программы не входят и в список не идут), и складывает их файлы
+# лицензий. Одинаковые тексты печатаются один раз.
 import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-TARGET = "x86_64-pc-windows-msvc"
+WINDOWS = ["x86_64-pc-windows-msvc"]
+MAC = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 LICENSE_NAMES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
 # Папки внутри пакета, где лежат лицензии вложенных в него чужих файлов (например, шрифтов).
 LICENSE_FOLDERS = ("fonts", "licenses", "LICENSES")
 
+# Шрифты, вшитые в программы с окном.
+FONTS = [
+    ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
+    ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+]
+FONTS_NOTE = [
+    "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
+    "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+]
+
 # Что собирается: программы, с какими возможностями, и что сказать о них в начале файла.
 # «extra» — то, что вошло в программу не библиотекой Rust: (название, лицензия, откуда, файл с текстом).
+# «mac» — чем отличается сборка для Mac.
 SETS = {
     "player": {
         "programs": {"mixpilot-audio", "mixpilot-probe"},
@@ -34,6 +47,14 @@ SETS = {
             "ASIO is a trademark and software of Steinberg Media Technologies GmbH.",
         ],
         "extra": [],
+        "mac": {
+            "programs": {"mixpilot-audio"},
+            "features": "",
+            "title": "Чужие библиотеки в программе mixpilot-audio",
+            "own": "Сама программа",
+            "listed": "библиотеки, которые вошли в программу",
+            "notes": [],
+        },
     },
     "editor": {
         "programs": {"mixpilot-editor"},
@@ -41,14 +62,8 @@ SETS = {
         "title": "Чужие библиотеки и шрифты в программе mixpilot-editor",
         "own": "Сама программа",
         "listed": "шрифты и библиотеки, которые вошли в программу",
-        "notes": [
-            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
-            "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
-        ],
-        "extra": [
-            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
-            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
-        ],
+        "notes": FONTS_NOTE,
+        "extra": FONTS,
     },
     "student": {
         "programs": {"mixpilot-student"},
@@ -57,17 +72,16 @@ SETS = {
         "own": "Сама программа",
         "listed": "шрифты и библиотеки, которые вошли в программу",
         "notes": [
-            "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
-            "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+            *FONTS_NOTE,
             "Полный пульт в уроке показывает Microsoft Edge WebView2 — часть Windows. В программе только его загрузчик",
             "из WebView2 SDK.",
         ],
         "extra": [
-            ("Шрифт Tilda Sans 1.009", "OFL-1.1", "https://tilda.cc/lp/tildasans/", "crates/ui/assets/fonts/OFL.txt"),
-            ("Шрифт Inter 4.0", "OFL-1.1", "https://github.com/rsms/inter", "crates/ui/assets/fonts/OFL.txt"),
+            *FONTS,
             ("Загрузчик WebView2 из Microsoft Edge WebView2 SDK 1.0.3800.47", "BSD-3-Clause",
              "https://www.nuget.org/packages/Microsoft.Web.WebView2", "crates/webview/assets/WebView2-SDK-LICENSE.txt"),
         ],
+        "mac": {"notes": FONTS_NOTE, "extra": FONTS},
     },
 }
 
@@ -87,17 +101,22 @@ def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
+    mac = args[:1] == ["--mac"]
+    if mac:
+        args = args[1:]
     kind = "player"
     if args and args[0] in ("--editor", "--student"):
         kind = args[0][2:]
         args = args[1:]
     if len(args) != 1 or args[0].startswith("--"):
-        print("запуск: third_party.py [--editor | --student] <куда записать файл>", file=sys.stderr)
+        print("запуск: third_party.py [--mac] [--editor | --student] <куда записать файл>", file=sys.stderr)
         return 2
     out = Path(args[0])
-    what = SETS[kind]
+    what = {**SETS[kind], **(SETS[kind].get("mac", {}) if mac else {})}
     programs = what["programs"]
-    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET]
+    command = ["cargo", "metadata", "--format-version", "1", "--locked"]
+    for target in MAC if mac else WINDOWS:
+        command += ["--filter-platform", target]
     if what["features"]:
         command += ["--features", what["features"]]
     cargo = subprocess.run(command, check=True, stdout=subprocess.PIPE)
@@ -178,8 +197,9 @@ def main() -> int:
         lines += ["", "-" * 78, f"[{number}] {name}: {', '.join(users)}", "-" * 78, "", text]
     out.parent.mkdir(parents=True, exist_ok=True)
     # Байтами: в Windows запись текста сама превратила бы каждый перевод строки в два.
-    # С меткой UTF-8 в начале, чтобы Блокнот старых Windows 10 не гадал кодировку.
-    text = "\r\n".join("\n".join(lines).split("\n")) + "\r\n"
+    # С меткой UTF-8 в начале, чтобы Блокнот старых Windows 10 и TextEdit не гадали кодировку.
+    end = "\n" if mac else "\r\n"
+    text = end.join("\n".join(lines).split("\n")) + end
     out.write_bytes(text.encode("utf-8-sig"))
     print(f"{out}: библиотек {len(rows)}, разных текстов лицензий {len(texts)}")
     if without:

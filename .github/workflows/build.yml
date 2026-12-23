@@ -1,7 +1,8 @@
 # Сборка плеера и редактора MixPilot.
 #
-# - Проверки и тесты идут на Linux и на Windows: звуковое устройство им не нужно, плеер
-#   проверяется с картой «без звука» (хост null).
+# - Проверки и тесты идут на Linux, на Windows и на macOS: звуковое устройство им не нужно, плеер
+#   проверяется с картой «без звука» (хост null). Готовых программ для Mac здесь нет: их, вместе с
+#   уроками и образом .dmg, собирает на самом Mac репозиторий приложения.
 # - Редактор: его окно проверяют тесты без экрана. Снимки окна на Linux рисует программная
 #   отрисовка и выкладывает артефактом mixpilot-editor-screens: на них можно посмотреть, не
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
@@ -279,10 +280,47 @@ jobs:
           path: dist-student/
           if-no-files-found: error
 
+  mac:
+    name: Проверки и тесты (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: mac-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+
+      # CoreAudio, AVFoundation, WebKit и меню собираются только здесь.
+      - name: Замечания компилятора (clippy)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Тесты
+        run: cargo test --workspace --locked
+
+      - name: Программы собираются и запускаются
+        run: |
+          cargo build --release --locked -p mixpilot-audio -p mixpilot-student -p mixpilot-editor
+          for program in mixpilot-audio mixpilot-student mixpilot-editor; do
+            "target/release/$program" --version
+          done
+          echo '{"id":1,"cmd":"hello"}' | target/release/mixpilot-audio | tee /dev/stderr | grep -q '"coreaudio"'
+
+      # Списки чужих библиотек: у Mac они свои.
+      - name: Списки чужих библиотек собираются
+        run: |
+          for set in "" --editor --student; do
+            python3 tools/third_party.py --mac $set "$RUNNER_TEMP/THIRD-PARTY.txt"
+          done
+
   release:
     name: Выпуск
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows]
+    needs: [test, windows, mac]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

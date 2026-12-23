@@ -689,7 +689,7 @@ mod tests {
             // hdiutil attach <образ> -mountpoint <папка> …
             ("hdiutil", "[ \"$1\" = detach ] || cp -R \"$2\"/. \"$4\"/"),
             ("ditto", "cp -R \"$1\" \"$2\""),
-            ("open", "echo \"$1\" >> \"$OPENED\""),
+            ("open", "echo \"$*\" >> \"$OPENED\""),
             // папка образа не настоящий диск: после «извлечения» она не пустая
             ("rmdir", "rm -rf \"$1\""),
         ] {
@@ -700,14 +700,18 @@ mod tests {
         dir
     }
 
-    /// Прогнать скрипт замены; `true` — он кончился удачей.
+    /// Прогнать скрипт замены из программы со своей папкой данных `data`; `true` — он кончился удачей.
     #[cfg(unix)]
-    fn swapped(dir: &Path, image: &str, pid: u32) -> bool {
+    fn swapped(dir: &Path, image: &str, pid: u32, data: Option<&str>) -> bool {
         let app = dir.join("Программы/Studio.app");
         let mut swap = mac::swap(&dir.join(image), &app, pid, &dir.join("install.log")).unwrap();
         swap.env("PATH", format!("{}:/usr/bin:/bin", dir.join("tools").display()))
             .env("TMPDIR", dir)
             .env("OPENED", dir.join("opened"));
+        match data {
+            Some(data) => swap.env("MIXPILOT_STUDIO_DATA", data),
+            None => swap.env_remove("MIXPILOT_STUDIO_DATA"),
+        };
         swap.status().unwrap().success()
     }
 
@@ -724,13 +728,19 @@ mod tests {
         let mut program = std::process::Command::new("sleep").arg("1").spawn().unwrap();
         let pid = program.id();
         let waiting = std::thread::spawn(move || program.wait().unwrap());
-        assert!(swapped(&dir, "образ", pid));
+        assert!(swapped(&dir, "образ", pid, None));
         waiting.join().unwrap();
         assert_eq!(installed(&dir), "0.3.0");
+        // своя папка данных достаётся и новой версии
+        assert!(swapped(&dir, "образ", u32::MAX >> 1, Some("/проба/мои данные")));
+        let app = dir.join("Программы/Studio.app").display().to_string();
         let opened = std::fs::read_to_string(dir.join("opened")).unwrap();
         assert_eq!(
-            opened.trim(),
-            dir.join("Программы/Studio.app").display().to_string()
+            opened.lines().collect::<Vec<_>>(),
+            [
+                app.clone(),
+                format!("--env MIXPILOT_STUDIO_DATA=/проба/мои данные {app}")
+            ]
         );
         assert_eq!(files::names(&dir.join("Программы")), ["Studio.app"]);
         std::fs::remove_dir_all(dir).unwrap();
@@ -742,7 +752,7 @@ mod tests {
         let dir = mac("broken");
         std::fs::create_dir_all(dir.join("пусто")).unwrap();
         for image in ["нет такого образа", "пусто"] {
-            assert!(!swapped(&dir, image, u32::MAX >> 1), "{image}");
+            assert!(!swapped(&dir, image, u32::MAX >> 1, None), "{image}");
             assert_eq!(installed(&dir), "0.2.0", "{image}");
         }
         let opened = std::fs::read_to_string(dir.join("opened")).unwrap();

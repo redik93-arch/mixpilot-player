@@ -26,7 +26,12 @@ finish() {
     fi
     rm -rf "$new"
     say "открываю $app"
-    open "$app"
+    if [ -n "$MIXPILOT_STUDIO_DATA" ]; then
+        # своя папка данных (так проверяют сборку) остаётся той же
+        open --env "MIXPILOT_STUDIO_DATA=$MIXPILOT_STUDIO_DATA" "$app"
+    else
+        open "$app"
+    fi
     exit "$1"
 }
 

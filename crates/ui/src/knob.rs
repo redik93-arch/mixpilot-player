@@ -7,8 +7,8 @@
 
 use crate::theme;
 use egui::{
-    pos2, vec2, Align2, Color32, CursorIcon, Event, FontId, Id, MouseWheelUnit, Pos2, Rect, Response, Sense,
-    Shape, Stroke, Ui, WidgetInfo,
+    pos2, vec2, Align2, Color32, CursorIcon, Event, FontId, Id, MouseWheelSource, MouseWheelUnit, Pos2, Rect,
+    Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo,
 };
 use std::f32::consts::PI;
 
@@ -234,7 +234,7 @@ impl<'a> Knob<'a> {
                 }
                 value = moved;
             } else if self.wheel && response.hovered() {
-                let steps = wheel_steps(ui);
+                let steps = f64::from(wheel_steps(ui).y);
                 if steps != 0.0 {
                     value = (value + steps * WHEEL_STEP * span).clamp(min, max);
                     turn = Some(Turn { value, last: true });
@@ -306,20 +306,26 @@ impl<'a> Knob<'a> {
     }
 }
 
-/// Сколько шагов прошло колесо мыши в этом кадре: вверх (от себя) — плюс.
-fn wheel_steps(ui: &Ui) -> f64 {
+/// На сколько щелчков повернули колесо мыши в этом кадре, без сглаживания: `y` от себя — плюс. Инерция
+/// трекпада Mac не считается: пальцы уже подняли, и крутить дальше нечего.
+pub fn wheel_steps(ui: &Ui) -> Vec2 {
+    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
     ui.input(|i| {
         i.events
             .iter()
             .map(|event| match event {
+                Event::MouseWheel {
+                    source: MouseWheelSource::Momentum,
+                    ..
+                } => Vec2::ZERO,
                 Event::MouseWheel { unit, delta, .. } => match unit {
-                    MouseWheelUnit::Point => f64::from(delta.y) / 40.0,
-                    MouseWheelUnit::Line => f64::from(delta.y),
-                    MouseWheelUnit::Page => f64::from(delta.y) * 10.0,
+                    MouseWheelUnit::Point => *delta / line,
+                    MouseWheelUnit::Line => *delta,
+                    MouseWheelUnit::Page => *delta * 10.0,
                 },
-                _ => 0.0,
+                _ => Vec2::ZERO,
             })
-            .sum()
+            .fold(Vec2::ZERO, |all, one| all + one)
     })
 }
 
@@ -444,6 +450,40 @@ mod tests {
         );
         // дуга «от нуля вниз» идёт в ту же сторону, что и «вверх»: от меньшего к большему
         assert_eq!(arc(center, 10.0, 0.5, 0.2), arc(center, 10.0, 0.2, 0.5));
+    }
+
+    #[test]
+    fn the_wheel_and_the_fingers_turn_but_their_inertia_does_not() {
+        let turned = |source, unit, delta| {
+            let wheel = Event::MouseWheel {
+                source,
+                unit,
+                delta,
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let input = egui::RawInput {
+                events: vec![wheel],
+                ..Default::default()
+            };
+            let mut steps = Vec2::ZERO;
+            let mut output = egui::Context::default().run_ui(input, |ui| steps = wheel_steps(ui));
+            // рисовать этот кадр некому
+            output.textures_delta.clear();
+            steps
+        };
+        let line = turned(MouseWheelSource::Wheel, MouseWheelUnit::Line, vec2(0.0, 2.0));
+        assert_eq!(line, vec2(0.0, 2.0));
+        // два пальца по трекпаду: сорок точек — щелчок колеса
+        let point = MouseWheelUnit::Point;
+        assert_eq!(
+            turned(MouseWheelSource::Trackpad, point, vec2(20.0, -80.0)),
+            vec2(0.5, -2.0)
+        );
+        assert_eq!(
+            turned(MouseWheelSource::Momentum, point, vec2(0.0, -80.0)),
+            Vec2::ZERO
+        );
     }
 
     #[test]

@@ -8,8 +8,7 @@
 //! программа): окно двигает положение ручки пульта 0…1, а число в децибелах считает программа.
 
 use crate::channel::{
-    self, hz, level, peak, power, wheel_steps, Dial, Head, Heading, Knobs, Live, Need, Open, Stage,
-    EQ_HIGH_HZ, EQ_LOW_HZ,
+    self, hz, level, peak, power, Dial, Head, Heading, Knobs, Live, Need, Open, Stage, EQ_HIGH_HZ, EQ_LOW_HZ,
 };
 use crate::mirror::{db_text, Knob};
 use crate::model::{CompUnits, GeqSide, MasterComp, MasterDetail, MasterEq};
@@ -18,7 +17,8 @@ use egui::{
     UiBuilder, WidgetInfo,
 };
 use mixpilot_ui::graph::{self, FreqPlot};
-use mixpilot_ui::{knob, theme};
+use mixpilot_ui::knob::{self, wheel_steps};
+use mixpilot_ui::theme;
 use std::f64::consts::SQRT_2;
 
 /// Вкладка панели мастера.
@@ -325,7 +325,7 @@ fn bars(
                 knob.turn(ui, part, to, last);
             }
         } else if knob.wheel && response.hovered() {
-            let steps = wheel_steps(ui);
+            let steps = f64::from(wheel_steps(ui).y);
             if steps != 0.0 {
                 let [min, max] = knob.limits(part);
                 let to = (knob.shown(ui, part) + steps * WHEEL_DB / (2.0 * span)).clamp(min, max);

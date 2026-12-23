@@ -27,6 +27,7 @@ use mixpilot_editor_core::{
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use mixpilot_editor_lesson::Anchor;
+use mixpilot_ui::knob::wheel_steps;
 use mixpilot_ui::os;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1498,7 +1499,6 @@ impl Timeline {
     /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка; с Alt над элементом
     /// — его громкость, по 1 дБ на щелчок колеса.
     fn wheel(&mut self, ui: &Ui, editor: &mut Editor, area: Rect, lanes: Rect) {
-        let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
         let (scroll, zoom, pointer) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
         let (alt, now, pressed, escape) = ui.input(|i| {
@@ -1509,24 +1509,9 @@ impl Timeline {
                 i.key_pressed(Key::Escape),
             )
         });
-        // щелчки колеса этого кадра, как они пришли, без сглаживания: громкость меняется сразу. Пальцы
-        // с трекпада Mac уже подняли, а лента ещё катится по инерции — громкость за ней не идёт
-        let notches: f32 = ui.input(|i| {
-            i.events
-                .iter()
-                .map(|event| match event {
-                    egui::Event::MouseWheel {
-                        source: egui::MouseWheelSource::Momentum,
-                        ..
-                    } => 0.0,
-                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                        egui::MouseWheelUnit::Point => (delta.x + delta.y) / line,
-                        _ => delta.x + delta.y,
-                    },
-                    _ => 0.0,
-                })
-                .sum()
-        });
+        // щелчки колеса этого кадра, как они пришли, без сглаживания: громкость меняется сразу
+        let steps = wheel_steps(ui);
+        let notches = steps.x + steps.y;
         if let Some(wheel) = &self.wheel_gain {
             if escape {
                 // Escape бросает громкость, которую накрутили, как бросает любой жест

@@ -3,6 +3,7 @@
 use super::Hold;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use mixpilot_ui::knob::wheel_steps;
 use mixpilot_ui::theme;
 use std::time::{Duration, Instant};
 
@@ -318,24 +319,13 @@ pub fn wheel(ui: &Ui, rect: Rect) -> f32 {
     if !ui.rect_contains_pointer(rect) {
         return 0.0;
     }
-    let line = ui.ctx().options(|o| o.input_options.line_scroll_speed);
+    let notches = wheel_steps(ui).y;
     ui.ctx().input_mut(|i| {
-        let notches: f32 = i
-            .events
-            .iter()
-            .map(|event| match event {
-                egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                    egui::MouseWheelUnit::Point => delta.y / line,
-                    _ => delta.y,
-                },
-                _ => 0.0,
-            })
-            .sum();
         if notches != 0.0 || i.smooth_scroll_delta.y != 0.0 {
             i.smooth_scroll_delta = Vec2::ZERO;
         }
-        notches
-    })
+    });
+    notches
 }
 
 /// Столбик с переходом цвета снизу вверх по точкам `stops` (доля высоты снизу, цвет).
