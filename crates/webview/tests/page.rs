@@ -18,8 +18,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, PeekMessageW,
-    RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    RegisterClassW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const PAGE: &str = "<!doctype html><title>Пульт</title><body style='background:#123456'>\
@@ -48,7 +48,8 @@ unsafe extern "system" fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Окно теста — за краем экрана и без фокуса: тест не мешает тому, кто сидит за компьютером.
+/// Окно теста — за краем экрана и без фокуса: тест не мешает тому, кто сидит за компьютером. Поэтому
+/// показывается оно отдельно: окно, созданное сразу видимым, выходит на передний план.
 fn window() -> Window {
     let _ = DisplayHandle::windows();
     let name = w!("MixPilotPageTest");
@@ -65,7 +66,7 @@ fn window() -> Window {
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             name,
             w!("MixPilot page"),
-            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_POPUP | WS_CLIPCHILDREN,
             -8000,
             40,
             900,
@@ -76,6 +77,7 @@ fn window() -> Window {
             None,
         )
         .unwrap();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Window(hwnd)
     }
 }
