@@ -26,9 +26,13 @@ struct Talking {
     dir: PathBuf,
 }
 
+/// Имя проекта, которое «выбирают» в окне сохранения.
+const PROJECT: &str = "Служение.mixproj";
+
 /// Окно с записью `service` на ленте и чатом, у которого ИИ играет сценарий.
 fn talking(name: &str, service: &Service, size: Vec2, scale: f32) -> Talking {
     let dir = scratch(name);
+    let project = dir.join(PROJECT);
     let wav = dir.join("Служение 17 мая.wav");
     tone(&wav, 8000, 1, service.end());
     let site = Site::new(dir.join("Данные"), service);
@@ -38,7 +42,8 @@ fn talking(name: &str, service: &Service, size: Vec2, scale: f32) -> Talking {
         .with_pixels_per_point(scale)
         .with_theme(harness_theme())
         .build_eframe(|cc| {
-            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(Scripted::default()));
+            let dialogs = Scripted::new(vec![project]);
+            let mut app = EditorApp::new(&cc.egui_ctx, deaf_player(), Box::new(dialogs));
             app.set_theme(test_theme(), &cc.egui_ctx);
             let wake = cc.egui_ctx.clone();
             app.set_chat(Some(Chat::new(world, Arc::new(move || wake.request_repaint()))));
@@ -218,6 +223,64 @@ fn the_panel_comes_and_goes() {
     assert!(talking.harness.query_by_label("Чат").is_none());
     key(&mut talking.harness, CTRL, Key::L);
     assert!(!shown(&talking));
+}
+
+#[test]
+fn the_last_words_stay_in_view() {
+    let mut talking = Talking::small("chat-window-scroll");
+    talking.will_plan(plan(&talking.site));
+    talking.harness.state_mut().chat_act(Act::Say("Нарежь".into()));
+    talking.rest();
+    // последнее сказанное стоит над кнопками, а не под ними
+    let in_view = |talking: &Talking| {
+        let last = talking.harness.get_by_label_contains("Кто говорит слово").rect();
+        let foot = talking.harness.get_by_label("Да, делай").rect();
+        assert!(
+            last.top() > 60.0 && last.bottom() <= foot.top(),
+            "{last:?} и кнопки {foot:?}"
+        );
+    };
+    in_view(&talking);
+    talking.harness.set_size(Vec2::new(1280.0, 520.0));
+    settle(&mut talking.harness);
+    in_view(&talking);
+
+    // из проекта без файла вышли и согласились его сохранить: разговор сохранился вместе с ним и,
+    // когда проект открыли снова, показан с конца
+    key(&mut talking.harness, CTRL, Key::N);
+    click(&mut talking.harness, "Сохранить");
+    settle(&mut talking.harness);
+    assert!(talking.chat().entries().is_empty());
+    let project = talking.dir.join(PROJECT);
+    assert!(talking.harness.state_mut().editor.open_project(&project));
+    settle(&mut talking.harness);
+    in_view(&talking);
+
+    // человек читает начало, но на новую просьбу разговор показывает конец
+    let above = Vec2::new(0.0, 2000.0);
+    let middle = egui::pos2(1100.0, 200.0);
+    talking.harness.hover_at(middle);
+    talking.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: above,
+        modifiers: Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+        phase: egui::TouchPhase::Move,
+    });
+    settle(&mut talking.harness);
+    let first = talking.harness.get_by_label("Слушаю запись.").rect();
+    assert!(first.top() > 60.0, "видно начало: {first:?}");
+    talking
+        .site
+        .will([Step::Say("Хорошо. Кто говорит слово «О терпении»?")]);
+    talking
+        .harness
+        .state_mut()
+        .chat_act(Act::Say("Проповедник".into()));
+    talking.rest();
+    let last = talking.harness.get_by_label_contains("О терпении").rect();
+    let foot = talking.harness.get_by_label("Да, делай").rect();
+    assert!(last.top() > 60.0 && last.bottom() <= foot.top(), "{last:?}");
 }
 
 /// Файл, который бросили в окно.

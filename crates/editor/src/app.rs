@@ -829,7 +829,7 @@ impl EditorApp {
 
     fn save(&mut self) -> bool {
         match self.editor.save() {
-            Saved::Done => true,
+            Saved::Done => self.saved(true),
             Saved::Failed => false,
             Saved::NeedsPath => self.save_as(),
         }
@@ -838,12 +838,24 @@ impl EditorApp {
     fn save_as(&mut self) -> bool {
         let name = format!("{}.{PROJECT_EXTENSION}", self.editor.project_name());
         match self.dialogs.save_project(&name) {
-            Some(path) => self.editor.save_as(&path),
+            Some(path) => {
+                let done = self.editor.save_as(&path);
+                self.saved(done)
+            }
             None => {
                 self.no_dialogs("Запустите Studio с именем файла проекта, чтобы сохранять в него.");
                 false
             }
         }
+    }
+
+    /// Проект записан: разговор с ИИ ложится рядом с ним сразу же. Следующего кадра у этого проекта
+    /// может и не быть: его сохраняют, и когда закрывают.
+    fn saved(&mut self, done: bool) -> bool {
+        if let Some(chat) = self.chat.as_mut().filter(|_| done) {
+            chat.saved(&self.editor);
+        }
+        done
     }
 
     /// Расстаться с открытым проектом и уроком: закрыть окно или уйти на начальный экран. Идущий

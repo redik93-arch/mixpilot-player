@@ -45,8 +45,12 @@ pub struct ChatPane {
     draft: String,
     /// Чат только что открыли: поле просит клавиатуру.
     focus: bool,
-    /// Сколько строк чата уже видели: к новой он прокручивается.
+    /// Сколько строк чата уже видели.
     seen: usize,
+    /// Появилась новая строка: разговор прокручивается до конца, даже если человек читал начало.
+    to_end: bool,
+    /// Где у разговора конец: прокрутка до него, точек.
+    end: f32,
 }
 
 impl ChatPane {
@@ -72,54 +76,59 @@ impl ChatPane {
     fn talk(&mut self, ui: &mut Ui, chat: &Chat, editor: &Editor, pressed: &mut Vec<Pressed>) {
         let entries = chat.entries();
         let busy = chat.busy();
-        let fresh = self.seen != entries.len();
+        self.to_end |= self.seen != entries.len();
         self.seen = entries.len();
-        ScrollArea::vertical()
+        let mut talk = ScrollArea::vertical()
             .id_salt("chat-talk")
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if entries.is_empty() && busy.is_none() {
-                    welcome(ui, editor, pressed);
-                }
-                for entry in entries {
-                    match entry {
-                        Entry::Person { text } => bubble(ui, text),
-                        Entry::Ai { text } => markdown::show(ui, text),
-                        Entry::Step { text, folder, back } => {
-                            let back = back.filter(|back| chat.can_go_back(editor, *back)).map(Act::Back);
-                            step(ui, text, folder.as_ref(), back, pressed);
+            .stick_to_bottom(true);
+        if self.to_end {
+            talk = talk.vertical_scroll_offset(self.end);
+        }
+        let shown = talk.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if entries.is_empty() && busy.is_none() {
+                welcome(ui, editor, pressed);
+            }
+            for entry in entries {
+                match entry {
+                    Entry::Person { text } => bubble(ui, text),
+                    Entry::Ai { text } => markdown::show(ui, text),
+                    Entry::Step { text, folder, back } => {
+                        let back = back.filter(|back| chat.can_go_back(editor, *back)).map(Act::Back);
+                        step(ui, text, folder.as_ref(), back, pressed);
+                    }
+                    Entry::Plan => {
+                        if let Some(card) = chat.card() {
+                            plan(ui, card, chat.playing(), pressed);
                         }
-                        Entry::Plan => {
-                            if let Some(card) = chat.card() {
-                                plan(ui, card, chat.playing(), pressed);
+                    }
+                    Entry::Trouble { text } => {
+                        page::notice(ui, theme::warning(), |ui| {
+                            ui.add(Label::new(text).wrap());
+                            if chat.can_ask_again() && ui.button("Повторить").clicked() {
+                                pressed.push(Pressed::Act(Act::Again));
                             }
-                        }
-                        Entry::Trouble { text } => {
-                            page::notice(ui, theme::warning(), |ui| {
-                                ui.add(Label::new(text).wrap());
-                                if chat.can_ask_again() && ui.button("Повторить").clicked() {
-                                    pressed.push(Pressed::Act(Act::Again));
-                                }
-                            });
-                        }
+                        });
                     }
-                    ui.add_space(6.0);
                 }
-                match &busy {
-                    Some(Busy::Thinking { text, tool, seconds }) => {
-                        thinking(ui, text, tool.as_deref(), *seconds)
-                    }
-                    Some(Busy::Ears(ears)) => download(ui, ears, pressed),
-                    Some(Busy::Listening(hears)) => listening(ui, hears),
-                    Some(Busy::Making { done, files }) => making(ui, *done, *files),
-                    None => {}
-                }
-                if fresh {
-                    ui.scroll_to_cursor(Some(Align::BOTTOM));
-                }
-            });
+                ui.add_space(6.0);
+            }
+            match &busy {
+                Some(Busy::Thinking { text, tool, seconds }) => thinking(ui, text, tool.as_deref(), *seconds),
+                Some(Busy::Ears(ears)) => download(ui, ears, pressed),
+                Some(Busy::Listening(hears)) => listening(ui, hears),
+                Some(Busy::Making { done, files }) => making(ui, *done, *files),
+                None => {}
+            }
+        });
+        // где конец, известно только теперь: прокрутка встаёт туда на следующем кадре, а дальше
+        // держится за него сама, пока человек не прокрутит вверх
+        self.end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        if self.to_end {
+            self.to_end = (shown.state.clamped_offset().y - self.end).abs() > 0.5;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Кнопки того, что пора сделать, и поле.

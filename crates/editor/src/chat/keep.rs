@@ -178,6 +178,14 @@ impl Chat {
         self.work = Some(Work::restored(work.tape, map, work.offers, work.cut, editor));
     }
 
+    /// Проект сохранили: записать разговор о нём, не дожидаясь следующего кадра.
+    pub fn saved(&mut self, editor: &Editor) {
+        if self.epoch == editor.epoch() {
+            self.keep(editor);
+            self.keeper.save_now();
+        }
+    }
+
     /// Записать разговор, если он изменился. Проект сохранили в файл — разговор и услышанное
     /// переезжают к нему.
     pub(super) fn keep(&mut self, editor: &Editor) {
