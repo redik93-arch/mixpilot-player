@@ -70,6 +70,16 @@ fn note(state: &State, t: f64) -> Option<String> {
     }
 }
 
+/// Место кадра размером `size` на чёрной карточке `card`: целиком, в точке от её края. И как скруглены
+/// его углы: вслед за углами карточки, тем меньше, чем дальше от них кадр.
+fn place(card: Rect, size: Vec2) -> (Rect, f32) {
+    let room = card.shrink(1.0);
+    let scale = (room.width() / size.x).min(room.height() / size.y);
+    let frame = Rect::from_center_size(room.center(), size * scale);
+    let from_edge = (frame.min - card.min).max_elem();
+    (frame, (f32::from(theme::RADIUS_CARD) - from_edge).max(0.0))
+}
+
 /// Нарисовать видео размером `size` (кадр встаёт в него целиком): кадр для времени видео `t`. В
 /// углу — «Свернуть», видео сворачивается в полоску.
 pub(crate) fn show(
@@ -101,17 +111,15 @@ pub(crate) fn show(
     painter.rect_filled(rect, theme::RADIUS_CARD, Color32::BLACK);
     if let Some(texture) = &video.texture {
         let size = texture.size_vec2();
-        let scale = (rect.width() / size.x).min(rect.height() / size.y);
-        painter.image(
-            texture.id(),
-            Rect::from_center_size(rect.center(), size * scale).intersect(rect.shrink(1.0)),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            if note.is_some() {
+        let (frame, corners) = place(rect, size);
+        egui::Image::from_texture((texture.id(), size))
+            .corner_radius(corners)
+            .tint(if note.is_some() {
                 Color32::from_gray(90)
             } else {
                 Color32::WHITE
-            },
-        );
+            })
+            .paint_at(ui, frame);
     }
     if let Some(note) = &note {
         let galley = painter.layout(
@@ -208,6 +216,33 @@ fn fold(ui: &mut Ui, video: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_corners_of_the_picture_stay_within_the_card() {
+        let card = Rect::from_min_size(pos2(16.0, 62.0), vec2(569.0, 320.0));
+        let round = f32::from(theme::RADIUS_CARD);
+        let centre = card.min + Vec2::splat(round);
+        // кадр по карточке, с полями в несколько точек, с широкими полями по бокам, сверху и снизу
+        for size in [
+            vec2(1280.0, 720.0),
+            vec2(1260.0, 720.0),
+            vec2(640.0, 480.0),
+            vec2(1280.0, 544.0),
+        ] {
+            let (frame, corners) = place(card, size);
+            assert!(card.contains_rect(frame), "{size:?}: {frame:?}");
+            assert!(
+                (frame.aspect_ratio() - size.x / size.y).abs() < 0.001,
+                "{size:?}: {frame:?}"
+            );
+            for step in 0..=10 {
+                let turn = (1.0 + step as f32 / 20.0) * std::f32::consts::PI;
+                let edge = frame.min + Vec2::splat(corners) + corners * Vec2::angled(turn);
+                let outside = edge.x < centre.x && edge.y < centre.y && edge.distance(centre) > round + 0.01;
+                assert!(!outside, "{size:?}: угол кадра выступает в {edge:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_video_clock_is_that_of_the_page() {
