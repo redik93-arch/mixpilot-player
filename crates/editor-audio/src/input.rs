@@ -9,13 +9,14 @@
 //! программы при этом продолжают слышать тот же микрофон. Звук берётся в том виде, в каком его
 //! даёт система: на частоте устройства, со всеми его каналами.
 
+use crate::clock;
 use crate::record::{self, Control, Live, Recorded, Recording, Take, TakeError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Сколько секунд звука ждёт в очереди, пока диск занят.
 const QUEUE_SECS: usize = 5;
@@ -26,6 +27,12 @@ const QUEUE_MAX: usize = 4_000_000;
 const QUEUE_BLOCKS: usize = 8192;
 /// Сколько ждать последний блок после остановки записи: он ещё в пути от карты.
 const LAST_BLOCK: Duration = Duration::from_millis(500);
+/// Сколько ждать от открытого входа первый звук: беспроводной микрофон просыпается пару секунд.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+const FIRST_BLOCK: Duration = Duration::from_secs(5);
+/// Дольше этого вход не молчит: звук приходит и тогда, когда в комнате тихо. Замолчал — устройства
+/// больше нет, даже если система об этом не сказала.
+const STALLED: Duration = Duration::from_secs(3);
 
 /// Вход, который можно выбрать.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +169,8 @@ pub(crate) struct Shared {
     peaks: Vec<AtomicU32>,
     /// Номер записи, которой нужен звук; ноль — никакой.
     pub wanted: AtomicU64,
+    /// Когда пришёл последний блок, по общим часам звука; ноль — не было ни одного.
+    arrived: AtomicU64,
     broken: AtomicBool,
     pub control: Mutex<Control>,
     pub wake: Condvar,
@@ -202,6 +211,7 @@ impl Input {
         let shared = Arc::new(Shared {
             peaks: (0..width).map(|_| AtomicU32::new(0)).collect(),
             wanted: AtomicU64::new(0),
+            arrived: AtomicU64::new(0),
             broken: AtomicBool::new(false),
             control: Mutex::default(),
             wake: Condvar::new(),
@@ -258,7 +268,32 @@ impl Input {
 
     /// Почему вход перестал работать.
     pub fn problem(&self) -> Option<InputError> {
-        self.shared.problem()
+        let stalled = || self.stalled(STALLED).then_some(InputError::Gone);
+        self.shared.problem().or_else(stalled)
+    }
+
+    /// Открытое устройство не присылает звук дольше `limit`.
+    fn stalled(&self, limit: Duration) -> bool {
+        let last = self.shared.arrived.load(Relaxed);
+        let silent = Duration::from_nanos(clock::now().saturating_sub(last));
+        self.device.is_some() && last != 0 && silent > limit
+    }
+
+    /// Дождаться первого звука. До него вход ещё не работает: запись, которую начали бы сразу,
+    /// осталась бы без первых слов.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    fn wait_for_sound(&self, limit: Duration) -> Result<(), InputError> {
+        let asked = Instant::now();
+        while self.shared.arrived.load(Relaxed) == 0 {
+            if let Some(why) = self.shared.problem() {
+                return Err(why);
+            }
+            if asked.elapsed() > limit {
+                return Err(InputError::Failed("звук с него не приходит".into()));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
     }
 
     /// Самый громкий пик каждого канала с прошлого раза, множитель.
@@ -325,6 +360,7 @@ impl InputCallback {
         if frames == 0 {
             return;
         }
+        self.shared.arrived.store(clock::now(), Relaxed);
         let samples = &samples[..frames * self.channels];
         for (channel, slot) in self.shared.peaks.iter().enumerate() {
             let peak = samples[channel..]
@@ -384,7 +420,7 @@ impl InputTroubles {
 
 #[cfg(any(windows, target_os = "macos"))]
 mod cpal_in {
-    use super::{Input, InputCallback, InputDevice, InputError};
+    use super::{Input, InputCallback, InputDevice, InputError, FIRST_BLOCK};
     use crate::clock::{frames_nanos, CardClock};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{
@@ -484,6 +520,7 @@ mod cpal_in {
         let stream = built.map_err(|e| explain(&e))?;
         stream.play().map_err(|e| explain(&e))?;
         input.attach(Box::new(stream));
+        input.wait_for_sound(FIRST_BLOCK)?;
         Ok(input)
     }
 
@@ -584,6 +621,37 @@ mod tests {
         // обрывок кадра в счёт не идёт
         callback.feed(&[1.0, 1.0], 4);
         assert_eq!(input.take_peaks()[1], 0.0);
+    }
+
+    #[test]
+    fn an_input_works_from_its_first_sound_until_it_falls_silent() {
+        let (mut input, mut callback) = Input::new("тест", 48_000, 1);
+        // устройство открыто, а звука с него нет
+        let moment = Duration::from_millis(10);
+        let nothing = InputError::Failed("звук с него не приходит".into());
+        assert_eq!(input.wait_for_sound(moment), Err(nothing));
+        let sound = std::thread::spawn(move || {
+            std::thread::sleep(moment);
+            callback.feed(&[0.0; 480], 1);
+            callback
+        });
+        assert_eq!(input.wait_for_sound(Duration::from_secs(20)), Ok(()));
+        let mut callback = sound.join().unwrap();
+
+        // пока звук идёт, вход жив, даже если в нём тишина
+        input.attach(Box::new(()));
+        callback.feed(&[0.0; 480], 2);
+        assert_eq!((input.problem(), input.stalled(STALLED)), (None, false));
+        std::thread::sleep(2 * moment);
+        assert!(input.stalled(moment), "устройство замолчало");
+        // за вход без устройства отвечает тот, кто подаёт звук
+        input.device = None;
+        assert!(!input.stalled(moment));
+
+        // о причине система сказала раньше первого звука
+        let (input, callback) = Input::new("тест", 48_000, 1);
+        callback.troubles().fail(InputError::Denied);
+        assert_eq!(input.wait_for_sound(STALLED), Err(InputError::Denied));
     }
 
     #[test]

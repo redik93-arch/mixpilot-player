@@ -785,9 +785,16 @@ fn silence_and_overload_are_called_out() {
         editor.toggle_record();
         said(&editor)
     };
+    // со входа идут одни нули: пика у такой записи нет
+    let (kind, text) = take(&vec![0.0; 4800]);
+    assert_eq!(kind, NoticeKind::Warning);
+    assert!(
+        text.starts_with("Записано на дорожку «Вокал»: 0:00.100. На записи тишина"),
+        "{text}"
+    );
     let (kind, text) = take(&vec![0.0001; 4800]);
     assert!(
-        kind == NoticeKind::Warning && text.contains("На записи тишина"),
+        kind == NoticeKind::Warning && text.contains("пик −80,0 дБ. На записи тишина"),
         "{text}"
     );
     let (kind, text) = take(&vec![1.0; 4800]);

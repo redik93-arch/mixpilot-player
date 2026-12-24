@@ -31,6 +31,8 @@ const ASKED_EVERY: Duration = Duration::from_millis(250);
 const OVERLOAD: f32 = 0.9999;
 /// Пик тише этого (−60 дБFS) — на записи тишина: играли не в тот вход или канал.
 const SILENT: f32 = 0.001;
+/// Пик не громче этого (−100 дБFS) числом не называют: на записи почти одни нули.
+const NO_PEAK: f32 = 1.0e-5;
 /// Частоты, с которыми сводят музыку. Первая запись приносит проекту свою, если она из этих:
 /// микрофон гарнитуры на 16 кГц весь проект под себя не меняет.
 const PROJECT_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -1185,8 +1187,9 @@ impl Editor {
 
         let clock = format_clock(length);
         let mut text = format!("Записано на {}: {clock}", onto(&names));
-        if let Some(peak) = peak {
-            text += &format!(", пик {} дБ", db_text(20.0 * peak.max(1.0e-10).log10()));
+        // о полной тишине скажет замечание ниже: пика у неё нет
+        if let Some(peak) = peak.filter(|peak| *peak > NO_PEAK) {
+            text += &format!(", пик {} дБ", db_text(20.0 * peak.log10()));
         }
         // чем бы запись ни кончилась, то, что успели записать, уже на дорожке
         if let Some(why) = broken {
