@@ -47,8 +47,12 @@ pub enum Command {
     VolumeEnvelope,
     /// Открыть или закрыть окно эффектов выбранной дорожки.
     Effects,
+    /// Открыть или закрыть окно эффектов мастера.
+    MasterEffects,
     PlayStop,
     StopReturn,
+    /// Начать запись со входа или закончить её.
+    Record,
     /// Включить или выключить повтор: звук по кругу в выделенном времени или по всему проекту.
     Repeat,
     GoStart,
@@ -93,7 +97,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 39] = [
+    pub const ALL: [Command; 41] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -116,11 +120,13 @@ impl Command {
         Command::Normalize,
         Command::NamedMarker,
         Command::Marker,
+        Command::Record,
         Command::Region,
         Command::NewTrack,
         Command::RenameTrack,
         Command::RemoveTrack,
         Command::VolumeEnvelope,
+        Command::MasterEffects,
         Command::Effects,
         Command::Repeat,
         Command::StopReturn,
@@ -166,8 +172,10 @@ impl Command {
             Command::RemoveTrack => "Удалить дорожку",
             Command::VolumeEnvelope => "Огибающая громкости",
             Command::Effects => "Эффекты дорожки (FX)…",
+            Command::MasterEffects => "Эффекты мастера (FX)…",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
+            Command::Record => "Запись",
             Command::Repeat => "Повтор",
             Command::GoStart => "В начало",
             Command::GoEnd => "В конец",
@@ -205,8 +213,10 @@ impl Command {
         const NEW_TRACK: [KeyboardShortcut; 1] = [key(CTRL, Key::T)];
         const ENVELOPE: [KeyboardShortcut; 1] = [key(NONE, Key::V)];
         const EFFECTS: [KeyboardShortcut; 1] = [key(NONE, Key::F)];
+        const MASTER_EFFECTS: [KeyboardShortcut; 1] = [key(SHIFT, Key::F)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
+        const RECORD: [KeyboardShortcut; 1] = [key(CTRL, Key::R)];
         const REPEAT: [KeyboardShortcut; 1] = [key(NONE, Key::R)];
         const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
         const END: [KeyboardShortcut; 1] = [key(NONE, Key::End)];
@@ -244,8 +254,10 @@ impl Command {
             Command::RenameTrack | Command::RemoveTrack => &[],
             Command::VolumeEnvelope => &ENVELOPE,
             Command::Effects => &EFFECTS,
+            Command::MasterEffects => &MASTER_EFFECTS,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
+            Command::Record => &RECORD,
             Command::Repeat => &REPEAT,
             Command::GoStart => &START,
             Command::GoEnd => &END,
@@ -337,6 +349,8 @@ mod tests {
             (Command::NamedMarker, Command::Marker),
             (Command::StopReturn, Command::PlayStop),
             (Command::Region, Command::Repeat),
+            (Command::Record, Command::Repeat),
+            (Command::MasterEffects, Command::Effects),
         ] {
             assert!(
                 position(with_shift) < position(without),
@@ -383,10 +397,12 @@ mod tests {
         assert_eq!(Command::RenameItem.shortcut_text().as_deref(), Some("F2"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
         assert_eq!(Command::Repeat.shortcut_text().as_deref(), Some("R"));
+        assert_eq!(Command::Record.shortcut_text().as_deref(), Some("Ctrl+R"));
         assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));
         assert_eq!(Command::NewTrack.shortcut_text().as_deref(), Some("Ctrl+T"));
         assert_eq!(Command::VolumeEnvelope.shortcut_text().as_deref(), Some("V"));
         assert_eq!(Command::Effects.shortcut_text().as_deref(), Some("F"));
+        assert_eq!(Command::MasterEffects.shortcut_text().as_deref(), Some("Shift+F"));
         assert_eq!(Command::Mixer.shortcut_text().as_deref(), Some("Ctrl+M"));
         assert_eq!(
             Command::ProjectSettings.shortcut_text().as_deref(),

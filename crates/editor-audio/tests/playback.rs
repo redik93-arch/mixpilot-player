@@ -310,7 +310,7 @@ fn playback_goes_on_through_the_tail_of_the_reverb() {
     run(
         &mut project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectKind::Reverb(reverb),
             index: None,
         },
@@ -885,4 +885,95 @@ fn the_meters_show_what_the_card_got_and_not_what_waits_in_the_queue() {
     pull(&player, &mut callback, (RATE as f64 * 0.1) as usize);
     let again = player.take_levels().expect("пики нового пуска");
     assert_eq!(again.track(track), Some([0.0, 0.0]));
+}
+
+#[test]
+fn a_start_for_a_recording_says_when_it_is_heard_and_goes_on_after_the_end() {
+    let dir = scratch("playback-cue");
+    let project = short_project(&dir);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(Arc::new(project), bank);
+    let cue = player.play_through(secs(0.1));
+    assert_eq!(cue.from, secs(0.1));
+    settle(&player, &mut callback);
+    assert_eq!(player.heard(&cue), None, "звука карта ещё не получила");
+    // карта забирает по блоку и каждый раз знает, когда он станет слышен
+    let mut block = vec![0.0f32; CARD_BLOCK * 2];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut blocks, mut first) = (0u64, None);
+    while blocks < 60 {
+        assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+        if callback.queued() < CARD_BLOCK {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let heard_at = 5_000_000_000 + blocks * 10_000_000;
+        assert_eq!(callback.fill_heard_at(&mut block, 2, heard_at), CARD_BLOCK);
+        first.get_or_insert(heard_at);
+        assert_eq!(player.heard(&cue), first, "время первого блока, а не последнего");
+        blocks += 1;
+    }
+    // запись кончилась на 0,25 с, а звук дошёл до 0,7 с и идёт дальше
+    let state = player.state();
+    assert!(state.playing && !state.at_end, "{state:?}");
+    assert!(state.position >= secs(0.69), "{state:?}");
+    assert!(block.iter().all(|&s| s == 0.0), "после конца проекта — тишина");
+    // другая команда — и прежний пуск уже не при чём
+    player.play(Time::ZERO);
+    pull(&player, &mut callback, CARD_BLOCK);
+    assert_eq!(player.heard(&cue), None);
+}
+
+#[test]
+fn a_recording_begins_on_the_go_without_stopping_the_music() {
+    let dir = scratch("playback-play-on");
+    let project = short_project(&dir);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(Arc::new(project), bank);
+    assert_eq!(player.play_on(), None, "звук стоит");
+    player.play(Time::ZERO);
+    // команда ещё в пути к карте: место известно, а когда его станет слышно — нет
+    let early = player.play_on().expect("звук идёт");
+    assert_eq!((early.from, player.heard(&early)), (Time::ZERO, None));
+    settle(&player, &mut callback);
+
+    let mut block = vec![0.0f32; CARD_BLOCK * 2];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut feed = |callback: &mut AudioCallback, blocks: std::ops::Range<u64>| {
+        for number in blocks {
+            while callback.queued() < CARD_BLOCK {
+                assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let heard_at = 5_000_000_000 + number * 10_000_000;
+            assert_eq!(callback.fill_heard_at(&mut block, 2, heard_at), CARD_BLOCK);
+        }
+    };
+    feed(&mut callback, 0..12);
+    assert_eq!(
+        player.heard(&early),
+        Some(5_000_000_000),
+        "пуск, который был в пути"
+    );
+    let cue = player.play_on().expect("звук идёт");
+    // последним карта получила двенадцатый блок: он начинается на 0,11 с
+    assert_eq!(cue.from, secs(0.11));
+    assert_eq!(player.heard(&cue), Some(5_110_000_000));
+    assert!(player.settled(), "очередь не сброшена: музыка не прерывалась");
+    // запись кончается на 0,25 с, а звук идёт дальше
+    feed(&mut callback, 12..60);
+    let state = player.state();
+    assert!(state.playing && !state.at_end, "{state:?}");
+    assert!(state.position >= secs(0.59), "{state:?}");
+    assert_eq!(
+        player.heard(&cue),
+        Some(5_110_000_000),
+        "место и момент не меняются"
+    );
+
+    // по кругу на ходу не пишут: музыка прыгнула бы назад
+    player.set_loop(Some((Time::ZERO, secs(0.2))));
+    assert_eq!(player.play_on(), None);
 }

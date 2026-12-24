@@ -149,9 +149,13 @@ impl Editor {
     }
 
     /// Взять элемент за `grip`; `at` — момент под указателем. Прежний незаконченный жест
-    /// отменяется. Возвращает, есть ли такой элемент.
+    /// отменяется. Возвращает, начался ли жест: такого элемента может не быть, а пока идёт запись,
+    /// элементы стоят на месте.
     pub fn begin_drag(&mut self, item: ItemId, grip: Grip, at: Time) -> bool {
         self.cancel_drag();
+        if self.held_by_recording() {
+            return false;
+        }
         let project = self.project();
         let Some((origin_track, index)) = project.find_item(item) else {
             return false;

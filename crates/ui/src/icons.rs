@@ -30,6 +30,7 @@ pub enum Icon {
     Stop,
     Play,
     Pause,
+    Record,
     Repeat,
     ToEnd,
     ZoomIn,
@@ -85,6 +86,11 @@ impl Pen<'_> {
     fn circle(&self, x: f32, y: f32, r: f32) {
         self.painter
             .circle_stroke(self.at(x, y), r * self.k, self.stroke());
+    }
+
+    /// Залитый круг.
+    fn disc(&self, x: f32, y: f32, r: f32) {
+        self.painter.circle_filled(self.at(x, y), r * self.k, self.color);
     }
 
     /// Точки дуги с центром `(x, y)` и радиусом `r` от угла `from` до угла `to` (радианы, ноль
@@ -255,6 +261,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.block(3.5, 3.0, 3.0, 10.0);
             pen.block(9.5, 3.0, 3.0, 10.0);
         }
+        Icon::Record => pen.disc(8.0, 8.0, 5.5),
         Icon::Repeat => {
             // стрелка по кругу
             let from = 170f32.to_radians();

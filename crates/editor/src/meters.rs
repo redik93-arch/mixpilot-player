@@ -151,6 +151,8 @@ impl Meters {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeakOf {
     Track(TrackId),
+    /// Вход, с которого пишется эта дорожка.
+    Input(TrackId),
     Master,
 }
 
@@ -189,6 +191,7 @@ pub fn peak_number(
     if response.clicked() {
         match of {
             PeakOf::Track(track) => editor.reset_track_peak(track),
+            PeakOf::Input(track) => editor.reset_input_peak(track),
             PeakOf::Master => editor.reset_master_peak(),
         }
     }

@@ -446,6 +446,14 @@ pub fn find_track<'a>(project: &'a Project, track: &TrackRef) -> Option<(usize, 
     project.tracks.get(index).map(|t| (index + 1, t.as_ref()))
 }
 
+/// Цепочка эффектов дорожки или мастера. `None` — такой дорожки в проекте нет.
+fn find_chain<'a>(project: &'a Project, track: &TrackRef) -> Option<&'a [Effect]> {
+    match track {
+        TrackRef::Master => Some(&project.master.fx),
+        _ => find_track(project, track).map(|(_, track)| track.fx.as_slice()),
+    }
+}
+
 fn no_track(track: &TrackRef) -> Verdict {
     Verdict::new(
         false,
@@ -841,7 +849,7 @@ fn eval_track(track_ref: Option<&TrackRef>, prop: TrackProp, cond: &Cond, ctx: &
     }
 }
 
-/// Мастер: у него в редакторе громкость и заглушение, и есть он в каждом проекте.
+/// Мастер: у него в редакторе эффекты, громкость и заглушение, и есть он в каждом проекте.
 fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
     let master = &ctx.project.master;
     match prop {
@@ -860,6 +868,12 @@ fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
                 if need.is_empty() { "= да".into() } else { need },
             )
         }
+        TrackProp::FxCount => judge(
+            master.fx.len() as f64,
+            cond,
+            Unit::Whole,
+            ctx.reference.map(|reference| reference.master.fx.len() as f64),
+        ),
         _ => Verdict::new(
             false,
             "—",
@@ -870,13 +884,11 @@ fn eval_master(prop: TrackProp, cond: &Cond, ctx: &Context) -> Verdict {
 
 // ---------------------------------------------------------------- эффекты
 
-/// Эффект дорожки, который проверка ищет по имени: первый в цепочке эффект того же вида, и его
-/// место с единицы.
-fn find_effect<'a>(track: &'a Track, name: &str) -> Option<(usize, &'a Effect)> {
+/// Эффект, который проверка ищет по имени: первый в цепочке `fx` эффект того же вида, и его место
+/// с единицы.
+fn find_effect<'a>(fx: &'a [Effect], name: &str) -> Option<(usize, &'a Effect)> {
     let kind = effect_type_of(name)?;
-    track
-        .fx
-        .iter()
+    fx.iter()
         .enumerate()
         .find(|(_, effect)| effect.kind.kind() == kind)
         .map(|(index, effect)| (index + 1, effect))
@@ -950,16 +962,19 @@ struct FxQuery<'a> {
 }
 
 fn eval_fx(track_ref: &TrackRef, query: &FxQuery, cond: &Cond, ctx: &Context) -> Verdict {
-    let Some((_, track)) = find_track(ctx.project, track_ref) else {
+    let Some(fx) = find_chain(ctx.project, track_ref) else {
         return no_track(track_ref);
     };
     let title = effect_title(query.name);
-    let found = find_effect(track, query.name);
+    let found = find_effect(fx, query.name);
     let reference = ctx
         .reference
-        .and_then(|reference| find_track(reference, track_ref))
-        .and_then(|(_, track)| find_effect(track, query.name));
-    let needed = format!("в цепочке дорожки нужен эффект «{title}»");
+        .and_then(|reference| find_chain(reference, track_ref))
+        .and_then(|fx| find_effect(fx, query.name));
+    let needed = match track_ref {
+        TrackRef::Master => format!("на мастере нужен эффект «{title}»"),
+        _ => format!("в цепочке дорожки нужен эффект «{title}»"),
+    };
     if query.prop == FxProp::Exists {
         let value = match found {
             Some((_, effect)) if effect.enabled => effect.title().to_string(),
@@ -995,7 +1010,7 @@ fn eval_fx(track_ref: &TrackRef, query: &FxQuery, cond: &Cond, ctx: &Context) ->
             Some(before) => {
                 let other_title = effect_title(before);
                 let detail = format!("{title} раньше, чем {}", other_title.to_lowercase());
-                match find_effect(track, before) {
+                match find_effect(fx, before) {
                     None => Verdict::new(false, format!("{title} — {place}-й, {other_title} нет"), detail),
                     Some((other, _)) => Verdict::new(
                         place < other,
@@ -1322,7 +1337,7 @@ fn eval_action(names: &[String], used: bool, ctx: &Context) -> Verdict {
 }
 
 fn eval_seen(what: SeenWhat, track_ref: Option<&TrackRef>, ctx: &Context) -> Verdict {
-    // у мастера в редакторе есть кнопка M и громкость
+    // у мастера в редакторе есть кнопка M и громкость, а кнопки S и панорамы нет
     let per_track = |make: fn(TrackId) -> Seen, master: Option<Seen>| -> Result<Seen, Verdict> {
         let Some(track_ref) = track_ref else {
             return Err(Verdict::new(false, "—", "в проверке не названа дорожка"));

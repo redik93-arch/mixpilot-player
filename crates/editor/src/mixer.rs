@@ -1,15 +1,15 @@
 //! Микшер (Ctrl+M): полоса внизу окна, в которой у каждой дорожки свой столбик, как на пульте.
 //! В столбике то же, что в панели дорожки на ленте: ручка панорамы, кнопки M, S и FX, громкость.
 //! Здесь громкость ещё и фейдером, а рядом с ним индикатор уровня крупнее, с цифрой пика над ним.
-//! Слева, как в привычных звуковых редакторах, стоит столбик мастера: его кнопка M, фейдер и
+//! Слева, как в привычных звуковых редакторах, стоит столбик мастера: его кнопки M и FX, фейдер и
 //! индикатор всего звука проекта.
 
 use crate::editor::{db_text, Editor};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
 use crate::timeline::{
-    effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan, solo_button, toggle_text, KnobDrag,
-    GAIN_RANGE,
+    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan,
+    solo_button, toggle_text, KnobDrag, GAIN_RANGE,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -248,8 +248,8 @@ impl Mixer {
         }
     }
 
-    /// Столбик дорожки: панорама, кнопки M, S и FX, цифра пика, фейдер с индикатором, громкость
-    /// числом и имя. Щелчок по столбику выбирает дорожку.
+    /// Столбик дорожки: панорама, кнопки M, S и FX, кнопка записи, цифра пика, фейдер с
+    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку.
     fn track_strip(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let number = index + 1;
         let selected = editor.selected_track() == Some(track.id);
@@ -350,7 +350,14 @@ impl Mixer {
         );
 
         let parts = Parts::new(rect, 12.0);
-        let channels = editor.meters().track(track.id);
+        arm_button(
+            ui,
+            editor,
+            track.id,
+            pos2(parts.fader.center().x, rect.top() + 71.0),
+            format!("Запись на дорожку {number} в микшере"),
+        );
+        let channels = editor.track_level(track.id);
         peak_number(
             ui,
             editor,
@@ -417,8 +424,8 @@ impl Mixer {
         .on_hover_text(format!("Дорожка {number}: {}", track.name));
     }
 
-    /// Столбик мастера: кнопка M, цифры пиков левого и правого канала, фейдер с индикатором и
-    /// громкость числом.
+    /// Столбик мастера: кнопки M и FX, цифры пиков левого и правого канала, фейдер с индикатором
+    /// и громкость числом.
     fn master_strip(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let master = &project.master;
         let painter = ui.painter_at(rect.expand2(vec2(2.0, 0.0)));
@@ -455,6 +462,13 @@ impl Mixer {
         if response.clicked() {
             editor.set_master_mute(!master.mute);
         }
+        master_effects_button(
+            &mut row,
+            editor,
+            master,
+            vec2(28.0, 22.0),
+            "FX мастера в микшере".into(),
+        );
 
         let parts = Parts::new(rect, 20.0);
         let channels = editor.meters().master();

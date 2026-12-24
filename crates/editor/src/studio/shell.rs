@@ -915,6 +915,15 @@ impl StudioApp {
                     );
                 }
                 Happened::ExportFailed(why) => journal.event("export.failed", json!({ "message": why })),
+                Happened::Recorded { seconds, tracks } => {
+                    let lesson = self.going.is_some();
+                    let seconds = seconds.round();
+                    journal.event(
+                        "record.done",
+                        json!({ "seconds": seconds, "tracks": tracks, "lesson": lesson }),
+                    );
+                }
+                Happened::RecordFailed(why) => journal.event("record.failed", json!({ "message": why })),
             }
         }
         if self.screen != Screen::Editor {

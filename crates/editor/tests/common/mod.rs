@@ -2,12 +2,13 @@
 //! звуковой картой, роль которой играет сам тест.
 #![allow(dead_code)]
 
+pub mod mic;
 pub mod window;
 
 use mixpilot_editor::editor::Editor;
 use mixpilot_editor::probe;
 use mixpilot_editor_audio::playback::AudioCallback;
-use mixpilot_editor_audio::{Output, Player, SampleFormat, WavWriter};
+use mixpilot_editor_audio::{clock, Output, Player, SampleFormat, WavWriter};
 use mixpilot_editor_core::{file, Action, FadeShape, Project, Session, Time};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,6 +174,11 @@ impl Card {
     /// «Проиграть» `frames` кадров. Возвращает, сколько их пришло на самом деле: меньше, если
     /// проект кончился раньше.
     pub fn play(&mut self, player: &Player, frames: usize) -> usize {
+        self.play_heard_at(player, frames, clock::now())
+    }
+
+    /// То же, а первый кадр слышен в момент `heard_at` по общим часам звука.
+    pub fn play_heard_at(&mut self, player: &Player, frames: usize, heard_at: u64) -> usize {
         self.settle(player);
         self.peak = 0.0;
         let mut block = vec![0.0f32; CARD_BLOCK * 2];
@@ -190,7 +196,8 @@ impl Card {
                 // звука нет уже давно: проект кончился
                 break;
             }
-            got += self.callback.fill(&mut block[..ready * 2], 2);
+            let at = heard_at + clock::frames_nanos(got as u64, player.rate());
+            got += self.callback.fill_heard_at(&mut block[..ready * 2], 2, at);
             self.peak = block[..ready * 2]
                 .iter()
                 .fold(self.peak, |peak, sample| peak.max(sample.abs()));

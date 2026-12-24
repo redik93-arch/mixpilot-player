@@ -80,6 +80,8 @@ pub struct Palette {
     pub mute_on: Color32,
     pub solo_on: Color32,
     pub fx_on: Color32,
+    /// Запись со входа: кнопка записи, дорожка, готовая к ней, и сама запись, пока она идёт.
+    pub record: Color32,
 
     /// Жёлоб ползунка, фон индикатора уровня, табло часов.
     pub well: Color32,
@@ -199,6 +201,7 @@ pub const DARK: Palette = Palette {
     mute_on: Color32::from_rgb(0xe0, 0x5a, 0x48),
     solo_on: Color32::from_rgb(0xe9, 0xbb, 0x3c),
     fx_on: Color32::from_rgb(0x3f, 0x9a, 0x5c),
+    record: Color32::from_rgb(0xec, 0x52, 0x52),
 
     well: Color32::from_rgb(0x1b, 0x1b, 0x19),
     thumb: Color32::from_rgb(0xdc, 0xdc, 0xd8),
@@ -310,6 +313,7 @@ pub const LIGHT: Palette = Palette {
     mute_on: Color32::from_rgb(0xdc, 0x4a, 0x38),
     solo_on: Color32::from_rgb(0xf0, 0xc0, 0x2a),
     fx_on: Color32::from_rgb(0x2f, 0x96, 0x52),
+    record: Color32::from_rgb(0xd6, 0x2f, 0x2f),
 
     well: Color32::from_rgb(0xe6, 0xe6, 0xe3),
     thumb: Color32::from_rgb(0xff, 0xff, 0xff),
@@ -450,6 +454,7 @@ colours!(
     mute_on,
     solo_on,
     fx_on,
+    record,
     well,
     thumb,
     thumb_hover,

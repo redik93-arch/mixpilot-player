@@ -614,6 +614,7 @@ fn every_place_of_the_window_is_marked_where_it_is_drawn() {
                 Anchor::Mute,
                 Anchor::Solo,
                 Anchor::Fx,
+                Anchor::Arm,
                 Anchor::Volume,
                 Anchor::Pan,
                 Anchor::Envelope,
@@ -622,7 +623,12 @@ fn every_place_of_the_window_is_marked_where_it_is_drawn() {
         ),
         (
             Anchor::Master,
-            vec![Anchor::MasterMute, Anchor::MasterVolume, Anchor::MasterMeter],
+            vec![
+                Anchor::MasterMute,
+                Anchor::MasterFx,
+                Anchor::MasterVolume,
+                Anchor::MasterMeter,
+            ],
         ),
         (
             Anchor::Toolbar,
@@ -652,6 +658,7 @@ fn every_place_of_the_window_is_marked_where_it_is_drawn() {
                 Anchor::Stop,
                 Anchor::Play,
                 Anchor::Pause,
+                Anchor::Record,
                 Anchor::Repeat,
                 Anchor::End,
             ],

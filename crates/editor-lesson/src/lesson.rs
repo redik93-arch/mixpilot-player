@@ -111,6 +111,7 @@ named!(
         Ruler = "ruler",
         Master = "master",
         MasterMute = "master-mute",
+        MasterFx = "master-fx",
         MasterVolume = "master-volume",
         MasterMeter = "master-meter",
         Tracks = "tracks",
@@ -120,6 +121,7 @@ named!(
         Mute = "mute",
         Solo = "solo",
         Fx = "fx",
+        Arm = "arm",
         Volume = "volume",
         Pan = "pan",
         Envelope = "envelope",
@@ -132,6 +134,7 @@ named!(
         Stop = "stop",
         Play = "play",
         Pause = "pause",
+        Record = "record",
         Repeat = "repeat",
         End = "end",
         Clock = "clock",
@@ -143,7 +146,7 @@ named!(
 
 impl Anchor {
     /// Все места окна, по порядку.
-    pub const ALL: [Anchor; 57] = [
+    pub const ALL: [Anchor; 60] = [
         Anchor::Menu,
         Anchor::MenuFile,
         Anchor::MenuEdit,
@@ -174,6 +177,7 @@ impl Anchor {
         Anchor::Ruler,
         Anchor::Master,
         Anchor::MasterMute,
+        Anchor::MasterFx,
         Anchor::MasterVolume,
         Anchor::MasterMeter,
         Anchor::Tracks,
@@ -183,6 +187,7 @@ impl Anchor {
         Anchor::Mute,
         Anchor::Solo,
         Anchor::Fx,
+        Anchor::Arm,
         Anchor::Volume,
         Anchor::Pan,
         Anchor::Envelope,
@@ -195,6 +200,7 @@ impl Anchor {
         Anchor::Stop,
         Anchor::Play,
         Anchor::Pause,
+        Anchor::Record,
         Anchor::Repeat,
         Anchor::End,
         Anchor::Clock,
@@ -676,7 +682,7 @@ impl Check {
     pub fn unsupported(&self) -> Option<String> {
         let master = |track: &TrackRef| {
             (*track == TrackRef::Master)
-                .then(|| "у мастера в Studio только громкость и заглушение".to_string())
+                .then(|| "у мастера в Studio только громкость, заглушение и эффекты".to_string())
         };
         match &self.kind {
             CheckKind::Item { track, prop, .. } => master(track).or_else(|| match prop {
@@ -688,16 +694,12 @@ impl Check {
             }),
             CheckKind::Gap { track, .. } | CheckKind::Source { track, .. } => master(track),
             CheckKind::Fx {
-                track,
                 name,
                 prop,
                 param,
                 before,
                 ..
             } => {
-                if *track == TrackRef::Master {
-                    return Some("эффектов у мастера в Studio нет".to_string());
-                }
                 let Some(kind) = effect_type_of(name) else {
                     return Some(format!("эффекта «{name}» в Studio нет: {EFFECTS_THERE}"));
                 };
@@ -729,11 +731,7 @@ impl Check {
                 }
                 TrackProp::FolderDepth => Some("папок дорожек в Studio пока нет".to_string()),
                 TrackProp::Sends | TrackProp::SendTo => Some("посылов в Studio пока нет".to_string()),
-                TrackProp::FxCount => track
-                    .as_ref()
-                    .filter(|track| **track == TrackRef::Master)
-                    .map(|_| "эффектов у мастера в Studio нет".to_string()),
-                TrackProp::Exists | TrackProp::Vol | TrackProp::Mute => None,
+                TrackProp::Exists | TrackProp::Vol | TrackProp::Mute | TrackProp::FxCount => None,
                 _ => track.as_ref().and_then(master),
             },
             CheckKind::Project { prop } => match prop {

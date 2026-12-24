@@ -285,6 +285,9 @@ pub struct WavWriter {
     dither: u32,
 }
 
+/// Длина заголовка, который пишет [`WavWriter`]: дальше идут сэмплы.
+const HEADER: u64 = 44;
+
 impl WavWriter {
     pub fn create(
         path: &Path,
@@ -292,8 +295,23 @@ impl WavWriter {
         channels: u16,
         format: SampleFormat,
     ) -> io::Result<WavWriter> {
+        WavWriter::begin(File::create(path)?, sample_rate, channels, format)
+    }
+
+    /// То же, но только если такого файла ещё нет: запись со входа ничего не затирает.
+    pub fn create_new(
+        path: &Path,
+        sample_rate: u32,
+        channels: u16,
+        format: SampleFormat,
+    ) -> io::Result<WavWriter> {
+        let file = File::options().write(true).create_new(true).open(path)?;
+        WavWriter::begin(file, sample_rate, channels, format)
+    }
+
+    fn begin(file: File, sample_rate: u32, channels: u16, format: SampleFormat) -> io::Result<WavWriter> {
         let channels = channels.max(1);
-        let mut file = BufWriter::new(File::create(path)?);
+        let mut file = BufWriter::new(file);
         let block_align = channels * format.bytes();
         file.write_all(b"RIFF\0\0\0\0WAVEfmt ")?;
         file.write_all(&16u32.to_le_bytes())?;
@@ -351,17 +369,51 @@ impl WavWriter {
     }
 
     /// Дописать размеры в заголовок и закрыть файл. Возвращает число кадров.
-    pub fn finish(mut self) -> io::Result<u64> {
+    pub fn finish(self) -> io::Result<u64> {
+        let (frames, file) = self.close()?;
+        file.sync_all()?;
+        Ok(frames)
+    }
+
+    /// То же, но не дожидаясь, пока диск запишет всё: файл уже можно читать. Возвращает число
+    /// кадров и сам файл: `sync_all` долгой записи занимает секунды.
+    pub fn close(mut self) -> io::Result<(u64, File)> {
         self.file.flush()?;
         let mut file = self.file.into_inner().map_err(|e| e.into_error())?;
-        // файл длиннее 4 ГБ в заголовок не помещается: пишем 0xFFFFFFFF, читатели берут до конца файла
-        let data = u32::try_from(self.samples * self.format.bytes() as u64).unwrap_or(u32::MAX);
-        let riff = data.saturating_add(36);
-        file.seek(SeekFrom::Start(4))?;
-        file.write_all(&riff.to_le_bytes())?;
-        file.seek(SeekFrom::Start(40))?;
-        file.write_all(&data.to_le_bytes())?;
-        file.sync_all()?;
-        Ok(self.samples / self.channels as u64)
+        write_sizes(&mut file, self.samples * self.format.bytes() as u64)?;
+        Ok((self.samples / self.channels as u64, file))
     }
+
+    /// Дописать на диск всё, что есть, вместе с размерами в заголовке, и писать дальше: если
+    /// программа оборвётся, файл останется целым до этого места.
+    pub fn checkpoint(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        let file = self.file.get_mut();
+        write_sizes(file, self.samples * self.format.bytes() as u64)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(())
+    }
+
+    /// Закрыть файл, запись в который сорвалась (кончилось место на диске): остаются целые кадры,
+    /// которые до диска дошли. Возвращает их число.
+    pub fn salvage(self) -> io::Result<u64> {
+        let block = u64::from(self.channels) * u64::from(self.format.bytes());
+        // то, что не записалось, осталось в памяти, и второй раз его не пишут
+        let (mut file, _) = self.file.into_parts();
+        let frames = file.metadata()?.len().saturating_sub(HEADER) / block;
+        file.set_len(HEADER + frames * block)?;
+        write_sizes(&mut file, frames * block)?;
+        Ok(frames)
+    }
+}
+
+/// Записать в заголовок, сколько в файле байтов звука.
+fn write_sizes(file: &mut File, bytes: u64) -> io::Result<()> {
+    // файл длиннее 4 ГБ в заголовок не помещается: пишем 0xFFFFFFFF, читатели берут до конца файла
+    let data = u32::try_from(bytes).unwrap_or(u32::MAX);
+    let riff = data.saturating_add(HEADER as u32 - 8);
+    file.seek(SeekFrom::Start(4))?;
+    file.write_all(&riff.to_le_bytes())?;
+    file.seek(SeekFrom::Start(HEADER - 4))?;
+    file.write_all(&data.to_le_bytes())
 }

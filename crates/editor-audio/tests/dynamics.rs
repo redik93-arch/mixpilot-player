@@ -98,7 +98,7 @@ fn add_effect(project: &mut Project, track: TrackId, effect: EffectKind) -> Effe
     run(
         project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect,
             index: None,
         },

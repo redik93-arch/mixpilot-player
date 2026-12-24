@@ -7,9 +7,9 @@
 //!
 //! Пуск, стоп и перемотка начинают новую «эпоху»: очередь сбрасывается, звук считается с нового
 //! места. Чтобы на стыке не щёлкало, старый звук сводится к нулю за несколько миллисекунд, а
-//! новый так же плавно нарастает. Эффекты дорожек с нового места разгоняются на звуке перед ним,
-//! но хвост ревербератора — не дольше полсекунды (быстрый пуск сведения): иначе пуск и каждый
-//! оборот повтора ждали бы, пока просчитаются секунды звука.
+//! новый так же плавно нарастает. Эффекты дорожек и мастера с нового места разгоняются на звуке
+//! перед ним, но хвост ревербератора — не дольше полсекунды (быстрый пуск сведения): иначе пуск и
+//! каждый оборот повтора ждали бы, пока просчитаются секунды звука.
 //!
 //! Правка проекта звук не прерывает: следующий блок считается уже по новому проекту, а на стыке
 //! прежнее состояние плавно переходит в новое. Слышно правку через то время, на которое очередь
@@ -22,8 +22,13 @@
 //! Пики для индикаторов уровня поток сведения считает вместе со звуком и кладёт в свою очередь
 //! по блоку. Обработчик карты передаёт пики блока дальше, к экрану, когда отдал карте весь блок:
 //! индикатор показывает то, что звучит, а не то, что лежит в очереди наготове.
+//!
+//! Под запись со входа звук пускает [`Player::play_through`]: он не останавливается в конце
+//! проекта, а обработчик карты отмечает, в какой момент стал слышен первый кадр ([`Player::heard`]).
+//! От этого момента отсчитывается место записи на ленте.
 
-use crate::mix::{Levels, Mixer, SourceBank};
+use crate::clock;
+use crate::mix::{crossfade, Levels, Mixer, SourceBank};
 use mixpilot_editor_core::{Project, Time};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -114,28 +119,41 @@ struct Clock {
     len: AtomicU64,
     /// Когда блок отдан: наносекунды от создания плеера.
     stamp: AtomicU64,
+    /// Когда станет слышен его первый кадр, по общим часам звука.
+    heard_at: AtomicU64,
+}
+
+/// Последний блок, отданный карте. Что в каком поле — см. [`Clock`].
+#[derive(Clone, Copy, Default)]
+struct Played {
+    frame: i64,
+    len: u64,
+    stamp: u64,
+    heard_at: u64,
 }
 
 impl Clock {
-    fn publish(&self, frame: i64, len: u64, stamp: u64) {
+    fn publish(&self, block: Played) {
         self.seq.fetch_add(1, SeqCst);
-        self.frame.store(frame, SeqCst);
-        self.len.store(len, SeqCst);
-        self.stamp.store(stamp, SeqCst);
+        self.frame.store(block.frame, SeqCst);
+        self.len.store(block.len, SeqCst);
+        self.stamp.store(block.stamp, SeqCst);
+        self.heard_at.store(block.heard_at, SeqCst);
         self.seq.fetch_add(1, SeqCst);
     }
 
-    fn read(&self) -> (i64, u64, u64) {
+    fn read(&self) -> Played {
         loop {
             let before = self.seq.load(SeqCst);
             if before & 1 == 0 {
-                let value = (
-                    self.frame.load(SeqCst),
-                    self.len.load(SeqCst),
-                    self.stamp.load(SeqCst),
-                );
+                let block = Played {
+                    frame: self.frame.load(SeqCst),
+                    len: self.len.load(SeqCst),
+                    stamp: self.stamp.load(SeqCst),
+                    heard_at: self.heard_at.load(SeqCst),
+                };
                 if self.seq.load(SeqCst) == before {
-                    return value;
+                    return block;
                 }
             }
             std::thread::yield_now();
@@ -162,6 +180,9 @@ struct Shared {
     /// Кадр, с которого начнётся звук после сброса.
     origin: AtomicI64,
     clock: Clock,
+    /// Когда слышен первый кадр эпохи `heard_epoch`, по общим часам звука.
+    heard_at: AtomicU64,
+    heard_epoch: AtomicU64,
     /// Идёт воспроизведение: нехватка звука в очереди считается провалом.
     audible: AtomicBool,
     underruns: AtomicU64,
@@ -184,6 +205,16 @@ pub struct PlayerState {
     pub at_end: bool,
     /// Сколько раз звуковой карте не хватило готового звука.
     pub underruns: u64,
+}
+
+/// Место проекта и момент, в который его стало слышно: под него ложится запись.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cue {
+    epoch: u64,
+    /// Место проекта: оно ровно на кадре звуковой карты.
+    pub from: Time,
+    /// Момент, если он известен сразу. Иначе его скажет [`Player::heard`].
+    heard: Option<u64>,
 }
 
 pub struct Player {
@@ -228,7 +259,10 @@ impl Player {
                 frame: AtomicI64::new(0),
                 len: AtomicU64::new(0),
                 stamp: AtomicU64::new(0),
+                heard_at: AtomicU64::new(0),
             },
+            heard_at: AtomicU64::new(0),
+            heard_epoch: AtomicU64::new(0),
             audible: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
             born: Instant::now(),
@@ -320,8 +354,9 @@ impl Player {
             // звук стоит или новая эпоха ещё не дошла до карты: место известно точно
             return control.start;
         }
-        let (frame, len, stamp) = self.shared.clock.read();
-        frame + ahead(len, self.shared.nanos().saturating_sub(stamp), self.rate) as i64
+        let block = self.shared.clock.read();
+        let age = self.shared.nanos().saturating_sub(block.stamp);
+        block.frame + ahead(block.len, age, self.rate) as i64
     }
 
     fn change(&self, edit: impl FnOnce(&mut Control, i64)) {
@@ -364,13 +399,70 @@ impl Player {
     /// Играть с момента `from`. Если звук уже идёт, он перескакивает на это место.
     pub fn play(&self, from: Time) {
         let from = from.max(Time::ZERO);
+        self.begin(from, |project| from < project.sound_end());
+    }
+
+    /// Играть с момента `from`, пока не остановят: и после конца проекта. Так звук идёт под
+    /// запись со входа. Когда станет слышен первый кадр, скажет [`Player::heard`].
+    pub fn play_through(&self, from: Time) -> Cue {
+        let from = from.max(Time::ZERO);
+        Cue {
+            epoch: self.begin(from, |_| false),
+            from: Time::from_frames(from.to_frames_round(self.rate), self.rate),
+            heard: None,
+        }
+    }
+
+    /// Звук, который уже идёт, идёт дальше, пока не остановят: и после конца проекта. Так запись
+    /// начинают на ходу, не прерывая музыку. `None` — звук стоит или ходит по кругу: тогда запись
+    /// начинают пуском [`Player::play_through`].
+    pub fn play_on(&self) -> Option<Cue> {
+        let mut control = self.shared.control.lock().expect("замок плеера");
+        if !control.playing || control.looping.is_some() {
+            return None;
+        }
+        control.stops_at_end = false;
+        let epoch = control.epoch;
+        let mut cue = Cue {
+            epoch,
+            from: Time::from_frames(control.start, self.rate),
+            heard: None,
+        };
+        if self.shared.flush_ack.load(SeqCst) == epoch {
+            // место берём у последнего блока, а не у пуска: часы системы и карты идут чуть
+            // по-разному, и за долгое прослушивание между ними набегают миллисекунды
+            let block = self.shared.clock.read();
+            if block.len > 0 {
+                cue.from = Time::from_frames(block.frame, self.rate);
+                cue.heard = Some(block.heard_at);
+            }
+        }
+        drop(control);
+        self.shared.wake.notify_all();
+        Some(cue)
+    }
+
+    /// Начать новую эпоху с момента `from` и вернуть её номер.
+    fn begin(&self, from: Time, stops_at_end: impl FnOnce(&Project) -> bool) -> u64 {
         let start = from.to_frames_round(self.rate);
+        let mut epoch = 0;
         self.change(|control, _| {
             control.playing = true;
             control.start = start;
-            control.stops_at_end = from < control.project.sound_end();
+            control.stops_at_end = stops_at_end(&control.project);
             control.epoch += 1;
+            epoch = control.epoch;
         });
+        epoch
+    }
+
+    /// Когда стало слышно место `cue`, по общим часам звука ([`clock::now`]). `None` — звук до
+    /// карты ещё не дошёл или после пуска была другая команда.
+    pub fn heard(&self, cue: &Cue) -> Option<u64> {
+        cue.heard.or_else(|| {
+            // сначала эпоха, потом время: обработчик карты пишет их в обратном порядке
+            (self.shared.heard_epoch.load(SeqCst) == cue.epoch).then(|| self.shared.heard_at.load(SeqCst))
+        })
     }
 
     /// Повтор отрезка `range`: дойдя до его конца, звук продолжается с начала, без паузы и без
@@ -521,7 +613,6 @@ fn run(
     // Состояние проекта до правки: первый блок после неё плавно переходит от него к новому.
     let mut previous: Option<(Arc<Project>, SourceBank)> = None;
     let mut playing = false;
-    let mut stops_at_end = false;
     // отрезок повтора читается под замком перед каждым блоком
     let mut looping: Option<(i64, i64)>;
     let mut pos = 0i64;
@@ -551,7 +642,6 @@ fn run(
                 if control.epoch != epoch {
                     epoch = control.epoch;
                     playing = control.playing;
-                    stops_at_end = control.stops_at_end;
                     pos = control.start;
                     produced = 0;
                     previous = None;
@@ -586,7 +676,7 @@ fn run(
                 looping = control.looping;
                 // звук, который дойдёт до конца повтора, идёт по кругу и за концом проекта
                 let round = looping.is_some_and(|(_, to)| pos < to);
-                let active = playing && (round || !(stops_at_end && pos >= end));
+                let active = playing && (round || !(control.stops_at_end && pos >= end));
                 shared.audible.store(active, Relaxed);
                 if !active {
                     // делать нечего до следующей команды
@@ -605,22 +695,16 @@ fn run(
         }
         // прежнее состояние доигрывает копия сведения: память эффектов нового звука не сбивается
         let mut old_mixer = (previous.is_some() && !fade_in).then(|| mixer.clone());
+        if let (Some(_), Some((old_project, old_bank))) = (&old_mixer, &previous) {
+            mixer.after_edit(old_project.clone(), old_bank.clone(), fade);
+        }
         let (after, jump) = render_round(&mut mixer, &project, &bank, pos, looping, &mut block);
         let levels = mixer.take_levels();
         if let Some((old_project, old_bank)) = previous.take() {
             if let Some(old_mixer) = old_mixer.as_mut() {
                 render_round(old_mixer, &old_project, &old_bank, pos, looping, &mut before);
-                for (k, (new, old)) in block
-                    .chunks_exact_mut(2)
-                    .zip(before.chunks_exact(2))
-                    .take(fade)
-                    .enumerate()
-                {
-                    // там, где правка звук не изменила, разность равна нулю и блок остаётся прежним
-                    let g = (k + 1) as f32 / fade as f32;
-                    new[0] = old[0] + (new[0] - old[0]) * g;
-                    new[1] = old[1] + (new[1] - old[1]) * g;
-                }
+                // там, где правка звук не изменила, блок остаётся прежним до бита
+                crossfade(&mut block, &before, fade);
             }
         }
         if fade_in {
@@ -675,6 +759,12 @@ impl AudioCallback {
     /// первые два канала, остальные молчат; в моно идёт полусумма. Возвращает, сколько кадров
     /// пришло из очереди; остаток блока заполнен тишиной.
     pub fn fill(&mut self, out: &mut [f32], channels: usize) -> usize {
+        self.fill_heard_at(out, channels, clock::now())
+    }
+
+    /// То же, когда известно, в какой момент (по общим часам звука) станет слышен первый кадр
+    /// блока: карта держит у себя звук ещё несколько миллисекунд.
+    pub fn fill_heard_at(&mut self, out: &mut [f32], channels: usize, heard_at: u64) -> usize {
         let channels = channels.max(1);
         let frames = out.len() / channels;
         let request = self.shared.flush_request.load(SeqCst);
@@ -692,7 +782,10 @@ impl AudioCallback {
             self.started = false;
             self.moving = false;
             // сначала место, потом подтверждение: кто увидел подтверждение, видит и новое место
-            self.shared.clock.publish(self.next, 0, 0);
+            self.shared.clock.publish(Played {
+                frame: self.next,
+                ..Played::default()
+            });
             self.shared.flush_ack.store(request, SeqCst);
             self.ramp_down(out, channels);
             return 0;
@@ -738,14 +831,21 @@ impl AudioCallback {
             let _ = self.jumps.pop();
         }
         if ready > 0 || self.moving {
-            self.shared
-                .clock
-                .publish(start, steady as u64, self.shared.nanos());
+            self.shared.clock.publish(Played {
+                frame: start,
+                len: steady as u64,
+                stamp: self.shared.nanos(),
+                heard_at,
+            });
             self.moving = ready > 0;
         }
         self.consumed += ready as u64;
         self.next = mark_frame + (self.consumed - mark) as i64;
         if ready > 0 {
+            if !self.started {
+                self.shared.heard_at.store(heard_at, SeqCst);
+                self.shared.heard_epoch.store(request, SeqCst);
+            }
             self.started = true;
         }
         // блоки, которые карта получила целиком: их пики — то, что звучит сейчас. Экран, который

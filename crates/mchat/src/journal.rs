@@ -40,6 +40,8 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("project.save_failed", "error"),
     ("export.done", "info"),
     ("export.failed", "error"),
+    ("record.done", "info"),
+    ("record.failed", "warn"),
     ("audio.device", "info"),
     ("audio.problem", "warn"),
     ("update.available", "info"),

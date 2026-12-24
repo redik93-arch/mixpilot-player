@@ -1,9 +1,10 @@
 //! Проверка «программа запускается и работает»: `mixpilot-editor --smoke`.
 //!
 //! Настоящее окно само проходит короткий сценарий — импорт записи, спектрограмма на ленте, пуск
-//! с открытым микшером и индикаторами, разрез и эквалайзер во время звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное
-//! открытие проекта, пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют там,
-//! где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
+//! с открытым микшером и индикаторами, разрез, эквалайзер дорожки и лимитер мастера во время
+//! звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие
+//! проекта, пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют
+//! там, где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
 
 use crate::app::EditorApp;
 use crate::editor::{db_text, NoticeKind};
@@ -13,7 +14,7 @@ use crate::pane::{counts, PaneAction};
 use crate::{probe, theme};
 use egui::{Color32, ColorImage, ViewportCommand};
 use mixpilot_editor_audio::WavFile;
-use mixpilot_editor_core::{file, Action, Band, BandKind, EffectKind, EffectType, Time};
+use mixpilot_editor_core::{file, Action, Band, BandKind, ChainOf, EffectKind, EffectType, Limiter, Time};
 use mixpilot_editor_lesson::report::completed;
 use mixpilot_editor_lesson::session::{Regime, Status};
 use mixpilot_editor_lesson::Severity;
@@ -25,6 +26,9 @@ use std::time::{Duration, Instant};
 const STEP_LIMIT: Duration = Duration::from_secs(30);
 const RATE: u32 = probe::RATE;
 const SECONDS: u32 = 2;
+/// Потолок лимитера, который проверка ставит на мастер, дБFS: пробный тон громче, и лимитеру есть
+/// что держать.
+const CEILING_DB: f32 = -9.0;
 /// Имя, которое проверка даёт своему маркеру. Такого же маркера ждёт первый шаг пробного урока.
 const MARKER_NAME: &str = "начало";
 
@@ -247,12 +251,27 @@ impl Smoke {
                     .add_effect(track, EffectType::Equalizer)
                     .ok_or("эквалайзер не встал на дорожку")?;
                 let filter = Action::SetEqualizer {
-                    track,
+                    chain: track.into(),
                     effect: eq,
                     bands: vec![Band::new(BandKind::HighPass, 80.0)],
                 };
                 if editor.apply(filter).is_none() {
                     return Err("фильтр низа не встал в эквалайзер".into());
+                }
+                // а лимитер на мастер: через него пойдёт весь звук проекта
+                let limiter = editor
+                    .add_effect(ChainOf::Master, EffectType::Limiter)
+                    .ok_or("лимитер не встал на мастер")?;
+                let ceiling = Action::SetLimiter {
+                    chain: ChainOf::Master,
+                    effect: limiter,
+                    limiter: Limiter {
+                        ceiling_db: CEILING_DB,
+                        ..Limiter::default()
+                    },
+                };
+                if editor.apply(ceiling).is_none() {
+                    return Err("потолок лимитера мастера не изменился".into());
                 }
                 let marker = editor.add_marker().ok_or("маркер не встал")?;
                 // имя с русскими буквами должно пережить файл проекта
@@ -310,6 +329,14 @@ impl Smoke {
                         measured.frames, measured.clip_runs, measured.clicks
                     ));
                 }
+                // истинный пик бывает чуть выше потолка: лимитер держит сэмплы, а не кривую между ними
+                if (measured.true_peak_db - f64::from(CEILING_DB)).abs() > 0.5 {
+                    return Err(format!(
+                        "лимитер мастера держит {} дБ, а истинный пик готового файла {} дБ",
+                        db_text(CEILING_DB),
+                        db_text(measured.true_peak_db as f32)
+                    ));
+                }
                 self.notes.push(format!(
                     "Готовый файл: {} LUFS, истинный пик {} dBTP, перегруза и щелчков нет",
                     db_text(loudness as f32),
@@ -334,7 +361,12 @@ impl Smoke {
                     opened.tracks.first().and_then(|track| track.fx.first()).map(|e| &e.kind),
                     Some(EffectKind::Equalizer(eq)) if eq.bands.len() == 1
                 );
-                if opened.item_count() != 2 || !named || !filtered || editor.session().is_dirty() {
+                let limited = matches!(
+                    opened.master.fx.first().map(|e| &e.kind),
+                    Some(EffectKind::Limiter(limiter)) if limiter.ceiling_db == CEILING_DB
+                );
+                let same = opened.item_count() == 2 && named && filtered && limited;
+                if !same || editor.session().is_dirty() {
                     return Err("проект открылся не таким, каким был сохранён".into());
                 }
                 Ok(Some(Step::Lesson))
@@ -538,8 +570,8 @@ impl Smoke {
         let report = result.map(|()| {
             let mut lines = vec![
                 "Проверка пройдена: запись импортирована, спектрограмма построена и показана, звук \
-                 шёл, индикаторы и микшер его показали, разрез, эквалайзер, маркер с именем, экспорт, \
-                 сохранение и открытие проекта сработали, пробный урок пройден до отчёта."
+                 шёл, индикаторы и микшер его показали, разрез, эквалайзер, лимитер мастера, маркер с \
+                 именем, экспорт, сохранение и открытие проекта сработали, пробный урок пройден до отчёта."
                     .to_string(),
             ];
             lines.append(&mut self.notes);
