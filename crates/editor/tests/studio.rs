@@ -508,9 +508,11 @@ fn the_update_window_tells_about_the_last_version_and_about_a_failure() {
     let mut window = world.home(ANNA);
     let harness = &mut window.harness;
     menu(harness, "Справка", "Обновление…");
-    wait(harness, "версия последняя", |harness| {
-        shown(harness, "Стоит последняя версия, 0.2.0.")
+    // открытое окно само спрашивает сайт, и пока он не ответил, на кнопке стоит «Проверяю…»
+    wait(harness, "окно проверило версию", |harness| {
+        shown(harness, "Проверить ещё раз")
     });
+    assert!(shown(harness, "Стоит последняя версия, 0.2.0."));
     assert!(says(harness, "Проверено сегодня"));
     // вышла новая: окно узнаёт о ней по кнопке
     world.tell(|knows| knows.release = Some("0.3.0"));

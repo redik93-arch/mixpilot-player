@@ -437,7 +437,10 @@ impl Cloud {
     }
 
     pub fn check_updates(&self) {
-        self.spawn(|inner| async move { inner.updater.check(true).await });
+        // кнопка меняется сразу, а не когда до проверки дойдёт фоновый поток
+        if let Some(address) = self.inner.updater.start_check(true) {
+            self.spawn(|inner| async move { inner.updater.finish_check(&address).await });
+        }
     }
 
     /// Человек увидел, что программа обновилась.

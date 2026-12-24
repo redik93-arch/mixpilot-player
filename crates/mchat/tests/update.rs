@@ -218,6 +218,24 @@ async fn a_spoiled_installer_is_never_started() {
 }
 
 #[tokio::test]
+async fn a_check_is_seen_before_the_site_answers_and_goes_alone() {
+    let site = Site::new(storage("0.3.0", files::sha256_of(SETUP)));
+    let t = setup(&site.url, "update-seen");
+    let address = t.updater.start_check(true).unwrap();
+    assert_eq!(t.updater.view().phase, Phase::Checking);
+    // пока идёт эта, другой нет: ни по просьбе, ни своей
+    assert!(t.updater.start_check(true).is_none());
+    t.updater.check(false).await;
+    assert!(site.asked("latest.json").is_empty());
+
+    t.updater.finish_check(&address).await;
+    let view = t.updater.view();
+    assert_eq!((view.phase, view.latest.as_str()), (Phase::Idle, "0.3.0"));
+    assert_eq!(site.asked("latest.json").len(), 1);
+    clean(t.dir);
+}
+
+#[tokio::test]
 async fn no_news_and_no_connection_do_not_bother() {
     let site = Site::new(storage("0.2.0", files::sha256_of(SETUP)));
     let t = setup(&site.url, "update-none");

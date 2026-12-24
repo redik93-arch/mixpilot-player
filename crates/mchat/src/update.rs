@@ -274,9 +274,15 @@ impl Updater {
 
     /// Проверить, есть ли новая версия. `by_hand` — попросил человек: тогда без паузы.
     pub async fn check(&self, by_hand: bool) {
-        let Some(address) = self.address.clone() else {
-            return;
-        };
+        if let Some(address) = self.start_check(by_hand) {
+            self.finish_check(&address).await;
+        }
+    }
+
+    /// Начать проверку: экран показывает её с этой минуты, а сайт спросит [`Updater::finish_check`] по
+    /// адресу, который отсюда вернулся. `None` — проверять незачем или проверка уже идёт.
+    pub fn start_check(&self, by_hand: bool) -> Option<reqwest::Url> {
+        let address = self.address.clone()?;
         {
             let mut state = lock(&self.state);
             let view = &mut state.view;
@@ -284,13 +290,18 @@ impl Updater {
                 .checked_at
                 .is_some_and(|at| (0..CHECK_PAUSE_MS).contains(&(files::now_ms() - at)));
             if view.phase != Phase::Idle || (fresh && !by_hand) {
-                return;
+                return None;
             }
             view.phase = Phase::Checking;
             view.check_error.clear();
         }
         (self.wake)();
-        let found = self.ask(&address).await;
+        Some(address)
+    }
+
+    /// Спросить сайт о новой версии и показать, что он ответил.
+    pub async fn finish_check(&self, address: &reqwest::Url) {
+        let found = self.ask(address).await;
         self.set(|state| {
             state.view.phase = Phase::Idle;
             state.view.checked_at = Some(files::now_ms());
