@@ -28,6 +28,48 @@ pub struct ItemGain {
     pub gain_db: f32,
 }
 
+/// Дорожка в действии «разложить дорожки».
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTrack {
+    /// Дорожка, которая остаётся: у неё меняются имя и элементы, а громкость, панорама, кнопки,
+    /// огибающая и эффекты прежние. Без неё дорожка новая.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<TrackId>,
+    /// Новая дорожка звучит как эта: те же громкость, панорама, огибающая и эффекты. Так запись
+    /// после раскладки не меняет звук, даже если на её дорожке уже что-то настроено.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like: Option<TrackId>,
+    pub name: String,
+    /// Новая дорожка встаёт заглушенной.
+    #[serde(default)]
+    pub mute: bool,
+    /// Элементы дорожки. Без списка у оставшейся дорожки лежит то, что лежало.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<NewItem>>,
+}
+
+/// Элемент в действии «разложить дорожки»: кусок записи, которая в проекте уже есть.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewItem {
+    pub source: SourceId,
+    pub name: String,
+    pub pos: Time,
+    pub len: Time,
+    pub offset: Time,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub channels: Channels,
+    #[serde(default)]
+    pub fade_in: Fade,
+    #[serde(default)]
+    pub fade_out: Fade,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "kebab-case", rename_all_fields = "camelCase")]
 pub enum Action {
@@ -290,6 +332,13 @@ pub enum Action {
         offset: Time,
         xfade: Time,
     },
+    /// Разложить дорожки заново одним шагом: дорожки `remove` уходят, а перечисленные встают
+    /// подряд, по порядку, на место самой верхней из задетых. Так длинная запись раскладывается
+    /// на номера, каждый на своей дорожке.
+    Arrange {
+        remove: Vec<TrackId>,
+        tracks: Vec<NewTrack>,
+    },
 }
 
 impl Action {
@@ -346,6 +395,7 @@ impl Action {
             Action::SetLimiter { .. } => "limiter",
             Action::SetReverb { .. } => "reverb",
             Action::Record { .. } => "record",
+            Action::Arrange { .. } => "arrange",
         }
     }
 
@@ -408,6 +458,7 @@ impl Action {
             Action::SetLimiter { .. } => "Настройка лимитера",
             Action::SetReverb { .. } => "Настройка ревербератора",
             Action::Record { .. } => "Запись на дорожку",
+            Action::Arrange { .. } => "Разложить по дорожкам",
         }
     }
 
@@ -429,6 +480,8 @@ impl Action {
 pub struct Outcome {
     pub source: Option<SourceId>,
     pub track: Option<TrackId>,
+    /// Дорожки действия «разложить», по порядку: и новые, и оставшиеся.
+    pub tracks: Vec<TrackId>,
     pub items: Vec<ItemId>,
     pub marker: Option<MarkerId>,
     pub effect: Option<EffectId>,
@@ -1332,8 +1385,97 @@ impl Project {
                 outcome.items.push(item_id);
                 outcome.items.extend(cut.items);
             }
+
+            Action::Arrange { remove, tracks } => {
+                if tracks.is_empty() {
+                    return Err(invalid("не названо ни одной дорожки"));
+                }
+                let kept: Vec<TrackId> = tracks.iter().filter_map(|track| track.keep).collect();
+                let touched: Vec<TrackId> = remove.iter().chain(&kept).copied().collect();
+                let mut place = self.tracks.len();
+                for (n, id) in touched.iter().enumerate() {
+                    if touched[..n].contains(id) {
+                        return Err(invalid("дорожка названа дважды"));
+                    }
+                    place = place.min(self.track_index(*id).ok_or(ActionError::NoTrack(*id))?);
+                }
+                let mut laid = Vec::with_capacity(tracks.len());
+                for wanted in tracks {
+                    let known = |id: TrackId| self.track(id).ok_or(ActionError::NoTrack(id)).cloned();
+                    let mut track = match (wanted.keep, wanted.like) {
+                        (Some(id), _) => known(id)?,
+                        (None, Some(id)) => {
+                            let mut track = known(id)?;
+                            track.id = TrackId(self.alloc_id());
+                            for effect in &mut track.fx {
+                                effect.id = EffectId(self.alloc_id());
+                            }
+                            (track.mute, track.solo) = (wanted.mute, false);
+                            track.items.clear();
+                            track
+                        }
+                        (None, None) => Track {
+                            id: TrackId(self.alloc_id()),
+                            name: String::new(),
+                            gain_db: 0.0,
+                            pan: 0.0,
+                            mute: wanted.mute,
+                            solo: false,
+                            volume_envelope: Vec::new(),
+                            fx: Vec::new(),
+                            items: Vec::new(),
+                        },
+                    };
+                    track.name = wanted.name.trim().to_string();
+                    if let Some(items) = &wanted.items {
+                        track.items = self.lay(items)?;
+                        track.sort_items();
+                        outcome.items.extend(track.items.iter().map(|item| item.id));
+                    }
+                    outcome.tracks.push(track.id);
+                    laid.push(Arc::new(track));
+                }
+                self.tracks.retain(|track| !touched.contains(&track.id));
+                let place = place.min(self.tracks.len());
+                self.tracks.splice(place..place, laid);
+            }
         }
         Ok(outcome)
+    }
+
+    /// Собрать элементы дорожки из кусков записей.
+    fn lay(&mut self, items: &[NewItem]) -> Result<Vec<Item>, ActionError> {
+        let mut laid = Vec::with_capacity(items.len());
+        for item in items {
+            let source = self
+                .source(item.source)
+                .ok_or(ActionError::NoSource(item.source))?;
+            // длина записи в тиках для редких частот округляется: кадр запаса
+            let slack = Time::from_frames(1, source.sample_rate);
+            if item.pos < Time::ZERO
+                || item.offset < Time::ZERO
+                || item.len < MIN_ITEM_LEN
+                || item.offset + item.len > source.duration() + slack
+            {
+                return Err(invalid(format!("кусок «{}» выходит за запись", item.name)));
+            }
+            let mut item = Item {
+                id: ItemId(self.alloc_id()),
+                source: item.source,
+                name: item.name.clone(),
+                pos: item.pos,
+                len: item.len,
+                offset: item.offset,
+                gain_db: clamp_gain(item.gain_db)?,
+                mute: item.mute,
+                channels: item.channels,
+                fade_in: item.fade_in,
+                fade_out: item.fade_out,
+            };
+            item.clamp_fades();
+            laid.push(item);
+        }
+        Ok(laid)
     }
 
     /// Цепочка эффектов дорожки или мастера на запись.

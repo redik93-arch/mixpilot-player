@@ -33,6 +33,8 @@ pub struct Prefs {
     pub zoom: f32,
     /// Размер текста урока.
     pub lesson_text: f32,
+    /// Открыт ли чат с ИИ: у кого он есть, тот видит его сразу, пока сам не уберёт.
+    pub chat: bool,
 }
 
 impl Default for Prefs {
@@ -40,6 +42,7 @@ impl Default for Prefs {
         Prefs {
             zoom: 1.0,
             lesson_text: LESSON_TEXT_DEFAULT,
+            chat: true,
         }
     }
 }
@@ -127,6 +130,10 @@ impl Prefs {
                 LESSON_TEXT[LESSON_TEXT.len() - 1],
                 defaults.lesson_text,
             ),
+            chat: value
+                .get("chat")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.chat),
         }
     }
 
@@ -137,6 +144,7 @@ impl Prefs {
             &json!({
                 "zoom": rounded(self.zoom),
                 "lessonText": rounded(self.lesson_text),
+                "chat": self.chat,
             }),
         )
     }
@@ -173,6 +181,7 @@ mod tests {
         let prefs = Prefs {
             zoom: 1.25,
             lesson_text: 1.75,
+            chat: false,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);
@@ -217,8 +226,8 @@ mod tests {
             (
                 r#"{"zoom": "два", "lessonText": 1.5}"#,
                 Prefs {
-                    zoom: 1.0,
                     lesson_text: 1.5,
+                    ..Prefs::default()
                 },
             ),
             (
@@ -226,13 +235,14 @@ mod tests {
                 Prefs {
                     zoom: ZOOM_MAX,
                     lesson_text: LESSON_TEXT[0],
+                    ..Prefs::default()
                 },
             ),
             (
                 r#"{"zoom": 1.1}"#,
                 Prefs {
                     zoom: 1.1,
-                    lesson_text: LESSON_TEXT_DEFAULT,
+                    ..Prefs::default()
                 },
             ),
         ] {

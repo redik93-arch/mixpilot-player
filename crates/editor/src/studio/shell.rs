@@ -10,10 +10,11 @@ use super::results::Results;
 use super::settings::Settings;
 use super::single::Ask;
 use super::windows::{self, Issue};
-use super::{home, sign_in};
+use super::{chat, home, sign_in};
 use crate::app::{open_in_system, EditorApp};
 use crate::ask::{self, Reply, Transport};
 use crate::autosave::Leftover;
+use crate::chat::Chat;
 use crate::editor::{Happened, NoticeKind};
 use crate::lesson::{Clock, LessonRun, LessonSetup, Queued, Stage};
 use crate::outer::{Delivery, Leave, Outer, Tone, Wish};
@@ -293,6 +294,7 @@ impl StudioApp {
 
     /// Работа, которой не нужен экран. Идёт и тогда, когда окно свёрнуто.
     pub fn background(&mut self, ctx: &Context) {
+        self.watch_chat(ctx);
         self.app.background(ctx);
         self.hear_asks(ctx);
         self.watch_files();
@@ -733,6 +735,20 @@ impl StudioApp {
                 Answer::Failed(why) => Reply::Failed(why),
             }
         }))
+    }
+
+    /// Чат с ИИ есть у того, кому его открыли на сайте.
+    fn watch_chat(&mut self, ctx: &Context) {
+        let open = self.person.is_some() && self.cloud.chat_open();
+        if open == self.app.chat().is_some() {
+            return;
+        }
+        let wake = ctx.clone();
+        let chat = open.then(|| {
+            let site = chat::Site::new(self.cloud.clone(), self.settings.data.clone());
+            Chat::new(Arc::new(site), Arc::new(move || wake.request_repaint()))
+        });
+        self.app.set_chat(chat);
     }
 
     /// Что редактор показывает о программе вокруг него.

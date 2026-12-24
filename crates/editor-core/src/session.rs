@@ -58,6 +58,9 @@ pub struct Session {
     saved_serial: Option<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// Состояния, которые выпали из слишком длинной истории: вернуться к ним уже нельзя, но нынешнее
+    /// пришло из них.
+    passed: Vec<u64>,
     journal: Vec<JournalEntry>,
     file: Option<PathBuf>,
     /// Время для журнала. Его выставляет программа; ядро на часы не смотрит, чтобы одни и те же
@@ -81,6 +84,7 @@ impl Session {
             saved_serial: Some(0),
             undo: Vec::new(),
             redo: Vec::new(),
+            passed: Vec::new(),
             journal: Vec::new(),
             file: None,
             now_ms: 0,
@@ -117,6 +121,13 @@ impl Session {
     /// Номер состояния проекта: по нему видно, что проект изменился.
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Проект сейчас в состоянии `serial` или пришёл из него: сделанное тогда не отменено.
+    pub fn came_through(&self, serial: u64) -> bool {
+        self.serial == serial
+            || self.undo.iter().any(|step| step.serial == serial)
+            || self.passed.contains(&serial)
     }
 
     pub fn file(&self) -> Option<&Path> {
@@ -197,7 +208,7 @@ impl Session {
             label,
         });
         if self.undo.len() > UNDO_DEPTH {
-            self.undo.remove(0);
+            self.passed.push(self.undo.remove(0).serial);
         }
         self.redo.clear();
         self.serial = self.next_serial;

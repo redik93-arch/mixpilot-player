@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod mic;
+pub mod site;
 pub mod window;
 
 use mixpilot_editor::editor::Editor;

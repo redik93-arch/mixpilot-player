@@ -256,6 +256,7 @@ impl Settings {
             storage: self.storage.clone(),
             recordings: self.recordings.clone(),
             recordings_also: self.recordings_also.clone(),
+            ears: mixpilot_mchat::ears::parts(),
             students: self.students.clone(),
             folders,
             send_journal: self.send_journal,

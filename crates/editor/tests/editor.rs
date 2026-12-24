@@ -98,6 +98,68 @@ fn later_recordings_go_to_the_cursor_and_keep_the_project_rate() {
 }
 
 #[test]
+fn a_folder_of_recorder_files_is_one_long_recording() {
+    let dir = scratch("import-folder");
+    let card = dir.join("Карта рекордера");
+    fs::create_dir_all(card.join("Другое")).unwrap();
+    // рекордер режет запись на равные файлы, последний короче; на флешке рядом лежит чужое
+    tone(&card.join("ZOOM0002.WAV"), 8000, 1, 605.0);
+    tone(&card.join("ZOOM0010.WAV"), 8000, 1, 30.0);
+    tone(&card.join("ZOOM0001.WAV"), 8000, 1, 605.0);
+    fs::write(card.join("._ZOOM0001.WAV"), "macOS").unwrap();
+    fs::write(card.join("заметки.txt"), "17 мая").unwrap();
+    let (mut editor, _card) = editor();
+    editor.set_cursor(secs(2.0));
+
+    assert_eq!(editor.import_files(std::slice::from_ref(&card)), 3);
+
+    let project = editor.project();
+    assert_eq!(project.tracks.len(), 1, "все файлы на одной дорожке");
+    let laid: Vec<(&str, f64)> = project.tracks[0]
+        .items
+        .iter()
+        .map(|item| (item.name.as_str(), item.pos.as_secs_f64()))
+        .collect();
+    assert_eq!(
+        laid,
+        [("ZOOM0001", 2.0), ("ZOOM0002", 607.0), ("ZOOM0010", 1212.0)]
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Запись из 3 файлов легла подряд на одну дорожку: 20:40.000".into()
+        )
+    );
+    editor.undo();
+    assert!(editor.project().is_empty(), "один шаг истории");
+
+    // выбранная дорожка принимает их все
+    let track = editor.add_track(true).unwrap();
+    editor.select_track(track);
+    assert_eq!(
+        editor.import_files(&[card.join("ZOOM0010.WAV"), card.join("ZOOM0001.WAV")]),
+        2
+    );
+    let project = editor.project();
+    assert_eq!(project.tracks.len(), 1);
+    assert_eq!(
+        project.tracks[0].items[1].name, "ZOOM0010",
+        "порядок — по номеру в имени"
+    );
+
+    // в папке без записей брать нечего
+    assert_eq!(editor.import_files(&[card.join("Другое")]), 0);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Error,
+            "Не открылось: в папке «Другое» нет записей WAV".into()
+        )
+    );
+}
+
+#[test]
 fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
     let dir = scratch("import-bad");
     let bad = dir.join("письмо.wav");

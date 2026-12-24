@@ -14,7 +14,7 @@ pub mod model;
 pub mod session;
 pub mod time;
 
-pub use action::{Action, ActionError, ItemGain, Outcome, GAIN_MAX_DB, GAIN_MIN_DB};
+pub use action::{Action, ActionError, ItemGain, NewItem, NewTrack, Outcome, GAIN_MAX_DB, GAIN_MIN_DB};
 pub use effect::{
     Band, BandKind, Compressor, DeEsser, Denoise, Effect, EffectKind, EffectType, Equalizer, Gate, Limiter,
     NoiseProfile, Param, Reverb, ReverbKind,

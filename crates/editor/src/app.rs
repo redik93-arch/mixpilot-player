@@ -2,6 +2,8 @@
 
 use crate::anchor;
 use crate::autosave::Leftover;
+use crate::chat::pane::{self as chat_pane, ChatPane, Pressed};
+use crate::chat::{Act, Chat};
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
 use crate::editor::{
@@ -87,6 +89,15 @@ pub fn open_in_system(path: &Path) {
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
+/// Одна картинка, которую бросили в окно: обложка для готовых mp3.
+fn cover_in(dropped: &[PathBuf]) -> Option<PathBuf> {
+    let [file] = dropped else {
+        return None;
+    };
+    let kind = file.extension()?.to_string_lossy().to_lowercase();
+    matches!(kind.as_str(), "png" | "jpg" | "jpeg").then(|| file.clone())
+}
+
 enum Answer {
     Save,
     Discard,
@@ -165,6 +176,11 @@ pub struct EditorApp {
     outer: Option<Outer>,
     /// Чего захотел человек от программы вокруг. Она забирает это после каждого кадра.
     wishes: Vec<Wish>,
+    /// Чат с ИИ справа от ленты. `None` — его здесь нет: редактор сам по себе или чат человеку не
+    /// открыт.
+    chat: Option<Chat>,
+    chat_pane: ChatPane,
+    chat_open: bool,
 }
 
 /// Окно «Параметры проекта» (Alt+Enter).
@@ -230,7 +246,24 @@ impl EditorApp {
             look,
             outer: None,
             wishes: Vec::new(),
+            chat: None,
+            chat_pane: ChatPane::default(),
+            chat_open: Prefs::default().chat,
         }
+    }
+
+    /// Дать окну чат с ИИ или убрать его.
+    pub fn set_chat(&mut self, chat: Option<Chat>) {
+        self.chat = chat;
+    }
+
+    pub fn chat(&self) -> Option<&Chat> {
+        self.chat.as_ref()
+    }
+
+    /// Виден ли чат. Во время урока на его месте панель урока.
+    pub fn chat_shown(&self) -> bool {
+        self.chat.is_some() && self.chat_open && self.lesson.is_none()
     }
 
     /// Что показать о программе вокруг окна. Она зовёт это перед каждым кадром; без вызова редактор
@@ -320,6 +353,7 @@ impl EditorApp {
         self.prefs_file = file;
         ctx.set_zoom_factor(self.prefs.zoom);
         self.pane.set_text_scale(self.prefs.lesson_text);
+        self.chat_open = self.prefs.chat;
     }
 
     /// Вид окна сейчас: масштаб и размер текста урока.
@@ -327,6 +361,7 @@ impl EditorApp {
         Prefs {
             zoom: ctx.zoom_factor(),
             lesson_text: self.pane.text_scale(),
+            chat: self.chat_open,
         }
     }
 
@@ -451,6 +486,9 @@ impl EditorApp {
     /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
     pub fn background(&mut self, ctx: &egui::Context) {
         self.editor.tick();
+        if let Some(chat) = &mut self.chat {
+            chat.tick(&mut self.editor);
+        }
         mac::has_a_question(self.asks_before_closing());
         // правки ждут автосохранения: окно проснётся к сроку, даже если его никто не трогает
         if let Some(due) = self.editor.autosave().due() {
@@ -502,7 +540,10 @@ impl EditorApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        self.open_paths(&dropped, &ctx);
+        match cover_in(&dropped).filter(|_| self.chat_shown()) {
+            Some(cover) => self.chat_act(Act::Cover(Some(cover))),
+            None => self.open_paths(&dropped, &ctx),
+        }
 
         let closing = ctx.input(|i| i.viewport().close_requested()) && !self.closing;
         if closing && self.asks_before_closing() {
@@ -529,6 +570,16 @@ impl EditorApp {
                 .default_size((width * LESSON_SHARE).clamp(LESSON_MIN_WIDTH, LESSON_MAX_WIDTH))
                 .size_range(LESSON_MIN_WIDTH.min(width * 0.5)..=(width * 0.7).max(LESSON_MIN_WIDTH))
                 .show(ui, |ui| self.lesson_pane(ui));
+        }
+        if self.chat_shown() {
+            let width = ctx.content_rect().width();
+            egui::Panel::right("chat")
+                .resizable(true)
+                .default_size(chat_pane::WIDTH.min(width * 0.5))
+                .size_range(
+                    chat_pane::WIDTH_LEAST.min(width * 0.5)..=(width * 0.6).max(chat_pane::WIDTH_LEAST),
+                )
+                .show(ui, |ui| self.chat_panel(ui));
         }
         // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
         // привычных звуковых редакторах
@@ -626,6 +677,7 @@ impl EditorApp {
             Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
+            Command::Chat => self.chat.is_some() && self.lesson.is_none(),
             _ => true,
         }
     }
@@ -755,6 +807,12 @@ impl EditorApp {
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
             Command::Mixer => self.editor.set_mixer_open(!self.editor.mixer_open()),
+            Command::Chat => {
+                self.chat_open = !self.chat_open;
+                if self.chat_open {
+                    self.chat_pane.opened();
+                }
+            }
             Command::Results => self.results_open = !self.results_open,
         }
     }
@@ -889,6 +947,26 @@ impl EditorApp {
         let actions = self.pane.tour(ctx, lesson, &self.editor);
         for action in actions {
             self.act(action, ctx);
+        }
+    }
+
+    fn chat_panel(&mut self, ui: &mut Ui) {
+        let Some(chat) = &self.chat else {
+            return;
+        };
+        for pressed in self.chat_pane.show(ui, chat, &self.editor) {
+            match pressed {
+                Pressed::Act(act) => self.chat_act(act),
+                Pressed::Folder(folder) => (self.opener)(&folder),
+                Pressed::Close => self.chat_open = false,
+            }
+        }
+    }
+
+    /// Выполнить то, что сделал человек в чате.
+    pub fn chat_act(&mut self, act: Act) {
+        if let Some(chat) = &mut self.chat {
+            chat.act(&mut self.editor, act);
         }
     }
 
@@ -1411,8 +1489,10 @@ impl EditorApp {
         if let Some(keys) = command.shortcut_text() {
             button = button.shortcut_text(keys);
         }
-        if command == Command::Mixer {
-            button = button.selected(self.editor.mixer_open());
+        match command {
+            Command::Mixer => button = button.selected(self.editor.mixer_open()),
+            Command::Chat => button = button.selected(self.chat_open),
+            _ => {}
         }
         if ui.add_enabled(self.enabled(command), button).clicked() {
             ui.close();
@@ -1479,6 +1559,9 @@ impl EditorApp {
                 self.spectrogram_switch(ui);
                 ui.separator();
                 self.menu_item(ui, Command::Mixer);
+                if self.chat.is_some() {
+                    self.menu_item(ui, Command::Chat);
+                }
                 self.menu_item(ui, Command::Results);
             });
             anchor::mark(ui.ctx(), Anchor::MenuView, menu.response.rect);
@@ -1822,6 +1905,20 @@ impl EditorApp {
         }
     }
 
+    /// Чат с ИИ: кнопка у края строки транспорта, которая горит, пока он открыт.
+    fn chat_switch(&mut self, ui: &mut Ui) {
+        if !self.enabled(Command::Chat) {
+            return;
+        }
+        let button = Button::new("Чат")
+            .selected(self.chat_open)
+            .min_size(vec2(54.0, TRANSPORT_BUTTON.y));
+        let hint = "Чат с ИИ (Ctrl+L): скажите, что сделать с записью, например «нарежь служение»";
+        if ui.add(button).on_hover_text(os::keys(hint)).clicked() {
+            self.run(Command::Chat, &ui.ctx().clone());
+        }
+    }
+
     /// Открыть окно «Параметры проекта» (Alt+Enter). Что его открывали, видно в журнале занятия.
     fn open_project_settings(&mut self) {
         self.settings = Some(ProjectSettings {
@@ -2125,7 +2222,12 @@ impl EditorApp {
         let playing = self.editor.playing();
         // рядом с панелью урока на ноутбуке строка узкая: кнопки и часы уже, а ход экспорта и
         // сообщение редактора уходят строкой ниже, чтобы ничего не заезжало на часы и кнопку микшера
-        let compact = ui.available_width() < FULL_TRANSPORT;
+        let chat = if self.enabled(Command::Chat) {
+            CHAT_BUTTON_ROOM
+        } else {
+            0.0
+        };
+        let compact = ui.available_width() < FULL_TRANSPORT + chat;
         let gap = if compact { 6.0 } else { 10.0 };
         let width = if compact {
             TRANSPORT_WIDTH_COMPACT
@@ -2207,12 +2309,13 @@ impl EditorApp {
             // выделение времени числами, если в строке на него хватает места: рядом с панелью
             // урока окно бывает узким, и тогда выделение видно только на линейке
             let room = ui.available_width();
-            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + NOTICE_ROOM {
+            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + chat + NOTICE_ROOM {
                 ui.add_space(10.0);
                 self.selection_fields(ui);
             }
             ui.add_space(gap);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.chat_switch(ui);
                 self.mixer_switch(ui);
                 if compact {
                     return;
@@ -2438,6 +2541,8 @@ const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
 /// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
 const MIXER_BUTTON_ROOM: f32 = 90.0;
 const NOTICE_ROOM: f32 = 160.0;
+/// Место кнопки «Чат» у тех, кому он открыт.
+const CHAT_BUTTON_ROOM: f32 = 60.0;
 /// Сколько нужно строке транспорта целиком: семь кнопок, часы, микшер и место для сообщения.
 /// Уже — строка узкая: сообщение и ход экспорта уходят строкой ниже.
 const FULL_TRANSPORT: f32 =

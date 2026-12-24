@@ -2226,6 +2226,10 @@ impl Timeline {
                 for (index, track) in project.tracks.iter().enumerate() {
                     let (row, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), LANE_HEIGHT), Sense::hover());
+                    if editor.reveal_track == Some(track.id) {
+                        editor.reveal_track = None;
+                        ui.scroll_to_rect(row, None);
+                    }
                     let header = Rect::from_min_max(row.min, pos2(row.left() + HEADER_WIDTH, row.bottom()));
                     let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
                     if index == 0 {

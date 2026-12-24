@@ -64,6 +64,8 @@ pub enum Command {
     ZoomFit,
     /// Показать или убрать микшер: полосу внизу окна с фейдерами и индикаторами дорожек.
     Mixer,
+    /// Показать или убрать чат с ИИ справа от ленты.
+    Chat,
     /// Показать или убрать окно с измерениями готового файла.
     Results,
 }
@@ -97,7 +99,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 41] = [
+    pub const ALL: [Command; 42] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -138,6 +140,7 @@ impl Command {
         Command::ZoomOut,
         Command::ZoomFit,
         Command::Mixer,
+        Command::Chat,
         Command::Results,
     ];
 
@@ -184,6 +187,7 @@ impl Command {
             Command::ZoomOut => "Мельче",
             Command::ZoomFit => "Весь проект",
             Command::Mixer => "Микшер",
+            Command::Chat => "Чат с ИИ",
             Command::Results => "Измерения готового файла",
         }
     }
@@ -226,6 +230,7 @@ impl Command {
         // Ctrl+PgDn — этой клавише учат уроки курса
         const ZOOM_FIT: [KeyboardShortcut; 2] = [key(CTRL, Key::Num0), key(CTRL, Key::PageDown)];
         const MIXER: [KeyboardShortcut; 1] = [key(CTRL, Key::M)];
+        const CHAT: [KeyboardShortcut; 1] = [key(CTRL, Key::L)];
         match self {
             Command::New => &NEW,
             Command::Open => &OPEN,
@@ -266,6 +271,7 @@ impl Command {
             Command::ZoomOut => &ZOOM_OUT,
             Command::ZoomFit => &ZOOM_FIT,
             Command::Mixer => &MIXER,
+            Command::Chat => &CHAT,
             Command::Results => &[],
         }
     }
@@ -404,6 +410,7 @@ mod tests {
         assert_eq!(Command::Effects.shortcut_text().as_deref(), Some("F"));
         assert_eq!(Command::MasterEffects.shortcut_text().as_deref(), Some("Shift+F"));
         assert_eq!(Command::Mixer.shortcut_text().as_deref(), Some("Ctrl+M"));
+        assert_eq!(Command::Chat.shortcut_text().as_deref(), Some("Ctrl+L"));
         assert_eq!(
             Command::ProjectSettings.shortcut_text().as_deref(),
             Some("Alt+Enter")

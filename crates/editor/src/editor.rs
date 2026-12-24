@@ -10,9 +10,10 @@ pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as REC
 use crate::autosave::{self, Autosave, Leftover};
 use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
+use crate::incoming::{self, Incoming};
 use crate::media::{Media, Spectrum, Wave};
 use crate::meters::Meters;
-use crate::view::TimeView;
+use crate::view::{TimeView, MAX_PX_PER_SEC, MIN_PX_PER_SEC};
 use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
     RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
@@ -262,6 +263,8 @@ pub struct Editor {
     pub lane_width: f64,
     /// Показать проект целиком, как только экран сообщит ширину ленты.
     pub fit_pending: bool,
+    /// Дорожка, до которой лента пролистается на следующем кадре.
+    pub(crate) reveal_track: Option<TrackId>,
     notice: Option<Notice>,
     export: Option<Export>,
     exported: Option<Exported>,
@@ -368,6 +371,7 @@ impl Editor {
             view: TimeView::default(),
             lane_width: 1000.0,
             fit_pending: false,
+            reveal_track: None,
             notice: None,
             export: None,
             exported: None,
@@ -572,6 +576,11 @@ impl Editor {
             "Спектрограмма: внизу низкие частоты, вверху высокие, чем ярче, тем громче. Ровный свист \
              (звон) виден яркой чертой поперёк записи, гул сети виден чертой у самого низа",
         );
+    }
+
+    /// Открытые записи проекта: по ним работа в своём потоке собирает готовые файлы.
+    pub fn bank(&self) -> &SourceBank {
+        &self.bank
     }
 
     /// Почему запись не открылась.
@@ -1006,52 +1015,36 @@ impl Editor {
         }
     }
 
-    /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Возвращает,
-    /// сколько записей легло.
+    /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Папка — это записи,
+    /// которые в ней лежат, а запись, разбитая рекордером на файлы, ложится подряд на одну дорожку.
+    /// Возвращает, сколько записей легло.
     pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
         if self.held_by_recording() {
             return 0;
         }
         let pristine = self.project().sources.is_empty();
-        let pos = self.cursor;
         // первая запись ложится на выбранную дорожку, остальные — каждая на свою новую
-        let target = self.selected_track();
+        let mut target = self.selected_track();
         let onto = target
             .and_then(|track| self.project().track(track))
             .map(|track| track.name.clone());
-        let mut actions = Vec::new();
-        let mut failed = Vec::new();
-        let mut first: Option<(u32, String)> = None;
-        for path in paths {
+        let (paths, empty) = incoming::unfold(paths);
+        let mut failed: Vec<String> = empty
+            .iter()
+            .map(|folder| format!("в папке «{folder}» нет записей WAV"))
+            .collect();
+        let mut files = Vec::new();
+        for path in &paths {
             let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            let text = absolute.to_string_lossy().into_owned();
+            let text = absolute.to_string_lossy();
             match self.library.open(&text) {
                 Ok(file) => {
                     let info = file.info();
-                    if first.is_none() {
-                        let channels = match info.channels {
-                            1 => "моно".to_string(),
-                            2 => "стерео".to_string(),
-                            n => format!("{n} каналов"),
-                        };
-                        let length = Time::from_frames(info.frames as i64, info.sample_rate);
-                        first = Some((
-                            info.sample_rate,
-                            format!(
-                                "{} ({}, {channels}, {})",
-                                file_name(&absolute),
-                                rate_text(info.sample_rate),
-                                format_clock(length)
-                            ),
-                        ));
-                    }
-                    actions.push(Action::ImportFile {
-                        path: text,
-                        sample_rate: info.sample_rate,
+                    files.push(Incoming {
+                        path: absolute,
+                        rate: info.sample_rate,
                         channels: info.channels,
                         frames: info.frames,
-                        track: if actions.is_empty() { target } else { None },
-                        pos,
                     });
                 }
                 Err(why) => {
@@ -1061,6 +1054,42 @@ impl Editor {
                 }
             }
         }
+        let in_a_row = incoming::is_one_recording(&files);
+        if in_a_row {
+            files.sort_by(|a, b| incoming::by_name(&a.path, &b.path));
+        }
+        let mut actions = Vec::new();
+        let mut pos = self.cursor;
+        for file in &files {
+            let action = Action::ImportFile {
+                path: file.path.to_string_lossy().into_owned(),
+                sample_rate: file.rate,
+                channels: file.channels,
+                frames: file.frames,
+                track: target,
+                pos,
+            };
+            if in_a_row {
+                // номер новой дорожки проект назовёт сам: он будет тем же и при настоящем импорте
+                target = target.or_else(|| self.project().applied(&action).ok()?.1.track);
+                pos += file.length();
+            } else {
+                target = None;
+            }
+            actions.push(action);
+        }
+        let first = files.first().map(|file| {
+            let channels = match file.channels {
+                1 => "моно".to_string(),
+                2 => "стерео".to_string(),
+                n => format!("{n} каналов"),
+            };
+            let (name, rate) = (file_name(&file.path), rate_text(file.rate));
+            (
+                file.rate,
+                format!("{name} ({rate}, {channels}, {})", format_clock(file.length())),
+            )
+        });
         let count = actions.len();
         if let Some((rate, _)) = &first {
             // первая запись задаёт частоту проекта: тогда её сэмплы идут в готовый файл как есть
@@ -1087,6 +1116,10 @@ impl Editor {
                 Some(name) => format!("Импортировано на дорожку «{name}»: {text}"),
                 None => format!("Импортировано: {text}"),
             },
+            (_, n) if n > 1 && in_a_row => {
+                let length = format_clock(pos - self.cursor);
+                format!("Запись из {n} файлов легла подряд на одну дорожку: {length}")
+            }
             (_, n) if n > 1 => format!("Импортировано записей: {n}"),
             _ => String::new(),
         };
@@ -2674,6 +2707,23 @@ impl Editor {
             self.lane_width / 2.0
         };
         self.view.zoom_around(anchor, factor);
+    }
+
+    /// Показать отрезок ленты во всю ширину окна, секунды.
+    pub fn show_time(&mut self, from: f64, to: f64) {
+        let from = from.max(0.0);
+        self.view.px_per_sec =
+            (self.lane_width / (to - from).max(0.01)).clamp(MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+        self.view.left = from;
+        self.fit_pending = false;
+    }
+
+    /// Выбрать дорожку и пролистать ленту до неё.
+    pub fn show_track(&mut self, track: TrackId) {
+        if self.project().track(track).is_some() {
+            self.select_track(track);
+            self.reveal_track = Some(track);
+        }
     }
 
     /// Показать проект целиком.

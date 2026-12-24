@@ -95,6 +95,31 @@ fn every_state_has_its_own_serial_and_undo_brings_the_old_one_back() {
 }
 
 #[test]
+fn a_state_is_remembered_until_it_is_undone() {
+    let (mut session, item) = session_with_recording();
+    session.apply(Action::TrimEnd { item, to: secs(30.0) }).unwrap();
+    let trimmed = session.serial();
+    session.apply(Action::TrimEnd { item, to: secs(20.0) }).unwrap();
+    assert!(session.came_through(trimmed), "правки поверх его не отменяют");
+    session.undo();
+    session.undo();
+    assert!(!session.came_through(trimmed));
+    session.redo();
+    assert!(session.came_through(trimmed));
+    // история длиннее, чем помнит «Отменить»: сделанное давно всё равно сделано
+    for i in 0..UNDO_DEPTH + 5 {
+        let pos = secs(i as f64);
+        session
+            .apply(Action::AddMarker {
+                pos,
+                name: String::new(),
+            })
+            .unwrap();
+    }
+    assert!(session.came_through(trimmed));
+}
+
+#[test]
 fn dirty_flag_follows_the_saved_state() {
     let mut session = Session::new(Project::new(48_000));
     assert!(!session.is_dirty(), "пустой новый проект сохранять незачем");
