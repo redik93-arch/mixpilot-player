@@ -15,6 +15,8 @@ members = [
     "crates/student",
     "crates/rf",
     "crates/mchat",
+    "crates/assistant",
+    "crates/listen",
 ]
 
 [workspace.package]
@@ -27,6 +29,10 @@ repository = "https://github.com/redik93-arch/mixpilot-player"
 cpal = "0.18.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Кодировщик mp3 без оптимизации медленнее в разы: проверки готовых файлов ждали бы его.
+[profile.dev.package.mp3lame-sys]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
