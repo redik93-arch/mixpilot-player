@@ -281,8 +281,17 @@ jobs:
           if-no-files-found: error
 
   mac:
-    name: Проверки и тесты (macOS)
-    runs-on: macos-latest
+    name: Проверки и тесты (macOS, ${{ matrix.chip }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: Apple Silicon
+            runner: macos-latest
+          # заодно и система постарше: программы рассчитаны на macOS 12 и новее
+          - chip: Intel
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -293,7 +302,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: mac-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: mac-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       # CoreAudio, AVFoundation, WebKit и меню собираются только здесь.
       - name: Замечания компилятора (clippy)
