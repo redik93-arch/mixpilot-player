@@ -22,8 +22,9 @@ use mixpilot_editor_audio::spectrogram::{byte_db, ROWS};
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, Spectrogram, WavFile};
 use mixpilot_editor_core::effect::hertz_text;
 use mixpilot_editor_core::{
-    envelope_db, format_clock, Action, Channels, EnvPoint, FadeShape, Item, ItemGain, ItemId, Marker,
-    MarkerId, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB,
+    envelope_db, format_clock, Action, ChainOf, Channels, Effect, EnvPoint, FadeShape, Item, ItemGain,
+    ItemId, Marker, MarkerId, Master, Project, SourceId, Time, Track, TrackId, ENVELOPE_MAX_DB,
+    ENVELOPE_MIN_DB,
 };
 use mixpilot_editor_lesson::ghost::{self, Ghost};
 use mixpilot_editor_lesson::Anchor;
@@ -796,8 +797,7 @@ pub(crate) fn solo_button(
     response
 }
 
-/// Кнопка FX: окно эффектов дорожки. Она подсвечена, когда на дорожке есть включённые эффекты.
-/// `name` — имя кнопки для экранного диктора и тестов.
+/// Кнопка FX дорожки: её окно эффектов. `name` — имя кнопки для экранного диктора и тестов.
 pub(crate) fn effects_button(
     ui: &mut Ui,
     editor: &mut Editor,
@@ -805,16 +805,44 @@ pub(crate) fn effects_button(
     size: egui::Vec2,
     name: String,
 ) -> Response {
-    let open = editor.effects_track() == Some(track.id);
-    let active = track.has_active_effects();
+    let hint = "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт, компрессор, \
+                де-эссер, лимитер, ревербератор";
+    fx_button(ui, editor, track.id.into(), &track.fx, size, name, hint)
+}
+
+/// Кнопка FX мастера: окно эффектов всего звука проекта.
+pub(crate) fn master_effects_button(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    master: &Master,
+    size: egui::Vec2,
+    name: String,
+) -> Response {
+    let hint = "Эффекты мастера (FX, Shift+F): обработка всего звука проекта сразу, она слышна и в \
+                готовом файле";
+    fx_button(ui, editor, ChainOf::Master, &master.fx, size, name, hint)
+}
+
+/// Кнопка FX цепочки `of`, в которой стоят эффекты `fx`. Она подсвечена, когда среди них есть
+/// включённые.
+fn fx_button(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    of: ChainOf,
+    fx: &[Effect],
+    size: egui::Vec2,
+    name: String,
+    hint: &str,
+) -> Response {
+    let open = editor.effects_of() == Some(of);
+    let active = fx.iter().any(|effect| effect.enabled);
     let mut button = Button::new(toggle_text("FX", active && !open, theme::text())).min_size(size);
     if open {
         button = button.selected(true);
     } else if active {
         button = button.fill(theme::fx_on());
     }
-    let chain: Vec<String> = track
-        .fx
+    let chain: Vec<String> = fx
         .iter()
         .map(|effect| {
             if effect.enabled {
@@ -829,17 +857,14 @@ pub(crate) fn effects_button(
     } else {
         chain.join(", ")
     };
-    let response = ui.add(button).on_hover_text(format!(
-        "Эффекты дорожки (FX, клавиша F): эквалайзер, шумоподавление, гейт, компрессор, де-эссер, \
-         лимитер, ревербератор. Сейчас: {summary}"
-    ));
+    let response = ui.add(button).on_hover_text(format!("{hint}. Сейчас: {summary}"));
     response.widget_info(|| {
         let mut info = WidgetInfo::selected(Role::Button, true, open, name.clone());
         info.current_text_value = Some(summary.clone());
         info
     });
     if response.clicked() {
-        editor.toggle_effects(track.id);
+        editor.toggle_effects(of);
     }
     response
 }
@@ -3164,8 +3189,8 @@ impl Timeline {
         }
     }
 
-    /// Строка мастера над дорожками: громкость и M всего звука проекта, справа индикатор
-    /// мастера с цифрами пиков.
+    /// Строка мастера над дорожками: M, эффекты и громкость всего звука проекта, справа
+    /// индикатор мастера с цифрами пиков.
     fn master(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let master = &project.master;
         let painter = ui.painter_at(rect);
@@ -3287,7 +3312,9 @@ impl Timeline {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         child.spacing_mut().item_spacing = vec2(6.0, 0.0);
-        let (title, about) = child.allocate_exact_size(vec2(62.0, ROW), Sense::hover());
+        // узкие кнопки M и FX, как у дорожек
+        child.spacing_mut().button_padding = vec2(4.0, 2.0);
+        let (title, about) = child.allocate_exact_size(vec2(56.0, ROW), Sense::hover());
         // те же слова о мастере, что справа от него: в узкой полосе их там может не быть
         about.on_hover_text(notes[0]);
         painter.text(
@@ -3318,6 +3345,8 @@ impl Timeline {
         if response.clicked() {
             editor.set_master_mute(!master.mute);
         }
+        let fx = master_effects_button(&mut child, editor, master, vec2(26.0, ROW), "FX мастера".into());
+        anchor::mark(ui.ctx(), Anchor::MasterFx, fx.rect);
 
         let typed = self.master_drag.unwrap_or(master.gain_db);
         let width = child.available_width() - GAIN_FIELD - 6.0;

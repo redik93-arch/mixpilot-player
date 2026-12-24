@@ -18,9 +18,9 @@ use mixpilot_editor_audio::{
     RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
 };
 use mixpilot_editor_core::{
-    file, format_clock, parse_clock, Action, ActionError, EffectId, EffectKind, EffectType, Item, ItemGain,
-    ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB, MIN_ITEM_LEN,
-    TICKS_PER_SECOND,
+    file, format_clock, parse_clock, Action, ActionError, ChainOf, EffectId, EffectKind, EffectType, Item,
+    ItemGain, ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB,
+    MIN_ITEM_LEN, TICKS_PER_SECOND,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -177,7 +177,7 @@ const LEARN_STEP_MAX: Time = Time(TICKS_PER_SECOND);
 /// Шумоподавление запоминает шум, пока идёт звук: всё, что прозвучало, пойдёт в его отпечаток.
 #[derive(Debug, Clone, PartialEq)]
 struct NoiseLearning {
-    track: TrackId,
+    chain: ChainOf,
     effect: EffectId,
     /// Отрезки ленты, которые прозвучали, по порядку.
     ranges: Vec<(Time, Time)>,
@@ -277,8 +277,8 @@ pub struct Editor {
     selected_track: Option<TrackId>,
     /// Дорожки, под которыми видна полоса огибающей громкости.
     envelopes: BTreeSet<TrackId>,
-    /// Дорожка, окно эффектов которой открыто.
-    effects_track: Option<TrackId>,
+    /// Чьё окно эффектов открыто: дорожки или мастера.
+    effects_of: Option<ChainOf>,
     /// Эффект, настройки которого показывает окно эффектов.
     chosen_effect: Option<EffectId>,
     /// Шумоподавление запоминает шум, пока идёт звук.
@@ -378,7 +378,7 @@ impl Editor {
             collect: None,
             selected_track: None,
             envelopes: BTreeSet::new(),
-            effects_track: None,
+            effects_of: None,
             chosen_effect: None,
             learning: None,
             spectrogram: false,
@@ -858,24 +858,20 @@ impl Editor {
         self.envelopes.retain(|track| project.track(*track).is_some());
         self.retain_armed();
         // дорожки или эффекта не стало (отмена, удаление): окно эффектов показывает то, что есть
-        match self.effects_track.and_then(|track| project.track(track)) {
+        match self.effects_of.and_then(|of| project.chain(of)) {
             None => {
-                self.effects_track = None;
+                self.effects_of = None;
                 self.chosen_effect = None;
             }
-            Some(track) => {
-                if self
-                    .chosen_effect
-                    .is_none_or(|effect| track.effect(effect).is_none())
-                {
-                    self.chosen_effect = track.fx.first().map(|effect| effect.id);
+            Some(fx) => {
+                if !fx.iter().any(|effect| Some(effect.id) == self.chosen_effect) {
+                    self.chosen_effect = fx.first().map(|effect| effect.id);
                 }
             }
         }
         let denoise = |learning: &NoiseLearning| {
             project
-                .track(learning.track)
-                .and_then(|track| track.effect(learning.effect))
+                .effect(learning.chain, learning.effect)
                 .is_some_and(|effect| matches!(effect.kind, EffectKind::Denoise(_)))
         };
         if self.learning.as_ref().is_some_and(|learning| !denoise(learning)) {
@@ -918,7 +914,7 @@ impl Editor {
         self.selected_track = None;
         self.show_drawn_envelopes();
         // окно эффектов прежнего проекта закрывается, а шум, который запоминали, забывается
-        self.effects_track = None;
+        self.effects_of = None;
         self.chosen_effect = None;
         self.learning = None;
         self.time_sel = None;
@@ -2272,11 +2268,11 @@ impl Editor {
         self.apply(Action::SetMasterGain { gain_db });
     }
 
-    // ---- эффекты дорожки ----
+    // ---- эффекты дорожек и мастера ----
 
-    /// Дорожка, окно эффектов которой открыто.
-    pub fn effects_track(&self) -> Option<TrackId> {
-        self.effects_track
+    /// Чьё окно эффектов открыто: дорожки или мастера.
+    pub fn effects_of(&self) -> Option<ChainOf> {
+        self.effects_of
     }
 
     /// Эффект, настройки которого показывает окно эффектов.
@@ -2284,38 +2280,38 @@ impl Editor {
         self.chosen_effect
     }
 
-    /// Открыть окно эффектов дорожки. Дорожка становится выбранной, а в окне выбран её первый
-    /// эффект.
-    pub fn open_effects(&mut self, track: TrackId) {
-        let Some(first) = self
-            .project()
-            .track(track)
-            .map(|found| found.fx.first().map(|e| e.id))
-        else {
+    /// Открыть окно эффектов дорожки или мастера, в нём выбран первый эффект. Дорожка при этом
+    /// становится выбранной, а мастер выбранную дорожку не меняет.
+    pub fn open_effects(&mut self, of: impl Into<ChainOf>) {
+        let of = of.into();
+        let Some(first) = self.project().chain(of).map(|fx| fx.first().map(|e| e.id)) else {
             return;
         };
-        if self.effects_track != Some(track) {
+        if self.effects_of != Some(of) {
             self.finish_learning();
-            self.effects_track = Some(track);
+            self.effects_of = Some(of);
             self.chosen_effect = first;
             self.session.note("fx-window");
         }
-        self.selected_track = Some(track);
+        if let Some(track) = of.track() {
+            self.selected_track = Some(track);
+        }
     }
 
     /// Закрыть окно эффектов. Если шумоподавление запоминало шум, отпечаток снимается.
     pub fn close_effects(&mut self) {
         self.finish_learning();
-        self.effects_track = None;
+        self.effects_of = None;
         self.chosen_effect = None;
     }
 
-    /// Кнопка FX дорожки: открыть её окно эффектов, а если оно открыто — закрыть.
-    pub fn toggle_effects(&mut self, track: TrackId) {
-        if self.effects_track == Some(track) {
+    /// Кнопка FX дорожки или мастера: открыть окно эффектов, а если оно открыто — закрыть.
+    pub fn toggle_effects(&mut self, of: impl Into<ChainOf>) {
+        let of = of.into();
+        if self.effects_of == Some(of) {
             self.close_effects();
         } else {
-            self.open_effects(track);
+            self.open_effects(of);
         }
     }
 
@@ -2331,56 +2327,61 @@ impl Editor {
     /// Показать в окне эффектов настройки этого эффекта.
     pub fn choose_effect(&mut self, effect: EffectId) {
         let known = self
-            .effects_track
-            .and_then(|track| self.project().track(track))
-            .is_some_and(|track| track.effect(effect).is_some());
+            .effects_of
+            .and_then(|of| self.project().effect(of, effect))
+            .is_some();
         if known {
             self.chosen_effect = Some(effect);
         }
     }
 
-    /// Добавить эффект в конец цепочки дорожки. В открытом окне эффектов он сразу выбран.
-    pub fn add_effect(&mut self, track: TrackId, kind: EffectType) -> Option<EffectId> {
-        let number = self.project().track_index(track)? + 1;
+    /// Добавить эффект в конец цепочки дорожки или мастера. В открытом окне эффектов он сразу
+    /// выбран.
+    pub fn add_effect(&mut self, of: impl Into<ChainOf>, kind: EffectType) -> Option<EffectId> {
+        let chain = of.into();
+        let place = match chain {
+            ChainOf::Master => "на мастер".to_string(),
+            ChainOf::Track(track) => format!("на дорожку {}", self.project().track_index(track)? + 1),
+        };
         let effect = self
             .apply(Action::AddEffect {
-                track,
+                chain,
                 effect: kind.fresh(),
                 index: None,
             })?
             .effect?;
-        if self.effects_track == Some(track) {
+        if self.effects_of == Some(chain) {
             self.chosen_effect = Some(effect);
         }
         self.info(match kind {
             EffectType::Denoise => format!(
-                "Шумоподавление добавлено на дорожку {number}. Пока нет отпечатка шума, звук идёт как \
-                 есть: выделите паузу, где слышен только шум, и снимите отпечаток"
+                "Шумоподавление добавлено {place}. Пока нет отпечатка шума, звук идёт как есть: выделите \
+                 паузу, где слышен только шум, и снимите отпечаток"
             ),
-            other => format!("Эффект «{}» добавлен на дорожку {number}", other.title()),
+            other => format!("Эффект «{}» добавлен {place}", other.title()),
         });
         Some(effect)
     }
 
-    /// Убрать эффект из цепочки дорожки. В окне эффектов выбирается соседний.
-    pub fn remove_effect(&mut self, track: TrackId, effect: EffectId) -> bool {
-        let Some(found) = self.project().track(track) else {
+    /// Убрать эффект из цепочки дорожки или мастера. В окне эффектов выбирается соседний.
+    pub fn remove_effect(&mut self, of: impl Into<ChainOf>, effect: EffectId) -> bool {
+        let chain = of.into();
+        let Some(fx) = self.project().chain(chain) else {
             return false;
         };
-        let Some(index) = found.effect_index(effect) else {
+        let Some(index) = fx.iter().position(|found| found.id == effect) else {
             return false;
         };
-        let title = found.fx[index].title();
+        let title = fx[index].title();
         // следующий эффект, а у последнего — прежний
-        let neighbour = found
-            .fx
+        let neighbour = fx
             .get(index + 1)
-            .or_else(|| index.checked_sub(1).and_then(|before| found.fx.get(before)))
+            .or_else(|| index.checked_sub(1).and_then(|before| fx.get(before)))
             .map(|e| e.id);
         let chosen = self.chosen_effect == Some(effect);
-        let removed = self.apply(Action::RemoveEffect { track, effect }).is_some();
+        let removed = self.apply(Action::RemoveEffect { chain, effect }).is_some();
         if removed {
-            if chosen && self.effects_track == Some(track) {
+            if chosen && self.effects_of == Some(chain) {
                 self.chosen_effect = neighbour;
             }
             self.info(format!("Эффект «{title}» удалён"));
@@ -2389,23 +2390,23 @@ impl Editor {
     }
 
     /// Переставить эффект на место `index` в цепочке, с нуля: звук проходит эффекты сверху вниз.
-    pub fn move_effect(&mut self, track: TrackId, effect: EffectId, index: usize) {
-        self.apply(Action::MoveEffect { track, effect, index });
+    pub fn move_effect(&mut self, of: impl Into<ChainOf>, effect: EffectId, index: usize) {
+        self.apply(Action::MoveEffect {
+            chain: of.into(),
+            effect,
+            index,
+        });
     }
 
     /// Включить эффект или поставить в обход: в обходе звук идёт мимо него, а настройки остаются.
-    pub fn set_effect_enabled(&mut self, track: TrackId, effect: EffectId, enabled: bool) {
-        let Some(title) = self
-            .project()
-            .track(track)
-            .and_then(|found| found.effect(effect))
-            .map(|found| found.title())
-        else {
+    pub fn set_effect_enabled(&mut self, of: impl Into<ChainOf>, effect: EffectId, enabled: bool) {
+        let chain = of.into();
+        let Some(title) = self.project().effect(chain, effect).map(|found| found.title()) else {
             return;
         };
         if self
             .apply(Action::SetEffectEnabled {
-                track,
+                chain,
                 effect,
                 enabled,
             })
@@ -2423,9 +2424,9 @@ impl Editor {
 
     /// Снять отпечаток шума для шумоподавления с выделенного времени: там должна быть пауза, где
     /// слышен только шум.
-    pub fn learn_noise_from_selection(&mut self, track: TrackId, effect: EffectId) -> bool {
+    pub fn learn_noise_from_selection(&mut self, of: impl Into<ChainOf>, effect: EffectId) -> bool {
         match self.time_sel {
-            Some(range) => self.take_noise_profile(track, effect, &[range]),
+            Some(range) => self.take_noise_profile(of.into(), effect, &[range]),
             None => {
                 self.info("Выделите на линейке паузу, где слышен только шум, и снимите отпечаток ещё раз");
                 false
@@ -2434,13 +2435,13 @@ impl Editor {
     }
 
     /// Снять отпечаток шума с отрезков ленты и записать его в шумоподавление.
-    fn take_noise_profile(&mut self, track: TrackId, effect: EffectId, ranges: &[(Time, Time)]) -> bool {
-        match learn_noise(self.project(), &self.bank, track, effect, ranges) {
+    fn take_noise_profile(&mut self, chain: ChainOf, effect: EffectId, ranges: &[(Time, Time)]) -> bool {
+        match learn_noise(self.project(), &self.bank, chain, effect, ranges) {
             Ok(profile) => {
                 let (from, len) = (profile.from, profile.len);
                 let taken = self
                     .apply(Action::SetNoiseProfile {
-                        track,
+                        chain,
                         effect,
                         profile: Some(profile),
                     })
@@ -2462,10 +2463,10 @@ impl Editor {
     }
 
     /// Забыть отпечаток шума: шумоподавление снова пропускает звук как есть.
-    pub fn reset_noise_profile(&mut self, track: TrackId, effect: EffectId) {
+    pub fn reset_noise_profile(&mut self, of: impl Into<ChainOf>, effect: EffectId) {
         if self
             .apply(Action::SetNoiseProfile {
-                track,
+                chain: of.into(),
                 effect,
                 profile: None,
             })
@@ -2476,16 +2477,17 @@ impl Editor {
     }
 
     /// Шумоподавление, которое сейчас запоминает шум, и сколько звука оно уже запомнило.
-    pub fn noise_learning(&self) -> Option<(TrackId, EffectId, Time)> {
+    pub fn noise_learning(&self) -> Option<(ChainOf, EffectId, Time)> {
         self.learning
             .as_ref()
-            .map(|learning| (learning.track, learning.effect, learning.heard()))
+            .map(|learning| (learning.chain, learning.effect, learning.heard()))
     }
 
     /// «Запоминать шум»: пока включено, всё, что звучит, идёт в отпечаток шума этого
     /// шумоподавления. Выключили — отпечаток снят с того, что прозвучало.
-    pub fn set_noise_learning(&mut self, track: TrackId, effect: EffectId, on: bool) {
-        let this = |learning: &NoiseLearning| learning.track == track && learning.effect == effect;
+    pub fn set_noise_learning(&mut self, of: impl Into<ChainOf>, effect: EffectId, on: bool) {
+        let chain = of.into();
+        let this = |learning: &NoiseLearning| learning.chain == chain && learning.effect == effect;
         if !on {
             if self.learning.as_ref().is_some_and(this) {
                 self.finish_learning();
@@ -2497,15 +2499,14 @@ impl Editor {
         }
         let denoise = self
             .project()
-            .track(track)
-            .and_then(|found| found.effect(effect))
+            .effect(chain, effect)
             .is_some_and(|found| matches!(found.kind, EffectKind::Denoise(_)));
         if !denoise {
             return;
         }
         self.finish_learning();
         self.learning = Some(NoiseLearning {
-            track,
+            chain,
             effect,
             ranges: Vec::new(),
             last: self.playhead(),
@@ -2530,7 +2531,7 @@ impl Editor {
             self.info("Отпечаток шума не снят: пока его запоминали, звук не шёл");
             return;
         }
-        self.take_noise_profile(learning.track, learning.effect, &learning.ranges);
+        self.take_noise_profile(learning.chain, learning.effect, &learning.ranges);
     }
 
     // ---- курсор и выделение ----

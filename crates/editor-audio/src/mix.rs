@@ -2,9 +2,9 @@
 //!
 //! Один и тот же расчёт служит и воспроизведению, и готовому файлу: по снимку проекта и номеру
 //! кадра он отдаёт стерео на нужной частоте. Дорожки без эффектов сводятся без памяти между
-//! вызовами: любой кусок можно посчитать отдельно и получить те же сэмплы. Эффекты помнят звук
-//! между блоками (`fx`): их цепочки живут в сведении, и звук, посчитанный блоками любой длины
-//! подряд, выходит тем же до бита.
+//! вызовами: любой кусок можно посчитать отдельно и получить те же сэмплы. Эффекты дорожек и
+//! мастера помнят звук между блоками (`fx`): их цепочки живут в сведении, и звук, посчитанный
+//! блоками любой длины подряд, выходит тем же до бита.
 //!
 //! Когда запись и выход на одной частоте, а элемент стоит на границе кадра, сэмплы записи идут в
 //! выход без пересчёта: при громкости 0 дБ это те же числа, что лежат в файле.
@@ -13,7 +13,9 @@ use crate::dynamics::FxMeter;
 use crate::fx::Chain;
 use crate::resample::Kernel;
 use crate::wav::WavFile;
-use mixpilot_editor_core::{EffectId, Item, Project, SourceId, Time, Track, TrackId, TICKS_PER_SECOND};
+use mixpilot_editor_core::{
+    ChainOf, Effect, EffectId, Item, Project, SourceId, Time, Track, TrackId, TICKS_PER_SECOND,
+};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -124,15 +126,20 @@ const QUICK_TAIL_SECS: f64 = 0.5;
 /// У скольких дорожек есть индикаторы уровня: у остальных индикатор стоит.
 pub const METER_TRACKS: usize = 64;
 
-/// У скольких эффектов сразу живут индикаторы (сжатие компрессора, де-эссера и лимитера,
+/// У скольких эффектов дорожек сразу живут индикаторы (сжатие компрессора, де-эссера и лимитера,
 /// закрытие гейта): у остальных индикатор стоит.
 pub const METER_EFFECTS: usize = 32;
+
+/// Места для индикаторов эффектов мастера. Они свои: сколько бы эффектов ни было на дорожках,
+/// сжатие на мастере видно.
+pub const METER_MASTER_EFFECTS: usize = 8;
 
 /// Пики звука за отрезок воспроизведения: что дала каждая дорожка после своих эффектов,
 /// огибающей, громкости и панорамы (до мастера), и что вышло из мастера. Пик — наибольший по
 /// модулю сэмпл, по каналам: левый и правый. Дорожки, которые не звучали (заглушены, без соло,
-/// громкость в ноль), в пики не попадают. Здесь же показания индикаторов эффектов этих дорожек.
-/// Размер постоянный: пики идут в обработчик звуковой карты и обратно без выделения памяти.
+/// громкость в ноль), в пики не попадают. Здесь же показания индикаторов эффектов этих дорожек и
+/// мастера. Размер постоянный: пики идут в обработчик звуковой карты и обратно без выделения
+/// памяти.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Levels {
     /// Пики мастера: то, что ушло в карту.
@@ -140,7 +147,7 @@ pub struct Levels {
     count: usize,
     tracks: [(TrackId, [f32; 2]); METER_TRACKS],
     fx_count: usize,
-    fx: [(EffectId, FxMeter); METER_EFFECTS],
+    fx: [(EffectId, FxMeter); METER_EFFECTS + METER_MASTER_EFFECTS],
 }
 
 impl Default for Levels {
@@ -156,7 +163,7 @@ impl Default for Levels {
                     level_db: crate::dynamics::METER_SILENT_DB,
                     reduction_db: 0.0,
                 },
-            ); METER_EFFECTS],
+            ); METER_EFFECTS + METER_MASTER_EFFECTS],
         }
     }
 }
@@ -203,15 +210,25 @@ impl Levels {
             .map(|(_, meter)| *meter)
     }
 
-    /// Добавить показания индикатора эффекта: остаётся наибольший уровень и наибольшее
+    /// Добавить показания индикатора эффекта дорожки: остаётся наибольший уровень и наибольшее
     /// ослабление. Сверх `METER_EFFECTS` эффектов показания не берутся.
     pub fn add_effect(&mut self, id: EffectId, meter: FxMeter) {
+        self.put_effect(id, meter, METER_EFFECTS);
+    }
+
+    /// Добавить показания индикатора эффекта мастера: для них остаются свои места.
+    pub fn add_master_effect(&mut self, id: EffectId, meter: FxMeter) {
+        self.put_effect(id, meter, self.fx.len());
+    }
+
+    /// Показания эффекта `id`: к тем, что уже есть, или на новое место, пока занято меньше `room`.
+    fn put_effect(&mut self, id: EffectId, meter: FxMeter, room: usize) {
         if let Some((_, have)) = self.fx[..self.fx_count]
             .iter_mut()
             .find(|(effect, _)| *effect == id)
         {
             have.merge(&meter);
-        } else if self.fx_count < METER_EFFECTS {
+        } else if self.fx_count < room {
             self.fx[self.fx_count] = (id, meter);
             self.fx_count += 1;
         }
@@ -225,7 +242,8 @@ impl Levels {
             self.add_track(*id, *peak);
         }
         for (id, meter) in other.effects() {
-            self.add_effect(*id, *meter);
+            // чей это эффект, здесь уже не видно: берётся любое свободное место
+            self.put_effect(*id, *meter, self.fx.len());
         }
     }
 }
@@ -239,6 +257,26 @@ fn added_peak(now: &[f32], was: &[f32]) -> [f32; 2] {
         peak[1] = peak[1].max((now[1] - was[1]).abs());
     }
     peak
+}
+
+/// Плавный переход: первые `fade` кадров `new` идут от звука `old` к своему, дальше `new` как
+/// есть. Там, где звук один и тот же, разность равна нулю, и `new` не меняется ни на бит.
+pub(crate) fn crossfade(new: &mut [f32], old: &[f32], fade: usize) {
+    let frames = new.chunks_exact_mut(2).zip(old.chunks_exact(2)).take(fade);
+    for (k, (new, old)) in frames.enumerate() {
+        let g = (k + 1) as f32 / fade as f32;
+        new[0] = old[0] + (new[0] - old[0]) * g;
+        new[1] = old[1] + (new[1] - old[1]) * g;
+    }
+}
+
+/// Состояние проекта, которое звучало до правки.
+#[derive(Clone)]
+struct BeforeEdit {
+    project: Arc<Project>,
+    bank: SourceBank,
+    /// За сколько кадров звук переходит от него к новому.
+    fade: usize,
 }
 
 /// Панорама как баланс: по центру оба канала в полную силу.
@@ -259,8 +297,8 @@ pub struct Mixer {
     bytes: Vec<u8>,
     /// Множитель огибающей громкости дорожки на каждом кадре блока.
     envelope: Vec<f32>,
-    /// Цепочки эффектов дорожек.
-    chains: HashMap<TrackId, Chain>,
+    /// Цепочки эффектов дорожек и мастера.
+    chains: HashMap<ChainOf, Chain>,
     /// Звук дорожки с эффектами до её громкости и панорамы.
     track_buf: Vec<f32>,
     /// Звук перед блоком, на котором разгоняется цепочка, начатая заново.
@@ -273,8 +311,11 @@ pub struct Mixer {
     levels: Levels,
     /// Сумма дорожек до очередной дорожки: по разности видно, что она добавила.
     before: Vec<f32>,
-    /// Сумма дорожек, пока мастер молчит: её слышат только индикаторы дорожек.
-    unheard: Vec<f32>,
+    /// Сумма дорожек мимо выхода: перед эффектами мастера, а пока мастер молчит — для одних
+    /// индикаторов дорожек.
+    sum_buf: Vec<f32>,
+    /// Следующий блок — первый после правки: с чего он начинается.
+    before_edit: Option<BeforeEdit>,
 }
 
 impl Mixer {
@@ -292,7 +333,8 @@ impl Mixer {
             metering: false,
             levels: Levels::default(),
             before: Vec::new(),
-            unheard: Vec::new(),
+            sum_buf: Vec::new(),
+            before_edit: None,
         }
     }
 
@@ -301,11 +343,16 @@ impl Mixer {
     pub fn set_metering(&mut self, on: bool) {
         if on && !self.metering {
             // что эффекты накопили, пока индикаторов не было, индикаторам не нужно
-            for chain in self.chains.values_mut() {
-                chain.take_meters(|_, _| {});
-            }
+            self.forget_meters();
         }
         self.metering = on;
+    }
+
+    /// Забыть показания, которые накопили цепочки.
+    fn forget_meters(&mut self) {
+        for chain in self.chains.values_mut() {
+            chain.take_meters(|_, _| {});
+        }
     }
 
     /// Быстрый пуск. Обычно цепочка эффектов, начатая с нового места, разгоняется на всём звуке,
@@ -316,6 +363,16 @@ impl Mixer {
     /// готовый файл считается без него.
     pub fn set_quick_start(&mut self, on: bool) {
         self.quick_start = on;
+    }
+
+    /// Проект поправили на ходу, и следующий блок — первый после правки: до него звучал `project` с
+    /// записями `bank`. Так говорит воспроизведение, которое само плавно переходит от прежнего звука
+    /// к новому на выходе. Но правка дорожек скачком входит и в эффекты мастера, а они помнят звук:
+    /// фильтр на скачок звенит, а лимитер и шумоподавление отдают его позже, чем кончится переход
+    /// на выходе, и слышен щелчок. Поэтому сумма дорожек на входе эффектов мастера тоже переходит от
+    /// прежней к новой за `fade` кадров. Без эффектов на мастере от этого ничего не меняется.
+    pub fn after_edit(&mut self, project: Arc<Project>, bank: SourceBank, fade: usize) {
+        self.before_edit = Some(BeforeEdit { project, bank, fade });
     }
 
     /// Пики всего, что сведено с прошлого раза.
@@ -329,19 +386,21 @@ impl Mixer {
 
     /// Посчитать стерео начиная с кадра `start` (кадр 0 — начало проекта). `out` — пары
     /// «левый, правый»; прежнее содержимое затирается. Звук дорожки идёт через её эффекты, потом
-    /// через огибающую, громкость и панораму. Всё сведённое проходит через мастер: его громкость
-    /// входит в громкость каждой дорожки, а заглушённый мастер даёт тишину. Огибающая громкости
-    /// дорожки считается на каждом кадре по его месту на ленте.
+    /// через огибающую, громкость и панораму. Сумма дорожек идёт через эффекты мастера, потом через
+    /// его громкость; заглушённый мастер даёт тишину. Огибающая громкости дорожки считается на
+    /// каждом кадре по его месту на ленте.
     ///
-    /// С пиками (`set_metering`) дорожки считаются и тогда, когда мастер молчит: индикаторы
-    /// дорожек живут, хотя в выход ничего не идёт.
+    /// С пиками (`set_metering`) дорожки и эффекты мастера считаются и тогда, когда мастер молчит:
+    /// их индикаторы живут, хотя в выход ничего не идёт.
     pub fn render(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
         out.fill(0.0);
-        let frames = (out.len() / 2) as i64;
+        let mut before_edit = self.before_edit.take();
         // память эффектов, которых больше нет, не нужна
-        self.chains
-            .retain(|id, _| project.track(*id).is_some_and(Track::has_active_effects));
-        if frames == 0 {
+        self.chains.retain(|of, _| match of {
+            ChainOf::Master => project.master.has_active_effects(),
+            ChainOf::Track(id) => project.track(*id).is_some_and(Track::has_active_effects),
+        });
+        if out.is_empty() {
             return;
         }
         // мастер на 0 дБ — ровно единица: нетронутые куски записи по-прежнему идут бит в бит
@@ -350,19 +409,64 @@ impl Mixer {
         } else {
             db_to_gain(project.master.gain_db)
         };
-        let metering = self.metering;
-        if master == 0.0 && !metering {
+        if master == 0.0 && !self.metering {
             return;
         }
-        // пока мастер молчит, дорожки сводятся мимо выхода: их слышат только индикаторы
-        let mut unheard = std::mem::take(&mut self.unheard);
-        let (target, through): (&mut [f32], f32) = if master == 0.0 {
-            unheard.clear();
-            unheard.resize(out.len(), 0.0);
-            (&mut unheard, 1.0)
+        if master != 0.0 && !project.master.has_active_effects() {
+            // эффектов нет: громкость мастера входит в громкость каждой дорожки
+            self.add_tracks(project, bank, start, master, out);
         } else {
-            (&mut *out, master)
-        };
+            let fx = &project.master.fx;
+            let goes_on = |chain: &Chain| chain.fits(fx) && chain.next() == Some(start);
+            if !self.chains.get(&ChainOf::Master).is_some_and(goes_on) {
+                // цепочка начнётся заново, и разгон пройдёт уже на новом звуке: скачка в ней нет
+                before_edit = None;
+            }
+            let mut sum = std::mem::take(&mut self.sum_buf);
+            sum.resize(out.len(), 0.0);
+            self.through_effects(ChainOf::Master, fx, start, &mut sum, |mixer, at, out| {
+                // прежнее состояние доигрывает копия: память эффектов нового звука не сбивается
+                let old = before_edit.take().map(|before| {
+                    let mut old = vec![0.0; out.len().min(before.fade * 2)];
+                    mixer
+                        .clone()
+                        .tracks_dry(&before.project, &before.bank, at, &mut old);
+                    (old, before.fade)
+                });
+                mixer.tracks_dry(project, bank, at, out);
+                if let Some((old, fade)) = old {
+                    crossfade(out, &old, fade);
+                }
+            });
+            // пока мастер молчит, сумму слышат только индикаторы
+            if master != 0.0 {
+                for (out, sound) in out.iter_mut().zip(&sum) {
+                    *out = sound * master;
+                }
+            }
+            self.sum_buf = sum;
+        }
+        // при заглушённом мастере выход — тишина, и пик мастера остаётся нулём
+        if self.metering {
+            for frame in out.chunks_exact(2) {
+                self.levels.master[0] = self.levels.master[0].max(frame[0].abs());
+                self.levels.master[1] = self.levels.master[1].max(frame[1].abs());
+            }
+        }
+    }
+
+    /// Добавить в `out` звук дорожек на кадрах выхода с `start`: каждой — через её эффекты,
+    /// огибающую, громкость и панораму. `through` — общий множитель всех дорожек.
+    fn add_tracks(
+        &mut self,
+        project: &Project,
+        bank: &SourceBank,
+        start: i64,
+        through: f32,
+        out: &mut [f32],
+    ) {
+        let frames = (out.len() / 2) as i64;
+        let metering = self.metering;
         let mut before = std::mem::take(&mut self.before);
         let any_solo = project.tracks.iter().any(|t| t.solo);
         for track in &project.tracks {
@@ -375,7 +479,7 @@ impl Mixer {
             }
             if metering {
                 before.clear();
-                before.extend_from_slice(target);
+                before.extend_from_slice(out);
             }
             // буфер огибающей берётся из сведения на время дорожки: элементы пишутся через `self`
             let mut envelope = std::mem::take(&mut self.envelope);
@@ -391,84 +495,105 @@ impl Mixer {
             let (left, right) = pan_gains(track, gain);
             if track.has_active_effects() {
                 let mut sound = std::mem::take(&mut self.track_buf);
-                sound.resize(target.len(), 0.0);
-                self.track_through_effects(track, bank, start, &mut sound);
-                for (k, (frame, wet)) in target.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
+                sound.resize(out.len(), 0.0);
+                self.through_effects(
+                    ChainOf::Track(track.id),
+                    &track.fx,
+                    start,
+                    &mut sound,
+                    |mixer, at, out| mixer.track_dry(track, bank, at, out),
+                );
+                for (k, (frame, wet)) in out.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
                     let g = shape.map_or(1.0, |shape| shape[k]);
                     frame[0] += wet[0] * g * left;
                     frame[1] += wet[1] * g * right;
                 }
                 self.track_buf = sound;
             } else {
-                self.add_items(track, bank, start, (left, right), shape, target);
+                self.add_items(track, bank, start, (left, right), shape, out);
             }
             self.envelope = envelope;
             if metering {
                 // индикатор дорожки стоит до мастера: громкость мастера из пика убирается
-                let [l, r] = added_peak(target, &before);
+                let [l, r] = added_peak(out, &before);
                 self.levels.add_track(track.id, [l / through, r / through]);
             }
         }
         self.before = before;
-        self.unheard = unheard;
-        // при заглушённом мастере выход — тишина, и пик мастера остаётся нулём
-        if metering {
-            for frame in out.chunks_exact(2) {
-                self.levels.master[0] = self.levels.master[0].max(frame[0].abs());
-                self.levels.master[1] = self.levels.master[1].max(frame[1].abs());
-            }
-        }
     }
 
-    /// Звук, который приходит на вход эффекта `effect` дорожки `track`, на кадрах выхода с
-    /// `start`: записи дорожки через её включённые эффекты выше него, до огибающей, громкости и
-    /// панорамы. Заглушение дорожки и соло здесь не важны. Если такого эффекта нет — звук после
-    /// всей цепочки. Цепочка каждый раз начинается заново и сначала разгоняется на звуке перед
-    /// `start`, как при пуске воспроизведения с этого места.
+    /// Звук, который приходит на вход эффекта `effect` цепочки `of`, на кадрах выхода с `start`. У
+    /// дорожки это её записи через включённые эффекты выше него, до огибающей, громкости и
+    /// панорамы: заглушение дорожки и соло здесь не важны. У мастера — сумма дорожек, которые
+    /// слышно, через включённые эффекты мастера выше него. Если такого эффекта нет — звук после всей
+    /// цепочки, если нет дорожки — тишина. Цепочка каждый раз начинается заново и сначала
+    /// разгоняется на звуке перед `start`, как при пуске воспроизведения с этого места.
     pub fn effect_input(
         &mut self,
-        track: &Track,
+        project: &Project,
         bank: &SourceBank,
+        of: ChainOf,
         effect: EffectId,
         start: i64,
         out: &mut [f32],
     ) {
-        let upto = track.effect_index(effect).unwrap_or(track.fx.len());
-        let mut chain = Chain::new(&track.fx[..upto], self.rate);
-        self.run_chain(track, bank, &mut chain, start, out);
+        let fx = project.chain(of).unwrap_or_default();
+        let upto = fx.iter().position(|e| e.id == effect).unwrap_or(fx.len());
+        let mut chain = Chain::new(&fx[..upto], self.rate);
+        match of {
+            ChainOf::Master => self.run_chain(&mut chain, start, out, |mixer, at, out| {
+                mixer.tracks_dry(project, bank, at, out)
+            }),
+            ChainOf::Track(id) => match project.track(id) {
+                Some(track) => self.run_chain(&mut chain, start, out, |mixer, at, out| {
+                    mixer.track_dry(track, bank, at, out)
+                }),
+                None => out.fill(0.0),
+            },
+        }
     }
 
-    /// Звук дорожки через её эффекты: цепочка дорожки продолжает с прошлого блока или собирается
-    /// заново, если эффекты переставили, добавили или убрали.
-    fn track_through_effects(&mut self, track: &Track, bank: &SourceBank, start: i64, sound: &mut [f32]) {
-        let mut chain = match self.chains.remove(&track.id) {
-            Some(chain) if chain.fits(&track.fx) => chain,
-            _ => Chain::new(&track.fx, self.rate),
+    /// Звук через эффекты `fx` цепочки `of` на кадрах выхода с `start`; `sound` затирается. `dry`
+    /// даёт звук до эффектов. Цепочка продолжает с прошлого блока или собирается заново, если
+    /// эффекты переставили, добавили или убрали.
+    fn through_effects(
+        &mut self,
+        of: ChainOf,
+        fx: &[Effect],
+        start: i64,
+        sound: &mut [f32],
+        dry: impl FnMut(&mut Mixer, i64, &mut [f32]),
+    ) {
+        let mut chain = match self.chains.remove(&of) {
+            Some(chain) if chain.fits(fx) => chain,
+            _ => Chain::new(fx, self.rate),
         };
-        chain.update(&track.fx);
-        self.run_chain(track, bank, &mut chain, start, sound);
+        chain.update(fx);
+        self.run_chain(&mut chain, start, sound, dry);
         if self.metering {
             let levels = &mut self.levels;
-            chain.take_meters(|id, meter| levels.add_effect(id, meter));
+            chain.take_meters(|id, meter| match of {
+                ChainOf::Master => levels.add_master_effect(id, meter),
+                ChainOf::Track(_) => levels.add_effect(id, meter),
+            });
         }
-        self.chains.insert(track.id, chain);
+        self.chains.insert(of, chain);
     }
 
-    /// Пропустить через `chain` записи дорожки на кадрах выхода с `start`; `sound` затирается.
+    /// Пропустить через `chain` звук `dry` на кадрах выхода с `start`; `sound` затирается.
     /// Цепочка, которая ждёт другой блок, начинается заново и разгоняется на звуке перед
     /// `start`: на полсекунде, на хвостах своих ревербераторов (с быстрым пуском — не дольше
-    /// полсекунды) и ещё на своей задержке. Записи читаются на задержку цепочки вперёд: звук
-    /// выходит на своём месте ленты.
+    /// полсекунды) и ещё на своей задержке. Звук берётся на задержку цепочки вперёд и выходит на
+    /// своём месте ленты.
     fn run_chain(
         &mut self,
-        track: &Track,
-        bank: &SourceBank,
         chain: &mut Chain,
         start: i64,
         sound: &mut [f32],
+        mut dry: impl FnMut(&mut Mixer, i64, &mut [f32]),
     ) {
         if chain.is_empty() {
-            self.track_dry(track, bank, start, sound);
+            dry(self, start, sound);
             return;
         }
         let frames = (sound.len() / 2) as i64;
@@ -477,6 +602,8 @@ impl Mixer {
             chain.restart();
             let mut warm = std::mem::take(&mut self.warm_buf);
             warm.resize(WARM_BLOCK * 2, 0.0);
+            // индикаторы показывают то, что слышно, а не разгон
+            let metering = std::mem::replace(&mut self.metering, false);
             let tail_max = self
                 .quick_start
                 .then(|| (QUICK_TAIL_SECS * f64::from(self.rate)) as usize);
@@ -484,17 +611,26 @@ impl Mixer {
             while at < start {
                 let n = (start - at).min(WARM_BLOCK as i64) as usize;
                 let part = &mut warm[..n * 2];
-                self.track_dry(track, bank, at + latency, part);
+                dry(self, at + latency, part);
                 chain.process(part);
                 at += n as i64;
             }
             self.warm_buf = warm;
-            // индикаторы показывают то, что слышно, а не разгон
+            self.metering = metering;
+            // разгон мастера прошёл и через цепочки дорожек
+            self.forget_meters();
             chain.take_meters(|_, _| {});
         }
-        self.track_dry(track, bank, start + latency, sound);
+        dry(self, start + latency, sound);
         chain.process(sound);
         chain.set_next(start + frames);
+    }
+
+    /// Сумма дорожек на кадрах выхода с `start`: то, что приходит на эффекты мастера. `out`
+    /// затирается.
+    fn tracks_dry(&mut self, project: &Project, bank: &SourceBank, start: i64, out: &mut [f32]) {
+        out.fill(0.0);
+        self.add_tracks(project, bank, start, 1.0, out);
     }
 
     /// Записи дорожки на кадрах выхода с `start` как есть: с громкостью и фейдами элементов, без

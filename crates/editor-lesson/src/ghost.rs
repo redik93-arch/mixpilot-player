@@ -15,7 +15,7 @@
 
 use crate::checks::{file_name, same_text};
 use crate::fmt;
-use mixpilot_editor_core::{EnvPoint, Fade, Item, Project, Time, Track};
+use mixpilot_editor_core::{Effect, EnvPoint, Fade, Item, Project, Time, Track};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
@@ -196,6 +196,17 @@ fn fade_words(fade: Fade) -> String {
     }
 }
 
+/// Эффект на месте `place` цепочки, с нуля: какой он и как настроен.
+fn effect_words(place: usize, effect: &Effect) -> String {
+    let bypass = if effect.enabled { "" } else { " (в обходе)" };
+    format!(
+        "Эффект {}, {}{bypass}: {}.",
+        place + 1,
+        effect.title(),
+        effect.kind.describe()
+    )
+}
+
 /// Решение словами, для панели урока: что преподаватель оставил от записи, какие у него фейды,
 /// огибающие, эффекты и где его маркеры. Строка на элемент, на огибающую дорожки, на эффект и на
 /// маркер.
@@ -268,13 +279,7 @@ pub fn describe(reference: &Project) -> Vec<String> {
             if busy_tracks > 1 {
                 line += &format!("Дорожка {}. ", index + 1);
             }
-            let bypass = if effect.enabled { "" } else { " (в обходе)" };
-            line += &format!(
-                "Эффект {}, {}{bypass}: {}.",
-                place + 1,
-                effect.title(),
-                effect.kind.describe()
-            );
+            line += &effect_words(place, effect);
             lines.push(line);
         }
     }
@@ -291,8 +296,12 @@ pub fn describe(reference: &Project) -> Vec<String> {
             Some(end) => format!("Регион {name} с {} по {}.", clock(marker.pos), clock(end)),
         });
     }
-    // мастер называется, только когда его трогали
+    // мастер называется, только когда его трогали: сначала его эффекты, потом громкость — так
+    // через него идёт звук
     let master = &reference.master;
+    for (place, effect) in master.fx.iter().enumerate() {
+        lines.push(format!("Мастер. {}", effect_words(place, effect)));
+    }
     let gain = (master.gain_db != 0.0).then(|| fmt::decibels(f64::from(master.gain_db)));
     match (master.mute, gain) {
         (false, None) => {}

@@ -33,7 +33,7 @@ use mixpilot_editor::theme;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{SampleFormat, WavWriter};
 use mixpilot_editor_core::{
-    file, Action, Band, BandKind, Channels, EffectType, FadeShape, Limiter, Session, Time,
+    file, Action, Band, BandKind, ChainOf, Channels, EffectType, FadeShape, Limiter, Session, Time,
 };
 use mixpilot_editor_lesson::session::Regime;
 use std::path::{Path, PathBuf};
@@ -718,7 +718,7 @@ fn the_effects_window_of_a_track() {
         air,
     ];
     editor.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands,
     });
@@ -731,7 +731,7 @@ fn the_effects_window_of_a_track() {
     let limiter = editor.add_effect(track, EffectType::Limiter).unwrap();
     // лимитер с усилением: голос упирается в потолок
     editor.apply(Action::SetLimiter {
-        track,
+        chain: track.into(),
         effect: limiter,
         limiter: Limiter {
             gain_db: 12.0,
@@ -858,9 +858,19 @@ fn the_effects_window_of_a_track() {
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_effects_window_fits_a_small_screen() {
-    for (size, scale, name) in [
-        (Vec2::new(853.0, 533.0), 1.5, "49f-эффекты-853x533-150.png"),
-        (Vec2::new(820.0, 420.0), 1.0, "49g-эффекты-820x420.png"),
+    for (size, scale, name, master) in [
+        (
+            Vec2::new(853.0, 533.0),
+            1.5,
+            "49f-эффекты-853x533-150.png",
+            "49l-эффекты-мастера-853x533-150.png",
+        ),
+        (
+            Vec2::new(820.0, 420.0),
+            1.0,
+            "49g-эффекты-820x420.png",
+            "49m-эффекты-мастера-820x420.png",
+        ),
     ] {
         let mut harness = window_sized(size, scale);
         let wav = scratch("render-effects-small").join("запись.wav");
@@ -876,7 +886,7 @@ fn the_effects_window_fits_a_small_screen() {
         let mut air = Band::new(BandKind::HighShelf, 8000.0);
         air.gain_db = 3.0;
         editor.apply(Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![
                 Band::new(BandKind::HighPass, 100.0),
@@ -935,6 +945,124 @@ fn the_effects_window_fits_a_small_screen() {
         harness.run_steps(3);
         let mix = inside(&harness, "Доля ревербератора");
         assert!(mix.bottom() <= screen.bottom(), "{name}: {mix:?}");
+        // и у мастера: ручки лимитера, а под ними предупреждение о громкости после него
+        let editor = &mut harness.state_mut().editor;
+        editor.open_effects(ChainOf::Master);
+        editor.add_effect(ChainOf::Master, EffectType::Limiter).unwrap();
+        editor.set_master_gain(3.0);
+        harness.run_steps(3);
+        inside(&harness, "График лимитера");
+        shoot(&mut harness, master);
+        let warning = "Громкость мастера стоит после лимитера";
+        harness.get_by_label_contains(warning).scroll_to_me();
+        harness.run_steps(3);
+        let text = harness.get_by_label_contains(warning).rect();
+        assert!(
+            screen.contains_rect(text),
+            "{master}: предупреждение за краем: {text:?}"
+        );
+    }
+}
+
+/// Эффекты мастера: кнопки FX на его строке и в микшере и окно «Эффекты мастера», где лимитер
+/// держит потолок, пока звук идёт. Громкость мастера выше нуля стоит после лимитера, и окно об
+/// этом предупреждает.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_effects_window_of_the_master() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    let dir = scratch("render-master-effects");
+    let (voice, music) = (dir.join("голос ведущего.wav"), dir.join("музыка.wav"));
+    sermon(&voice, 6.0);
+    steady_tone(&music, RATE, 6.0, 330.0, -12.0);
+    let editor = &mut harness.state_mut().editor;
+    assert_eq!(editor.import_files(&[voice, music]), 2);
+    editor.clear_selection();
+    settle(&mut harness);
+    looks_right(&picture(&mut harness)).unwrap();
+    let editor = &mut harness.state_mut().editor;
+    editor.open_effects(ChainOf::Master);
+    harness.run_steps(3);
+    shoot(&mut harness, "49h-эффекты-мастера-пусто.png");
+
+    let editor = &mut harness.state_mut().editor;
+    let eq = editor.add_effect(ChainOf::Master, EffectType::Equalizer).unwrap();
+    let mut air = Band::new(BandKind::HighShelf, 9000.0);
+    air.gain_db = 2.0;
+    editor.apply(Action::SetEqualizer {
+        chain: ChainOf::Master,
+        effect: eq,
+        bands: vec![Band::new(BandKind::HighPass, 40.0), air],
+    });
+    editor
+        .add_effect(ChainOf::Master, EffectType::Compressor)
+        .unwrap();
+    let limiter = editor.add_effect(ChainOf::Master, EffectType::Limiter).unwrap();
+    // лимитер с усилением: сумма дорожек упирается в потолок
+    editor.apply(Action::SetLimiter {
+        chain: ChainOf::Master,
+        effect: limiter,
+        limiter: Limiter {
+            gain_db: 14.0,
+            ..Limiter::default()
+        },
+    });
+    editor.set_cursor(secs(2.0));
+    harness.run_steps(2);
+    harness.state_mut().editor.toggle_play();
+    let quarter = RATE as usize / 4;
+    card.wait_for_sound(harness.state().editor.player());
+    assert_eq!(card.play(harness.state().editor.player(), quarter), quarter);
+    harness.run_steps(1);
+    let image = shoot(&mut harness, "49i-эффекты-мастера-лимитер.png");
+    let squeeze = harness.get_by_label("Лимитер: сжатие").rect();
+    assert!(
+        tinted_pixels(&image, squeeze, theme::warning(), 0.6) > 10,
+        "лимитер мастера держит потолок: столбик метра"
+    );
+    harness.state_mut().editor.toggle_play();
+    harness.state_mut().editor.set_master_gain(3.0);
+    harness.run_steps(3);
+    shoot(&mut harness, "49j-эффекты-мастера-громкость-после-лимитера.png");
+    harness.state_mut().editor.set_master_gain(0.0);
+
+    // окно закрыто: обе кнопки FX мастера горят зелёным, пока у него есть включённые эффекты
+    harness.state_mut().editor.close_effects();
+    harness.state_mut().editor.set_mixer_open(true);
+    harness.run_steps(3);
+    let image = shoot(&mut harness, "49k-мастер-с-эффектами-и-микшер.png");
+    let buttons = ["FX мастера", "FX мастера в микшере"].map(|name| harness.get_by_label(name).rect());
+    for button in buttons {
+        let lit = green_pixels(&image, button);
+        assert!(
+            lit * 2 > (button.width() * button.height()) as usize,
+            "подсвечено {lit} точек из {}",
+            (button.width() * button.height()) as usize
+        );
+    }
+    let ids: Vec<_> = harness
+        .state()
+        .editor
+        .project()
+        .master
+        .fx
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    for effect in ids {
+        harness
+            .state_mut()
+            .editor
+            .set_effect_enabled(ChainOf::Master, effect, false);
+    }
+    harness.run_steps(3);
+    let image = picture(&mut harness);
+    for button in buttons {
+        assert_eq!(
+            green_pixels(&image, button),
+            0,
+            "эффекты в обходе кнопку не зажигают"
+        );
     }
 }
 

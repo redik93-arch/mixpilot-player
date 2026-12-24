@@ -1,10 +1,10 @@
-//! Эффекты дорожки в проекте: цепочка, настройки, обход, отпечаток шума, хвост ревербератора и
-//! файл проекта.
+//! Эффекты дорожек и мастера в проекте: цепочка, настройки, обход, отпечаток шума, хвост
+//! ревербератора и файл проекта.
 
 use mixpilot_editor_core::effect::{BAND_GAIN_MAX_DB, FREQ_MAX, FREQ_MIN, WIDTH_MIN};
 use mixpilot_editor_core::{
-    file, Action, ActionError, Band, BandKind, Compressor, DeEsser, Denoise, EffectId, EffectKind,
-    EffectType, Equalizer, Gate, Limiter, NoiseProfile, Project, Reverb, ReverbKind, Time, TrackId,
+    file, Action, ActionError, Band, BandKind, ChainOf, Compressor, DeEsser, Denoise, EffectId, EffectKind,
+    EffectType, Equalizer, Gate, Limiter, NoiseProfile, Project, Reverb, ReverbKind, Session, Time, TrackId,
 };
 use std::path::Path;
 
@@ -35,11 +35,11 @@ fn with_track() -> (Project, TrackId) {
     (project, outcome.track.unwrap())
 }
 
-fn add(project: &mut Project, track: TrackId, kind: EffectType, index: Option<usize>) -> EffectId {
+fn add(project: &mut Project, of: impl Into<ChainOf>, kind: EffectType, index: Option<usize>) -> EffectId {
     apply(
         project,
         Action::AddEffect {
-            track,
+            chain: of.into(),
             effect: kind.fresh(),
             index,
         },
@@ -48,11 +48,10 @@ fn add(project: &mut Project, track: TrackId, kind: EffectType, index: Option<us
     .unwrap()
 }
 
-fn chain(project: &Project, track: TrackId) -> Vec<(&'static str, bool)> {
+fn chain(project: &Project, of: impl Into<ChainOf>) -> Vec<(&'static str, bool)> {
     project
-        .track(track)
+        .chain(of.into())
         .unwrap()
-        .fx
         .iter()
         .map(|e| (e.title(), e.enabled))
         .collect()
@@ -92,7 +91,7 @@ fn effects_line_up_in_the_order_they_are_put() {
     apply(
         &mut project,
         Action::MoveEffect {
-            track,
+            chain: track.into(),
             effect: gate,
             index: 0,
         },
@@ -100,7 +99,7 @@ fn effects_line_up_in_the_order_they_are_put() {
     apply(
         &mut project,
         Action::MoveEffect {
-            track,
+            chain: track.into(),
             effect: eq,
             index: 10,
         },
@@ -112,7 +111,7 @@ fn effects_line_up_in_the_order_they_are_put() {
         fails(
             &project,
             Action::MoveEffect {
-                track,
+                chain: track.into(),
                 effect: gate,
                 index: 0
             }
@@ -123,7 +122,7 @@ fn effects_line_up_in_the_order_they_are_put() {
     apply(
         &mut project,
         Action::RemoveEffect {
-            track,
+            chain: track.into(),
             effect: denoise,
         },
     );
@@ -135,7 +134,7 @@ fn effects_line_up_in_the_order_they_are_put() {
         fails(
             &project,
             Action::RemoveEffect {
-                track,
+                chain: track.into(),
                 effect: denoise
             }
         ),
@@ -145,7 +144,7 @@ fn effects_line_up_in_the_order_they_are_put() {
         fails(
             &project,
             Action::AddEffect {
-                track: TrackId(999),
+                chain: TrackId(999).into(),
                 effect: EffectType::Gate.fresh(),
                 index: None
             }
@@ -162,7 +161,7 @@ fn a_bypassed_effect_stays_in_the_chain() {
     apply(
         &mut project,
         Action::SetEffectEnabled {
-            track,
+            chain: track.into(),
             effect: gate,
             enabled: false,
         },
@@ -170,7 +169,7 @@ fn a_bypassed_effect_stays_in_the_chain() {
     assert_eq!(chain(&project, track), [("Гейт", false)]);
     assert!(!project.track(track).unwrap().has_active_effects());
     let on = Action::SetEffectEnabled {
-        track,
+        chain: track.into(),
         effect: gate,
         enabled: true,
     };
@@ -192,7 +191,7 @@ fn equalizer_bands_stay_inside_their_limits() {
     apply(
         &mut project,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![low, notch, loud],
         },
@@ -220,7 +219,7 @@ fn equalizer_bands_stay_inside_their_limits() {
         fails(
             &project,
             Action::SetEqualizer {
-                track,
+                chain: track.into(),
                 effect: eq,
                 bands: vec![broken]
             }
@@ -232,7 +231,7 @@ fn equalizer_bands_stay_inside_their_limits() {
         fails(
             &project,
             Action::SetEqualizer {
-                track,
+                chain: track.into(),
                 effect: gate,
                 bands: Vec::new()
             }
@@ -243,7 +242,7 @@ fn equalizer_bands_stay_inside_their_limits() {
         fails(
             &project,
             Action::SetEqualizer {
-                track,
+                chain: track.into(),
                 effect: eq,
                 bands: vec![Band::new(BandKind::Peak, 500.0); 17]
             }
@@ -262,7 +261,7 @@ fn the_noise_profile_is_taken_and_dropped_as_its_own_step() {
     };
     assert_eq!(mode(&project), ("Mode", "нет отпечатка: шум не убирается".into()));
     let take = Action::SetNoiseProfile {
-        track,
+        chain: track.into(),
         effect: denoise,
         profile: Some(profile()),
     };
@@ -273,7 +272,7 @@ fn the_noise_profile_is_taken_and_dropped_as_its_own_step() {
     apply(
         &mut project,
         Action::SetDenoise {
-            track,
+            chain: track.into(),
             effect: denoise,
             reduction_db: 60.0,
             threshold_db: -3.5,
@@ -306,7 +305,7 @@ fn the_noise_profile_is_taken_and_dropped_as_its_own_step() {
         fails(
             &project,
             Action::SetNoiseProfile {
-                track,
+                chain: track.into(),
                 effect: denoise,
                 profile: Some(bad)
             }
@@ -314,7 +313,7 @@ fn the_noise_profile_is_taken_and_dropped_as_its_own_step() {
         ActionError::Invalid(_)
     ));
     let drop = Action::SetNoiseProfile {
-        track,
+        chain: track.into(),
         effect: denoise,
         profile: None,
     };
@@ -348,7 +347,7 @@ fn gate_settings_have_their_limits_and_names() {
     apply(
         &mut project,
         Action::SetGate {
-            track,
+            chain: track.into(),
             effect: gate,
             gate: Gate {
                 threshold_db: -100.0,
@@ -376,7 +375,7 @@ fn gate_settings_have_their_limits_and_names() {
         fails(
             &project,
             Action::SetDenoise {
-                track,
+                chain: track.into(),
                 effect: gate,
                 reduction_db: 10.0,
                 threshold_db: 0.0
@@ -395,7 +394,7 @@ fn effects_are_written_to_the_project_file_and_read_back() {
     apply(
         &mut project,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![hpf, Band::new(BandKind::Notch, 2870.0)],
         },
@@ -404,7 +403,7 @@ fn effects_are_written_to_the_project_file_and_read_back() {
     apply(
         &mut project,
         Action::SetNoiseProfile {
-            track,
+            chain: track.into(),
             effect: denoise,
             profile: Some(profile()),
         },
@@ -413,7 +412,7 @@ fn effects_are_written_to_the_project_file_and_read_back() {
     apply(
         &mut project,
         Action::SetEffectEnabled {
-            track,
+            chain: track.into(),
             effect: gate,
             enabled: false,
         },
@@ -497,7 +496,7 @@ fn a_new_band_and_a_new_effect_keep_their_limits() {
     apply(
         &mut project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectKind::Equalizer(Equalizer { bands: vec![loud] }),
             index: None,
         },
@@ -513,7 +512,7 @@ fn a_new_band_and_a_new_effect_keep_their_limits() {
     apply(
         &mut project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectKind::Gate(deep),
             index: None,
         },
@@ -529,7 +528,11 @@ fn broken_numbers_and_wrong_targets_are_refused() {
     let (mut project, track) = with_track();
     let gate = add(&mut project, track, EffectType::Gate, None);
     let denoise = add(&mut project, track, EffectType::Denoise, None);
-    let set_gate = |effect, gate| Action::SetGate { track, effect, gate };
+    let set_gate = |effect, gate| Action::SetGate {
+        chain: track.into(),
+        effect,
+        gate,
+    };
     let broken = Gate {
         hold_ms: f32::NAN,
         ..Gate::default()
@@ -552,7 +555,7 @@ fn broken_numbers_and_wrong_targets_are_refused() {
             fails(
                 &project,
                 Action::SetNoiseProfile {
-                    track,
+                    chain: track.into(),
                     effect: denoise,
                     profile: Some(bad)
                 }
@@ -753,7 +756,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     apply(
         &mut project,
         Action::SetCompressor {
-            track,
+            chain: track.into(),
             effect: comp,
             compressor: Compressor {
                 threshold_db: -200.0,
@@ -768,7 +771,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     apply(
         &mut project,
         Action::SetDeEsser {
-            track,
+            chain: track.into(),
             effect: deesser,
             deesser: DeEsser {
                 freq: 100.0,
@@ -780,7 +783,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     apply(
         &mut project,
         Action::SetLimiter {
-            track,
+            chain: track.into(),
             effect: limiter,
             limiter: Limiter {
                 gain_db: -6.0,
@@ -792,7 +795,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     apply(
         &mut project,
         Action::SetReverb {
-            track,
+            chain: track.into(),
             effect: reverb,
             reverb: Reverb {
                 kind: ReverbKind::Plate,
@@ -846,22 +849,22 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     // настройки одного эффекта другому не подходят
     let wrong = [
         Action::SetCompressor {
-            track,
+            chain: track.into(),
             effect: limiter,
             compressor: Compressor::default(),
         },
         Action::SetDeEsser {
-            track,
+            chain: track.into(),
             effect: comp,
             deesser: DeEsser::default(),
         },
         Action::SetLimiter {
-            track,
+            chain: track.into(),
             effect: reverb,
             limiter: Limiter::default(),
         },
         Action::SetReverb {
-            track,
+            chain: track.into(),
             effect: deesser,
             reverb: Reverb::default(),
         },
@@ -874,7 +877,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
         fails(
             &project,
             Action::SetCompressor {
-                track,
+                chain: track.into(),
                 effect: comp,
                 compressor: Compressor {
                     ratio: f32::NAN,
@@ -888,7 +891,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
         fails(
             &project,
             Action::SetReverb {
-                track,
+                chain: track.into(),
                 effect: reverb,
                 reverb: Reverb {
                     mix: f32::NAN,
@@ -902,7 +905,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
     let names = [
         (
             Action::SetCompressor {
-                track,
+                chain: track.into(),
                 effect: comp,
                 compressor: Compressor::default(),
             },
@@ -911,7 +914,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
         ),
         (
             Action::SetDeEsser {
-                track,
+                chain: track.into(),
                 effect: deesser,
                 deesser: DeEsser::default(),
             },
@@ -920,7 +923,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
         ),
         (
             Action::SetLimiter {
-                track,
+                chain: track.into(),
                 effect: limiter,
                 limiter: Limiter::default(),
             },
@@ -929,7 +932,7 @@ fn settings_of_the_new_effects_stay_inside_their_limits() {
         ),
         (
             Action::SetReverb {
-                track,
+                chain: track.into(),
                 effect: reverb,
                 reverb: Reverb::default(),
             },
@@ -996,7 +999,7 @@ fn a_reverb_makes_the_project_sound_longer_than_its_tape() {
     let second = apply(
         &mut project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectKind::Reverb(ReverbKind::Room.usual()),
             index: None,
         },
@@ -1012,7 +1015,7 @@ fn a_reverb_makes_the_project_sound_longer_than_its_tape() {
         apply(
             &mut project,
             Action::SetEffectEnabled {
-                track,
+                chain: track.into(),
                 effect,
                 enabled: false,
             },
@@ -1038,7 +1041,7 @@ fn a_project_with_the_new_effects_is_written_as_format_two() {
     apply(
         &mut project,
         Action::SetReverb {
-            track,
+            chain: track.into(),
             effect: reverb,
             reverb: ReverbKind::Plate.usual(),
         },
@@ -1062,4 +1065,356 @@ fn a_project_with_the_new_effects_is_written_as_format_two() {
     // незнакомый вид помещения — тоже
     let unknown = text.replace("\"space\": \"plate\"", "\"space\": \"cave\"");
     assert!(file::from_text(&unknown, dir).is_err());
+}
+
+#[test]
+fn the_master_has_its_own_chain() {
+    let (mut project, track) = with_track();
+    assert!(!project.master.has_active_effects() && project.master.is_default());
+    let eq = add(&mut project, ChainOf::Master, EffectType::Equalizer, None);
+    let limiter = add(&mut project, ChainOf::Master, EffectType::Limiter, None);
+    let compressor = add(&mut project, ChainOf::Master, EffectType::Compressor, Some(1));
+    assert_eq!(
+        chain(&project, ChainOf::Master),
+        [("Эквалайзер", true), ("Компрессор", true), ("Лимитер", true)]
+    );
+    assert!(project.master.has_active_effects() && !project.master.is_default());
+    // цепочка дорожки при этом пустая, а номера эффектов на весь проект одни
+    assert_eq!(chain(&project, track), []);
+    let gate = add(&mut project, track, EffectType::Gate, None);
+    assert!(gate.0 > compressor.0 && compressor.0 > limiter.0 && limiter.0 > eq.0);
+    assert!(project.effect(track.into(), gate).is_some());
+    assert!(project.effect(ChainOf::Master, gate).is_none());
+
+    // эффект мастера не достать через дорожку, эффект дорожки — через мастер
+    for (chain, effect) in [(ChainOf::from(track), limiter), (ChainOf::Master, gate)] {
+        for action in [
+            Action::RemoveEffect { chain, effect },
+            Action::MoveEffect {
+                chain,
+                effect,
+                index: 0,
+            },
+            Action::SetEffectEnabled {
+                chain,
+                effect,
+                enabled: false,
+            },
+            Action::SetLimiter {
+                chain,
+                effect,
+                limiter: Limiter::default(),
+            },
+        ] {
+            assert!(
+                fails(&project, action.clone()).to_string().contains("эффекта"),
+                "{action:?}"
+            );
+        }
+    }
+
+    // переставить, поставить в обход, настроить, убрать
+    apply(
+        &mut project,
+        Action::MoveEffect {
+            chain: ChainOf::Master,
+            effect: limiter,
+            index: 0,
+        },
+    );
+    let outcome = apply(
+        &mut project,
+        Action::SetEffectEnabled {
+            chain: ChainOf::Master,
+            effect: compressor,
+            enabled: false,
+        },
+    );
+    assert_eq!(outcome.track, None, "действие над мастером дорожку не называет");
+    assert_eq!(
+        chain(&project, ChainOf::Master),
+        [("Лимитер", true), ("Эквалайзер", true), ("Компрессор", false)]
+    );
+    apply(
+        &mut project,
+        Action::SetLimiter {
+            chain: ChainOf::Master,
+            effect: limiter,
+            limiter: Limiter {
+                gain_db: 4.0,
+                // потолка выше нуля у лимитера нет, и число встаёт на край
+                ceiling_db: 3.0,
+                ..Limiter::default()
+            },
+        },
+    );
+    let EffectKind::Limiter(set) = project.effect(ChainOf::Master, limiter).unwrap().kind else {
+        panic!("на месте лимитера другой эффект");
+    };
+    assert_eq!((set.gain_db, set.ceiling_db), (4.0, 0.0));
+    apply(
+        &mut project,
+        Action::RemoveEffect {
+            chain: ChainOf::Master,
+            effect: eq,
+        },
+    );
+    assert_eq!(
+        chain(&project, ChainOf::Master),
+        [("Лимитер", true), ("Компрессор", false)]
+    );
+    // цепочку дорожки всё это не задело
+    assert_eq!(chain(&project, track), [("Гейт", true)]);
+}
+
+#[test]
+fn every_effect_setting_works_on_the_master() {
+    let (mut project, _) = with_track();
+    let master = ChainOf::Master;
+    let ids: Vec<EffectId> = EffectType::ALL
+        .into_iter()
+        .map(|kind| add(&mut project, master, kind, None))
+        .collect();
+    let of = |kind: EffectType| {
+        ids[EffectType::ALL
+            .iter()
+            .position(|other| *other == kind)
+            .expect("вид эффекта есть в списке")]
+    };
+    let before = project.clone();
+    for action in [
+        Action::SetEqualizer {
+            chain: master,
+            effect: of(EffectType::Equalizer),
+            bands: vec![Band::new(BandKind::HighShelf, 9000.0)],
+        },
+        Action::SetDenoise {
+            chain: master,
+            effect: of(EffectType::Denoise),
+            reduction_db: 12.0,
+            threshold_db: 3.0,
+        },
+        Action::SetNoiseProfile {
+            chain: master,
+            effect: of(EffectType::Denoise),
+            profile: Some(profile()),
+        },
+        Action::SetGate {
+            chain: master,
+            effect: of(EffectType::Gate),
+            gate: Gate {
+                threshold_db: -60.0,
+                ..Gate::default()
+            },
+        },
+        Action::SetCompressor {
+            chain: master,
+            effect: of(EffectType::Compressor),
+            compressor: Compressor {
+                ratio: 2.0,
+                ..Compressor::default()
+            },
+        },
+        Action::SetDeEsser {
+            chain: master,
+            effect: of(EffectType::DeEsser),
+            deesser: DeEsser {
+                range_db: 5.0,
+                ..DeEsser::default()
+            },
+        },
+        Action::SetLimiter {
+            chain: master,
+            effect: of(EffectType::Limiter),
+            limiter: Limiter {
+                release_ms: 200.0,
+                ..Limiter::default()
+            },
+        },
+        Action::SetReverb {
+            chain: master,
+            effect: of(EffectType::Reverb),
+            reverb: Reverb {
+                mix: 9.0,
+                ..Reverb::default()
+            },
+        },
+    ] {
+        let changed: Vec<usize> = project
+            .applied(&action)
+            .unwrap_or_else(|e| panic!("{action:?}: {e}"))
+            .0
+            .master
+            .fx
+            .iter()
+            .zip(&project.master.fx)
+            .enumerate()
+            .filter(|(_, (after, before))| after != before)
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(changed.len(), 1, "{action:?}: изменились места {changed:?}");
+        apply(&mut project, action);
+    }
+    assert!(project
+        .master
+        .fx
+        .iter()
+        .zip(&before.master.fx)
+        .all(|(after, before)| after != before && after.id == before.id));
+    assert_eq!(project.validate(), Ok(()));
+}
+
+#[test]
+fn master_effects_are_undone_one_by_one() {
+    let mut session = Session::new(Project::new(RATE));
+    let effect = session
+        .apply(Action::AddEffect {
+            chain: ChainOf::Master,
+            effect: EffectType::Limiter.fresh(),
+            index: None,
+        })
+        .unwrap()
+        .effect
+        .unwrap();
+    session
+        .apply(Action::SetLimiter {
+            chain: ChainOf::Master,
+            effect,
+            limiter: Limiter {
+                gain_db: 6.0,
+                ..Limiter::default()
+            },
+        })
+        .unwrap();
+    let gain = |session: &Session| match session.project().master.fx.first().map(|e| &e.kind) {
+        Some(EffectKind::Limiter(limiter)) => Some(limiter.gain_db),
+        _ => None,
+    };
+    assert_eq!(gain(&session), Some(6.0));
+    assert!(session.undo());
+    assert_eq!(gain(&session), Some(Limiter::default().gain_db));
+    assert!(session.undo());
+    assert_eq!(gain(&session), None);
+    assert!(session.project().master.is_default() && !session.can_undo());
+    assert!(session.redo() && session.redo());
+    assert_eq!(gain(&session), Some(6.0));
+}
+
+#[test]
+fn the_reverb_of_the_master_rings_after_the_last_track() {
+    let (mut project, track) = with_track();
+    let reverb = add(&mut project, ChainOf::Master, EffectType::Reverb, None);
+    // звука нет — нет и хвоста: пустой проект остаётся пустым
+    assert_eq!(project.sound_end(), Time::ZERO);
+    apply(
+        &mut project,
+        Action::ImportFile {
+            path: "/записи/голос.wav".into(),
+            sample_rate: RATE,
+            channels: 1,
+            frames: u64::from(RATE) * 10,
+            track: Some(track),
+            pos: Time::ZERO,
+        },
+    );
+    let end = Time::from_secs(10);
+    let tail = project.master.tail();
+    assert!(tail > Time::from_millis(500), "{tail:?}");
+    assert_eq!((project.end(), project.sound_end()), (end, end + tail));
+
+    // хвост дорожки доигрывает первым, хвост мастера — после него
+    let of_track = add(&mut project, track, EffectType::Reverb, None);
+    let track_tail = project.track(track).unwrap().tail();
+    assert_eq!(project.sound_end(), end + track_tail + tail);
+    for (chain, effect, left) in [
+        (ChainOf::Master, reverb, track_tail),
+        (track.into(), of_track, Time::ZERO),
+    ] {
+        apply(
+            &mut project,
+            Action::SetEffectEnabled {
+                chain,
+                effect,
+                enabled: false,
+            },
+        );
+        assert_eq!(project.sound_end(), end + left, "в обходе хвоста нет");
+    }
+}
+
+#[test]
+fn a_project_with_master_effects_is_written_as_format_three() {
+    let dir = Path::new("/проекты");
+    let version = |project: &Project| {
+        let text = file::to_text(project, dir);
+        assert_eq!(&file::from_text(&text, dir).unwrap(), project, "{text}");
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("\"version\": "))
+            .expect("в файле есть номер формата")
+            .trim_end_matches(',')
+            .parse::<u32>()
+            .unwrap()
+    };
+    let (mut project, track) = with_track();
+    apply(&mut project, Action::SetMasterGain { gain_db: -2.0 });
+    assert_eq!(version(&project), 1, "громкость мастера была и раньше");
+    add(&mut project, track, EffectType::Compressor, None);
+    assert_eq!(version(&project), 2);
+
+    // даже привычный эквалайзер на мастере: прежняя версия его там не прочтёт
+    let eq = add(&mut project, ChainOf::Master, EffectType::Equalizer, None);
+    assert_eq!(version(&project), 3);
+    let bypass = Action::SetEffectEnabled {
+        chain: ChainOf::Master,
+        effect: eq,
+        enabled: false,
+    };
+    apply(&mut project, bypass);
+    assert_eq!(version(&project), 3, "эффект в обходе тоже надо сохранить");
+    let text = file::to_text(&project, dir);
+    assert!(
+        text.contains("\"master\": {\n      \"gainDb\": -2.0,\n      \"mute\": false,\n      \"fx\": ["),
+        "{text}"
+    );
+
+    // эффектов на мастере не стало: файл опять открывает и прежняя версия
+    apply(
+        &mut project,
+        Action::RemoveEffect {
+            chain: ChainOf::Master,
+            effect: eq,
+        },
+    );
+    assert_eq!(version(&project), 2);
+    assert!(!file::to_text(&project, dir).contains("\"fx\": []"));
+}
+
+#[test]
+fn a_broken_master_chain_is_refused() {
+    let dir = Path::new("/проекты");
+    let (mut project, track) = with_track();
+    let limiter = add(&mut project, ChainOf::Master, EffectType::Limiter, None);
+    let gate = add(&mut project, track, EffectType::Gate, None);
+    let reason = |project: &Project| project.validate().expect_err("проект испорчен");
+
+    // настройка вне пределов
+    let mut loud = project.clone();
+    let EffectKind::Limiter(set) = &mut loud.master.fx[0].kind else {
+        panic!("на мастере не лимитер");
+    };
+    set.ceiling_db = 5.0;
+    let why = reason(&loud);
+    assert!(why.starts_with("мастер: ") && why.contains("Лимитер"), "{why}");
+    assert!(file::from_text(&file::to_text(&loud, dir), dir).is_err());
+
+    // один номер у эффекта мастера и у эффекта дорожки
+    let mut twins = project.clone();
+    twins.master.fx[0].id = gate;
+    assert!(reason(&twins).contains("эффект"), "{}", reason(&twins));
+    // и номер, до которого счётчик ещё не дошёл
+    let mut early = project.clone();
+    early.master.fx[0].id = EffectId(early.next_id + 5);
+    assert!(early.validate().is_err());
+    assert_eq!(project.validate(), Ok(()));
+    assert!(limiter != gate);
 }

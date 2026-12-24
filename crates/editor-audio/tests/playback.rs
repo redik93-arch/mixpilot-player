@@ -310,7 +310,7 @@ fn playback_goes_on_through_the_tail_of_the_reverb() {
     run(
         &mut project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectKind::Reverb(reverb),
             index: None,
         },

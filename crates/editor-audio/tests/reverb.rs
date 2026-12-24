@@ -187,7 +187,7 @@ fn add_effect(project: &mut Project, track: TrackId, effect: EffectKind) -> Effe
     run(
         project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect,
             index: None,
         },
@@ -676,7 +676,7 @@ fn the_ready_file_carries_the_tail_of_the_reverb() {
     run(
         &mut dry,
         Action::SetEffectEnabled {
-            track,
+            chain: track.into(),
             effect,
             enabled: false,
         },
@@ -693,7 +693,7 @@ fn the_reverb_knobs_are_heard_while_the_sound_goes() {
     run(
         &mut project,
         Action::RemoveEffect {
-            track,
+            chain: track.into(),
             effect: limiter,
         },
     );
@@ -709,7 +709,7 @@ fn the_reverb_knobs_are_heard_while_the_sound_goes() {
         run(
             &mut edited,
             Action::SetReverb {
-                track,
+                chain: track.into(),
                 effect,
                 reverb,
             },
@@ -734,7 +734,7 @@ fn the_reverb_knobs_are_heard_while_the_sound_goes() {
         run(
             &mut bare,
             Action::SetEffectEnabled {
-                track,
+                chain: track.into(),
                 effect,
                 enabled: false,
             },

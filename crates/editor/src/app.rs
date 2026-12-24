@@ -19,7 +19,7 @@ use egui::{
     Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo,
 };
 use mixpilot_editor_audio::Player;
-use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
+use mixpilot_editor_core::{format_clock, ChainOf, ItemId, MarkerId, Time, TrackId};
 use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use mixpilot_editor_lesson::{Anchor, View};
@@ -606,9 +606,14 @@ impl EditorApp {
                 _ => "Показать огибающую громкости".into(),
             },
             Command::Effects => match self.editor.envelope_target() {
-                Some(track) if self.editor.effects_track() == Some(track) => "Закрыть эффекты дорожки".into(),
+                Some(track) if self.editor.effects_of() == Some(track.into()) => {
+                    "Закрыть эффекты дорожки".into()
+                }
                 _ => command.label().into(),
             },
+            Command::MasterEffects if self.editor.effects_of() == Some(ChainOf::Master) => {
+                "Закрыть эффекты мастера".into()
+            }
             other => other.label().into(),
         }
     }
@@ -697,6 +702,7 @@ impl EditorApp {
             }
             Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
             Command::Effects => self.editor.toggle_chosen_effects(),
+            Command::MasterEffects => self.editor.toggle_effects(ChainOf::Master),
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
@@ -1457,6 +1463,8 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::VolumeEnvelope);
                 self.menu_item(ui, Command::Effects);
+                ui.separator();
+                self.menu_item(ui, Command::MasterEffects);
             });
             anchor::mark(ui.ctx(), Anchor::MenuTrack, menu.response.rect);
             let menu = ui.menu_button("Транспорт", |ui| {

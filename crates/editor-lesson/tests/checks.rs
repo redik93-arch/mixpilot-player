@@ -4,7 +4,7 @@ mod common;
 
 use common::{check, measure, rendered, secs, Desk};
 use mixpilot_editor_core::{
-    Action, Band, BandKind, Channels, EffectId, EffectType, FadeShape, NoiseProfile, Time,
+    Action, Band, BandKind, ChainOf, Channels, EffectId, EffectType, FadeShape, NoiseProfile, Time,
 };
 use mixpilot_editor_lesson::checks::{describe_target, evaluate, ActionDone, RenderOutcome, Seen};
 use std::path::PathBuf;
@@ -1191,7 +1191,7 @@ fn what_sounds_from_the_recording_is_tracked() {
 fn add_effect(desk: &mut Desk, kind: EffectType) -> EffectId {
     let track = desk.track(0);
     desk.apply(Action::AddEffect {
-        track,
+        chain: track.into(),
         effect: kind.fresh(),
         index: None,
     })
@@ -1244,7 +1244,7 @@ fn an_effect_is_found_by_its_name_and_its_place_in_the_chain() {
         yes("включён")
     );
     desk.apply(Action::SetEffectEnabled {
-        track,
+        chain: track.into(),
         effect: eq,
         enabled: false,
     });
@@ -1274,7 +1274,7 @@ fn an_effect_is_found_by_its_name_and_its_place_in_the_chain() {
         "Эквалайзер раньше, чем шумоподавление"
     );
     desk.apply(Action::MoveEffect {
-        track,
+        chain: track.into(),
         effect: eq,
         index: 1,
     });
@@ -1304,7 +1304,7 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
     let mode = "type: fx, track: 1, name: denoise, prop: param, param: Mode, matches: \"subtract|вычит\"";
     assert_eq!(desk.see(mode), no("Режим: нет отпечатка: шум не убирается"));
     desk.apply(Action::SetNoiseProfile {
-        track,
+        chain: track.into(),
         effect: denoise,
         profile: Some(NoiseProfile {
             rate: 48_000,
@@ -1337,7 +1337,7 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
         yes("Глубина: +18,0 дБ")
     );
     desk.apply(Action::SetDenoise {
-        track,
+        chain: track.into(),
         effect: denoise,
         reduction_db: 9.0,
         threshold_db: 6.0,
@@ -1349,7 +1349,7 @@ fn a_parameter_of_an_effect_is_read_as_the_window_shows_it() {
     // как у преподавателя
     desk.keep_as_reference();
     desk.apply(Action::SetGate {
-        track,
+        chain: track.into(),
         effect: gate,
         gate: mixpilot_editor_core::Gate {
             threshold_db: -40.0,
@@ -1419,7 +1419,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         (Some(true), "Отношение: 3:1", "от 2 до 4")
     );
     desk.apply(Action::SetCompressor {
-        track,
+        chain: track.into(),
         effect: comp,
         compressor: mixpilot_editor_core::Compressor {
             ratio: 8.0,
@@ -1443,7 +1443,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         (Some(true), "Частота: 6 кГц", "от 4,0 кГц до 9,0 кГц")
     );
     desk.apply(Action::SetDeEsser {
-        track,
+        chain: track.into(),
         effect: deesser,
         deesser: mixpilot_editor_core::DeEsser {
             range_db: 4.0,
@@ -1460,7 +1460,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
         (Some(true), "Потолок: −1,0 дБ", "не больше −1,0 дБ")
     );
     desk.apply(Action::SetLimiter {
-        track,
+        chain: track.into(),
         effect: limiter,
         limiter: mixpilot_editor_core::Limiter {
             ceiling_db: -0.3,
@@ -1495,7 +1495,7 @@ fn the_compressor_deesser_limiter_and_reverb_are_checked_like_the_other_effects(
     // как у преподавателя
     desk.keep_as_reference();
     desk.apply(Action::SetReverb {
-        track,
+        chain: track.into(),
         effect: reverb,
         reverb: mixpilot_editor_core::Reverb {
             decay_sec: 3.5,
@@ -1545,7 +1545,7 @@ fn bands_of_the_equalizer_are_found_by_kind() {
         ..Band::new(BandKind::Peak, 1000.0)
     };
     desk.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![
             Band::new(BandKind::HighPass, 100.0),
@@ -1596,7 +1596,7 @@ fn bands_of_the_equalizer_are_found_by_kind() {
     // как у преподавателя
     desk.keep_as_reference();
     desk.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![Band::new(BandKind::HighPass, 160.0)],
     });
@@ -1613,7 +1613,7 @@ fn bands_of_the_equalizer_are_found_by_kind() {
     );
     // полоса есть, но выключена: она не работает
     desk.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![Band {
             enabled: false,
@@ -1632,12 +1632,11 @@ fn checks_the_editor_cannot_count_say_so() {
     let (desk, _) = Desk::with_talk();
     for fields in [
         "type: fx, track: 1, name: Хорус",
-        "type: fx, track: master, name: Эквалайзер",
+        "type: fx, track: master, name: Хорус",
         "type: fx, track: 1, name: Эквалайзер, prop: position, before: Хорус",
         "type: fx, track: 1, name: Reverb, prop: param, param: Room size",
         "type: fx, track: 1, name: Гейт, prop: param, param: Ratio",
         "type: fx, track: 1, name: Гейт, prop: band, band: hpf",
-        "type: track, track: master, prop: fxCount, equals: 0",
         "type: envelope, track: 1, name: Pan",
         "type: envelope, track: master, prop: range, max: 6",
         "type: track, track: master, prop: pan, max: 0",
@@ -1780,11 +1779,105 @@ fn the_master_has_its_volume_and_mute_button() {
             (verdict.ok, verdict.detail.as_str()),
             (
                 None,
-                "Studio пока не проверяет: у мастера в Studio только громкость и заглушение"
+                "Studio пока не проверяет: у мастера в Studio только громкость, заглушение и эффекты"
             ),
             "{fields}"
         );
     }
+}
+
+#[test]
+fn the_effects_of_the_master_are_checked_like_the_effects_of_a_track() {
+    let (mut desk, _) = Desk::with_talk();
+    let count = "type: track, track: master, prop: fxCount";
+    assert_eq!(desk.see(&format!("{count}, equals: 0")), yes("0"));
+    let exists = "type: fx, track: master, name: Limiter";
+    let missing = desk.verdict(exists);
+    assert_eq!(
+        (missing.ok, missing.value.as_str(), missing.detail.as_str()),
+        (Some(false), "нет", "на мастере нужен эффект «Лимитер»")
+    );
+    assert_eq!(describe_target(&check(exists)), "Лимитер на мастере");
+
+    // лимитер дорожки — не лимитер мастера, и наоборот
+    let of_track = add_effect(&mut desk, EffectType::Limiter);
+    assert_eq!(desk.see(exists), no("нет"));
+    let track = desk.track(0);
+    desk.apply(Action::RemoveEffect {
+        chain: track.into(),
+        effect: of_track,
+    });
+    let mut add = |kind: EffectType| {
+        desk.apply(Action::AddEffect {
+            chain: ChainOf::Master,
+            effect: kind.fresh(),
+            index: None,
+        })
+        .effect
+        .unwrap()
+    };
+    let eq = add(EffectType::Equalizer);
+    let limiter = add(EffectType::Limiter);
+    assert_eq!(desk.see(exists), yes("Лимитер"));
+    assert_eq!(desk.see("type: fx, track: 1, name: Limiter"), no("нет"));
+    assert_eq!(
+        desk.see("type: track, track: 1, prop: fxCount, equals: 0"),
+        yes("0")
+    );
+    let two = desk.verdict(&format!("{count}, equals: 2"));
+    assert_eq!((two.ok, two.value.as_str()), (Some(true), "2"));
+
+    // порядок, обход, полосы и параметры
+    assert_eq!(
+        desk.see("type: fx, track: master, name: EQ, prop: position, before: Limiter"),
+        yes("Эквалайзер 1-й, Лимитер 2-й")
+    );
+    desk.apply(Action::SetEffectEnabled {
+        chain: ChainOf::Master,
+        effect: eq,
+        enabled: false,
+    });
+    assert_eq!(
+        desk.see("type: fx, track: master, name: EQ, prop: enabled"),
+        no("в обходе")
+    );
+    desk.apply(Action::SetEqualizer {
+        chain: ChainOf::Master,
+        effect: eq,
+        bands: vec![Band::new(BandKind::HighPass, 40.0)],
+    });
+    assert_eq!(
+        desk.see("type: fx, track: master, name: EQ, prop: band, band: hpf, field: freq, max: 60"),
+        yes("ФВЧ: 40 Гц")
+    );
+    desk.apply(Action::SetLimiter {
+        chain: ChainOf::Master,
+        effect: limiter,
+        limiter: mixpilot_editor_core::Limiter {
+            ceiling_db: -2.0,
+            ..Default::default()
+        },
+    });
+    let ceiling = "type: fx, track: master, name: Limiter, prop: param, param: Ceiling";
+    assert_eq!(desk.see(&format!("{ceiling}, max: -1")), yes("Потолок: −2,0 дБ"));
+
+    // как у преподавателя: сравнивается с его мастером
+    let near = format!("{ceiling}, near: ref, tolerance: 0.5");
+    assert_eq!(desk.verdict(&near).ok, None, "решения ещё нет");
+    desk.keep_as_reference();
+    assert_eq!(desk.see(&near).0, Some(true));
+    desk.apply(Action::SetLimiter {
+        chain: ChainOf::Master,
+        effect: limiter,
+        limiter: mixpilot_editor_core::Limiter {
+            ceiling_db: -4.0,
+            ..Default::default()
+        },
+    });
+    let far = desk.verdict(&near);
+    assert_eq!((far.ok, far.value.as_str()), (Some(false), "Потолок: −4,0 дБ"));
+    assert!(far.detail.contains("решения преподавателя"), "{}", far.detail);
+    assert_eq!(desk.see(&format!("{count}, near: ref, tolerance: 0.5")), yes("2"));
 }
 
 #[test]

@@ -439,7 +439,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
         ["шаг «export», проверка «export-6»: посылов в Studio пока нет"]
     );
 
-    // у мастера редактор проверяет громкость и заглушение, а соло у мастера нет
+    // у мастера редактор проверяет громкость, заглушение и эффекты, а соло у мастера нет
     let master = parse(&changed(
         "track: 1\n        prop: mute",
         "track: master\n        prop: mute",
@@ -453,7 +453,7 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
     .unwrap();
     assert_eq!(
         master_solo.blockers(),
-        ["шаг «cut», проверка «cut-10»: у мастера в Studio только громкость и заглушение"]
+        ["шаг «cut», проверка «cut-10»: у мастера в Studio только громкость, заглушение и эффекты"]
     );
 
     // готовый файл, какого редактор не пишет
@@ -478,8 +478,8 @@ fn checks_the_editor_cannot_count_stop_a_lesson_only_when_hard() {
         ),
         (
             "track: 1\n        prop: mute\n        equals: false",
-            "track: master\n        prop: fxCount\n        equals: 0",
-            "эффектов у мастера",
+            "track: master\n        prop: pan\n        max: 0",
+            "у мастера в Studio только",
         ),
         (
             "prop: mute\n        equals: false",
@@ -1363,15 +1363,27 @@ fn an_effect_check_reads_what_to_look_at() {
         let reason = check.unsupported().unwrap_or_default();
         assert!(reason.contains(why), "{fields}: {reason}");
     }
-    let master = parse(&changed(
-        "      - type: track\n        track: 1\n        prop: sends\n        equals: 0\n",
-        "      - type: fx\n        track: master\n        name: EQ\n",
-    ))
-    .unwrap();
-    assert_eq!(
-        master.step("export").unwrap().checks[5].unsupported().as_deref(),
-        Some("эффектов у мастера в Studio нет")
-    );
+    // эффекты мастера проверяются так же, как эффекты дорожки
+    for (fields, why) in [("name: EQ", None), ("name: Хорус", Some("эффекта «Хорус»"))] {
+        let master = parse(&changed(
+            "      - type: track\n        track: 1\n        prop: sends\n        equals: 0\n",
+            &format!("      - type: fx\n        track: master\n        {fields}\n"),
+        ))
+        .unwrap();
+        let check = &master.step("export").unwrap().checks[5];
+        assert!(matches!(
+            &check.kind,
+            CheckKind::Fx {
+                track: TrackRef::Master,
+                ..
+            }
+        ));
+        let reason = check.unsupported();
+        match why {
+            None => assert_eq!(reason, None, "{fields}"),
+            Some(why) => assert!(reason.unwrap_or_default().contains(why), "{fields}"),
+        }
+    }
 
     for (fields, parts) in [
         (
@@ -1504,7 +1516,7 @@ fn an_envelope_check_reads_what_to_look_at_and_its_window() {
     .unwrap();
     assert_eq!(
         master.step("export").unwrap().checks[6].unsupported().as_deref(),
-        Some("у мастера в Studio только громкость и заглушение")
+        Some("у мастера в Studio только громкость, заглушение и эффекты")
     );
 
     refused(

@@ -3,7 +3,7 @@
 //! Проект хранит только описание: какой кусок какого файла где звучит. Сами записи на диске
 //! редактор не меняет никогда.
 
-use crate::effect::Effect;
+use crate::effect::{self, Effect};
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -37,6 +37,30 @@ id_type!(
     /// Номер эффекта.
     EffectId
 );
+
+/// Чья цепочка эффектов: мастера, то есть всего звука проекта сразу, или одной дорожки.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChainOf {
+    Master,
+    Track(TrackId),
+}
+
+impl From<TrackId> for ChainOf {
+    fn from(track: TrackId) -> ChainOf {
+        ChainOf::Track(track)
+    }
+}
+
+impl ChainOf {
+    /// Дорожка, если цепочка её, а не мастера.
+    pub fn track(self) -> Option<TrackId> {
+        match self {
+            ChainOf::Master => None,
+            ChainOf::Track(track) => Some(track),
+        }
+    }
+}
 
 /// Самый короткий элемент: короче подрезка и разрез не делают.
 pub const MIN_ITEM_LEN: Time = Time(crate::time::TICKS_PER_SECOND / 1000);
@@ -362,7 +386,7 @@ impl Track {
 
     /// Хоть один эффект включён: звук дорожки идёт через цепочку.
     pub fn has_active_effects(&self) -> bool {
-        self.fx.iter().any(|e| e.enabled)
+        effect::any_enabled(&self.fx)
     }
 
     /// Конец последнего элемента.
@@ -370,13 +394,9 @@ impl Track {
         self.items.iter().map(Item::end).max().unwrap_or(Time::ZERO)
     }
 
-    /// Хвост дорожки: сколько её включённые эффекты звучат после последнего элемента. Хвост даёт
-    /// ревербератор; у двух ревербераторов подряд хвосты складываются.
+    /// Хвост дорожки: сколько её включённые эффекты звучат после последнего элемента.
     pub fn tail(&self) -> Time {
-        self.fx
-            .iter()
-            .filter(|effect| effect.enabled)
-            .fold(Time::ZERO, |sum, effect| sum + effect.kind.tail())
+        effect::tail(&self.fx)
     }
 
     /// Где дорожка замолкает: конец последнего элемента и хвост эффектов после него. У пустой
@@ -398,12 +418,27 @@ pub struct Master {
     pub gain_db: f32,
     #[serde(default)]
     pub mute: bool,
+    /// Эффекты мастера сверху вниз: сумма дорожек проходит их по порядку до громкости мастера.
+    /// Без эффектов в файл ничего не пишется.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<Effect>,
 }
 
 impl Master {
-    /// Мастер не трогали: 0 дБ и не заглушён.
+    /// Мастер не трогали: 0 дБ, не заглушён, эффектов нет.
     pub fn is_default(&self) -> bool {
         *self == Master::default()
+    }
+
+    /// Хоть один эффект включён: весь звук проекта идёт через цепочку мастера.
+    pub fn has_active_effects(&self) -> bool {
+        effect::any_enabled(&self.fx)
+    }
+
+    /// Хвост мастера: сколько его включённые эффекты звучат после того, как замолчала последняя
+    /// дорожка.
+    pub fn tail(&self) -> Time {
+        effect::tail(&self.fx)
     }
 }
 
@@ -438,8 +473,8 @@ pub struct Project {
     /// Маркеры и регионы по порядку на ленте.
     #[serde(default)]
     pub markers: Vec<Marker>,
-    /// Общий звук: громкость и заглушение всего проекта. Нетронутый мастер в файл не пишется, и
-    /// файл проекта без него выглядит так же, как до мастера.
+    /// Общий звук: эффекты, громкость и заглушение всего проекта. Нетронутый мастер в файл не
+    /// пишется, и файл проекта без него выглядит так же, как до мастера.
     #[serde(default, skip_serializing_if = "Master::is_default")]
     pub master: Master,
     /// Следующий свободный номер: один счётчик на записи, дорожки, элементы и маркеры.
@@ -482,6 +517,19 @@ impl Project {
         self.tracks.iter().find(|t| t.id == id).map(Arc::as_ref)
     }
 
+    /// Эффекты дорожки или мастера, сверху вниз. `None` — такой дорожки нет.
+    pub fn chain(&self, of: ChainOf) -> Option<&[Effect]> {
+        match of {
+            ChainOf::Master => Some(&self.master.fx),
+            ChainOf::Track(track) => self.track(track).map(|track| track.fx.as_slice()),
+        }
+    }
+
+    /// Эффект цепочки `of` по номеру.
+    pub fn effect(&self, of: ChainOf, id: EffectId) -> Option<&Effect> {
+        self.chain(of)?.iter().find(|effect| effect.id == id)
+    }
+
     /// Где лежит элемент: номер дорожки по порядку и номер элемента на ней.
     pub fn find_item(&self, id: ItemId) -> Option<(usize, usize)> {
         self.tracks
@@ -503,15 +551,15 @@ impl Project {
         self.tracks.iter().map(|t| t.end()).max().unwrap_or(Time::ZERO)
     }
 
-    /// Где проект замолкает: конец последнего элемента и хвост ревербератора после него. Это
-    /// длина готового файла, и до этого места доигрывает воспроизведение. Без ревербераторов —
-    /// то же, что `end`.
+    /// Где проект замолкает: конец последнего элемента и хвосты ревербераторов после него, на
+    /// дорожках и на мастере. Это длина готового файла, и до этого места доигрывает
+    /// воспроизведение. Без ревербераторов — то же, что `end`.
     pub fn sound_end(&self) -> Time {
-        self.tracks
-            .iter()
-            .map(|t| t.sound_end())
-            .max()
-            .unwrap_or(Time::ZERO)
+        match self.tracks.iter().map(|t| t.sound_end()).max() {
+            // хвост мастера начинается там, где замолчали дорожки; нет звука — нет и хвоста
+            Some(end) if end > Time::ZERO => end + self.master.tail(),
+            _ => Time::ZERO,
+        }
     }
 
     pub fn item_count(&self) -> usize {
@@ -562,17 +610,9 @@ impl Project {
             }
             for effect in &track.fx {
                 claim(effect.id.0, "эффект")?;
-                match effect.kind.clone().clamped() {
-                    Ok(kind) if kind == effect.kind => {}
-                    Ok(_) => {
-                        return Err(format!(
-                            "у эффекта «{}» дорожки «{}» настройки вне пределов",
-                            effect.title(),
-                            track.name
-                        ))
-                    }
-                    Err(why) => return Err(format!("дорожка «{}»: {why}", track.name)),
-                }
+                effect
+                    .validate()
+                    .map_err(|why| format!("дорожка «{}»: {why}", track.name))?;
             }
             for item in &track.items {
                 claim(item.id.0, "элемент")?;
@@ -600,6 +640,10 @@ impl Project {
                     return Err(format!("у элемента «{}» фейды длиннее его самого", item.name));
                 }
             }
+        }
+        for effect in &self.master.fx {
+            claim(effect.id.0, "эффект")?;
+            effect.validate().map_err(|why| format!("мастер: {why}"))?;
         }
         for marker in &self.markers {
             claim(marker.id.0, "маркер")?;
