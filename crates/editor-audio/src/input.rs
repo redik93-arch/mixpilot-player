@@ -623,7 +623,10 @@ mod tests {
         let mut samples = vec![0.0f32; 8000];
         file.read(0, &mut samples, &mut Vec::new()).unwrap();
         assert!(samples[..5000].iter().all(|&s| s == 0.5));
-        assert!(samples[5000..7000].iter().all(|&s| s == 0.0), "вместо пропавшего — тишина");
+        assert!(
+            samples[5000..7000].iter().all(|&s| s == 0.0),
+            "вместо пропавшего — тишина"
+        );
         assert!(samples[7000..].iter().all(|&s| s == 0.5));
         drop(file);
         let _ = std::fs::remove_dir_all(&dir);

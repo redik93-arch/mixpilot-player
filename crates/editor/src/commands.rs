@@ -51,6 +51,8 @@ pub enum Command {
     MasterEffects,
     PlayStop,
     StopReturn,
+    /// Начать запись со входа или закончить её.
+    Record,
     /// Включить или выключить повтор: звук по кругу в выделенном времени или по всему проекту.
     Repeat,
     GoStart,
@@ -95,7 +97,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 40] = [
+    pub const ALL: [Command; 41] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -118,6 +120,7 @@ impl Command {
         Command::Normalize,
         Command::NamedMarker,
         Command::Marker,
+        Command::Record,
         Command::Region,
         Command::NewTrack,
         Command::RenameTrack,
@@ -172,6 +175,7 @@ impl Command {
             Command::MasterEffects => "Эффекты мастера (FX)…",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
+            Command::Record => "Запись",
             Command::Repeat => "Повтор",
             Command::GoStart => "В начало",
             Command::GoEnd => "В конец",
@@ -212,6 +216,7 @@ impl Command {
         const MASTER_EFFECTS: [KeyboardShortcut; 1] = [key(SHIFT, Key::F)];
         const PLAY: [KeyboardShortcut; 1] = [key(NONE, Key::Space)];
         const STOP_RETURN: [KeyboardShortcut; 1] = [key(SHIFT, Key::Space)];
+        const RECORD: [KeyboardShortcut; 1] = [key(CTRL, Key::R)];
         const REPEAT: [KeyboardShortcut; 1] = [key(NONE, Key::R)];
         const START: [KeyboardShortcut; 1] = [key(NONE, Key::Home)];
         const END: [KeyboardShortcut; 1] = [key(NONE, Key::End)];
@@ -252,6 +257,7 @@ impl Command {
             Command::MasterEffects => &MASTER_EFFECTS,
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
+            Command::Record => &RECORD,
             Command::Repeat => &REPEAT,
             Command::GoStart => &START,
             Command::GoEnd => &END,
@@ -343,6 +349,7 @@ mod tests {
             (Command::NamedMarker, Command::Marker),
             (Command::StopReturn, Command::PlayStop),
             (Command::Region, Command::Repeat),
+            (Command::Record, Command::Repeat),
             (Command::MasterEffects, Command::Effects),
         ] {
             assert!(
@@ -390,6 +397,7 @@ mod tests {
         assert_eq!(Command::RenameItem.shortcut_text().as_deref(), Some("F2"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
         assert_eq!(Command::Repeat.shortcut_text().as_deref(), Some("R"));
+        assert_eq!(Command::Record.shortcut_text().as_deref(), Some("Ctrl+R"));
         assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));
         assert_eq!(Command::NewTrack.shortcut_text().as_deref(), Some("Ctrl+T"));
         assert_eq!(Command::VolumeEnvelope.shortcut_text().as_deref(), Some("V"));

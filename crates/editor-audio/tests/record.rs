@@ -59,10 +59,7 @@ fn every_file_gets_its_own_channels_sample_for_sample() {
     let (mut input, mut callback) = Input::new("Пульт", RATE, 3);
     // 1,2 секунды и ещё неполный блок
     let samples = noise(7, 57_777 * 3, 24);
-    let takes = vec![
-        take(&dir, "вокал.wav", &[1]),
-        take(&dir, "клавиши.wav", &[2, 0]),
-    ];
+    let takes = vec![take(&dir, "вокал.wav", &[1]), take(&dir, "клавиши.wav", &[2, 0])];
     input.record(takes.clone()).unwrap();
     feed(&mut callback, 3, &samples, START);
     let recorded = input.finish().unwrap();
@@ -220,7 +217,10 @@ fn a_file_that_is_already_there_is_never_overwritten() {
     assert!(input.recording().is_none(), "запись не началась");
     feed(&mut callback, 1, &[0.5; BLOCK], START);
     assert_eq!(files_in(&dir), [dir.join("b.wav")], "пустой «a.wav» убран");
-    assert_eq!(fs::read_to_string(dir.join("b.wav")).unwrap(), "дубль с прошлого раза");
+    assert_eq!(
+        fs::read_to_string(dir.join("b.wav")).unwrap(),
+        "дубль с прошлого раза"
+    );
     // папки нет — та же история
     let nowhere = input.record(vec![take(&dir.join("нет"), "a.wav", &[0])]);
     assert!(nowhere.is_err());
@@ -270,7 +270,11 @@ fn a_dead_input_does_not_hold_the_stop() {
     assert_eq!(input.problem(), Some(InputError::Gone), "причина — первая");
     let asked = Instant::now();
     let recorded = input.finish().unwrap();
-    assert!(asked.elapsed() < Duration::from_millis(400), "{:?}", asked.elapsed());
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        asked.elapsed()
+    );
     assert_eq!(recorded.files[0].frames, BLOCK as u64, "записанное осталось");
 }
 
@@ -285,7 +289,11 @@ fn closing_the_input_closes_the_recording_too() {
     feed(&mut callback, 1, &[0.5; BLOCK * 4], START);
     let bytes = fs::read(dir.join("a.wav")).unwrap();
     assert_eq!(bytes.len(), 44 + 4 * BLOCK * 3);
-    assert_eq!(bytes[40..44], (4 * BLOCK as u32 * 3).to_le_bytes(), "длина в заголовке");
+    assert_eq!(
+        bytes[40..44],
+        (4 * BLOCK as u32 * 3).to_le_bytes(),
+        "длина в заголовке"
+    );
 }
 
 #[test]

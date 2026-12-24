@@ -121,6 +121,7 @@ named!(
         Mute = "mute",
         Solo = "solo",
         Fx = "fx",
+        Arm = "arm",
         Volume = "volume",
         Pan = "pan",
         Envelope = "envelope",
@@ -133,6 +134,7 @@ named!(
         Stop = "stop",
         Play = "play",
         Pause = "pause",
+        Record = "record",
         Repeat = "repeat",
         End = "end",
         Clock = "clock",
@@ -144,7 +146,7 @@ named!(
 
 impl Anchor {
     /// Все места окна, по порядку.
-    pub const ALL: [Anchor; 58] = [
+    pub const ALL: [Anchor; 60] = [
         Anchor::Menu,
         Anchor::MenuFile,
         Anchor::MenuEdit,
@@ -185,6 +187,7 @@ impl Anchor {
         Anchor::Mute,
         Anchor::Solo,
         Anchor::Fx,
+        Anchor::Arm,
         Anchor::Volume,
         Anchor::Pan,
         Anchor::Envelope,
@@ -197,6 +200,7 @@ impl Anchor {
         Anchor::Stop,
         Anchor::Play,
         Anchor::Pause,
+        Anchor::Record,
         Anchor::Repeat,
         Anchor::End,
         Anchor::Clock,

@@ -152,29 +152,11 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     }
 }
 
-/// Рабочий стол этого человека. Windows знает его сама: он бывает в OneDrive или переименован.
+/// Рабочий стол этого человека.
 pub fn desktop() -> Option<PathBuf> {
     #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStringExt;
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
-        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
-        // SAFETY: система кладёт в `text` строку с нулём в конце; память возвращаем ей же, и при
-        // ошибке тоже
-        let path = unsafe {
-            let result = SHGetKnownFolderPath(&FOLDERID_Desktop, 0, std::ptr::null_mut(), &mut text);
-            let path = (result >= 0 && !text.is_null()).then(|| {
-                let length = (0..).take_while(|&k| *text.add(k) != 0).count();
-                let units = std::slice::from_raw_parts(text, length);
-                PathBuf::from(std::ffi::OsString::from_wide(units))
-            });
-            CoTaskMemFree(text.cast());
-            path
-        };
-        if let Some(path) = path.filter(|path| path.is_dir()) {
-            return Some(path);
-        }
+    if let Some(path) = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Desktop) {
+        return Some(path);
     }
     let home = home()?;
     ["Desktop", "OneDrive/Desktop", "Рабочий стол"]
@@ -182,6 +164,38 @@ pub fn desktop() -> Option<PathBuf> {
         .map(|name| home.join(name))
         .find(|path| path.is_dir())
         .or(Some(home))
+}
+
+/// Папка «Музыка» этого человека: сюда программы кладут звук, у которого ещё нет своего места.
+pub fn music() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(path) = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Music) {
+        return Some(path);
+    }
+    Some(home()?.join("Music"))
+}
+
+/// Папка, про которую Windows знает сама: такие бывают в OneDrive, на другом диске или
+/// переименованы. `None` — папки нет на месте.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: система кладёт в `text` строку с нулём в конце; память возвращаем ей же, и при
+    // ошибке тоже
+    let path = unsafe {
+        let result = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut text);
+        let path = (result >= 0 && !text.is_null()).then(|| {
+            let length = (0..).take_while(|&k| *text.add(k) != 0).count();
+            let units = std::slice::from_raw_parts(text, length);
+            PathBuf::from(std::ffi::OsString::from_wide(units))
+        });
+        CoTaskMemFree(text.cast());
+        path
+    };
+    path.filter(|path| path.is_dir())
 }
 
 /// Логических процессоров.

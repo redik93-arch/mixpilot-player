@@ -4,7 +4,9 @@ use crate::anchor;
 use crate::autosave::Leftover;
 use crate::commands::Command;
 use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
-use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
+use crate::editor::{
+    db_text, rate_text, Editor, ExportStage, Exported, InputChoice, NoticeKind, Saved, CROSSFADE_MS,
+};
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
@@ -154,6 +156,9 @@ pub struct EditorApp {
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
     prefs_file: Option<PathBuf>,
+    /// Вход для записи, который запомнен, и куда он записывается.
+    input: Option<InputChoice>,
+    input_file: Option<PathBuf>,
     /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
     look: theme::Look,
     /// Программа вокруг окна: начальный экран, вход, обновление. `None` — редактор сам по себе.
@@ -220,6 +225,8 @@ impl EditorApp {
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
+            input: None,
+            input_file: None,
             look,
             outer: None,
             wishes: Vec::new(),
@@ -338,6 +345,29 @@ impl EditorApp {
         }
     }
 
+    /// Помнить вход для записи в файле `file`: взять его оттуда сейчас и записывать туда, когда
+    /// выберут другой.
+    pub fn remember_input(&mut self, file: Option<PathBuf>) {
+        self.input = file.as_deref().and_then(prefs::load_input);
+        self.input_file = file;
+        self.editor.choose_input(self.input.clone());
+    }
+
+    fn keep_input(&mut self) {
+        if self.editor.input_choice() == self.input.as_ref() {
+            return;
+        }
+        self.input = self.editor.input_choice().cloned();
+        if let Some(file) = &self.input_file {
+            if let Err(why) = prefs::save_input(file, self.input.as_ref()) {
+                self.editor.notify(
+                    NoticeKind::Warning,
+                    format!("Вход для записи не запомнился: {why}"),
+                );
+            }
+        }
+    }
+
     /// Провести в этом окне урок: справа появляется его панель.
     pub fn set_lesson(&mut self, run: LessonRun) {
         self.lesson = Some(run);
@@ -376,9 +406,12 @@ impl EditorApp {
         self.lesson.as_ref().is_some_and(LessonRun::recording_reference)
     }
 
-    /// Закрыть окно молча нельзя: идёт урок или есть несохранённые правки.
+    /// Закрыть окно молча нельзя: идёт урок или запись, или есть несохранённые правки.
     fn asks_before_closing(&self) -> bool {
-        self.recording_reference() || self.lesson_running() || self.editor.session().is_dirty()
+        self.recording_reference()
+            || self.lesson_running()
+            || self.editor.recording()
+            || self.editor.session().is_dirty()
     }
 
     /// Предложить вернуть проект без файла, если его копия осталась после сбоя. Так окно делает
@@ -446,7 +479,13 @@ impl EditorApp {
         if self.editor.playing() && !hidden {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Duration::from_millis(60));
+            // полоска уровня входа движется плавно
+            let pause = if self.editor.input_open() && !hidden {
+                33
+            } else {
+                60
+            };
+            ctx.request_repaint_after(Duration::from_millis(pause));
         }
     }
 
@@ -554,6 +593,7 @@ impl EditorApp {
         self.ask_lesson(&ctx);
         self.project_settings(&ctx);
         self.keep_view(&ctx);
+        self.keep_input();
 
         let title = self.editor.title();
         if title != self.title {
@@ -601,6 +641,7 @@ impl EditorApp {
                 Some(what) => format!("Вернуть: {what}"),
                 None => "Вернуть".into(),
             },
+            Command::Record if self.editor.recording() => "Закончить запись".into(),
             Command::VolumeEnvelope => match self.editor.envelope_target() {
                 Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
                 _ => "Показать огибающую громкости".into(),
@@ -705,6 +746,7 @@ impl EditorApp {
             Command::MasterEffects => self.editor.toggle_effects(ChainOf::Master),
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
+            Command::Record => self.editor.toggle_record(),
             Command::Repeat => self.editor.set_repeat(!self.editor.repeat()),
             Command::GoStart => self.editor.go_start(),
             Command::GoEnd => self.editor.go_end(),
@@ -749,6 +791,8 @@ impl EditorApp {
     /// Расстаться с открытым проектом и уроком: закрыть окно или уйти на начальный экран. Идущий
     /// урок сначала заканчивают, а запись решения преподавателя — дожидаются.
     fn part(&mut self, pending: Pending, ctx: &egui::Context) {
+        // запись со входа кончается и ложится на дорожку, пока человек отвечает на вопросы
+        self.editor.stop_recording(false);
         if self.recording_reference() {
             // прервать запись решения нельзя: в папке урока остались бы готовый файл от нового
             // решения и проект от старого
@@ -762,6 +806,7 @@ impl EditorApp {
 
     /// Сделать то, что заменит открытый проект, но сначала спросить о несохранённых правках.
     fn guard(&mut self, pending: Pending, ctx: &egui::Context) {
+        self.editor.stop_recording(false);
         if self.editor.session().is_dirty() {
             self.question = Some(pending);
         } else {
@@ -1465,6 +1510,16 @@ impl EditorApp {
                 self.menu_item(ui, Command::Effects);
                 ui.separator();
                 self.menu_item(ui, Command::MasterEffects);
+                ui.separator();
+                let track = self.editor.selected_track();
+                let mut armed = track.is_some_and(|track| self.editor.armed(track).is_some());
+                let ready = ui.add_enabled(
+                    track.is_some(),
+                    egui::Checkbox::new(&mut armed, "Готова к записи"),
+                );
+                if let (true, Some(track)) = (ready.clicked(), track) {
+                    self.editor.toggle_arm(track);
+                }
             });
             anchor::mark(ui.ctx(), Anchor::MenuTrack, menu.response.rect);
             let menu = ui.menu_button("Транспорт", |ui| {
@@ -1478,7 +1533,15 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
-                self.repeat_switch(ui, true);
+                self.repeat_switch(ui, None);
+                ui.separator();
+                self.menu_item(ui, Command::Record);
+                let inputs = ui.menu_button("Вход для записи", |ui| {
+                    timeline::input_choices(ui, &mut self.editor);
+                });
+                if inputs.response.clicked() || inputs.response.hovered() && inputs.inner.is_none() {
+                    self.editor.refresh_inputs();
+                }
             });
             anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
             if self.lesson.is_some() {
@@ -1634,32 +1697,50 @@ impl EditorApp {
         }
     }
 
-    /// Повтор: кнопка со стрелкой по кругу у пуска или галочка в меню «Транспорт».
-    fn repeat_switch(&mut self, ui: &mut Ui, in_menu: bool) {
+    /// Повтор: кнопка со стрелкой по кругу у пуска, шириной `button`, или галочка в меню
+    /// «Транспорт».
+    fn repeat_switch(&mut self, ui: &mut Ui, button: Option<f32>) {
         let on = self.editor.repeat();
         let hint = format!(
             "Повтор (R): звук идёт по кругу в выделенном времени, а без выделения — по всему проекту. \
              Сейчас {}.",
             if on { "включён" } else { "выключен" }
         );
-        let clicked = if in_menu {
+        let clicked = if let Some(width) = button {
+            let lit = on.then_some(theme::toggle_on());
+            let button = transport_button(ui, width, "Повтор", &hint, lit, Icon::Repeat);
+            anchor::mark(ui.ctx(), Anchor::Repeat, button.rect);
+            button.clicked()
+        } else {
             let mut checked = on;
             ui.checkbox(&mut checked, "Повтор по кругу")
                 .on_hover_text(hint)
                 .clicked()
-        } else {
-            let button = transport_button(
-                ui,
-                "Повтор",
-                &hint,
-                on.then_some(theme::toggle_on()),
-                Icon::Repeat,
-            );
-            anchor::mark(ui.ctx(), Anchor::Repeat, button.rect);
-            button.clicked()
         };
         if clicked {
             self.editor.set_repeat(!on);
+        }
+    }
+
+    /// Красная кнопка записи: горит, пока запись идёт, и светится вполсилы, пока открывается вход.
+    fn record_button(&mut self, ui: &mut Ui, width: f32) {
+        let recording = self.editor.recording();
+        let hint = if recording {
+            "Закончить запись (Ctrl+R или Пробел): записанное ляжет на дорожку"
+        } else {
+            "Запись (Ctrl+R) с микрофона или звуковой карты: на дорожки, у которых нажата красная \
+             кнопка, а если таких нет — на выбранную или на новую"
+        };
+        let fill = if recording {
+            Some(theme::record())
+        } else {
+            let waits = self.editor.record_waits();
+            waits.then(|| theme::record().gamma_multiply(0.45))
+        };
+        let button = transport_button(ui, width, "Запись", hint, fill, Icon::Record);
+        anchor::mark(ui.ctx(), Anchor::Record, button.rect);
+        if button.clicked() {
+            self.run(Command::Record, &ui.ctx().clone());
         }
     }
 
@@ -1708,11 +1789,13 @@ impl EditorApp {
         }
         let response = ui
             .add(
-                egui::Label::new(
-                    RichText::new(format_clock(self.editor.now()))
-                        .font(font)
-                        .color(if playing { theme::playhead() } else { theme::text() }),
-                )
+                egui::Label::new(RichText::new(format_clock(self.editor.now())).font(font).color(
+                    match playing {
+                        true if self.editor.recording() => theme::record(),
+                        true => theme::playhead(),
+                        false => theme::text(),
+                    },
+                ))
                 .sense(Sense::click()),
             )
             .on_hover_text(os::keys(
@@ -1927,8 +2010,9 @@ impl EditorApp {
         }
     }
 
-    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись WAV и
-    /// кнопками «Импорт записи…» и «Открыть проект…». Пока над окном несут файл, рамка горит.
+    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись WAV,
+    /// кнопками «Импорт записи…» и «Открыть проект…» и подсказкой, что звук можно записать самому.
+    /// Пока над окном несут файл, рамка горит.
     fn empty_project(&mut self, ui: &mut Ui, place: Rect) {
         let zone = Rect::from_min_max(
             place.min + vec2(30.0, 40.0),
@@ -1954,8 +2038,8 @@ impl EditorApp {
             6.0,
             5.0,
         ));
-        // три строки посреди рамки: приглашение, кнопки, мелкая приписка
-        let content = 20.0 + 14.0 + EMPTY_BUTTON.y + 14.0 + 16.0;
+        // посреди рамки: приглашение, кнопки, две мелкие приписки
+        let content = 20.0 + 14.0 + EMPTY_BUTTON.y + 14.0 + 2.0 * 16.0 + 4.0;
         let mut inner = ui.new_child(
             UiBuilder::new()
                 .id_salt("empty-project")
@@ -2000,11 +2084,17 @@ impl EditorApp {
             }
         });
         inner.add_space(14.0 - inner.spacing().item_spacing.y);
-        inner.label(
-            RichText::new("или Файл → Новый проект, когда нужен чистый лист")
-                .size(12.5)
-                .color(theme::text_faint()),
-        );
+        inner.spacing_mut().item_spacing.y = 4.0;
+        for text in [
+            "или запишите голос или инструмент: красная кнопка внизу (Ctrl+R)",
+            "или Файл → Новый проект, когда нужен чистый лист",
+        ] {
+            inner.label(
+                RichText::new(os::keys(text))
+                    .size(12.5)
+                    .color(theme::text_faint()),
+            );
+        }
         if let Some(command) = command {
             self.run(command, &ctx);
         }
@@ -2033,19 +2123,25 @@ impl EditorApp {
     fn transport(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let playing = self.editor.playing();
-        // рядом с панелью урока на ноутбуке строка узкая: часы уже, а ход экспорта и сообщение
-        // редактора уходят строкой ниже, чтобы ничего не заезжало на часы и кнопку микшера
+        // рядом с панелью урока на ноутбуке строка узкая: кнопки и часы уже, а ход экспорта и
+        // сообщение редактора уходят строкой ниже, чтобы ничего не заезжало на часы и кнопку микшера
         let compact = ui.available_width() < FULL_TRANSPORT;
         let gap = if compact { 6.0 } else { 10.0 };
+        let width = if compact {
+            TRANSPORT_WIDTH_COMPACT
+        } else {
+            TRANSPORT_BUTTON.x
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let home = transport_button(ui, "В начало", "В начало (Home)", None, Icon::ToStart);
+            let home = transport_button(ui, width, "В начало", "В начало (Home)", None, Icon::ToStart);
             anchor::mark(&ctx, Anchor::Home, home.rect);
             if home.clicked() {
                 self.run(Command::GoStart, &ctx);
             }
             let stop = transport_button(
                 ui,
+                width,
                 "Стоп",
                 "Стоп (Shift+Пробел): звук останавливается, курсор возвращается туда, откуда начали слушать",
                 None,
@@ -2057,6 +2153,7 @@ impl EditorApp {
             }
             let play = transport_button(
                 ui,
+                width,
                 "Пуск",
                 "Пуск (Пробел)",
                 playing.then_some(theme::playhead().gamma_multiply(0.35)),
@@ -2073,6 +2170,7 @@ impl EditorApp {
             let paused = self.paused_at.is_some_and(|at| at == self.editor.cursor());
             let pause = transport_button(
                 ui,
+                width,
                 "Пауза",
                 "Пауза (Пробел): звук останавливается, курсор остаётся на месте. Второе нажатие, \
                  как и пуск, продолжает отсюда",
@@ -2082,15 +2180,18 @@ impl EditorApp {
             anchor::mark(&ctx, Anchor::Pause, pause.rect);
             if pause.clicked() {
                 if playing {
+                    // запись не встаёт на паузу, а кончается: кнопка после неё не горит
+                    let recording = self.editor.recording();
                     self.run(Command::PlayStop, &ctx);
-                    self.paused_at = Some(self.editor.cursor());
+                    self.paused_at = (!recording).then(|| self.editor.cursor());
                 } else if paused {
                     self.paused_at = None;
                     self.run(Command::PlayStop, &ctx);
                 }
             }
-            self.repeat_switch(ui, false);
-            let end = transport_button(ui, "В конец", "В конец (End)", None, Icon::ToEnd);
+            self.record_button(ui, width);
+            self.repeat_switch(ui, Some(width));
+            let end = transport_button(ui, width, "В конец", "В конец (End)", None, Icon::ToEnd);
             anchor::mark(&ctx, Anchor::End, end.rect);
             // все кнопки транспорта вместе: от «В начало» до «В конец»
             anchor::mark(&ctx, Anchor::Transport, home.rect.union(end.rect));
@@ -2224,12 +2325,17 @@ impl EditorApp {
             Stroke::new(1.0, theme::field_edge()),
             StrokeKind::Inside,
         );
+        let (label, color) = if self.editor.recording() {
+            ("ЗАПИСЬ", theme::record())
+        } else {
+            ("ПОЗИЦИЯ", theme::text_faint())
+        };
         painter.text(
             rect.left_top() + vec2(9.0, 4.0),
             Align2::LEFT_TOP,
-            "ПОЗИЦИЯ",
+            label,
             FontId::proportional(9.0),
-            theme::text_faint(),
+            color,
         );
         let mut inside = ui.new_child(
             UiBuilder::new()
@@ -2319,8 +2425,9 @@ const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
 /// Рамка пустого проекта: высота не больше этой, кнопки в ней такого размера.
 const EMPTY_HEIGHT: f32 = 380.0;
 const EMPTY_BUTTON: egui::Vec2 = egui::Vec2::new(170.0, 40.0);
-/// Кнопка транспорта.
+/// Кнопка транспорта, в узкой строке — поуже.
 const TRANSPORT_BUTTON: egui::Vec2 = egui::Vec2::new(36.0, 30.0);
+const TRANSPORT_WIDTH_COMPACT: f32 = 31.0;
 /// Ширина табло часов, в узкой строке транспорта — поменьше.
 const CLOCK_WIDTH: f32 = 150.0;
 const CLOCK_WIDTH_COMPACT: f32 = 124.0;
@@ -2331,10 +2438,10 @@ const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
 /// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
 const MIXER_BUTTON_ROOM: f32 = 90.0;
 const NOTICE_ROOM: f32 = 160.0;
-/// Сколько нужно строке транспорта целиком: шесть кнопок, часы, микшер и место для сообщения.
+/// Сколько нужно строке транспорта целиком: семь кнопок, часы, микшер и место для сообщения.
 /// Уже — строка узкая: сообщение и ход экспорта уходят строкой ниже.
 const FULL_TRANSPORT: f32 =
-    6.0 * TRANSPORT_BUTTON.x + 5.0 * 4.0 + 10.0 + CLOCK_WIDTH + 10.0 + MIXER_BUTTON_ROOM + NOTICE_ROOM;
+    7.0 * TRANSPORT_BUTTON.x + 6.0 * 4.0 + 10.0 + CLOCK_WIDTH + 10.0 + MIXER_BUTTON_ROOM + NOTICE_ROOM;
 /// Сколько секунд простое сообщение видно строкой под узкой строкой транспорта.
 const NOTICE_SECONDS: f64 = 8.0;
 
@@ -2605,12 +2712,14 @@ impl eframe::App for EditorApp {
     }
 }
 
-/// Цвет значка: маркеры и регионы цвета маркеров, огибающая цвета огибающей, пуск зелёный.
+/// Цвет значка: маркеры и регионы цвета маркеров, огибающая цвета огибающей, пуск зелёный, запись
+/// красная.
 fn tint(icon: Icon) -> Color32 {
     match icon {
         Icon::Marker | Icon::Region => theme::marker(),
         Icon::Envelope => theme::envelope(),
         Icon::Play => theme::playhead(),
+        Icon::Record => theme::record(),
         _ => theme::text(),
     }
 }
@@ -2683,11 +2792,18 @@ fn tool_button(
 }
 
 /// Кнопка транспорта со значком. `fill` — цвет кнопки, пока она горит: пуск, пока звук идёт,
-/// пауза, пока звук на ней стоит, повтор, пока он включён.
-fn transport_button(ui: &mut Ui, name: &str, hint: &str, fill: Option<Color32>, icon: Icon) -> Response {
-    let (rect, response) = ui.allocate_exact_size(TRANSPORT_BUTTON, Sense::click());
-    // повтор и пауза — переключатели: горят, пока включены
-    let switch = matches!(icon, Icon::Repeat | Icon::Pause);
+/// пауза, пока звук на ней стоит, запись, пока она идёт, повтор, пока он включён.
+fn transport_button(
+    ui: &mut Ui,
+    width: f32,
+    name: &str,
+    hint: &str,
+    fill: Option<Color32>,
+    icon: Icon,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TRANSPORT_BUTTON.y), Sense::click());
+    // повтор, пауза и запись — переключатели: горят, пока включены
+    let switch = matches!(icon, Icon::Repeat | Icon::Pause | Icon::Record);
     response.widget_info(|| {
         if switch {
             WidgetInfo::selected(Role::Button, true, fill.is_some(), name)

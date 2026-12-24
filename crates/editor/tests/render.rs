@@ -12,9 +12,10 @@
 
 mod common;
 
+use common::mic::{device, Mic};
 use common::window::{
-    click, down, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
-    window_with_card, Window,
+    click, down, key, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
+    window_with_card, Window, CTRL,
 };
 use common::{
     deaf_player, harness_theme, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
@@ -25,13 +26,13 @@ use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
-use mixpilot_editor::editor::Editor;
+use mixpilot_editor::editor::{Editor, InputChannels, InputState};
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::theme;
 use mixpilot_editor::view::TimeView;
-use mixpilot_editor_audio::{SampleFormat, WavWriter};
+use mixpilot_editor_audio::{clock, InputError, SampleFormat, WavWriter};
 use mixpilot_editor_core::{
     file, Action, Band, BandKind, ChainOf, Channels, EffectType, FadeShape, Limiter, Session, Time,
 };
@@ -2216,4 +2217,164 @@ fn a_tour_lesson_hints_at_the_places_of_the_window() {
     click(harness, "Закончить урок");
     settle(harness);
     shoot(harness, "70-знакомство-итог.png");
+}
+
+/// Звук, похожий на пение: слоги с паузами. `peak` — самый громкий сэмпл, два канала.
+fn singing(peak: f32, seconds: f64) -> Vec<f32> {
+    let frames = (seconds * f64::from(RATE)) as usize;
+    (0..frames)
+        .flat_map(|frame| {
+            let t = frame as f32 / RATE as f32;
+            let syllable = (t * 7.0).sin().max(0.0) * (0.55 + 0.45 * (t * 1.7).sin());
+            let voice = (t * 1382.0).sin() * 0.7 + (t * 2764.0).sin() * 0.3;
+            let sample = voice * syllable * peak;
+            [sample, sample * 0.6]
+        })
+        .collect()
+}
+
+/// Рисовать кадры, пока вход или запись не станут такими, как нужно снимку.
+fn until(harness: &mut Window, done: impl Fn(&Editor) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done(&harness.state().editor) {
+        assert!(std::time::Instant::now() < deadline, "за 20 секунд не дождались");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        harness.step();
+    }
+    harness.run_steps(2);
+}
+
+fn open(editor: &Editor) -> bool {
+    matches!(editor.input_state(), InputState::Open { .. })
+}
+
+/// Музыка на первой дорожке и две дорожки для записи: «Вокал» и «Гитара», готовые к ней.
+fn ready_to_record(harness: &mut Window, name: &str) -> std::sync::Arc<Mic> {
+    let dir = scratch(name);
+    let music = dir.join("минус.wav");
+    tone(&music, 44_100, 2, 9.0);
+    let mic = Mic::new(RATE, 2);
+    let editor = &mut harness.state_mut().editor;
+    editor.use_inputs(mic.clone(), Some(dir.join("Музыка")));
+    assert_eq!(editor.import_files(&[music]), 1);
+    for name in ["Вокал", "Гитара"] {
+        let track = editor.add_track(true).unwrap();
+        editor.rename_track(track, name);
+        editor.arm(track);
+    }
+    editor.set_cursor(secs(1.0));
+    settle_input(harness);
+    mic
+}
+
+/// Дождаться входа и волны: пока вход открыт, окно рисуется всё время.
+fn settle_input(harness: &mut Window) {
+    until(harness, open);
+    let built = |editor: &Editor| {
+        let sources = &editor.project().sources;
+        sources.iter().all(|source| {
+            matches!(
+                editor.wave_of(source.id),
+                Some(mixpilot_editor::media::Wave::Ready(_))
+            )
+        })
+    };
+    until(harness, built);
+}
+
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn recording_from_an_input() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    let mic = ready_to_record(&mut harness, "render-record");
+    let tracks: Vec<_> = harness
+        .state()
+        .editor
+        .project()
+        .tracks
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    // дорожки готовы: под каждой её вход, уровень и слова о нём
+    mic.say(&singing(0.42, 0.6), clock::now());
+    harness.run_steps(2);
+    shoot(&mut harness, "71-запись-готовы.png");
+    key(&mut harness, CTRL, Key::M);
+    shoot(&mut harness, "72-запись-готовы-микшер.png");
+    key(&mut harness, CTRL, Key::M);
+
+    // идёт запись: музыка играет, волна растёт
+    harness
+        .state_mut()
+        .editor
+        .set_input_channels(tracks[2], InputChannels::Stereo(0));
+    key(&mut harness, CTRL, Key::R);
+    until(&mut harness, |editor| editor.recording());
+    let heard = clock::now() + 20_000_000;
+    let frames = 5 * RATE as usize;
+    assert_eq!(
+        card.play_heard_at(harness.state().editor.player(), frames, heard),
+        frames
+    );
+    for piece in 0..10u64 {
+        mic.say(&singing(0.7, 0.5), heard + piece * 500_000_000);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    until(&mut harness, |editor| {
+        editor
+            .live_take(tracks[1])
+            .is_some_and(|take| take.len >= secs(4.8))
+    });
+    shoot(&mut harness, "73-идёт-запись.png");
+    key(&mut harness, Modifiers::NONE, Key::Space);
+    until(&mut harness, |editor| !editor.recording());
+    settle_input(&mut harness);
+    let image = shoot(&mut harness, "74-запись-легла.png");
+    looks_right(&image).unwrap();
+
+    // список входов под дорожкой
+    mic.plug_in(vec![
+        device("laptop", "Микрофон (Realtek High Definition Audio)", 2, true),
+        device("usb", "Focusrite Scarlett 2i2 USB", 2, false),
+        device("ui24", "Soundcraft Ui24R USB", 32, false),
+    ]);
+    click(&mut harness, "Вход записи дорожки 2");
+    until(&mut harness, |editor| editor.input_devices().len() == 3);
+    shoot(&mut harness, "75-запись-список-входов.png");
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+
+    // вход вынули: что делать, сказано под дорожкой
+    mic.refuse(Some(InputError::Gone));
+    mic.unplug();
+    until(&mut harness, |editor| {
+        matches!(editor.input_state(), InputState::Failed(_))
+    });
+    shoot(&mut harness, "76-запись-вход-отключён.png");
+}
+
+/// Самое тесное окно: ноутбук с масштабом 150 % и рядом панель урока.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn recording_beside_a_lesson_on_a_small_laptop() {
+    let size = Vec2::new(853.0, 533.0);
+    let mut window = lesson_window("render-record-small", Some(Regime::Learn), size, 1.5);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    let mic = Mic::new(RATE, 2);
+    let editor = &mut harness.state_mut().editor;
+    editor.use_inputs(mic.clone(), None);
+    let track = editor.project().tracks[0].id;
+    editor.arm(track);
+    until(harness, open);
+    mic.say(&singing(0.42, 0.6), clock::now());
+    harness.run_steps(2);
+    shoot(harness, "77-запись-853x533-150.png");
+    key(harness, CTRL, Key::R);
+    until(harness, |editor| editor.recording());
+    mic.say(&singing(0.7, 2.0), clock::now() + 20_000_000);
+    until(harness, |editor| {
+        editor.live_take(track).is_some_and(|take| take.len >= secs(1.8))
+    });
+    shoot(harness, "78-идёт-запись-853x533-150.png");
 }

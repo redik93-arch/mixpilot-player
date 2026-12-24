@@ -23,6 +23,7 @@ use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::ask;
 use mixpilot_editor::autosave::{self, Autosave};
 use mixpilot_editor::dialogs::{Scripted, SystemDialogs};
+use mixpilot_editor::editor::RECORD_FOLDER;
 use mixpilot_editor::lesson::{prepare, Clock, LessonOptions, LessonRun, LessonSetup};
 use mixpilot_editor::prefs;
 use mixpilot_editor::smoke::{Outcome, Smoke};
@@ -30,10 +31,11 @@ use mixpilot_editor::studio::course::Course;
 use mixpilot_editor::studio::settings::Settings;
 use mixpilot_editor::studio::shell::StudioApp;
 use mixpilot_editor::studio::single::{self, Ask};
-use mixpilot_editor_audio::Player;
+use mixpilot_editor_audio::{Player, SystemInputs};
 use mixpilot_editor_lesson::session::Regime;
 use mixpilot_mchat::cloud::Cloud;
 use mixpilot_mchat::journal::Journal;
+use mixpilot_mchat::system;
 use mixpilot_ui::mac;
 use mixpilot_ui::os::{self, Os};
 use serde_json::json;
@@ -228,6 +230,10 @@ fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
     let mut app = EditorApp::new(&cc.egui_ctx, Player::open_default(), dialogs);
     // воткнули наушники или карта пропала: звук переходит на ту, что выбрана в системе
     app.editor.follow_output(Player::open_default);
+    // записи проекта, который ещё не сохраняли, лежат в «Музыке»
+    let loose = system::music().map(|music| music.join(TITLE).join(RECORD_FOLDER));
+    app.editor.use_inputs(Arc::new(SystemInputs), loose);
+    app.remember_input(prefs::input_file(&env));
     app.editor
         .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
     // масштаб окна и размер текста урока — как в прошлый раз

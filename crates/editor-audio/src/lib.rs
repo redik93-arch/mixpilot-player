@@ -46,9 +46,7 @@ pub use dynamics::{
 pub use fx::{
     equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
 };
-pub use input::{
-    Access, Input, InputCallback, InputDevice, InputError, InputTroubles, Inputs, SystemInputs,
-};
+pub use input::{Access, Input, InputCallback, InputDevice, InputError, InputTroubles, Inputs, SystemInputs};
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{
     db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_MASTER_EFFECTS,

@@ -5,7 +5,7 @@
 
 mod record;
 
-pub use record::{InputChannels, InputChoice, InputState, LiveTake};
+pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
 use crate::autosave::{self, Autosave, Leftover};
 use crate::collect::{self, Collected, Collecting, Placed};
@@ -494,6 +494,7 @@ impl Editor {
     /// Сбросить цифру пика на индикаторе дорожки.
     pub fn reset_track_peak(&mut self, track: TrackId) {
         self.meters.reset_track(track);
+        self.reset_input_peak(track);
     }
 
     /// Сбросить цифры пиков на индикаторе мастера.

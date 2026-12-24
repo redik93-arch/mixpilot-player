@@ -1752,7 +1752,10 @@ fn a_recording_lands_on_its_track_from_the_moment_it_began() {
     assert_eq!(outcome.source, Some(project.sources[0].id));
     let item = project.item(outcome.items[0]).unwrap();
     assert_eq!(item.name, "Вокал, запись 1", "элемент зовётся как файл");
-    assert_eq!((item.pos, item.len, item.offset), (secs(3.5), secs(8.0), secs(0.02)));
+    assert_eq!(
+        (item.pos, item.len, item.offset),
+        (secs(3.5), secs(8.0), secs(0.02))
+    );
     // соседей нет: фейдов и лишних обрезков тоже
     assert_eq!((item.fade_in.len, item.fade_out.len), (Time::ZERO, Time::ZERO));
     assert_eq!(item.source_end(), project.sources[0].duration());
@@ -1788,7 +1791,11 @@ fn a_recording_over_an_item_takes_its_place_and_joins_what_is_left() {
     }
     // звук старых кусков с места не сдвинулся
     assert_eq!(right.offset, right.pos);
-    assert_eq!(layout(&project, other), vec![(0.0, 60.0, 0.0)], "чужая дорожка цела");
+    assert_eq!(
+        layout(&project, other),
+        vec![(0.0, 60.0, 0.0)],
+        "чужая дорожка цела"
+    );
     assert_eq!(project.validate(), Ok(()));
 }
 

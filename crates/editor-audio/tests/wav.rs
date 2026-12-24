@@ -405,5 +405,9 @@ fn a_file_that_was_cut_short_keeps_its_whole_frames() {
     let file = WavFile::open(&path).unwrap();
     assert_eq!(file.info().frames, frames);
     assert_eq!(read_all(&file), samples[..frames as usize * 2]);
-    assert_eq!(fs::metadata(&path).unwrap().len(), 44 + frames * 6, "обрывка кадра в конце нет");
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        44 + frames * 6,
+        "обрывка кадра в конце нет"
+    );
 }

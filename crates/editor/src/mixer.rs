@@ -8,8 +8,8 @@ use crate::editor::{db_text, Editor};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
 use crate::timeline::{
-    effects_button, master_effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan, solo_button,
-    toggle_text, KnobDrag, GAIN_RANGE,
+    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan,
+    solo_button, toggle_text, KnobDrag, GAIN_RANGE,
 };
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
@@ -248,8 +248,8 @@ impl Mixer {
         }
     }
 
-    /// Столбик дорожки: панорама, кнопки M, S и FX, цифра пика, фейдер с индикатором, громкость
-    /// числом и имя. Щелчок по столбику выбирает дорожку.
+    /// Столбик дорожки: панорама, кнопки M, S и FX, кнопка записи, цифра пика, фейдер с
+    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку.
     fn track_strip(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let number = index + 1;
         let selected = editor.selected_track() == Some(track.id);
@@ -350,7 +350,14 @@ impl Mixer {
         );
 
         let parts = Parts::new(rect, 12.0);
-        let channels = editor.meters().track(track.id);
+        arm_button(
+            ui,
+            editor,
+            track.id,
+            pos2(parts.fader.center().x, rect.top() + 71.0),
+            format!("Запись на дорожку {number} в микшере"),
+        );
+        let channels = editor.track_level(track.id);
         peak_number(
             ui,
             editor,

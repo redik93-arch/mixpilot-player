@@ -1,9 +1,11 @@
-//! Вид окна, который редактор помнит между запусками: масштаб окна и размер текста урока.
+//! Что редактор помнит между запусками: вид окна (масштаб и размер текста урока) и вход, с
+//! которого человек пишет звук.
 //!
-//! Он лежит в файле `view.json` рядом с папкой автосохранений этого пользователя. Нет файла или
-//! он испорчен — окно открывается как в первый раз, а файл перепишется при первой перемене.
+//! Это файлы `view.json` и `input.json` рядом с папкой автосохранений этого пользователя. Нет файла
+//! или он испорчен — всё как в первый раз, а файл перепишется при первой перемене.
 
 use crate::autosave;
+use crate::editor::InputChoice;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,8 @@ pub const LESSON_TEXT_DEFAULT: f32 = 1.3;
 
 /// Имя файла с видом окна.
 const FILE: &str = "view.json";
+/// Имя файла со входом для записи.
+const INPUT_FILE: &str = "input.json";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prefs {
@@ -46,6 +50,45 @@ pub fn default_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(autosave::default_dir(env)?.parent()?.join(FILE))
 }
 
+/// Где лежит файл со входом для записи: рядом с видом окна.
+pub fn input_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(default_file(env)?.with_file_name(INPUT_FILE))
+}
+
+/// Вход, который выбрали в прошлый раз. `None` — тот, который выбран в системе.
+pub fn load_input(file: &Path) -> Option<InputChoice> {
+    let saved = read(file)?;
+    let text = |key: &str| Some(saved.get(key)?.as_str()?.to_string());
+    Some(InputChoice {
+        id: text("id")?,
+        name: text("name")?,
+    })
+}
+
+/// Запомнить выбранный вход.
+pub fn save_input(file: &Path, choice: Option<&InputChoice>) -> std::io::Result<()> {
+    let saved = match choice {
+        Some(choice) => json!({ "id": choice.id, "name": choice.name }),
+        None => json!({}),
+    };
+    write(file, &saved)
+}
+
+fn read(file: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
+}
+
+/// Записать файл. Сначала во временный рядом, потом на место: оборванная запись не оставит половину
+/// файла.
+fn write(file: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let partial = file.with_extension("json.part");
+    fs::write(&partial, format!("{value:#}\n"))?;
+    fs::rename(&partial, file)
+}
+
 /// Ближайший к `value` размер текста урока из [`LESSON_TEXT`].
 pub fn nearest_lesson_text(value: f32) -> usize {
     LESSON_TEXT
@@ -65,10 +108,7 @@ impl Prefs {
     /// раз; слишком большое или слишком малое число ставится на край допустимого.
     pub fn load(file: &Path) -> Prefs {
         let defaults = Prefs::default();
-        let Some(value) = fs::read_to_string(file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        else {
+        let Some(value) = read(file) else {
             return defaults;
         };
         let number = |key: &str, low: f32, high: f32, default: f32| {
@@ -90,19 +130,15 @@ impl Prefs {
         }
     }
 
-    /// Записать вид окна. Сначала во временный файл рядом, потом на место: оборванная запись не
-    /// оставит половину файла.
+    /// Записать вид окна.
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let text = json!({
-            "zoom": rounded(self.zoom),
-            "lessonText": rounded(self.lesson_text),
-        });
-        let partial = file.with_extension("json.part");
-        fs::write(&partial, format!("{text:#}\n"))?;
-        fs::rename(&partial, file)
+        write(
+            file,
+            &json!({
+                "zoom": rounded(self.zoom),
+                "lessonText": rounded(self.lesson_text),
+            }),
+        )
     }
 }
 
@@ -144,6 +180,29 @@ mod tests {
         assert!(text.contains("\"lessonText\": 1.75"), "{text}");
         // временного файла не осталось
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_input_is_remembered_next_to_the_view() {
+        let env = |name: &str| (name == "HOME" || name == "LOCALAPPDATA").then(|| "/h".to_string());
+        let view = default_file(&env).unwrap();
+        assert_eq!(input_file(&env), Some(view.with_file_name("input.json")));
+
+        let dir = scratch("input");
+        let file = dir.join("input.json");
+        assert_eq!(load_input(&file), None);
+        let card = InputChoice {
+            id: "{0.0.1.00000000}.{a1}".into(),
+            name: "Линейный вход (Звуковая карта)".into(),
+        };
+        save_input(&file, Some(&card)).unwrap();
+        assert_eq!(load_input(&file), Some(card));
+        // выбран снова тот, который выбран в системе
+        save_input(&file, None).unwrap();
+        assert_eq!(load_input(&file), None);
+        fs::write(&file, r#"{"id": 5, "name": "Вход"}"#).unwrap();
+        assert_eq!(load_input(&file), None);
         fs::remove_dir_all(&dir).unwrap();
     }
 

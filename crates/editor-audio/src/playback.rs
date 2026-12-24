@@ -461,8 +461,7 @@ impl Player {
     pub fn heard(&self, cue: &Cue) -> Option<u64> {
         cue.heard.or_else(|| {
             // сначала эпоха, потом время: обработчик карты пишет их в обратном порядке
-            (self.shared.heard_epoch.load(SeqCst) == cue.epoch)
-                .then(|| self.shared.heard_at.load(SeqCst))
+            (self.shared.heard_epoch.load(SeqCst) == cue.epoch).then(|| self.shared.heard_at.load(SeqCst))
         })
     }
 

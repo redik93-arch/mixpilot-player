@@ -1290,7 +1290,9 @@ impl Project {
                 let half = Time(xfade.0 / 2).snap_to_frames(self.sample_rate);
                 let goes_on = |item: &Item| item.pos < end && item.end() > end;
                 let kept = end - half;
-                if kept - *pos >= MIN_ITEM_LEN && self.track(*track).is_some_and(|t| t.items.iter().any(goes_on)) {
+                if kept - *pos >= MIN_ITEM_LEN
+                    && self.track(*track).is_some_and(|t| t.items.iter().any(goes_on))
+                {
                     end = kept;
                 }
                 let (source_id, name) = (source.id, source.stem());

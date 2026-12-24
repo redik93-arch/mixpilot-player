@@ -74,7 +74,10 @@ fn read(path: &str) -> (WavFile, Vec<f32>) {
 fn arming_a_track_opens_the_input_and_shows_its_level() {
     let (mut editor, _card, mic, _) = studio("record-arm", RATE, 2);
     let (voice, guitar) = (add(&mut editor, "Вокал"), add(&mut editor, "Гитара"));
-    assert_eq!((editor.input_state(), editor.armed(voice)), (InputState::Closed, None));
+    assert_eq!(
+        (editor.input_state(), editor.armed(voice)),
+        (InputState::Closed, None)
+    );
     assert!(!editor.busy(), "пока ничего не готово, микрофон никто не слушает");
 
     editor.arm(voice);
@@ -129,7 +132,9 @@ fn the_input_is_closed_with_the_last_track() {
     assert!(opened(&editor));
     editor.disarm(b);
     assert_eq!(editor.input_state(), InputState::Closed);
-    wait(&mut editor, "вход закрывается", |_| mic.open_now() == 0);
+    wait(&mut editor, "вход закрывается", |_| {
+        mic.open_now() == 0
+    });
 
     // дорожку удалили: вход тоже больше никому не нужен, и отмена его не открывает
     arm(&mut editor, a);
@@ -137,7 +142,9 @@ fn the_input_is_closed_with_the_last_track() {
     assert_eq!(editor.input_state(), InputState::Closed);
     editor.undo();
     assert_eq!(editor.armed(a), None);
-    wait(&mut editor, "вход закрывается", |_| mic.open_now() == 0);
+    wait(&mut editor, "вход закрывается", |_| {
+        mic.open_now() == 0
+    });
 }
 
 #[test]
@@ -153,7 +160,10 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
     editor.toggle_record();
     assert!(editor.recording() && editor.playing());
     let (_, text) = said(&editor);
-    assert!(text.contains("Идёт запись на дорожку «Вокал»"), "{text}");
+    assert!(
+        text.starts_with("Идёт запись.") && text.contains("на дорожку «Вокал»"),
+        "{text}"
+    );
     // вход слушали ещё до музыки: 100 мс тишины
     let heard = mic.say(&silence(RATE, 2, 100, None), HEARD - 100 * MS);
     assert_eq!(heard, HEARD);
@@ -167,7 +177,10 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
     {
         // запись видно, пока она идёт
         let take = editor.live_take(voice).unwrap();
-        assert_eq!((take.pos, take.len, take.offset), (secs(0.5), secs(1.0), secs(0.1)));
+        assert_eq!(
+            (take.pos, take.len, take.offset),
+            (secs(0.5), secs(1.0), secs(0.1))
+        );
         assert_eq!(take.wave().unwrap().range(0, 0, u64::MAX).max, 0.5);
     }
     assert!(editor.recorded_time().unwrap() >= secs(0.9));
@@ -176,12 +189,22 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
     editor.toggle_record();
     assert!(!editor.recording() && !editor.playing());
     let item = items(&editor, voice).pop().unwrap();
-    assert_eq!((item.pos, item.len, item.offset), (secs(0.5), secs(1.0), secs(0.1)));
+    assert_eq!(
+        (item.pos, item.len, item.offset),
+        (secs(0.5), secs(1.0), secs(0.1))
+    );
     assert_eq!(item.name, "Вокал, запись 1");
     assert!(editor.is_selected(item.id));
-    assert_eq!(editor.cursor(), secs(1.5), "курсор в конце записи: можно продолжать");
+    assert_eq!(
+        editor.cursor(),
+        secs(1.5),
+        "курсор в конце записи: можно продолжать"
+    );
     let source = editor.project().source(item.source).unwrap().clone();
-    assert_eq!(Path::new(&source.path), dir.join("Музыка").join("Вокал, запись 1.wav"));
+    assert_eq!(
+        Path::new(&source.path),
+        dir.join("Музыка").join("Вокал, запись 1.wav")
+    );
     let (file, samples) = read(&source.path);
     assert_eq!((file.info().channels, samples.len()), (1, 52_800));
     // щелчок лежит на 0,75 с ленты
@@ -192,10 +215,16 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
     assert!(matches!(editor.wave_of(item.source), Some(Build::Ready(_))));
     let (kind, text) = said(&editor);
     assert_eq!(kind, NoticeKind::Info, "{text}");
-    assert!(text.starts_with("Записано на дорожку «Вокал»: 0:01.000, пик −6,0 дБ"), "{text}");
+    assert!(
+        text.starts_with("Записано на дорожку «Вокал»: 0:01.000, пик −6,0 дБ"),
+        "{text}"
+    );
     assert_eq!(
         editor.take_happened(),
-        [Happened::Recorded { seconds: 1.0, tracks: 1 }]
+        [Happened::Recorded {
+            seconds: 1.0,
+            tracks: 1
+        }]
     );
 
     // запись — один шаг отмены, а файл остаётся на диске
@@ -214,7 +243,10 @@ fn without_an_armed_track_a_new_one_is_recorded() {
     let (mut editor, mut card, mic, dir) = studio("record-hired", RATE, 1);
     mic.count();
     editor.toggle_record();
-    assert!(editor.record_waits() && !editor.recording(), "вход ещё открывается");
+    assert!(
+        editor.record_waits() && !editor.recording(),
+        "вход ещё открывается"
+    );
     wait(&mut editor, "запись началась", Editor::recording);
     let track = editor.selected_track().expect("новая дорожка выбрана");
     assert_eq!(editor.project().tracks.len(), 1);
@@ -229,7 +261,9 @@ fn without_an_armed_track_a_new_one_is_recorded() {
     assert_eq!(items(&editor, track).len(), 1);
     assert_eq!(editor.armed(track), None, "дорожка снова обычная");
     assert_eq!(editor.input_state(), InputState::Closed);
-    wait(&mut editor, "вход закрывается", |_| mic.open_now() == 0);
+    wait(&mut editor, "вход закрывается", |_| {
+        mic.open_now() == 0
+    });
 
     // правее курсора на выбранной дорожке пусто: запись продолжается на ней
     editor.toggle_record();
@@ -265,7 +299,10 @@ fn every_track_gets_its_own_channels() {
     mic.say(&frame.repeat(4800), HEARD);
     editor.toggle_record();
     let (_, text) = said(&editor);
-    assert!(text.starts_with("Записано на дорожки «Вокал», «Клавиши»"), "{text}");
+    assert!(
+        text.starts_with("Записано на дорожки «Вокал», «Клавиши»"),
+        "{text}"
+    );
     let folder = dir.join("Музыка");
     let near = |samples: &[f32], wanted: &[f32]| {
         samples.chunks(wanted.len()).all(|frame| {
@@ -316,7 +353,10 @@ fn cutting_waits_for_the_end_of_a_recording_and_mixing_goes_on() {
         editor.notify(NoticeKind::Info, "");
         act(&mut editor);
         let (kind, text) = said(&editor);
-        assert!(kind == NoticeKind::Warning && text.starts_with("Идёт запись"), "{what}: {text}");
+        assert!(
+            kind == NoticeKind::Warning && text.starts_with("Идёт запись"),
+            "{what}: {text}"
+        );
     };
     refused("разрез", &mut |editor| editor.split());
     refused("удаление", &mut |editor| editor.delete(false));
@@ -325,14 +365,22 @@ fn cutting_waits_for_the_end_of_a_recording_and_mixing_goes_on() {
     refused("курсор", &mut |editor| editor.set_cursor(secs(1.0)));
     refused("начало", &mut |editor| editor.go_start());
     refused("конец", &mut |editor| editor.go_end());
-    refused("набранное время", &mut |editor| assert!(editor.go_to_typed("0:01")));
-    refused("новая дорожка", &mut |editor| assert!(editor.add_track(true).is_none()));
-    refused("удаление дорожки", &mut |editor| assert!(!editor.remove_track(voice)));
+    refused("набранное время", &mut |editor| {
+        assert!(editor.go_to_typed("0:01"))
+    });
+    refused("новая дорожка", &mut |editor| {
+        assert!(editor.add_track(true).is_none())
+    });
+    refused("удаление дорожки", &mut |editor| {
+        assert!(!editor.remove_track(voice))
+    });
     refused("частота", &mut |editor| editor.set_project_rate(44_100));
     refused("импорт", &mut |editor| {
         assert_eq!(editor.import_files(&[dir.join("музыка.wav")]), 0)
     });
-    refused("экспорт", &mut |editor| assert!(!editor.export_wav(&dir.join("готово.wav"))));
+    refused("экспорт", &mut |editor| {
+        assert!(!editor.export_wav(&dir.join("готово.wav")))
+    });
     refused("жест", &mut |editor| {
         assert!(!editor.begin_drag(item, mixpilot_editor::drag::Grip::Body, secs(0.1)))
     });
@@ -342,7 +390,9 @@ fn cutting_waits_for_the_end_of_a_recording_and_mixing_goes_on() {
             name: "Звуковая карта".into(),
         }))
     });
-    refused("кнопка записи", &mut |editor| editor.toggle_arm(voice));
+    refused("кнопка записи", &mut |editor| {
+        editor.toggle_arm(voice)
+    });
     refused("каналы", &mut |editor| {
         editor.set_input_channels(voice, InputChannels::Stereo(0))
     });
@@ -388,7 +438,11 @@ fn the_recorded_track_is_silent_and_the_old_sound_gives_way() {
     let spans: Vec<(Time, Time)> = items(&editor, track).iter().map(|i| (i.pos, i.end())).collect();
     assert_eq!(
         spans,
-        [(Time::ZERO, secs(0.5)), (secs(0.5), secs(1.5)), (secs(1.5), secs(2.0))]
+        [
+            (Time::ZERO, secs(0.5)),
+            (secs(0.5), secs(1.5)),
+            (secs(1.5), secs(2.0))
+        ]
     );
     editor.set_cursor(Time::ZERO);
     editor.toggle_play();
@@ -462,12 +516,19 @@ fn repeat_waits_until_the_recording_is_over() {
     // музыка кончилась, а запись идёт дальше
     assert_eq!(card.play_heard_at(editor.player(), 72_000, HEARD), 72_000);
     editor.tick();
-    assert!(editor.recording() && editor.now() >= secs(1.49), "{:?}", editor.now());
+    assert!(
+        editor.recording() && editor.now() >= secs(1.49),
+        "{:?}",
+        editor.now()
+    );
     mic.say(&silence(RATE, 1, 1500, None), HEARD);
     editor.toggle_record();
     editor.tick();
     assert_eq!(items(&editor, voice)[0].len, secs(1.5));
-    assert!(editor.player().loop_range().is_some(), "после записи повтор снова включён");
+    assert!(
+        editor.player().loop_range().is_some(),
+        "после записи повтор снова включён"
+    );
 }
 
 #[test]
@@ -485,12 +546,17 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     assert_eq!(items(&editor, voice)[0].len, secs(0.3));
     let (kind, text) = said(&editor);
     assert_eq!(kind, NoticeKind::Error);
-    assert!(text.starts_with("Вход отключился. Записано на дорожку «Вокал»"), "{text}");
+    assert!(
+        text.starts_with("Вход отключился. Записано на дорожку «Вокал»"),
+        "{text}"
+    );
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     // пока входа нет, программа пробует снова и больше об этом не говорит
     editor.notify(NoticeKind::Info, "");
     let tries = mic.opened().len();
-    wait(&mut editor, "новая попытка", |_| mic.opened().len() > tries + 2);
+    wait(&mut editor, "новая попытка", |_| {
+        mic.opened().len() > tries + 2
+    });
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     assert_eq!(said(&editor), (NoticeKind::Info, String::new()));
     mic.refuse(None);
@@ -503,8 +569,13 @@ fn an_input_that_does_not_open_says_why_and_creates_nothing() {
     let (mut editor, _card, mic, dir) = studio("record-refused", RATE, 1);
     mic.refuse(Some(InputError::Busy));
     editor.toggle_record();
-    wait(&mut editor, "ответ входа", |editor| !editor.record_waits());
-    assert_eq!(said(&editor), (NoticeKind::Error, "Вход занят другой программой".into()));
+    wait(&mut editor, "ответ входа", |editor| {
+        !editor.record_waits()
+    });
+    assert_eq!(
+        said(&editor),
+        (NoticeKind::Error, "Вход занят другой программой".into())
+    );
     assert!(!editor.recording() && editor.project().tracks.is_empty());
     assert_eq!(editor.input_state(), InputState::Closed);
     assert!(!dir.join("Музыка").exists());
@@ -512,10 +583,16 @@ fn an_input_that_does_not_open_says_why_and_creates_nothing() {
     // без входов вообще: редактор, которому их не дали
     let (mut bare, _card) = common::editor();
     bare.toggle_record();
-    assert!(said(&bare).1.starts_with("Сначала сохраните проект"), "{:?}", said(&bare));
+    assert!(
+        said(&bare).1.starts_with("Сначала сохраните проект"),
+        "{:?}",
+        said(&bare)
+    );
     assert!(bare.save_as(&dir.join("проект.mixproj")));
     bare.toggle_record();
-    wait(&mut bare, "ответ входа", |editor| !editor.record_waits());
+    wait(&mut bare, "ответ входа", |editor| {
+        !editor.record_waits()
+    });
     assert!(said(&bare).1.starts_with("Вход не найден"), "{:?}", said(&bare));
 }
 
@@ -527,16 +604,22 @@ fn a_remembered_input_is_called_by_its_name_while_it_is_away() {
         name: "Звуковая карта".into(),
     };
     editor.choose_input(Some(card.clone()));
-    assert_eq!(editor.input_state(), InputState::Closed, "сам по себе выбор вход не открывает");
+    assert_eq!(
+        editor.input_state(),
+        InputState::Closed,
+        "сам по себе выбор вход не открывает"
+    );
     let voice = add(&mut editor, "Вокал");
     arm(&mut editor, voice);
     assert_eq!(mic.opened(), [Some("card".to_string())]);
 
     // другой вход открывается сразу
     editor.choose_input(None);
-    wait(&mut editor, "вход открывается", |editor| {
-        matches!(editor.input_state(), InputState::Open { name, .. } if name == "Микрофон ноутбука")
-    });
+    wait(
+        &mut editor,
+        "вход открывается",
+        |editor| matches!(editor.input_state(), InputState::Open { name, .. } if name == "Микрофон ноутбука"),
+    );
     mic.plug_in(vec![device("laptop", "Микрофон ноутбука", 1, true)]);
     editor.choose_input(Some(card));
     wait(&mut editor, "ответ входа", |editor| {
@@ -549,10 +632,12 @@ fn a_remembered_input_is_called_by_its_name_while_it_is_away() {
             "Вход «Звуковая карта» не подключён: подключите его или выберите другой".into()
         )
     );
-    // список входов приходит по просьбе
-    assert!(editor.input_devices().is_empty());
+    // список входов пришёл, когда дорожку подготовили, а новый приходит по просьбе
+    assert_eq!(editor.input_devices().len(), 2);
     editor.refresh_inputs();
-    wait(&mut editor, "список входов", |editor| editor.input_devices().len() == 1);
+    wait(&mut editor, "список входов", |editor| {
+        editor.input_devices().len() == 1
+    });
 }
 
 #[test]
@@ -561,13 +646,22 @@ fn the_system_asks_about_the_microphone_first() {
     mic.permit(Access::NotAsked);
     editor.toggle_record();
     assert_eq!((mic.asked(), editor.input_state()), (1, InputState::Asking));
-    assert!(!editor.record_waits(), "музыка не начнётся сама, пока человек читает вопрос");
+    assert!(
+        !editor.record_waits(),
+        "музыка не начнётся сама, пока человек читает вопрос"
+    );
     assert!(said(&editor).1.contains("разрешите"), "{:?}", said(&editor));
     editor.toggle_record();
     assert_eq!((mic.asked(), editor.record_waits()), (1, false), "вопрос один");
     mic.permit(Access::Granted);
-    wait(&mut editor, "ответ человека", |editor| editor.input_state() == InputState::Closed);
-    assert!(said(&editor).1.starts_with("Микрофон разрешён"), "{:?}", said(&editor));
+    wait(&mut editor, "ответ человека", |editor| {
+        editor.input_state() == InputState::Closed
+    });
+    assert!(
+        said(&editor).1.starts_with("Микрофон разрешён"),
+        "{:?}",
+        said(&editor)
+    );
     assert!(mic.opened().is_empty() && editor.project().tracks.is_empty());
 
     // дорожка, которая ждала разрешения, получает вход сама
@@ -621,9 +715,16 @@ fn another_sound_card_does_not_end_the_recording() {
     mic.say(&silence(RATE, 1, 500, None), HEARD + 500 * MS);
     editor.toggle_record();
     let item = items(&editor, voice).pop().unwrap();
-    assert_eq!((item.pos, item.len), (Time::ZERO, secs(1.0)), "начало — по первой карте");
+    assert_eq!(
+        (item.pos, item.len),
+        (Time::ZERO, secs(1.0)),
+        "начало — по первой карте"
+    );
     let (kind, text) = said(&editor);
-    assert!(kind == NoticeKind::Warning && text.contains("прерывалась"), "{text}");
+    assert!(
+        kind == NoticeKind::Warning && text.contains("прерывалась"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -637,7 +738,11 @@ fn a_recording_shorter_than_a_blink_leaves_nothing() {
     editor.toggle_record();
     editor.toggle_record();
     assert_eq!(said(&editor).0, NoticeKind::Error);
-    assert!(said(&editor).1.starts_with("Со входа не пришло ни одного звука"), "{:?}", said(&editor));
+    assert!(
+        said(&editor).1.starts_with("Со входа не пришло ни одного звука"),
+        "{:?}",
+        said(&editor)
+    );
     assert!(empty(&dir));
     // записано только то, что было до музыки
     editor.toggle_record();
@@ -646,7 +751,10 @@ fn a_recording_shorter_than_a_blink_leaves_nothing() {
     editor.toggle_record();
     assert_eq!(
         said(&editor),
-        (NoticeKind::Info, "Запись слишком короткая: на дорожку ничего не легло".into())
+        (
+            NoticeKind::Info,
+            "Запись слишком короткая: на дорожку ничего не легло".into()
+        )
     );
     assert!(empty(&dir));
     assert_eq!(editor.session().serial(), steps);
@@ -666,9 +774,15 @@ fn silence_and_overload_are_called_out() {
         said(&editor)
     };
     let (kind, text) = take(&vec![0.0001; 4800]);
-    assert!(kind == NoticeKind::Warning && text.contains("На записи тишина"), "{text}");
+    assert!(
+        kind == NoticeKind::Warning && text.contains("На записи тишина"),
+        "{text}"
+    );
     let (kind, text) = take(&vec![1.0; 4800]);
-    assert!(kind == NoticeKind::Warning && text.contains("перегружен"), "{text}");
+    assert!(
+        kind == NoticeKind::Warning && text.contains("перегружен"),
+        "{text}"
+    );
     let (kind, text) = take(&vec![0.5; 4800]);
     assert!(kind == NoticeKind::Info, "{text}");
 }
@@ -692,7 +806,27 @@ fn recordings_of_a_saved_project_lie_next_to_it() {
     assert!(said(&editor).1.contains("Собрать записи"), "{:?}", said(&editor));
     assert_eq!(editor.save(), Saved::Done);
     assert_eq!(said(&editor).1, "Сохранено: песня.mixproj");
-    assert_eq!(take(&mut editor).parent().unwrap(), dir.join("Песня").join("Записи"));
+    assert_eq!(
+        take(&mut editor).parent().unwrap(),
+        dir.join("Песня").join("Записи")
+    );
+    // проект лёг туда, где общая папка записей внутри: собирать нечего
+    assert!(editor.save_as(&dir.join("всё вместе.mixproj")));
+    assert_eq!(said(&editor).1, "Сохранено: всё вместе.mixproj");
+}
+
+#[test]
+fn the_place_of_the_recording_comes_into_view() {
+    let (mut editor, _card, _mic, _) = studio("record-view", RATE, 1);
+    let voice = add(&mut editor, "Вокал");
+    arm(&mut editor, voice);
+    editor.lane_width = 1000.0;
+    editor.set_cursor(secs(2.0));
+    // ленту прокрутили далеко от курсора
+    editor.view.left = 60.0;
+    editor.toggle_record();
+    let x = editor.view.x_of(secs(2.0));
+    assert!((0.0..editor.lane_width).contains(&x), "{x}");
 }
 
 #[test]
@@ -707,13 +841,17 @@ fn a_second_press_while_the_input_opens_calls_the_recording_off() {
     assert!(!editor.record_waits() && editor.input_state() == InputState::Closed);
     mic.stall(false);
     // вход всё-таки открылся: он никому не нужен и закрывается
-    wait(&mut editor, "вход открылся и закрылся", |_| {
-        mic.opened().len() == 1 && mic.open_now() == 0
-    });
+    wait(
+        &mut editor,
+        "вход открылся и закрылся",
+        |_| mic.opened().len() == 1 && mic.open_now() == 0,
+    );
     std::thread::sleep(Duration::from_millis(20));
     editor.tick();
     assert!(!editor.recording() && editor.project().tracks.is_empty());
-    wait(&mut editor, "вход закрывается", |_| mic.open_now() == 0);
+    wait(&mut editor, "вход закрывается", |_| {
+        mic.open_now() == 0
+    });
 }
 
 #[test]

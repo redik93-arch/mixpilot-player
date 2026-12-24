@@ -1,4 +1,9 @@
-//! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка.
+//! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
+//! в `record`.
+
+mod record;
+
+pub(crate) use record::{arm_button, input_choices};
 
 use crate::anchor;
 use crate::drag::{length_text, Grip, Held};
@@ -2230,6 +2235,12 @@ impl Timeline {
                     self.lane(ui, editor, project, index, track, lane);
                     self.header(ui, editor, index, track, header);
                     let mut bottom = row.bottom();
+                    if editor.armed(track.id).is_some() {
+                        let size = vec2(ui.available_width(), record::INPUT_HEIGHT);
+                        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+                        self.input_row(ui, editor, index, track, row);
+                        bottom = row.bottom();
+                    }
                     if editor.envelope_shown(track.id) {
                         let (row, _) = ui
                             .allocate_exact_size(vec2(ui.available_width(), ENVELOPE_HEIGHT), Sense::hover());
@@ -2316,6 +2327,15 @@ impl Timeline {
             editor.open_effects(track);
             ui.close();
         }
+        let ready = if editor.armed(track).is_some() {
+            "Убрать дорожку из записи"
+        } else {
+            "Подготовить дорожку к записи"
+        };
+        if ui.button(ready).clicked() {
+            editor.toggle_arm(track);
+            ui.close();
+        }
         ui.separator();
         if ui.button("Удалить дорожку").clicked() {
             editor.remove_track(track);
@@ -2380,9 +2400,9 @@ impl Timeline {
         }
     }
 
-    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером,
-    /// имя в рамке и кнопки M, S, FX; ползунок громкости, громкость числом и ручка панорамы;
-    /// кнопка огибающей и панорама числом; справа индикатор уровня.
+    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером и
+    /// красной кнопкой записи, имя в рамке и кнопки M, S, FX; ползунок громкости, громкость числом
+    /// и ручка панорамы; кнопка огибающей и панорама числом; справа индикатор уровня.
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let selected = editor.selected_track() == Some(track.id);
         // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
@@ -2459,12 +2479,23 @@ impl Timeline {
             child
         };
 
+        // подсказки урока показывают на части панели первой дорожки
+        let marked = index == 0;
+        let arm = arm_button(
+            ui,
+            editor,
+            track.id,
+            strip.center_top() + vec2(0.0, record::ARM_DOWN),
+            format!("Запись на дорожку {}", index + 1),
+        );
+        if marked {
+            anchor::mark_in(ui, Anchor::Arm, arm.rect);
+        }
+
         // имя и кнопки M, S, FX
         let mut first = child(ui, row(0.0), "header-name");
         let size = vec2(ROW, ROW);
         let buttons = 2.0 * ROW + 26.0 + 3.0 * 4.0;
-        // подсказки урока показывают на части панели первой дорожки
-        let marked = index == 0;
         let name = Rect::from_min_size(first.cursor().min, vec2(inner.width() - buttons, ROW));
         self.track_name(&mut first, editor, index, track, inner.width() - buttons);
         let mute = mute_button(&mut first, editor, track, size, None);
@@ -2725,7 +2756,7 @@ impl Timeline {
         rect: Rect,
         row: Rect,
     ) -> Rect {
-        let channels = editor.meters().track(track.id);
+        let channels = editor.track_level(track.id);
         let column = Rect::from_min_max(
             pos2(rect.right() - METER_STRIP + 3.0, rect.top() + 8.0),
             pos2(rect.right() - 5.0, rect.bottom() - 7.0),
@@ -3576,6 +3607,7 @@ impl Timeline {
             self.item(&painter, editor, project, track, item, rect, mark);
         }
         self.crossfades(&painter, &view, track, rect);
+        self.live_take(&painter, editor, track.id, rect);
         self.solution(&painter, &view, index, rect);
         self.lines(&painter, editor, project, rect);
         self.item_name_field(ui, editor, track, rect);

@@ -103,7 +103,10 @@ mod tests {
             }
         }
         // сутки записи счёт не переполняют
-        assert_eq!(nanos_frames(frames_nanos(86_400 * 192_000, 192_000), 192_000), 86_400 * 192_000);
+        assert_eq!(
+            nanos_frames(frames_nanos(86_400 * 192_000, 192_000), 192_000),
+            86_400 * 192_000
+        );
     }
 
     #[test]
@@ -115,7 +118,10 @@ mod tests {
         card.set(start);
         let after = now();
         let heard = card.heard_at(start, start + 30_000_000, 10_000_000);
-        assert!((before + 30_000_000..=after + 30_000_000).contains(&heard), "{heard}");
+        assert!(
+            (before + 30_000_000..=after + 30_000_000).contains(&heard),
+            "{heard}"
+        );
         let captured = card.captured_at(start, start - 12_000_000, 10_000_000);
         // «раньше» не уходит за ноль, даже если часы только пошли
         let low = before.saturating_sub(12_000_000).max(1);

@@ -418,7 +418,10 @@ impl Session {
                 }
             }
         }
-        self.frames += samples.iter().map(|part| (part.len() / self.channels) as u64).sum::<u64>();
+        self.frames += samples
+            .iter()
+            .map(|part| (part.len() / self.channels) as u64)
+            .sum::<u64>();
         Ok(())
     }
 

@@ -952,7 +952,11 @@ fn a_recording_begins_on_the_go_without_stopping_the_music() {
         }
     };
     feed(&mut callback, 0..12);
-    assert_eq!(player.heard(&early), Some(5_000_000_000), "пуск, который был в пути");
+    assert_eq!(
+        player.heard(&early),
+        Some(5_000_000_000),
+        "пуск, который был в пути"
+    );
     let cue = player.play_on().expect("звук идёт");
     // последним карта получила двенадцатый блок: он начинается на 0,11 с
     assert_eq!(cue.from, secs(0.11));
@@ -963,7 +967,11 @@ fn a_recording_begins_on_the_go_without_stopping_the_music() {
     let state = player.state();
     assert!(state.playing && !state.at_end, "{state:?}");
     assert!(state.position >= secs(0.59), "{state:?}");
-    assert_eq!(player.heard(&cue), Some(5_110_000_000), "место и момент не меняются");
+    assert_eq!(
+        player.heard(&cue),
+        Some(5_110_000_000),
+        "место и момент не меняются"
+    );
 
     // по кругу на ходу не пишут: музыка прыгнула бы назад
     player.set_loop(Some((Time::ZERO, secs(0.2))));

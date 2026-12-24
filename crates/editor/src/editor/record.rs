@@ -175,7 +175,9 @@ impl Desk {
 enum Line {
     Closed,
     /// macOS спрашивает человека; `checked` — когда смотрели, не ответил ли он.
-    Asking { checked: Instant },
+    Asking {
+        checked: Instant,
+    },
     /// Вход открывается. `after` — почему он не работал перед этим: тогда его пробуют открыть
     /// снова молча.
     Opening {
@@ -183,7 +185,10 @@ enum Line {
         after: Option<InputError>,
     },
     Open(Input),
-    Failed { why: InputError, at: Instant },
+    Failed {
+        why: InputError,
+        at: Instant,
+    },
 }
 
 /// Запись, которая идёт сейчас.
@@ -426,7 +431,11 @@ fn loudest(wave: &Peaks, from: u64) -> f32 {
 /// «дорожку «Вокал»» или «дорожки «Вокал», «Гитара»».
 fn onto(names: &[String]) -> String {
     let quoted: Vec<String> = names.iter().map(|name| format!("«{name}»")).collect();
-    let word = if quoted.len() == 1 { "дорожку" } else { "дорожки" };
+    let word = if quoted.len() == 1 {
+        "дорожку"
+    } else {
+        "дорожки"
+    };
     format!("{word} {}", quoted.join(", "))
 }
 
@@ -504,7 +513,9 @@ impl Editor {
             Line::Closed => InputState::Closed,
             Line::Asking { .. } => InputState::Asking,
             // вход пробуют открыть снова молча: на экране по-прежнему причина
-            Line::Opening { after: Some(why), .. } | Line::Failed { why, .. } => InputState::Failed(why.clone()),
+            Line::Opening { after: Some(why), .. } | Line::Failed { why, .. } => {
+                InputState::Failed(why.clone())
+            }
             Line::Opening { after: None, .. } => InputState::Opening,
             Line::Open(input) => InputState::Open {
                 name: input.name().to_string(),
@@ -514,6 +525,11 @@ impl Editor {
         }
     }
 
+    /// Открыт ли вход: его уровень движется.
+    pub fn input_open(&self) -> bool {
+        matches!(self.recorder.line, Line::Open(_))
+    }
+
     /// Почему вход не работает, вместе с тем, что с этим делать.
     pub fn input_trouble(&self, why: &InputError) -> String {
         match (why, &self.recorder.choice) {
@@ -521,6 +537,7 @@ impl Editor {
                 "Вход «{}» не подключён: подключите его или выберите другой",
                 choice.name
             ),
+            (InputError::Gone, None) => "Вход отключён: подключите его снова или выберите другой".into(),
             _ => capitalize(&why.to_string()),
         }
     }
@@ -543,11 +560,12 @@ impl Editor {
         }
         self.wire(track);
         self.info(format!(
-            "Дорожка «{name}» готова к записи: проверьте уровень входа. Запись начинается красной \
-             кнопкой внизу или с Ctrl+R"
+            "Дорожка «{name}» готова к записи. Начать: Ctrl+R или красная кнопка внизу"
         ));
         // о том, что вход не открылся, скажет `open_input`: это важнее
         self.open_input();
+        // следом — список входов: к тому времени, как его откроют, он уже пришёл
+        self.refresh_inputs();
     }
 
     fn wire(&mut self, track: TrackId) {
@@ -589,6 +607,16 @@ impl Editor {
         let of = |channel: &u16| self.recorder.levels.get(usize::from(*channel)).copied();
         let left = of(channels.first()?)?;
         Some([left, of(channels.last()?)?])
+    }
+
+    /// Что показывает индикатор дорожки: то, что с неё звучит, а у готовой к записи — её вход, пока
+    /// музыка стоит или идёт запись.
+    pub fn track_level(&self, track: TrackId) -> [Channel; 2] {
+        let input = match self.recording() || !self.playing() {
+            true => self.input_level(track),
+            false => None,
+        };
+        input.unwrap_or_else(|| self.meters().track(track))
     }
 
     /// Сбросить цифру пика входа.
@@ -747,7 +775,10 @@ impl Editor {
     /// Поток входов ответил на просьбу `number` открыть вход.
     fn input_answered(&mut self, number: u64, answer: Result<Input, InputError>) {
         let after = match &self.recorder.line {
-            Line::Opening { number: wanted, after } if *wanted == number => after.clone(),
+            Line::Opening {
+                number: wanted,
+                after,
+            } if *wanted == number => after.clone(),
             _ => {
                 // вход уже передумали открывать
                 if let Ok(input) = answer {
@@ -940,13 +971,17 @@ impl Editor {
         };
         // сначала файлы: их создание может занять секунду, если диск спал. Музыка идёт следом, а
         // то, что записано до неё, останется за левым краем
-        input.record(takes).map_err(|e| format!("Файл не создался: {e}"))?;
+        input
+            .record(takes)
+            .map_err(|e| format!("Файл не создался: {e}"))?;
         for level in &mut self.recorder.levels {
             level.peak = 0.0;
         }
         let from = self.now();
         // музыка, которая уже идёт, не прерывается
         let cue = self.player.play_on();
+        // место, с которого пишут, на виду, даже если ленту прокрутили в сторону
+        self.view.reveal(from, self.lane_width);
         self.recorder.running = Some(Running {
             tracks,
             from,
@@ -969,7 +1004,7 @@ impl Editor {
         }
         self.session.note("record-start");
         self.info(format!(
-            "Идёт запись на {}. Закончить: Ctrl+R или пробел",
+            "Идёт запись. Закончить: Ctrl+R или Пробел. Пишется на {}",
             onto(&names)
         ));
         Ok(())
@@ -1136,7 +1171,10 @@ impl Editor {
             }
         };
         self.sync();
-        self.selection = outcomes.iter().filter_map(|made| made.items.first().copied()).collect();
+        self.selection = outcomes
+            .iter()
+            .filter_map(|made| made.items.first().copied())
+            .collect();
         self.cursor = self.on_grid(place.pos + length);
         self.tell(Happened::Recorded {
             seconds: length.as_secs_f64(),
@@ -1163,7 +1201,8 @@ impl Editor {
                 Some("Звук перегружен: убавьте уровень на входе и запишите ещё раз".to_string())
             }
             Some(peak) if peak < SILENT => Some(
-                "На записи тишина: проверьте, тот ли вход и канал выбран и не убавлен ли микрофон".to_string(),
+                "На записи тишина: проверьте, тот ли вход и канал выбран и не убавлен ли микрофон"
+                    .to_string(),
             ),
             _ if lost > 0 => Some(format!(
                 "Часть звука со входа пропала ({}), на её месте тишина: компьютер не успевал",
@@ -1236,13 +1275,21 @@ impl Editor {
         Some((self.now() - running.from).max(Time::ZERO))
     }
 
-    /// Лежат ли записи проекта в общей папке записей: туда они попадают, пока у проекта нет файла.
+    /// Лежат ли записи проекта в общей папке записей, а не рядом с ним: туда они попадают, пока у
+    /// проекта нет файла.
     pub(super) fn has_loose_recordings(&self) -> bool {
         let Some(loose) = &self.recorder.loose else {
             return false;
         };
+        // проект могли сохранить и туда, где эта папка внутри: тогда его записи уже при нём
+        let folder = self.session.file().and_then(Path::parent);
+        if folder.is_some_and(|folder| loose.starts_with(folder)) {
+            return false;
+        }
         let sources = &self.project().sources;
-        sources.iter().any(|source| Path::new(&source.path).starts_with(loose))
+        sources
+            .iter()
+            .any(|source| Path::new(&source.path).starts_with(loose))
     }
 }
 
@@ -1264,7 +1311,10 @@ mod tests {
             assert!(InputChannels::choices(count).iter().all(|c| c.fits(count)));
         }
         assert!(!Mono(1).fits(1) && !Stereo(0).fits(1) && !Stereo(u16::MAX).fits(u16::MAX));
-        assert_eq!((Mono(0).text(), Stereo(2).text()), ("Канал 1".into(), "Каналы 3–4".into()));
+        assert_eq!(
+            (Mono(0).text(), Stereo(2).text()),
+            ("Канал 1".into(), "Каналы 3–4".into())
+        );
         assert_eq!((Mono(4).list(), Stereo(2).list()), (vec![4], vec![2, 3]));
     }
 
@@ -1287,7 +1337,10 @@ mod tests {
         let first = free_path(&dir, "Вокал", &[]);
         assert_eq!(first, dir.join("Вокал, запись 1.wav"));
         // такое же имя у соседней дорожки той же записи, файла которой ещё нет
-        assert_eq!(free_path(&dir, "Вокал", &[first.clone()]), dir.join("Вокал, запись 2.wav"));
+        assert_eq!(
+            free_path(&dir, "Вокал", std::slice::from_ref(&first)),
+            dir.join("Вокал, запись 2.wav")
+        );
         fs::write(&first, "звук").unwrap();
         fs::write(dir.join("Вокал, запись 3.wav"), "звук").unwrap();
         assert_eq!(free_path(&dir, "Вокал", &[]), dir.join("Вокал, запись 2.wav"));
