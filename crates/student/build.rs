@@ -1,11 +1,18 @@
 //! Сведения о программе для Windows. Диспетчер задач на вкладке «Процессы» называет программу по
 //! её описанию в файле, а без описания — по имени файла: окно ученика там «MixPilot», а не
-//! «mixpilot-student.exe». У файла значок MixPilot — его видно в проводнике и в свойствах.
+//! «mixpilot-student.exe». У файла значок MixPilot — его видно в проводнике и в свойствах. Для macOS здесь
+//! только ключ компоновщика.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/mixpilot.ico");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let system = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if system == "macos" {
+        // Библиотека звука cpal ссылается на функцию, которая есть только с macOS 14.2. Окно её не зовёт, но с
+        // обычной ссылкой на неё системы постарше программу не открыли бы. Слабая ссылка там просто пуста.
+        println!("cargo:rustc-link-arg-bins=-Wl,-weak_framework,CoreAudio");
+    }
+    if system != "windows" {
         return;
     }
     let mut resource = winresource::WindowsResource::new();
