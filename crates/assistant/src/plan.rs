@@ -468,12 +468,12 @@ impl Plan {
         if whole.from <= number.from() || whole.from >= number.to() {
             return Err(format!("строка разреза лежит вне номера {place}"));
         }
-        let mut found = find(map, said, whole, remarks)?;
-        found.from = found.from.clamp(number.from() + LEAST, number.to() - LEAST);
+        let found = find(map, said, whole, remarks)?;
+        // разрез только делит куски: убранное между ними остаётся убранным. Тишина и чужие слова
+        // перед второй половиной остаются за первой: её конец ИИ назовёт сам
         let (mut left, mut right) = (number.clone(), number.clone());
-        left.cut_after(found.from);
-        right.cut_before(found.from);
-        // тишина и чужие слова перед второй половиной остаются за первой: её конец ИИ назовёт сам
+        left.pieces = number.within(number.from(), found.from);
+        right.pieces = number.within(found.from, number.to());
         right.id = self.next;
         self.next += 1;
         (right.kind, right.title, right.performer) = (
@@ -654,6 +654,13 @@ impl Number {
         } else {
             format!("{} «{}»", self.kind, self.title)
         }
+    }
+
+    /// Что от кусков номера остаётся между этими местами.
+    fn within(&self, from: f64, to: f64) -> Vec<Span> {
+        let pieces = self.pieces.iter();
+        let inside = pieces.map(|piece| Span::new(piece.from.max(from), piece.to.min(to)));
+        inside.filter(|piece| !piece.is_empty()).collect()
     }
 
     /// Сделать `at` началом номера: подрезать или продлить первый кусок.

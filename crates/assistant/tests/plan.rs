@@ -310,6 +310,35 @@ fn a_number_is_split_where_the_words_begin() {
 }
 
 #[test]
+fn a_split_leaves_out_what_was_left_out_and_never_makes_scraps() {
+    let map = service().map();
+    let plan = planned(&map);
+    // две песни склеены, а молитва между ними убрана: разрез на молитве её не возвращает
+    let joined = edit(&map, &plan, json!([{"do": "merge", "numbers": [2, 3]}])).plan;
+    let prayer = json!({"do": "split", "number": 2, "at_line": line_at(&map, 75.0), "kind": "Хор",
+        "first_words": "Давайте помолимся"});
+    let apart = edit(&map, &joined, json!([prayer])).plan;
+    let pieces = |plan: &Plan| -> Vec<_> { plan.numbers.iter().map(|n| n.pieces.clone()).collect() };
+    assert_eq!(pieces(&apart), pieces(&plan));
+
+    // от ведущего осталось меньше четырёх секунд: делить нечего
+    let few = json!([{"do": "set", "number": 1, "start_shift": 16.0, "end_shift": -1.0}]);
+    let few = edit(&map, &plan, few).plan;
+    let host = &few.numbers[0];
+    let line = line_at(&map, 22.0);
+    assert!(
+        host.seconds() < 4.0 && host.from() < map.lines()[line - 1].from,
+        "{host:?}"
+    );
+    let split =
+        json!({"changes": [{"do": "split", "number": 1, "at_line": line, "first_words": "Споём первую"}]});
+    assert_eq!(
+        few.edit(&map, &split).expect_err("от номера остались бы обрывки"),
+        "правка 1: половина номера 1 вышла бы короче 2 с"
+    );
+}
+
+#[test]
 fn a_number_goes_away_and_a_removed_piece_comes_back() {
     let map = service().map();
     let plan = planned(&map);
