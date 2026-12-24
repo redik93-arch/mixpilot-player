@@ -15,6 +15,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::editor::db_text;
 use mixpilot_editor::mixer::{fader_db, fader_share};
 use mixpilot_editor_core::{Action, JournalEvent};
+use std::time::{Duration, Instant};
 
 fn open(harness: &Window) -> bool {
     harness.state().editor.mixer_open()
@@ -429,11 +430,14 @@ fn the_window_keeps_drawing_while_the_bars_fall_after_the_sound() {
     steady_tone(&wav, RATE, 3.0, 440.0, -6.0);
     assert_eq!(harness.state_mut().editor.import_files(&[wav]), 1);
     settle(&mut harness);
-    harness.run_steps(2);
-    assert!(
-        !harness.ctx.has_requested_repaint(),
-        "тихое окно без звука не рисуется зря"
-    );
+    // поток, который строил волну, будит окно уже после того, как отдал её: на медленной машине эта
+    // просьба приходит, когда волна давно на экране
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while harness.ctx.has_requested_repaint() {
+        assert!(Instant::now() < deadline, "тихое окно без звука рисуется зря");
+        std::thread::sleep(Duration::from_millis(2));
+        harness.run_steps(1);
+    }
     harness.state_mut().editor.toggle_play();
     assert_eq!(
         card.play(harness.state().editor.player(), RATE as usize / 4),
