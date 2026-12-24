@@ -28,6 +28,17 @@
     );
   }
 
+  // WebKit на Mac обводит дугу мимо области обрезки, если кроме дуги в пути ничего нет: кольцо вокруг
+  // точки эквалайзера вылезало за график и оставляло след. Дуга, у которой поставлено начало,
+  // обрезается, а рисунок тот же: черту к своему началу arc проводит и сам.
+  if (window.webkit) {
+    const { arc } = CanvasRenderingContext2D.prototype;
+    CanvasRenderingContext2D.prototype.arc = function (x, y, radius, from, ...rest) {
+      this.lineTo(x + radius * Math.cos(from), y + radius * Math.sin(from));
+      arc.call(this, x, y, radius, from, ...rest);
+    };
+  }
+
   // Интерфейс Ui24R, пока не соединился, показывает пульт таким, каким он был при съёмке. Живой он,
   // когда соединился и получил первые сообщения. У своего пульта MixPilot этого нет: ему хватает
   // загрузки.
