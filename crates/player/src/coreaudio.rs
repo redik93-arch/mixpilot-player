@@ -54,6 +54,9 @@ const CHUNK: usize = 4096;
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Больше кадров за один вызов система у нас не попросит.
 const MOST_FRAMES: u32 = 8192;
+/// Блок карты дома, если его не назвали. Сама macOS 27 просит у динамиков MacBook Air по 40 мс, и поворот
+/// ручки пульта слышно с заметным опозданием.
+const HOME_BLOCK: u32 = 512;
 
 const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
 
@@ -448,7 +451,7 @@ pub fn open(req: &OpenRequest, clock: Clock, console: Option<Console>) -> Result
     );
 
     let device_rate = nominal_rate(id).unwrap_or(f64::from(req.rate));
-    if let Some(frames) = req.buffer {
+    if let Some(frames) = req.buffer.or(with_console.then_some(HOME_BLOCK)) {
         set_buffer(
             &mut unit,
             id,
@@ -730,9 +733,7 @@ mod tests {
         };
         let before = nominal_rate(id);
         for rate in [48_000u32, 44_100, 32_000] {
-            let mut req = request(rate, None);
-            req.buffer = Some(rate / 100);
-            let mut opened = open(&req, Clock::new(), Some(new_console(rate).0))
+            let mut opened = open(&request(rate, None), Clock::new(), Some(new_console(rate).0))
                 .unwrap_or_else(|e| panic!("{rate} Гц: {}: {}", e.code, e.message));
             assert_eq!((opened.info.host.as_str(), opened.info.rate), (HOST, rate));
             assert!(opened.info.console && opened.info.outs == mixpilot_console::CHANNELS);
@@ -750,6 +751,10 @@ mod tests {
             println!(
                 "{rate} Гц: блок {buffer} кадров, {per_second:.1} запросов в секунду, задержка {} мкс",
                 opened.stats.latency_us.load(Relaxed)
+            );
+            assert!(
+                buffer / f64::from(rate) < 0.02,
+                "{rate} Гц: блок {buffer} кадров, ручки пульта слышно с опозданием"
             );
             // система просит блок целиком или двумя частями
             let expected = f64::from(rate) / buffer;
