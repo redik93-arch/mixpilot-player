@@ -368,3 +368,42 @@ fn writer_header_matches_the_data() {
     write_wav(&other, 96_000, 2, SampleFormat::Pcm24, &samples);
     assert_eq!(fs::read(&other).unwrap(), bytes);
 }
+
+#[test]
+fn a_file_is_whole_after_every_checkpoint() {
+    let dir = scratch("wav-checkpoint");
+    let path = dir.join("a.wav");
+    let samples = noise(3, 2 * 9000, 24);
+    let mut writer = WavWriter::create_new(&path, 48_000, 2, SampleFormat::Pcm24).unwrap();
+    // второй такой же файл поверх первого не создать
+    assert!(WavWriter::create_new(&path, 48_000, 2, SampleFormat::Pcm24).is_err());
+    for (part, frames) in samples.chunks(2 * 3000).zip([3000u64, 6000, 9000]) {
+        writer.write(part).unwrap();
+        writer.checkpoint().unwrap();
+        let file = WavFile::open(&path).unwrap();
+        assert_eq!(file.info().frames, frames);
+        assert_eq!(read_all(&file), samples[..frames as usize * 2]);
+        let bytes = fs::read(&path).unwrap();
+        let data = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        assert_eq!(u64::from(data), frames * 6, "длина в заголовке");
+    }
+    let (frames, _) = writer.close().unwrap();
+    assert_eq!(frames, 9000);
+    assert_eq!(read_all(&WavFile::open(&path).unwrap()), samples);
+}
+
+#[test]
+fn a_file_that_was_cut_short_keeps_its_whole_frames() {
+    let dir = scratch("wav-salvage");
+    let path = dir.join("a.wav");
+    let samples = noise(4, 2 * 9000, 24);
+    let mut writer = WavWriter::create(&path, 48_000, 2, SampleFormat::Pcm24).unwrap();
+    writer.write(&samples).unwrap();
+    // то, что ждало в памяти, на диск не попало: туда ушли только полные куски по 8 КБ
+    let frames = writer.salvage().unwrap();
+    assert!((1000..9000).contains(&frames), "{frames}");
+    let file = WavFile::open(&path).unwrap();
+    assert_eq!(file.info().frames, frames);
+    assert_eq!(read_all(&file), samples[..frames as usize * 2]);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 44 + frames * 6, "обрывка кадра в конце нет");
+}

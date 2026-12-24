@@ -108,6 +108,15 @@ impl<T: Send + Sync + 'static> Builds<T> {
         }
     }
 
+    fn insert(&mut self, path: &str, ready: T) {
+        let entry = Entry {
+            state: Build::Ready(Arc::new(ready)),
+            cancel: Arc::default(),
+            worker: None,
+        };
+        self.entries.insert(path.to_string(), entry);
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok((path, result)) = self.receiver.try_recv() {
@@ -175,6 +184,11 @@ impl Media {
     /// Начать строить волну записи, если её ещё нет.
     pub fn request(&mut self, path: &str, file: &Arc<WavFile>) {
         self.waves.request(path, file, &self.wake);
+    }
+
+    /// Взять готовую волну записи: запись со входа строит её на ходу.
+    pub fn insert_wave(&mut self, path: &str, wave: Peaks) {
+        self.waves.insert(path, wave);
     }
 
     /// Начать строить спектрограмму записи, если её ещё нет. Её строят, только когда лента

@@ -148,6 +148,7 @@ impl Drop for NullOutput {
 #[cfg(any(windows, target_os = "macos"))]
 mod cpal_out {
     use super::{Kind, OutputConfig};
+    use crate::clock::{frames_nanos, CardClock};
     use crate::playback::{AudioCallback, Output};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{
@@ -256,12 +257,22 @@ mod cpal_out {
     where
         T: SizedSample + FromSample<f32> + Send + 'static,
     {
+        let clock = Arc::new(CardClock::new());
+        let card_clock = clock.clone();
+        let rate = config.sample_rate;
         let channels = (config.channels as usize).max(1);
         let mut scratch = vec![0.0f32; CHUNK * channels];
-        let data = move |data: &mut [T], _: &OutputCallbackInfo| {
+        let data = move |data: &mut [T], info: &OutputCallbackInfo| {
+            let time = info.timestamp();
+            let mut heard_at = card_clock.heard_at(
+                time.callback.as_nanos(),
+                time.playback.as_nanos(),
+                frames_nanos((data.len() / channels) as u64, rate),
+            );
             for part in data.chunks_mut(CHUNK * channels) {
                 let buf = &mut scratch[..part.len()];
-                callback.fill(buf, channels);
+                callback.fill_heard_at(buf, channels, heard_at);
+                heard_at += frames_nanos((part.len() / channels) as u64, rate);
                 for (sample, &value) in part.iter_mut().zip(buf.iter()) {
                     *sample = T::from_sample(value);
                 }
@@ -276,6 +287,8 @@ mod cpal_out {
                 }
             }
         };
-        device.build_output_stream(config, data, error, None)
+        let stream = device.build_output_stream(config, data, error, None)?;
+        clock.set(stream.now().as_nanos());
+        Ok(stream)
     }
 }

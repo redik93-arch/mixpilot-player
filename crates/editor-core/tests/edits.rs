@@ -1027,7 +1027,7 @@ fn random_edits_keep_the_project_valid() {
                 pos: time,
             }
         } else {
-            match next(13) {
+            match next(14) {
                 0 | 1 => Action::Split {
                     items: items.clone(),
                     at: time,
@@ -1078,6 +1078,19 @@ fn random_edits_keep_the_project_valid() {
                     to: time + Time::from_millis(next(5000) as i64 + 1),
                     name: format!("о{step}"),
                 },
+                11 => {
+                    let tracks = project.tracks.len() as u64;
+                    Action::Record {
+                        track: project.tracks[next(tracks) as usize].id,
+                        path: format!("/записи/дубль {step}.wav"),
+                        sample_rate: [RATE, 44_100][next(2) as usize],
+                        channels: 1,
+                        frames: next(9 * RATE as u64) + 5000,
+                        pos: time,
+                        offset: Time::from_millis(next(60) as i64),
+                        xfade: Time::from_millis([0, 10, 40][next(3) as usize]),
+                    }
+                }
                 _ => {
                     // точки огибающей: и за пределами громкости, и левее начала проекта
                     let track = &project.tracks[next(project.tracks.len() as u64) as usize];
@@ -1704,4 +1717,144 @@ fn cutting_time_out_takes_the_volume_envelope_along() {
     let mut rippled = edge.clone();
     apply(&mut rippled, cut(vec![], true));
     assert_eq!(points(&rippled, lone), [(24.0, -6.0)]);
+}
+
+/// Запись со входа: файл в `seconds` секунд, первые 20 мс которого записаны до начала.
+fn recording(track: TrackId, name: &str, seconds: f64, pos: f64, xfade: Time) -> Action {
+    Action::Record {
+        track,
+        path: format!("/записи/{name}.wav"),
+        sample_rate: RATE,
+        channels: 1,
+        frames: ((seconds + 0.02) * f64::from(RATE)).round() as u64,
+        pos: secs(pos),
+        offset: secs(0.02),
+        xfade,
+    }
+}
+
+#[test]
+fn a_recording_lands_on_its_track_from_the_moment_it_began() {
+    let mut project = Project::new(RATE);
+    let track = apply(
+        &mut project,
+        Action::AddTrack {
+            name: "Вокал".into(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    let action = recording(track, "Вокал, запись 1", 8.0, 3.5, secs(0.01));
+    assert_eq!((action.code(), action.label()), ("record", "Запись на дорожку"));
+    let outcome = apply(&mut project, action);
+    assert_eq!((outcome.track, outcome.items.len()), (Some(track), 1));
+    assert_eq!(outcome.source, Some(project.sources[0].id));
+    let item = project.item(outcome.items[0]).unwrap();
+    assert_eq!(item.name, "Вокал, запись 1", "элемент зовётся как файл");
+    assert_eq!((item.pos, item.len, item.offset), (secs(3.5), secs(8.0), secs(0.02)));
+    // соседей нет: фейдов и лишних обрезков тоже
+    assert_eq!((item.fade_in.len, item.fade_out.len), (Time::ZERO, Time::ZERO));
+    assert_eq!(item.source_end(), project.sources[0].duration());
+    assert_eq!(project.validate(), Ok(()));
+}
+
+#[test]
+fn a_recording_over_an_item_takes_its_place_and_joins_what_is_left() {
+    let (mut project, track, old) = one_minute();
+    let (other, _) = import(&mut project, "музыка", 60, None, Time::ZERO);
+    let ten = secs(0.01);
+    let outcome = apply(&mut project, recording(track, "дубль", 5.0, 20.0, ten));
+    assert_eq!(outcome.items.len(), 2, "новый элемент и правый остаток старого");
+    let new = project.item(outcome.items[0]).unwrap().clone();
+    let left = project.item(old).unwrap().clone();
+    let right = project.item(outcome.items[1]).unwrap().clone();
+    assert_eq!(new.name, "дубль");
+    // слева и справа — кроссфейды в 10 мс с серединой ровно на стыке
+    let five = secs(0.005);
+    assert_eq!((left.pos, left.end()), (Time::ZERO, secs(20.0) + five));
+    assert_eq!((new.pos, new.offset), (secs(20.0) - five, secs(0.02) - five));
+    // за концом файла звука нет: запись заканчивается на полкроссфейда раньше, чем файл
+    assert_eq!(new.end(), secs(25.0));
+    assert_eq!(new.source_end(), project.source(new.source).unwrap().duration());
+    assert_eq!((right.pos, right.end()), (secs(25.0) - ten, secs(60.0)));
+    for (fade, what) in [
+        (left.fade_out, "старый слева"),
+        (new.fade_in, "новый в начале"),
+        (new.fade_out, "новый в конце"),
+        (right.fade_in, "старый справа"),
+    ] {
+        assert_eq!((fade.len, fade.shape), (ten, FadeShape::EqualPower), "{what}");
+    }
+    // звук старых кусков с места не сдвинулся
+    assert_eq!(right.offset, right.pos);
+    assert_eq!(layout(&project, other), vec![(0.0, 60.0, 0.0)], "чужая дорожка цела");
+    assert_eq!(project.validate(), Ok(()));
+}
+
+#[test]
+fn without_auto_crossfade_a_recording_stands_butted() {
+    let (mut project, track, old) = one_minute();
+    let outcome = apply(&mut project, recording(track, "дубль", 5.0, 20.0, Time::ZERO));
+    let new = project.item(outcome.items[0]).unwrap();
+    assert_eq!((new.pos, new.end()), (secs(20.0), secs(25.0)));
+    assert_eq!(project.item(old).unwrap().end(), secs(20.0));
+    let right = project.item(outcome.items[1]).unwrap();
+    assert_eq!((right.pos, right.offset), (secs(25.0), secs(25.0)));
+    assert!(project
+        .track(track)
+        .unwrap()
+        .items
+        .iter()
+        .all(|item| item.fade_in.len.is_zero() && item.fade_out.len.is_zero()));
+}
+
+#[test]
+fn a_recording_covers_whole_items_and_may_go_past_the_end() {
+    let mut project = Project::new(RATE);
+    let (track, first) = import(&mut project, "а", 4, None, Time::ZERO);
+    let (_, second) = import(&mut project, "б", 2, Some(track), secs(6.0));
+    let (_, third) = import(&mut project, "в", 4, Some(track), secs(10.0));
+    // с 5-й секунды по 30-ю: «б» и «в» под записью целиком, «а» не задет
+    let outcome = apply(&mut project, recording(track, "дубль", 25.0, 5.0, secs(0.01)));
+    assert_eq!(outcome.items.len(), 1);
+    assert!(project.item(first).is_some());
+    assert!(project.item(second).is_none() && project.item(third).is_none());
+    assert_eq!(layout(&project, track), vec![(0.0, 4.0, 0.0), (5.0, 25.0, 0.02)]);
+    assert_eq!(project.end(), secs(30.0));
+    // запись ровно от конца соседа: звука за его краем нет, стык остаётся встык
+    let outcome = apply(&mut project, recording(track, "хвост", 1.0, 30.0, secs(0.01)));
+    let tail = project.item(outcome.items[0]).unwrap();
+    assert_eq!((tail.pos, tail.fade_in.len), (secs(30.0), Time::ZERO));
+}
+
+#[test]
+fn a_recording_needs_a_track_a_file_and_some_sound() {
+    let (project, track, _) = one_minute();
+    let nowhere = recording(TrackId(99), "дубль", 5.0, 0.0, Time::ZERO);
+    assert_eq!(
+        project.applied(&nowhere).unwrap_err(),
+        ActionError::NoTrack(TrackId(99))
+    );
+    // звук кончился раньше начала
+    let short = recording(track, "дубль", 0.0, 0.0, Time::ZERO);
+    let early = recording(track, "дубль", 5.0, -1.0, Time::ZERO);
+    let mut nameless = recording(track, "дубль", 5.0, 0.0, Time::ZERO);
+    if let Action::Record { path, .. } = &mut nameless {
+        path.clear();
+    }
+    for refused in [short, early, nameless] {
+        let error = project.applied(&refused).unwrap_err();
+        assert!(matches!(error, ActionError::Invalid(_)), "{refused:?}: {error}");
+    }
+}
+
+#[test]
+fn a_very_short_recording_over_a_long_item_is_not_shortened_further() {
+    let (mut project, track, _) = one_minute();
+    // короче кроссфейда: стыки остаются встык, но запись цела
+    let outcome = apply(&mut project, recording(track, "щелчок", 0.004, 20.0, secs(0.01)));
+    let item = project.item(outcome.items[0]).unwrap();
+    assert_eq!((item.pos, item.len), (secs(20.0), secs(0.004)));
+    assert_eq!(project.validate(), Ok(()));
 }

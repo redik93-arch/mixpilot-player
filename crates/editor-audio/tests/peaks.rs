@@ -137,6 +137,49 @@ fn built_from_a_file_it_matches_the_samples() {
 }
 
 #[test]
+fn a_wave_grown_by_pieces_is_the_same_as_a_wave_built_at_once() {
+    for channels in [1usize, 2, 3] {
+        let frames = 90_001usize;
+        let samples = noise(5, frames * channels, 24);
+        let mut grown = Peaks::empty(channels);
+        assert_eq!((grown.channels(), grown.frames()), (channels, 0));
+        // куски, какими их присылает карта: ровно ячейка, меньше, больше, несколько ячеек сразу
+        let (mut at, mut turn) = (0usize, 0usize);
+        while at < frames {
+            let piece = [480, 256, 1, 255, 0, 1024, 2000, 37][turn % 8].min(frames - at);
+            grown.push(&samples[at * channels..(at + piece) * channels]);
+            at += piece;
+            turn += 1;
+            if turn % 40 == 0 {
+                // и по дороге волна всегда такая же, как у того, что уже пришло
+                let now = Peaks::from_samples(channels, &samples[..at * channels]);
+                assert_eq!(grown.memory(), now.memory(), "{at}");
+                let last = channels - 1;
+                assert_eq!(grown.range(last, 0, at as u64), now.range(last, 0, at as u64));
+            }
+        }
+        let whole = Peaks::from_samples(channels, &samples);
+        assert_eq!((grown.frames(), grown.memory()), (whole.frames(), whole.memory()));
+        for (from, to) in [
+            (0u64, 90_001u64),
+            (0, 256),
+            (89_600, 90_001),
+            (89_999, 90_001),
+            (10_000, 80_000),
+            (4096, 8192),
+        ] {
+            for channel in 0..channels {
+                assert_eq!(
+                    grown.range(channel, from, to),
+                    whole.range(channel, from, to),
+                    "{from}..{to}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn building_can_be_cancelled() {
     let dir = scratch("peaks-cancel");
     let path = dir.join("a.wav");

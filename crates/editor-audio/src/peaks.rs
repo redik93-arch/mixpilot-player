@@ -60,6 +60,27 @@ pub struct Peaks {
     levels: Vec<Level>,
 }
 
+/// Расширить ячейку `cell` кадрами `samples`.
+fn add_frames(cell: &mut [MinMax], samples: &[f32]) {
+    if cell.is_empty() {
+        return;
+    }
+    for frame in samples.chunks_exact(cell.len()) {
+        for (slot, &sample) in cell.iter_mut().zip(frame) {
+            slot.add(sample);
+        }
+    }
+}
+
+/// Дописать в `base` новые ячейки по кадрам `samples`.
+fn add_cells(base: &mut Vec<MinMax>, channels: usize, samples: &[f32]) {
+    for part in samples.chunks(BASE as usize * channels) {
+        let start = base.len();
+        base.resize(start + channels, MinMax::EMPTY);
+        add_frames(&mut base[start..], part);
+    }
+}
+
 impl Peaks {
     /// Построить волну записи. `progress` получает готовую долю в тысячных; `cancel` прерывает
     /// работу (тогда возвращается `None`).
@@ -81,15 +102,7 @@ impl Peaks {
             if got == 0 {
                 break;
             }
-            for cell in buf[..got * channels].chunks(BASE as usize * channels) {
-                let start = base.len();
-                base.resize(start + channels, MinMax::EMPTY);
-                for sample_frame in cell.chunks_exact(channels) {
-                    for (slot, &sample) in base[start..].iter_mut().zip(sample_frame) {
-                        slot.add(sample);
-                    }
-                }
-            }
+            add_cells(&mut base, channels, &buf[..got * channels]);
             frame += got as u64;
             progress.store((frame * 1000 / info.frames.max(1)) as u32, Relaxed);
         }
@@ -99,48 +112,84 @@ impl Peaks {
 
     /// Волна по готовым сэмплам в памяти (для тестов и коротких кусков).
     pub fn from_samples(channels: usize, interleaved: &[f32]) -> Peaks {
-        let channels = channels.max(1);
-        let mut base = Vec::new();
-        for cell in interleaved.chunks(BASE as usize * channels) {
-            let start = base.len();
-            base.resize(start + channels, MinMax::EMPTY);
-            for sample_frame in cell.chunks_exact(channels) {
-                for (slot, &sample) in base[start..].iter_mut().zip(sample_frame) {
-                    slot.add(sample);
-                }
+        let mut peaks = Peaks::empty(channels);
+        peaks.push(interleaved);
+        peaks
+    }
+
+    /// Волна записи, которая ещё идёт: кадры дописывает [`Peaks::push`].
+    pub fn empty(channels: usize) -> Peaks {
+        Peaks::from_base(channels.max(1), 0, Vec::new())
+    }
+
+    /// Дописать кадры в конец: сэмплы подряд, в каждом кадре по одному на канал. Волна после этого
+    /// такая же, как если бы её построили по всем кадрам сразу.
+    pub fn push(&mut self, interleaved: &[f32]) {
+        let channels = self.channels;
+        let filled = (self.frames % BASE) as usize;
+        let base = &mut self.levels[0].data;
+        // последняя ячейка могла остаться неполной: сначала дописывается она
+        let (head, rest) = match filled {
+            0 => interleaved.split_at(0),
+            filled => {
+                let room = (BASE as usize - filled) * channels;
+                interleaved.split_at(room.min(interleaved.len()))
             }
-        }
-        Peaks::from_base(channels, (interleaved.len() / channels) as u64, base)
+        };
+        let changed = base.len() - if head.is_empty() { 0 } else { channels };
+        add_frames(&mut base[changed..], head);
+        add_cells(base, channels, rest);
+        self.frames += (interleaved.len() / channels) as u64;
+        self.coarsen(changed / channels);
     }
 
     fn from_base(channels: usize, frames: u64, base: Vec<MinMax>) -> Peaks {
-        let mut levels = vec![Level {
-            bin: BASE,
-            data: base,
-        }];
+        let mut peaks = Peaks {
+            channels,
+            frames,
+            levels: vec![Level {
+                bin: BASE,
+                data: base,
+            }],
+        };
+        peaks.coarsen(0);
+        peaks
+    }
+
+    /// Посчитать слои грубее заново, начиная с ячейки `changed` самого подробного: всё левее неё
+    /// осталось прежним.
+    fn coarsen(&mut self, mut changed: usize) {
+        let channels = self.channels;
+        let mut finer = 0;
         loop {
-            let last = levels.last().expect("первый слой есть всегда");
-            let bins = last.data.len() / channels;
-            if bins / FACTOR < SMALLEST_LEVEL {
-                break;
+            let bins = self.levels[finer].data.len() / channels;
+            if self.levels.len() == finer + 1 {
+                if bins / FACTOR < SMALLEST_LEVEL {
+                    return;
+                }
+                let bin = self.levels[finer].bin * FACTOR as u64;
+                self.levels.push(Level {
+                    bin,
+                    data: Vec::new(),
+                });
+                // слой новый: в нём нет ничего
+                changed = 0;
             }
-            let mut data = Vec::with_capacity(bins.div_ceil(FACTOR) * channels);
-            for group in last.data.chunks(FACTOR * channels) {
-                let start = data.len();
-                data.resize(start + channels, MinMax::EMPTY);
+            changed /= FACTOR;
+            let (fine, coarse) = self.levels.split_at_mut(finer + 1);
+            let (fine, coarse) = (&fine[finer].data, &mut coarse[0].data);
+            coarse.truncate(changed * channels);
+            coarse.reserve(bins.div_ceil(FACTOR).saturating_sub(changed) * channels);
+            for group in fine[changed * FACTOR * channels..].chunks(FACTOR * channels) {
+                let start = coarse.len();
+                coarse.resize(start + channels, MinMax::EMPTY);
                 for cell in group.chunks_exact(channels) {
-                    for (slot, &value) in data[start..].iter_mut().zip(cell) {
+                    for (slot, &value) in coarse[start..].iter_mut().zip(cell) {
                         slot.join(value);
                     }
                 }
             }
-            let bin = last.bin * FACTOR as u64;
-            levels.push(Level { bin, data });
-        }
-        Peaks {
-            channels,
-            frames,
-            levels,
+            finer += 1;
         }
     }
 

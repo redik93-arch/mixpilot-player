@@ -276,6 +276,20 @@ pub enum Action {
         effect: EffectId,
         reverb: Reverb,
     },
+    /// Положить на дорожку запись, сделанную со входа. Звук файла с места `offset` ложится в
+    /// момент `pos` и тянется до конца файла: то, что раньше `offset`, записано до начала и
+    /// остаётся в запасе за левым краем. Всё, что лежало на дорожке под записью, вырезается, а с
+    /// кусками, к которым запись встала встык, она сходится кроссфейдом длиной `xfade`.
+    Record {
+        track: TrackId,
+        path: String,
+        sample_rate: u32,
+        channels: u16,
+        frames: u64,
+        pos: Time,
+        offset: Time,
+        xfade: Time,
+    },
 }
 
 impl Action {
@@ -331,6 +345,7 @@ impl Action {
             Action::SetDeEsser { .. } => "de-esser",
             Action::SetLimiter { .. } => "limiter",
             Action::SetReverb { .. } => "reverb",
+            Action::Record { .. } => "record",
         }
     }
 
@@ -392,6 +407,7 @@ impl Action {
             Action::SetDeEsser { .. } => "Настройка де-эссера",
             Action::SetLimiter { .. } => "Настройка лимитера",
             Action::SetReverb { .. } => "Настройка ревербератора",
+            Action::Record { .. } => "Запись на дорожку",
         }
     }
 
@@ -1244,6 +1260,81 @@ impl Project {
                     return Err(invalid("это не ревербератор"));
                 }
                 target.kind = EffectKind::Reverb(reverb);
+            }
+
+            Action::Record {
+                track,
+                path,
+                sample_rate,
+                channels,
+                frames,
+                pos,
+                offset,
+                xfade,
+            } => {
+                if path.is_empty() || *sample_rate == 0 || *channels == 0 {
+                    return Err(invalid("у записи нет файла, частоты или каналов"));
+                }
+                if *pos < Time::ZERO || *offset < Time::ZERO || *xfade < Time::ZERO {
+                    return Err(invalid("место записи задано неверно"));
+                }
+                self.track_index(*track).ok_or(ActionError::NoTrack(*track))?;
+                let source = Source {
+                    id: SourceId(self.alloc_id()),
+                    path: path.clone(),
+                    sample_rate: *sample_rate,
+                    channels: *channels,
+                    frames: *frames,
+                };
+                let len = source.duration() - *offset;
+                if len < MIN_ITEM_LEN {
+                    return Err(invalid("запись слишком короткая"));
+                }
+                // кусок, который продолжится после записи, сойдётся с ней кроссфейдом: для него
+                // звук записи придерживается, потому что за концом файла его уже нет
+                let mut end = *pos + len;
+                let half = Time(xfade.0 / 2).snap_to_frames(self.sample_rate);
+                let goes_on = |item: &Item| item.pos < end && item.end() > end;
+                let kept = end - half;
+                if kept - *pos >= MIN_ITEM_LEN && self.track(*track).is_some_and(|t| t.items.iter().any(goes_on)) {
+                    end = kept;
+                }
+                let (source_id, name) = (source.id, source.stem());
+                self.sources.push(source);
+                let cut = self.apply_in_place(&Action::DeleteRange {
+                    from: *pos,
+                    to: end,
+                    tracks: vec![*track],
+                    ripple: false,
+                    xfade: Time::ZERO,
+                })?;
+                let item_id = ItemId(self.alloc_id());
+                let mut items = std::mem::take(&mut self.track_mut(*track)?.items);
+                items.push(Item {
+                    id: item_id,
+                    source: source_id,
+                    name,
+                    pos: *pos,
+                    len: end - *pos,
+                    offset: *offset,
+                    gain_db: 0.0,
+                    mute: false,
+                    channels: Channels::Stereo,
+                    fade_in: Fade::default(),
+                    fade_out: Fade::default(),
+                });
+                if *xfade > Time::ZERO {
+                    for at in [*pos, end] {
+                        crossfade(&mut items, at, *xfade, &self.sources, self.sample_rate);
+                    }
+                }
+                let target = self.track_mut(*track)?;
+                target.items = items;
+                target.sort_items();
+                outcome.source = Some(source_id);
+                outcome.track = Some(*track);
+                outcome.items.push(item_id);
+                outcome.items.extend(cut.items);
             }
         }
         Ok(outcome)

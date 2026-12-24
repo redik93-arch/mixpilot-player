@@ -15,18 +15,24 @@
 //! - `reverb` — ревербератор: комната, зал и пластина;
 //! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
 //!   забирает готовое;
-//! - `output` — выход на звуковую карту.
+//! - `output` — выход на звуковую карту;
+//! - `input` — вход звуковой карты: микрофон, инструмент, пульт;
+//! - `record` — запись со входа в файлы;
+//! - `clock` — общие часы входа и выхода: по ним запись ложится под музыку.
 //!
-//! Всё, кроме самого выхода на звуковую карту Windows, работает и проверяется на любой системе.
+//! Всё, кроме самих входа и выхода звуковой карты, работает и проверяется на любой системе.
 
+pub mod clock;
 pub mod dynamics;
 pub mod fft;
 pub mod fx;
+pub mod input;
 pub mod measure;
 pub mod mix;
 pub mod output;
 pub mod peaks;
 pub mod playback;
+pub mod record;
 pub mod render;
 pub mod resample;
 pub mod reverb;
@@ -40,10 +46,14 @@ pub use dynamics::{
 pub use fx::{
     equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
 };
+pub use input::{
+    Access, Input, InputCallback, InputDevice, InputError, InputTroubles, Inputs, SystemInputs,
+};
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_TRACKS};
 pub use peaks::{MinMax, Peaks};
-pub use playback::{Output, Player, PlayerState};
+pub use playback::{Cue, Output, Player, PlayerState};
+pub use record::{Recorded, RecordedFile, Recording, Take, TakeError};
 pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};
 pub use reverb::reverb_top_decay;
 pub use spectrogram::Spectrogram;
