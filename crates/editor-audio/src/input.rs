@@ -502,6 +502,11 @@ mod cpal_in {
                 BufferSize::Default
             },
         };
+        // Вход мог пропасть, пока его расспрашивали. Устройство без входа cpal на macOS 14.2 и новее
+        // открыла бы на запись того, что идёт в колонки.
+        if !device.supports_input() {
+            return Err(InputError::Gone);
+        }
         let (mut input, callback) = Input::new(&name, config.sample_rate, config.channels);
         let built = match found.sample_format() {
             SampleFormat::I16 => build::<i16>(&device, config, callback),
