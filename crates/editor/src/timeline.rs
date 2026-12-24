@@ -4628,7 +4628,9 @@ impl Timeline {
         } else {
             theme::button()
         };
-        painter.rect_filled(thumb, 5.0, color);
+        // рамка, как у кнопок, — ради светлой темы: ползунок там белый на белой панели
+        let edge = ui.visuals().widgets.inactive.bg_stroke;
+        painter.rect(thumb, 5.0, color, edge, StrokeKind::Inside);
     }
 }
 
