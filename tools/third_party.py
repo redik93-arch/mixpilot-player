@@ -4,7 +4,7 @@
 #
 # Запуск из корня репозитория:
 #   python tools/third_party.py dist/THIRD-PARTY.txt                    программы плеера
-#   python tools/third_party.py --editor dist-editor/THIRD-PARTY.txt    редактор
+#   python tools/third_party.py --editor dist-editor/THIRD-PARTY.txt    редактор и программа, которая слушает записи
 #   python tools/third_party.py --student dist-student/THIRD-PARTY.txt  окно ученика
 # Ключ --mac впереди — те же программы для Mac.
 # Берёт у cargo те библиотеки, которые попадают в программы при сборке для Windows или для Mac
@@ -20,7 +20,7 @@ WINDOWS = ["x86_64-pc-windows-msvc"]
 MAC = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 LICENSE_NAMES = ("license", "licence", "copying", "notice", "copyright", "unlicense")
 # Папки внутри пакета, где лежат лицензии вложенных в него чужих файлов (например, шрифтов).
-LICENSE_FOLDERS = ("fonts", "licenses", "LICENSES")
+LICENSE_FOLDERS = ("fonts", "licenses", "LICENSES", "lame")
 
 # Шрифты, вшитые в программы с окном.
 FONTS = [
@@ -30,6 +30,28 @@ FONTS = [
 FONTS_NOTE = [
     "В программу вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки egui (Ubuntu Light,",
     "Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+]
+
+# Библиотеки C и C++, которые вошли в mixpilot-listen: сборка берёт их готовыми вместе с sherpa-onnx 2.0.4.
+LISTEN = "crates/listen/licenses"
+LISTEN_LIBS = [
+    ("ONNX Runtime 1.28.2", "MIT", "https://github.com/microsoft/onnxruntime", f"{LISTEN}/onnxruntime.txt"),
+    ("Библиотеки внутри ONNX Runtime", "у каждой своя", "https://github.com/microsoft/onnxruntime",
+     f"{LISTEN}/onnxruntime-third-party.txt"),
+    ("Eigen 5.0.1", "MPL-2.0", "https://gitlab.com/libeigen/eigen", f"{LISTEN}/onnxruntime-third-party.txt"),
+    ("kaldi-decoder 0.6.5", "Apache-2.0", "https://github.com/k2-fsa/kaldi-decoder", f"{LISTEN}/apache-2.0.txt"),
+    ("kaldi-hmm-gmm 1.4.0", "Apache-2.0", "https://github.com/csukuangfj/kaldi-hmm-gmm", f"{LISTEN}/kaldi.txt"),
+    ("kaldi-native-fbank 1.23.3", "Apache-2.0", "https://github.com/csukuangfj/kaldi-native-fbank",
+     f"{LISTEN}/apache-2.0.txt"),
+    ("kaldi_native_io 1.23.2", "Apache-2.0", "https://github.com/csukuangfj/kaldi_native_io", f"{LISTEN}/kaldi.txt"),
+    ("kaldifst 1.9.2", "Apache-2.0", "https://github.com/k2-fsa/kaldifst", f"{LISTEN}/kaldi.txt"),
+    ("OpenFst 1.8.5", "Apache-2.0", "https://github.com/csukuangfj/openfst", f"{LISTEN}/openfst.txt"),
+    ("simple-sentencepiece 0.7", "Apache-2.0", "https://github.com/pkufool/simple-sentencepiece",
+     f"{LISTEN}/apache-2.0.txt"),
+    ("KISS FFT", "BSD-3-Clause", "https://github.com/mborgerding/kissfft", f"{LISTEN}/kissfft.txt"),
+    ("utf8proc 2.12.0", "MIT", "https://github.com/JuliaStrings/utf8proc", f"{LISTEN}/utf8proc.txt"),
+    ("JSON for Modern C++ 3.12.0", "MIT", "https://github.com/nlohmann/json", f"{LISTEN}/json.txt"),
+    ("hclust-cpp", "BSD-2-Clause", "https://github.com/csukuangfj/hclust-cpp", f"{LISTEN}/hclust-cpp.txt"),
 ]
 
 # Что собирается: программы, с какими возможностями, и что сказать о них в начале файла.
@@ -57,13 +79,21 @@ SETS = {
         },
     },
     "editor": {
-        "programs": {"mixpilot-editor"},
+        "programs": {"mixpilot-editor", "mixpilot-listen"},
         "features": "",
-        "title": "Чужие библиотеки и шрифты в программе mixpilot-editor",
-        "own": "Сама программа",
-        "listed": "шрифты и библиотеки, которые вошли в программу",
-        "notes": FONTS_NOTE,
-        "extra": FONTS,
+        "title": "Чужие библиотеки и шрифты в программах mixpilot-editor и mixpilot-listen",
+        "own": "Сами программы",
+        "listed": "шрифты и библиотеки, которые вошли в программы",
+        "notes": [
+            "В программу mixpilot-editor вшиты шрифты: Tilda Sans (надписи окна), Inter (стрелки и знаки) и шрифты библиотеки",
+            "egui (Ubuntu Light, Hack, Noto Emoji, значки). Их лицензии приведены ниже вместе с лицензиями библиотек.",
+            "Файлы mp3 делает LAME, код которой собран вместе с программой (библиотека mp3lame-sys).",
+            "",
+            "Модели, которыми mixpilot-listen слушает записи, в программы не входят: Studio скачивает их отдельно, когда они",
+            "понадобятся, с https://github.com/k2-fsa/sherpa-onnx/releases. Слова — GigaAM v4 (Сбер, MIT), вид звука — CED-mini",
+            "(Xiaomi, Apache-2.0), голоса — CAM++ из проекта 3D-Speaker (Alibaba, Apache-2.0).",
+        ],
+        "extra": [*FONTS, *LISTEN_LIBS],
     },
     "student": {
         "programs": {"mixpilot-student"},
@@ -92,7 +122,8 @@ def license_files(folder: Path):
     for name in LICENSE_FOLDERS:
         sub = folder / name
         if sub.is_dir():
-            found += [f for f in sorted(sub.iterdir()) if f.is_file() and f.suffix.lower() in (".txt", ".md")]
+            found += [f for f in sorted(sub.iterdir())
+                      if f.is_file() and (f.suffix.lower() in (".txt", ".md") or f.name.lower().startswith(LICENSE_NAMES))]
     return found
 
 

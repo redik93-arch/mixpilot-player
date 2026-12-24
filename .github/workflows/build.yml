@@ -8,7 +8,8 @@
 #   запуская программу. Готовый mixpilot-editor.exe на Windows сам проходит короткий сценарий
 #   (ключ --smoke: импорт, пуск, разрез, маркер, экспорт, сохранение, пробный урок, снимок
 #   окна) и выкладывается артефактом mixpilot-editor-windows — с именем «MixPilot Studio» и значком
-#   в файле. В выпуск плеера редактор не идёт.
+#   в файле. Рядом с ним лежит mixpilot-listen.exe — программа, которая слушает записи для чата с ИИ.
+#   В выпуск плеера редактор не идёт.
 # - Окно ученика: снимки его экранов выкладываются артефактом mixpilot-student-screens, готовый
 #   exe — с именем «MixPilot» и значком в файле — артефактом mixpilot-student-windows: его кладёт
 #   в комплект MixPilot. В выпуск плеера окно не идёт.
@@ -61,6 +62,10 @@ jobs:
       - name: Формат кода
         run: cargo fmt --all -- --check
 
+      # Готовые библиотеки моделей для mixpilot-listen: cargo скачал бы их и сам, но без сверки сумм.
+      - name: Библиотеки sherpa-onnx
+        run: python3 tools/sherpa.py "$RUNNER_TEMP/sherpa" >> "$GITHUB_ENV"
+
       - name: Замечания компилятора (clippy)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -78,7 +83,9 @@ jobs:
       # Окна рисуются по одному: программная отрисовка падала (SIGSEGV), когда несколько тестов
       # рисовали свои окна одновременно.
       - name: Снимки окна редактора
-        run: cargo test -p mixpilot-editor --test render --test studio_render --locked -- --ignored --test-threads=1
+        run: >-
+          cargo test -p mixpilot-editor --test render --test studio_render --test chat_window --locked
+          -- --ignored --test-threads=1
 
       - name: Редактор запускается и проходит проверку
         run: xvfb-run -a -s "-screen 0 1600x1000x24" cargo run -p mixpilot-editor --locked -- --smoke
@@ -90,7 +97,9 @@ jobs:
         if: always()
         with:
           name: mixpilot-editor-screens
-          path: target/tmp/editor/render/
+          path: |
+            target/tmp/editor/render/
+            target/tmp/editor/chat/
           if-no-files-found: warn
 
       - uses: actions/upload-artifact@v4
@@ -115,6 +124,13 @@ jobs:
             target
           key: windows-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
+      - name: Библиотеки sherpa-onnx
+        shell: pwsh
+        run: |
+          $said = python tools\sherpa.py (Join-Path $env:RUNNER_TEMP 'sherpa')
+          if ($LASTEXITCODE -ne 0) { throw "библиотеки sherpa-onnx не скачались" }
+          $said | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       # Те же тесты, что на Linux, но с настоящей программой для Windows (без ASIO: SDK им не нужен).
       - name: Тесты
         run: cargo test --workspace --locked
@@ -122,7 +138,15 @@ jobs:
       # Редактор собирается отдельно от программ плеера: ASIO ему не нужен, а собранный одной
       # командой с ними он получил бы код SDK ASIO в свой exe.
       - name: Сборка редактора
-        run: cargo build --release --locked -p mixpilot-editor
+        run: cargo build --release --locked -p mixpilot-editor -p mixpilot-listen
+
+      # Моделей на сборочной машине нет, поэтому записей она здесь не слушает: проверяется, что программа
+      # запускается и что библиотеки моделей собрались вместе с ней.
+      - name: Программа, которая слушает записи, запускается
+        shell: pwsh
+        run: |
+          target\release\mixpilot-listen.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "mixpilot-listen не запустился" }
 
       # У редактора нет окна консоли, поэтому PowerShell сам его не ждёт и вывода не видит:
       # запускаем через Start-Process, вывод берём из файлов. Звуковой карты и видеокарты на
@@ -242,7 +266,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist, dist-editor, dist-student | Out-Null
           Copy-Item target\release\mixpilot-probe.exe, target\release\mixpilot-audio.exe dist\
-          Copy-Item target\release\mixpilot-editor.exe dist-editor\
+          Copy-Item target\release\mixpilot-editor.exe, target\release\mixpilot-listen.exe dist-editor\
           Copy-Item target\release\mixpilot-student.exe dist-student\
           # Чужие библиотеки (а у окон и шрифты), вошедшие в программы, и тексты их лицензий.
           python tools\third_party.py dist\THIRD-PARTY.txt
@@ -304,6 +328,9 @@ jobs:
             target
           key: mac-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
+      - name: Библиотеки sherpa-onnx
+        run: python3 tools/sherpa.py "$RUNNER_TEMP/sherpa" >> "$GITHUB_ENV"
+
       # CoreAudio, AVFoundation, WebKit и меню собираются только здесь.
       - name: Замечания компилятора (clippy)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -313,8 +340,8 @@ jobs:
 
       - name: Программы собираются и запускаются
         run: |
-          cargo build --release --locked -p mixpilot-audio -p mixpilot-student -p mixpilot-editor
-          for program in mixpilot-audio mixpilot-student mixpilot-editor; do
+          cargo build --release --locked -p mixpilot-audio -p mixpilot-student -p mixpilot-editor -p mixpilot-listen
+          for program in mixpilot-audio mixpilot-student mixpilot-editor mixpilot-listen; do
             "target/release/$program" --version
           done
           echo '{"id":1,"cmd":"hello"}' | target/release/mixpilot-audio | tee /dev/stderr | grep -q '"coreaudio"'
