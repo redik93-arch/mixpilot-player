@@ -7,9 +7,9 @@
 //!
 //! Пуск, стоп и перемотка начинают новую «эпоху»: очередь сбрасывается, звук считается с нового
 //! места. Чтобы на стыке не щёлкало, старый звук сводится к нулю за несколько миллисекунд, а
-//! новый так же плавно нарастает. Эффекты дорожек с нового места разгоняются на звуке перед ним,
-//! но хвост ревербератора — не дольше полсекунды (быстрый пуск сведения): иначе пуск и каждый
-//! оборот повтора ждали бы, пока просчитаются секунды звука.
+//! новый так же плавно нарастает. Эффекты дорожек и мастера с нового места разгоняются на звуке
+//! перед ним, но хвост ревербератора — не дольше полсекунды (быстрый пуск сведения): иначе пуск и
+//! каждый оборот повтора ждали бы, пока просчитаются секунды звука.
 //!
 //! Правка проекта звук не прерывает: следующий блок считается уже по новому проекту, а на стыке
 //! прежнее состояние плавно переходит в новое. Слышно правку через то время, на которое очередь
@@ -23,7 +23,7 @@
 //! по блоку. Обработчик карты передаёт пики блока дальше, к экрану, когда отдал карте весь блок:
 //! индикатор показывает то, что звучит, а не то, что лежит в очереди наготове.
 
-use crate::mix::{Levels, Mixer, SourceBank};
+use crate::mix::{crossfade, Levels, Mixer, SourceBank};
 use mixpilot_editor_core::{Project, Time};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -605,22 +605,16 @@ fn run(
         }
         // прежнее состояние доигрывает копия сведения: память эффектов нового звука не сбивается
         let mut old_mixer = (previous.is_some() && !fade_in).then(|| mixer.clone());
+        if let (Some(_), Some((old_project, old_bank))) = (&old_mixer, &previous) {
+            mixer.after_edit(old_project.clone(), old_bank.clone(), fade);
+        }
         let (after, jump) = render_round(&mut mixer, &project, &bank, pos, looping, &mut block);
         let levels = mixer.take_levels();
         if let Some((old_project, old_bank)) = previous.take() {
             if let Some(old_mixer) = old_mixer.as_mut() {
                 render_round(old_mixer, &old_project, &old_bank, pos, looping, &mut before);
-                for (k, (new, old)) in block
-                    .chunks_exact_mut(2)
-                    .zip(before.chunks_exact(2))
-                    .take(fade)
-                    .enumerate()
-                {
-                    // там, где правка звук не изменила, разность равна нулю и блок остаётся прежним
-                    let g = (k + 1) as f32 / fade as f32;
-                    new[0] = old[0] + (new[0] - old[0]) * g;
-                    new[1] = old[1] + (new[1] - old[1]) * g;
-                }
+                // там, где правка звук не изменила, блок остаётся прежним до бита
+                crossfade(&mut block, &before, fade);
             }
         }
         if fade_in {

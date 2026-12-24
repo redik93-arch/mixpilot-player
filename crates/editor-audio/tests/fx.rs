@@ -102,7 +102,7 @@ fn add_effect(project: &mut Project, track: TrackId, effect: EffectKind) -> Effe
     run(
         project,
         Action::AddEffect {
-            track,
+            chain: track.into(),
             effect,
             index: None,
         },
@@ -131,7 +131,7 @@ fn learn(project: &mut Project, bank: &SourceBank, track: TrackId, effect: Effec
     run(
         project,
         Action::SetNoiseProfile {
-            track,
+            chain: track.into(),
             effect,
             profile: Some(profile),
         },
@@ -206,7 +206,7 @@ fn a_bypassed_effect_and_a_flat_equalizer_leave_every_sample() {
         run(
             &mut project,
             Action::SetEffectEnabled {
-                track,
+                chain: track.into(),
                 effect,
                 enabled: false,
             },
@@ -218,7 +218,7 @@ fn a_bypassed_effect_and_a_flat_equalizer_leave_every_sample() {
     run(
         &mut project,
         Action::SetEffectEnabled {
-            track,
+            chain: track.into(),
             effect: eq,
             enabled: true,
         },
@@ -228,7 +228,7 @@ fn a_bypassed_effect_and_a_flat_equalizer_leave_every_sample() {
     run(
         &mut project,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![off],
         },
@@ -300,7 +300,7 @@ fn the_denoiser_keeps_the_sound_on_its_place_on_the_tape() {
     run(
         &mut project,
         Action::SetNoiseProfile {
-            track,
+            chain: track.into(),
             effect: denoise,
             profile: Some(quiet),
         },
@@ -337,7 +337,7 @@ fn the_noise_print_takes_the_hiss_out_of_the_pauses_and_leaves_the_voice() {
     run(
         &mut project,
         Action::SetDenoise {
-            track,
+            chain: track.into(),
             effect: denoise,
             reduction_db: 30.0,
             threshold_db: 9.0,
@@ -420,7 +420,7 @@ fn the_gate_closes_the_pauses_and_opens_for_the_sound() {
     run(
         &mut project,
         Action::SetGate {
-            track,
+            chain: track.into(),
             effect,
             gate: Gate {
                 range_db: 20.0,
@@ -493,7 +493,7 @@ fn a_copy_of_the_mixer_goes_on_with_the_same_memory() {
     run(
         &mut edited,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![Band::new(BandKind::HighPass, 125.0)],
         },
@@ -549,7 +549,7 @@ fn the_print_is_taken_from_what_reaches_the_denoiser() {
     run(
         &mut project,
         Action::MoveEffect {
-            track,
+            chain: track.into(),
             effect: eq,
             index: 1,
         },
@@ -788,7 +788,7 @@ fn settings_are_heard_while_the_sound_goes() {
     run(
         &mut project,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![band(BandKind::Peak, 1000.0, -12.0)],
         },
@@ -797,7 +797,7 @@ fn settings_are_heard_while_the_sound_goes() {
     run(
         &mut project,
         Action::SetGate {
-            track,
+            chain: track.into(),
             effect: gate,
             gate: Gate {
                 threshold_db: -20.0,
@@ -810,7 +810,7 @@ fn settings_are_heard_while_the_sound_goes() {
     run(
         &mut project,
         Action::SetEffectEnabled {
-            track,
+            chain: track.into(),
             effect: gate,
             enabled: false,
         },
@@ -847,7 +847,7 @@ fn a_new_band_leaves_the_sound_of_the_others_undisturbed() {
     run(
         &mut with_band,
         Action::SetEqualizer {
-            track,
+            chain: track.into(),
             effect: eq,
             bands: vec![boost, Band::new(BandKind::Peak, 5000.0)],
         },
@@ -875,7 +875,7 @@ fn the_denoiser_subtracts_noise_power_down_to_its_depth() {
     run(
         &mut project,
         Action::SetDenoise {
-            track,
+            chain: track.into(),
             effect: denoise,
             reduction_db: 40.0,
             threshold_db: 0.0,
@@ -900,7 +900,7 @@ fn the_denoiser_subtracts_noise_power_down_to_its_depth() {
         run(
             project,
             Action::SetDenoise {
-                track,
+                chain: track.into(),
                 effect: denoise,
                 reduction_db,
                 // линия шума так высоко над отпечатком, что весь шум под ней

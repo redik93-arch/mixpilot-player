@@ -1,4 +1,4 @@
-//! Окно эффектов дорожки (FX): слева цепочка эффектов, справа настройки выбранного.
+//! Окно эффектов дорожки или мастера (FX): слева цепочка эффектов, справа настройки выбранного.
 //!
 //! У каждого эффекта сверху экран, как на цифровом пульте: у эквалайзера кривая с цветными
 //! полосами и ручками на ней, у гейта, компрессора и лимитера график «вход и выход» с точкой
@@ -29,8 +29,8 @@ use mixpilot_editor_core::effect::{
     REVERB_LOW_CUT_MAX, REVERB_PREDELAY_MAX_MS, WIDTH_MAX, WIDTH_MIN,
 };
 use mixpilot_editor_core::{
-    format_clock, Action, Band, BandKind, Compressor, DeEsser, Denoise, Effect, EffectKind, EffectType,
-    Equalizer, Gate, Limiter, Reverb, ReverbKind, Track, TrackId,
+    format_clock, Action, Band, BandKind, ChainOf, Compressor, DeEsser, Denoise, Effect, EffectKind,
+    EffectType, Equalizer, Gate, Limiter, Project, Reverb, ReverbKind,
 };
 use mixpilot_ui::graph::{self, FreqPlot};
 use mixpilot_ui::knob::{self, Knob};
@@ -70,7 +70,7 @@ const DIAL_CELL: f32 = 92.0;
 /// Низ шкалы метров сжатия, дБ.
 const SQUEEZE_MOST_DB: f32 = 20.0;
 
-/// Окно эффектов. Какая дорожка в нём открыта и какой эффект выбран, помнит редактор: окно только
+/// Окно эффектов. Чья цепочка в нём открыта и какой эффект выбран, помнит редактор: окно только
 /// показывает их и переводит щелчки в его команды.
 #[derive(Default)]
 pub struct EffectsWindow {
@@ -772,7 +772,7 @@ fn note(ui: &mut Ui, text: &str) {
 // ---------------------------------------------------------------- цепочка
 
 /// Галочка эффекта на месте `place` цепочки: включён он или в обходе.
-fn enabled_box(ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, place: usize) {
+fn enabled_box(ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, place: usize) {
     let mut enabled = effect.enabled;
     let hint = if effect.enabled {
         "Эффект включён. Снимите галочку, чтобы поставить его в обход (bypass): звук пойдёт мимо, \
@@ -790,7 +790,7 @@ fn enabled_box(ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect
         )
     });
     if check.changed() {
-        editor.set_effect_enabled(track, effect.id, enabled);
+        editor.set_effect_enabled(chain, effect.id, enabled);
     }
 }
 
@@ -816,20 +816,20 @@ fn effect_name(ui: &mut Ui, editor: &mut Editor, effect: &Effect, place: usize) 
     }
 }
 
-fn remove_button(ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, place: usize) {
+fn remove_button(ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, place: usize) {
     let remove = ui
         .add(Button::new("×").small())
         .on_hover_text("Убрать эффект из цепочки");
     remove.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Убрать эффект {}", place + 1)));
     if remove.clicked() {
-        editor.remove_effect(track, effect.id);
+        editor.remove_effect(chain, effect.id);
     }
 }
 
 fn down_button(
     ui: &mut Ui,
     editor: &mut Editor,
-    track: TrackId,
+    chain: ChainOf,
     effect: &Effect,
     place: usize,
     count: usize,
@@ -840,22 +840,22 @@ fn down_button(
         .on_hover_text("Ниже: звук придёт в этот эффект позже");
     down.widget_info(|| WidgetInfo::labeled(Role::Button, can, format!("Ниже эффект {}", place + 1)));
     if down.clicked() {
-        editor.move_effect(track, effect.id, place + 1);
+        editor.move_effect(chain, effect.id, place + 1);
     }
 }
 
-fn up_button(ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, place: usize) {
+fn up_button(ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, place: usize) {
     let up = ui
         .add_enabled(place > 0, Button::new("↑").small())
         .on_hover_text("Выше: звук придёт в этот эффект раньше");
     up.widget_info(|| WidgetInfo::labeled(Role::Button, place > 0, format!("Выше эффект {}", place + 1)));
     if up.clicked() {
-        editor.move_effect(track, effect.id, place - 1);
+        editor.move_effect(chain, effect.id, place - 1);
     }
 }
 
 /// Меню «Добавить эффект»: новый эффект встаёт в конец цепочки.
-fn add_menu(ui: &mut Ui, editor: &mut Editor, track: TrackId) {
+fn add_menu(ui: &mut Ui, editor: &mut Editor, chain: ChainOf) {
     ui.menu_button("Добавить эффект", |ui| {
         for kind in EffectType::ALL {
             let response = ui.button(kind.title()).on_hover_text(format!(
@@ -864,26 +864,81 @@ fn add_menu(ui: &mut Ui, editor: &mut Editor, track: TrackId) {
                 kind.english()
             ));
             if response.clicked() {
-                editor.add_effect(track, kind);
+                editor.add_effect(chain, kind);
                 ui.close();
             }
         }
     });
 }
 
+/// Цепочка, которую показывает окно: чья она и какие в ней эффекты.
+#[derive(Clone, Copy)]
+struct Shown<'a> {
+    of: ChainOf,
+    fx: &'a [Effect],
+}
+
+impl Shown<'_> {
+    /// Какой звук приходит в цепочку.
+    fn sound(&self) -> &'static str {
+        match self.of {
+            ChainOf::Master => "Общий звук",
+            ChainOf::Track(_) => "Звук",
+        }
+    }
+
+    /// Через что звук идёт после цепочки.
+    fn next(&self) -> &'static str {
+        match self.of {
+            ChainOf::Master => "громкость мастера",
+            ChainOf::Track(_) => "громкость и панораму дорожки",
+        }
+    }
+
+    /// Что сказать, когда эффектов в цепочке нет.
+    fn empty_text(&self) -> &'static str {
+        match self.of {
+            ChainOf::Master => {
+                "Эффектов на мастере нет. Всё, что стоит здесь, обрабатывает сразу весь звук проекта, и в \
+                 готовом файле это тоже слышно. Нажмите «Добавить эффект»: эквалайзер поправит общий \
+                 тембр, компрессор сделает звук ровнее и плотнее, лимитер не пустит пики выше потолка \
+                 и поможет сделать готовый файл громче."
+            }
+            ChainOf::Track(_) => {
+                "Эффектов на дорожке нет. Нажмите «Добавить эффект»: эквалайзер уберёт гул и звон, \
+                 шумоподавление вычтет ровный шум, гейт закроет паузы, компрессор выровняет \
+                 громкость, де-эссер смягчит свистящие, лимитер не пустит пики выше потолка, \
+                 ревербератор добавит отзвук."
+            }
+        }
+    }
+}
+
+/// Заголовок окна: чьи в нём эффекты.
+fn title(project: &Project, of: ChainOf) -> String {
+    match of {
+        ChainOf::Master => "Эффекты мастера".into(),
+        ChainOf::Track(id) => {
+            let number = project.track_index(id).map_or(0, |index| index + 1);
+            let name = project.track(id).map_or("", |track| track.name.as_str());
+            format!("Эффекты дорожки {number} · {name}")
+        }
+    }
+}
+
 impl EffectsWindow {
     /// Нарисовать окно, если оно открыто. Вызывается на каждый кадр.
     pub fn show(&mut self, ctx: &egui::Context, editor: &mut Editor) {
-        let Some(track_id) = editor.effects_track() else {
+        let Some(of) = editor.effects_of() else {
             self.drop_pending(editor);
             return;
         };
         // то, что видно и слышно: во время жеста в нём уже новое число
         let project = editor.shown_snapshot();
-        let Some(index) = project.track_index(track_id) else {
+        let Some(fx) = project.chain(of) else {
             return;
         };
-        let track = &project.tracks[index];
+        let shown = Shown { of, fx };
         let rate = project.sample_rate;
         self.pending_seen = false;
         let mut open = true;
@@ -892,7 +947,7 @@ impl EffectsWindow {
         // на маленьком экране (окно Studio 853×533 точки при масштабе 150 %) цепочка встаёт над
         // настройками, а то, что не влезло по высоте, прокручивается
         let side_by_side = room.width() >= CHAIN_WIDTH + SETTINGS_WIDTH + WINDOW_EXTRA_WIDTH;
-        egui::Window::new(format!("Эффекты дорожки {} · {}", index + 1, track.name))
+        egui::Window::new(title(&project, of))
             .id(Id::unique("effects-window"))
             .open(&mut open)
             .collapsible(false)
@@ -905,22 +960,22 @@ impl EffectsWindow {
                 if !side_by_side {
                     ui.vertical(|ui| {
                         ui.set_width(SETTINGS_WIDTH);
-                        self.chain_strip(ui, editor, track);
+                        self.chain_strip(ui, editor, shown);
                         ui.add_space(2.0);
                         ui.separator();
-                        self.chosen(ui, editor, track, rate);
+                        self.chosen(ui, editor, shown, rate);
                     });
                     return;
                 }
                 let row = ui.horizontal_top(|ui| {
                     let chain = ui.vertical(|ui| {
                         ui.set_width(CHAIN_WIDTH);
-                        self.chain(ui, editor, track);
+                        self.chain(ui, editor, shown);
                     });
                     ui.add_space(14.0);
                     ui.vertical(|ui| {
                         ui.set_width(SETTINGS_WIDTH);
-                        self.chosen(ui, editor, track, rate);
+                        self.chosen(ui, editor, shown, rate);
                     });
                     chain.response.rect.right() + 7.0 + ui.spacing().item_spacing.x / 2.0
                 });
@@ -942,16 +997,15 @@ impl EffectsWindow {
     }
 
     /// Настройки выбранного эффекта, а если эффектов нет — что их можно добавить.
-    fn chosen(&mut self, ui: &mut Ui, editor: &mut Editor, track: &Track, rate: u32) {
-        match editor.chosen_effect().and_then(|id| track.effect(id)) {
-            Some(effect) => self.settings(ui, editor, track.id, effect, rate),
+    fn chosen(&mut self, ui: &mut Ui, editor: &mut Editor, shown: Shown, rate: u32) {
+        let chosen = shown
+            .fx
+            .iter()
+            .find(|effect| Some(effect.id) == editor.chosen_effect());
+        match chosen {
+            Some(effect) => self.settings(ui, editor, shown.of, effect, rate),
             None => {
-                ui.label(
-                    "Эффектов на дорожке нет. Нажмите «Добавить эффект»: эквалайзер уберёт гул и звон, \
-                     шумоподавление вычтет ровный шум, гейт закроет паузы, компрессор выровняет \
-                     громкость, де-эссер смягчит свистящие, лимитер не пустит пики выше потолка, \
-                     ревербератор добавит отзвук.",
-                );
+                ui.label(shown.empty_text());
             }
         }
     }
@@ -1113,21 +1167,24 @@ impl EffectsWindow {
 
     // ---------------------------------------------------------------- цепочка
 
-    fn chain(&mut self, ui: &mut Ui, editor: &mut Editor, track: &Track) {
-        ui.label(RichText::new("Звук идёт по цепочке сверху вниз").color(theme::text_dim()));
+    fn chain(&mut self, ui: &mut Ui, editor: &mut Editor, shown: Shown) {
+        let Shown { of, fx } = shown;
+        ui.label(
+            RichText::new(format!("{} идёт по цепочке сверху вниз", shown.sound())).color(theme::text_dim()),
+        );
         ui.add_space(2.0);
-        let count = track.fx.len();
-        for (place, effect) in track.fx.iter().enumerate() {
+        let count = fx.len();
+        for (place, effect) in fx.iter().enumerate() {
             ui.horizontal(|ui| {
-                enabled_box(ui, editor, track.id, effect, place);
+                enabled_box(ui, editor, of, effect, place);
                 // кнопки справа, а имя занимает то, что осталось, и обрезается многоточием. Высота
                 // строки задана: иначе раскладка справа налево заняла бы всю высоту окна
                 let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
                 ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    remove_button(ui, editor, track.id, effect, place);
-                    down_button(ui, editor, track.id, effect, place, count);
-                    up_button(ui, editor, track.id, effect, place);
+                    remove_button(ui, editor, of, effect, place);
+                    down_button(ui, editor, of, effect, place, count);
+                    up_button(ui, editor, of, effect, place);
                     ui.add_space(4.0);
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         effect_name(ui, editor, effect, place);
@@ -1136,22 +1193,25 @@ impl EffectsWindow {
             });
         }
         ui.add_space(4.0);
-        add_menu(ui, editor, track.id);
+        add_menu(ui, editor, of);
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Потом звук идёт через громкость и панораму дорожки").color(theme::text_faint()),
-        );
+        ui.label(RichText::new(format!("Потом звук идёт через {}", shown.next())).color(theme::text_faint()));
     }
 
     /// Цепочка над настройками, для маленького экрана: эффекты по три в строке, слева направо, а
     /// кнопки «выше», «ниже» и «убрать» — у выбранного, в последней строке.
-    fn chain_strip(&mut self, ui: &mut Ui, editor: &mut Editor, track: &Track) {
+    fn chain_strip(&mut self, ui: &mut Ui, editor: &mut Editor, shown: Shown) {
+        let Shown { of, fx } = shown;
         ui.label(
-            RichText::new("Звук идёт по цепочке слева направо, потом через громкость и панораму дорожки")
-                .color(theme::text_dim()),
+            RichText::new(format!(
+                "{} идёт по цепочке слева направо, потом через {}",
+                shown.sound(),
+                shown.next()
+            ))
+            .color(theme::text_dim()),
         );
         ui.add_space(2.0);
-        let count = track.fx.len();
+        let count = fx.len();
         let spacing = ui.spacing().item_spacing.x;
         let cell = vec2(
             (SETTINGS_WIDTH - spacing * (STRIP_COLUMNS - 1) as f32) / STRIP_COLUMNS as f32,
@@ -1159,19 +1219,18 @@ impl EffectsWindow {
         );
         for first in (0..count).step_by(STRIP_COLUMNS) {
             ui.horizontal(|ui| {
-                for (place, effect) in track.fx.iter().enumerate().skip(first).take(STRIP_COLUMNS) {
+                for (place, effect) in fx.iter().enumerate().skip(first).take(STRIP_COLUMNS) {
                     ui.allocate_ui_with_layout(cell, Layout::left_to_right(Align::Center), |ui| {
                         ui.set_width(cell.x);
-                        enabled_box(ui, editor, track.id, effect, place);
+                        enabled_box(ui, editor, of, effect, place);
                         effect_name(ui, editor, effect, place);
                     });
                 }
             });
         }
         ui.horizontal(|ui| {
-            add_menu(ui, editor, track.id);
-            let chosen = track
-                .fx
+            add_menu(ui, editor, of);
+            let chosen = fx
                 .iter()
                 .enumerate()
                 .find(|(_, effect)| editor.chosen_effect() == Some(effect.id));
@@ -1179,16 +1238,16 @@ impl EffectsWindow {
                 ui.add_space(12.0);
                 ui.label(RichText::new(format!("{}:", effect.title())).color(theme::text_dim()));
                 ui.spacing_mut().item_spacing.x = 2.0;
-                up_button(ui, editor, track.id, effect, place);
-                down_button(ui, editor, track.id, effect, place, count);
-                remove_button(ui, editor, track.id, effect, place);
+                up_button(ui, editor, of, effect, place);
+                down_button(ui, editor, of, effect, place, count);
+                remove_button(ui, editor, of, effect, place);
             }
         });
     }
 
     // ---------------------------------------------------------------- настройки
 
-    fn settings(&mut self, ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, rate: u32) {
+    fn settings(&mut self, ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, rate: u32) {
         ui.horizontal(|ui| {
             ui.heading(effect.title())
                 .on_hover_text(effect.kind.kind().english());
@@ -1201,13 +1260,13 @@ impl EffectsWindow {
         // у полей каждого эффекта свои имена: жест над полем одного эффекта не переходит на такое же
         // поле другого, когда в окне выбрали другой
         ui.push_id(effect.id, |ui| match &effect.kind {
-            EffectKind::Equalizer(eq) => self.equalizer(ui, editor, track, effect, eq, rate),
-            EffectKind::Denoise(denoise) => self.denoise(ui, editor, track, effect, denoise),
-            EffectKind::Gate(gate) => self.gate(ui, editor, track, effect, *gate),
-            EffectKind::Compressor(compressor) => self.compressor(ui, editor, track, effect, *compressor),
-            EffectKind::DeEsser(deesser) => self.deesser(ui, editor, track, effect, *deesser, rate),
-            EffectKind::Limiter(limiter) => self.limiter(ui, editor, track, effect, *limiter),
-            EffectKind::Reverb(reverb) => self.reverb(ui, editor, track, effect, *reverb),
+            EffectKind::Equalizer(eq) => self.equalizer(ui, editor, chain, effect, eq, rate),
+            EffectKind::Denoise(denoise) => self.denoise(ui, editor, chain, effect, denoise),
+            EffectKind::Gate(gate) => self.gate(ui, editor, chain, effect, *gate),
+            EffectKind::Compressor(compressor) => self.compressor(ui, editor, chain, effect, *compressor),
+            EffectKind::DeEsser(deesser) => self.deesser(ui, editor, chain, effect, *deesser, rate),
+            EffectKind::Limiter(limiter) => self.limiter(ui, editor, chain, effect, *limiter),
+            EffectKind::Reverb(reverb) => self.reverb(ui, editor, chain, effect, *reverb),
         });
     }
 
@@ -1217,14 +1276,14 @@ impl EffectsWindow {
         &mut self,
         ui: &mut Ui,
         editor: &mut Editor,
-        track: TrackId,
+        chain: ChainOf,
         effect: &Effect,
         eq: &Equalizer,
         rate: u32,
     ) {
         let id = effect.id;
         let set = |bands: Vec<Band>| Action::SetEqualizer {
-            track,
+            chain,
             effect: id,
             bands,
         };
@@ -1556,7 +1615,7 @@ impl EffectsWindow {
         &mut self,
         ui: &mut Ui,
         editor: &mut Editor,
-        track: TrackId,
+        chain: ChainOf,
         effect: &Effect,
         denoise: &Denoise,
     ) {
@@ -1594,26 +1653,26 @@ impl EffectsWindow {
                  шум (Capture noise print)",
             );
             if take.clicked() {
-                editor.learn_noise_from_selection(track, id);
+                editor.learn_noise_from_selection(chain, id);
             }
             let learning = editor.noise_learning();
-            let mut on = learning.is_some_and(|(t, e, _)| t == track && e == id);
+            let mut on = learning.is_some_and(|(of, e, _)| of == chain && e == id);
             let check = ui.checkbox(&mut on, "Запоминать шум").on_hover_text(
                 "Пока галочка стоит, всё, что звучит, идёт в отпечаток шума (build noise profile). \
                  Поставьте курсор в паузу, включите, пустите звук на секунду-две, остановите и снимите \
                  галочку",
             );
             if check.changed() {
-                editor.set_noise_learning(track, id, on);
+                editor.set_noise_learning(chain, id, on);
             }
-            if let Some((_, _, heard)) = learning.filter(|(t, e, _)| *t == track && *e == id) {
+            if let Some((_, _, heard)) = learning.filter(|(of, e, _)| *of == chain && *e == id) {
                 ui.label(RichText::new(format!("{} с", seconds_text(heard))).color(theme::error()));
             }
             let reset = ui
                 .add_enabled(denoise.profile.is_some(), Button::new("Сбросить"))
                 .on_hover_text("Забыть отпечаток шума (Reset): звук снова пойдёт как есть");
             if reset.clicked() {
-                editor.reset_noise_profile(track, id);
+                editor.reset_noise_profile(chain, id);
             }
         });
         if denoise.profile.is_none() {
@@ -1636,7 +1695,7 @@ impl EffectsWindow {
                 _ => threshold_db = value,
             }
             Action::SetDenoise {
-                track,
+                chain,
                 effect: id,
                 reduction_db,
                 threshold_db,
@@ -1658,7 +1717,7 @@ impl EffectsWindow {
 
     // ---------------------------------------------------------------- гейт
 
-    fn gate(&mut self, ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, gate: Gate) {
+    fn gate(&mut self, ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, gate: Gate) {
         let id = effect.id;
         let on = effect.enabled;
         let set = |row: usize, value: f32| {
@@ -1671,7 +1730,7 @@ impl EffectsWindow {
                 _ => next.release_ms = value,
             }
             Action::SetGate {
-                track,
+                chain,
                 effect: id,
                 gate: next,
             }
@@ -1749,7 +1808,7 @@ impl EffectsWindow {
         &mut self,
         ui: &mut Ui,
         editor: &mut Editor,
-        track: TrackId,
+        chain: ChainOf,
         effect: &Effect,
         compressor: Compressor,
     ) {
@@ -1766,7 +1825,7 @@ impl EffectsWindow {
                 _ => next.makeup_db = value,
             }
             Action::SetCompressor {
-                track,
+                chain,
                 effect: id,
                 compressor: next,
             }
@@ -1834,7 +1893,7 @@ impl EffectsWindow {
         &mut self,
         ui: &mut Ui,
         editor: &mut Editor,
-        track: TrackId,
+        chain: ChainOf,
         effect: &Effect,
         deesser: DeEsser,
         rate: u32,
@@ -1849,7 +1908,7 @@ impl EffectsWindow {
                 _ => next.range_db = value,
             }
             Action::SetDeEsser {
-                track,
+                chain,
                 effect: id,
                 deesser: next,
             }
@@ -1884,7 +1943,7 @@ impl EffectsWindow {
                         ((-plot.db(pos.y) as f32 * 2.0).round() / 2.0).clamp(0.0, DEESSER_RANGE_MAX_DB);
                     if moved != deesser {
                         changed = Some(Action::SetDeEsser {
-                            track,
+                            chain,
                             effect: id,
                             deesser: moved,
                         });
@@ -1964,7 +2023,7 @@ impl EffectsWindow {
         &mut self,
         ui: &mut Ui,
         editor: &mut Editor,
-        track: TrackId,
+        chain: ChainOf,
         effect: &Effect,
         limiter: Limiter,
     ) {
@@ -1978,7 +2037,7 @@ impl EffectsWindow {
                 _ => next.release_ms = value,
             }
             Action::SetLimiter {
-                track,
+                chain,
                 effect: id,
                 limiter: next,
             }
@@ -2023,6 +2082,20 @@ impl EffectsWindow {
             );
             ui.vertical(|ui| {
                 self.dial_row(ui, editor, &dials, &values, 0, on, 2.0, &set);
+                // громкость мастера стоит после его эффектов: прибавка поднимает и прижатые пики
+                let after = editor.shown().master.gain_db;
+                if chain == ChainOf::Master && on && after > 0.0 {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Громкость мастера стоит после лимитера, и сейчас она {}: пики в готовом файле \
+                             будут выше потолка. Чтобы потолок держался, верните её на 0 дБ.",
+                            decibels(f64::from(after))
+                        ))
+                        .color(theme::warning())
+                        .size(12.5),
+                    );
+                }
                 note(
                     ui,
                     "Лимитер ставят последним в цепочке. Усилением звук подводят к потолку: сжатие до \
@@ -2039,7 +2112,7 @@ impl EffectsWindow {
 
     // ---------------------------------------------------------------- ревербератор
 
-    fn reverb(&mut self, ui: &mut Ui, editor: &mut Editor, track: TrackId, effect: &Effect, reverb: Reverb) {
+    fn reverb(&mut self, ui: &mut Ui, editor: &mut Editor, chain: ChainOf, effect: &Effect, reverb: Reverb) {
         let id = effect.id;
         let on = effect.enabled;
         let set = |row: usize, value: f32| {
@@ -2052,7 +2125,7 @@ impl EffectsWindow {
                 _ => next.mix = value,
             }
             Action::SetReverb {
-                track,
+                chain,
                 effect: id,
                 reverb: next,
             }
@@ -2069,7 +2142,7 @@ impl EffectsWindow {
                 if response.clicked() && !chosen {
                     // у вида свои обычные настройки; доля отзвука остаётся
                     editor.apply(Action::SetReverb {
-                        track,
+                        chain,
                         effect: id,
                         reverb: reverb.of_kind(kind),
                     });

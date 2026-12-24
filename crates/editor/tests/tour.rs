@@ -622,7 +622,12 @@ fn every_place_of_the_window_is_marked_where_it_is_drawn() {
         ),
         (
             Anchor::Master,
-            vec![Anchor::MasterMute, Anchor::MasterVolume, Anchor::MasterMeter],
+            vec![
+                Anchor::MasterMute,
+                Anchor::MasterFx,
+                Anchor::MasterVolume,
+                Anchor::MasterMeter,
+            ],
         ),
         (
             Anchor::Toolbar,

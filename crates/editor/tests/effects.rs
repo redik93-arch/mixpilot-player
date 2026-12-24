@@ -83,7 +83,7 @@ fn the_effects_window_shows_one_track_and_its_chosen_effect() {
     let (mut editor, _card, track) = noisy_editor("fx-chain");
     editor.unselect_track();
     editor.open_effects(track);
-    assert_eq!(editor.effects_track(), Some(track));
+    assert_eq!(editor.effects_of(), Some(track.into()));
     assert_eq!(editor.selected_track(), Some(track), "дорожка окна выбрана");
     assert_eq!(editor.chosen_effect(), None, "эффектов пока нет");
 
@@ -128,25 +128,25 @@ fn the_effects_window_shows_one_track_and_its_chosen_effect() {
     // окно другой дорожки: в нём свои эффекты, а чужой эффект в нём не выбрать
     let second = editor.add_track(true).unwrap();
     editor.open_effects(second);
-    assert_eq!(editor.effects_track(), Some(second));
+    assert_eq!(editor.effects_of(), Some(second.into()));
     assert_eq!(editor.chosen_effect(), None);
     editor.choose_effect(gate);
     assert_eq!(editor.chosen_effect(), None);
     // дорожки не стало — окна тоже
     assert!(editor.remove_track(second));
-    assert_eq!(editor.effects_track(), None);
+    assert_eq!(editor.effects_of(), None);
 
     // клавиша F: окно выбранной дорожки, вторым нажатием закрыть
     editor.select_track(track);
     editor.toggle_chosen_effects();
-    assert_eq!(editor.effects_track(), Some(track));
+    assert_eq!(editor.effects_of(), Some(track.into()));
     assert_eq!(editor.chosen_effect(), Some(gate), "выбран первый эффект цепочки");
     editor.toggle_chosen_effects();
-    assert_eq!(editor.effects_track(), None);
+    assert_eq!(editor.effects_of(), None);
     editor.unselect_track();
     editor.clear_selection();
     editor.toggle_chosen_effects();
-    assert_eq!(editor.effects_track(), None);
+    assert_eq!(editor.effects_of(), None);
     assert_eq!(
         notice(&editor),
         "Сначала выберите дорожку: щёлкните по её панели слева"
@@ -155,7 +155,7 @@ fn the_effects_window_shows_one_track_and_its_chosen_effect() {
     // другой проект — окно прежнего закрыто
     editor.open_effects(track);
     editor.new_project();
-    assert_eq!(editor.effects_track(), None);
+    assert_eq!(editor.effects_of(), None);
     assert_eq!(editor.chosen_effect(), None);
 }
 
@@ -213,19 +213,19 @@ fn the_noise_is_learnt_while_the_sound_plays() {
     let denoise = editor.add_effect(track, EffectType::Denoise).unwrap();
     editor.set_noise_learning(track, denoise, true);
     assert!(notice(&editor).contains("пустите звук"), "{}", notice(&editor));
-    assert_eq!(editor.noise_learning(), Some((track, denoise, Time::ZERO)));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, Time::ZERO)));
     // пока звук стоит, ничего не запоминается
     editor.tick();
-    assert_eq!(editor.noise_learning(), Some((track, denoise, Time::ZERO)));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, Time::ZERO)));
 
     editor.set_cursor(secs(0.1));
     editor.toggle_play();
     listen(&mut editor, &mut card, 0.3);
-    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.3))));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, secs(0.3))));
     // перескок: шаг до нового места не звучал, а дальше звучит
     editor.set_cursor(secs(0.6));
     listen(&mut editor, &mut card, 0.2);
-    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.5))));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, secs(0.5))));
     editor.toggle_play();
     editor.tick();
 
@@ -302,7 +302,7 @@ fn the_chosen_effect_and_the_f_key_follow_what_is_there() {
     let item = editor.project().tracks[0].items[0].id;
     editor.click_item(item, false);
     editor.toggle_chosen_effects();
-    assert_eq!(editor.effects_track(), Some(track));
+    assert_eq!(editor.effects_of(), Some(track.into()));
 }
 
 #[test]
@@ -317,15 +317,15 @@ fn only_what_was_heard_goes_into_the_print() {
     listen(&mut editor, &mut card, 0.3);
     // галочку сняли у другого шумоподавления: это запоминание идёт дальше
     editor.set_noise_learning(track, other, false);
-    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.3))));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, secs(0.3))));
 
     // экран замер дольше секунды: такой шаг не отличить от перескока, в отпечаток он не идёт
     let stall = RATE as usize * 3 / 2;
     assert_eq!(card.play(editor.player(), stall), stall);
     editor.tick();
-    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.3))));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, secs(0.3))));
     listen(&mut editor, &mut card, 0.2);
-    assert_eq!(editor.noise_learning(), Some((track, denoise, secs(0.5))));
+    assert_eq!(editor.noise_learning(), Some((track.into(), denoise, secs(0.5))));
 
     // звук после последнего кадра тоже прозвучал, а окно другой дорожки кончает запоминание
     let tail = RATE as usize / 5;
@@ -383,7 +383,7 @@ fn the_fx_button_opens_the_window_where_effects_are_added_and_set() {
     let track = track_of(&harness);
     assert_eq!(fx_button(&harness), ("эффектов нет".into(), Some(Toggled::False)));
     click(&mut harness, "Эффекты дорожки 1");
-    assert_eq!(harness.state().editor.effects_track(), Some(track));
+    assert_eq!(harness.state().editor.effects_of(), Some(track.into()));
     assert_eq!(
         fx_button(&harness).1,
         Some(Toggled::True),
@@ -433,10 +433,10 @@ fn the_fx_button_opens_the_window_where_effects_are_added_and_set() {
 
     // клавиша F закрывает окно выбранной дорожки
     key(&mut harness, Modifiers::NONE, Key::F);
-    assert_eq!(harness.state().editor.effects_track(), None);
+    assert_eq!(harness.state().editor.effects_of(), None);
     assert!(harness.query_by_label("График эквалайзера").is_none());
     key(&mut harness, Modifiers::NONE, Key::F);
-    assert_eq!(harness.state().editor.effects_track(), Some(track));
+    assert_eq!(harness.state().editor.effects_of(), Some(track.into()));
 }
 
 /// Где на графике стоит частота `hz`: шкала логарифмическая, от 20 Гц до 20 кГц; у краёв экрана
@@ -464,7 +464,7 @@ fn a_band_is_dragged_by_its_handle_on_the_graph() {
     let mut peak = Band::new(BandKind::Peak, 1000.0);
     peak.gain_db = 6.0;
     editor.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![peak],
     });
@@ -547,7 +547,7 @@ fn the_noise_print_and_the_gate_are_set_in_the_window() {
     click(&mut harness, "Запоминать шум");
     assert_eq!(
         harness.state().editor.noise_learning(),
-        Some((track, denoise, Time::ZERO))
+        Some((track.into(), denoise, Time::ZERO))
     );
     click(&mut harness, "Запоминать шум");
     assert_eq!(harness.state().editor.noise_learning(), None);
@@ -615,7 +615,7 @@ fn the_band_table_and_the_chain_buttons_do_what_they_say() {
         ..Band::new(BandKind::Peak, 4000.0)
     };
     editor.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![cut, off],
     });
@@ -653,7 +653,7 @@ fn the_band_table_and_the_chain_buttons_do_what_they_say() {
     // больше 16 полос не бывает: кнопка «Добавить полосу» погашена
     let editor = &mut harness.state_mut().editor;
     editor.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![Band::new(BandKind::Peak, 500.0); 16],
     });
@@ -679,7 +679,7 @@ fn the_band_table_and_the_chain_buttons_do_what_they_say() {
 
     // кнопка FX закрывает открытое окно
     click(&mut harness, "Эффекты дорожки 1");
-    assert_eq!(harness.state().editor.effects_track(), None);
+    assert_eq!(harness.state().editor.effects_of(), None);
 }
 
 #[test]
@@ -697,7 +697,7 @@ fn handles_are_taken_where_they_are_seen_and_only_there() {
     };
     let filter = Band::new(BandKind::HighPass, 1000.0);
     editor.apply(Action::SetEqualizer {
-        track,
+        chain: track.into(),
         effect: eq,
         bands: vec![filter, cut],
     });
@@ -756,7 +756,7 @@ fn the_noise_buttons_belong_to_their_own_denoiser() {
     click(&mut harness, "Запоминать шум");
     assert_eq!(
         harness.state().editor.noise_learning(),
-        Some((track, first, Time::ZERO))
+        Some((track.into(), first, Time::ZERO))
     );
     // у второго шумоподавления галочка своя: она не стоит
     harness.state_mut().editor.choose_effect(second);

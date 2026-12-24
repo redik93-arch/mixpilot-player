@@ -5,8 +5,8 @@ mod common;
 
 use common::{changed, cut, parse, secs, teacher_project, Class, Desk};
 use mixpilot_editor_core::{
-    Action, Band, BandKind, Channels, EffectKind, EffectType, EnvPoint, Equalizer, Fade, FadeShape, ItemId,
-    Project,
+    Action, Band, BandKind, ChainOf, Channels, EffectKind, EffectType, EnvPoint, Equalizer, Fade, FadeShape,
+    ItemId, Project,
 };
 use mixpilot_editor_lesson::ghost::{describe, ghost, GhostEnvelope, GhostItem, GhostMarker};
 use mixpilot_editor_lesson::session::{failed_checks, Hint, Regime};
@@ -472,6 +472,37 @@ fn the_solution_is_told_in_words_and_numbers() {
     );
     master.apply(Action::SetMasterGain { gain_db: 0.0 });
     assert_eq!(describe(master.project()), ["Мастер заглушён."]);
+    // эффекты мастера — перед громкостью: так через мастер идёт звук
+    let mut add = |kind: EffectType| {
+        master
+            .apply(Action::AddEffect {
+                chain: ChainOf::Master,
+                effect: kind.fresh(),
+                index: None,
+            })
+            .effect
+            .unwrap()
+    };
+    let compressor = add(EffectType::Compressor);
+    add(EffectType::Limiter);
+    master.apply(Action::SetEffectEnabled {
+        chain: ChainOf::Master,
+        effect: compressor,
+        enabled: false,
+    });
+    let told = describe(master.project());
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(
+        told[0].starts_with("Мастер. Эффект 1, Компрессор (в обходе): "),
+        "{}",
+        told[0]
+    );
+    assert!(
+        told[1].starts_with("Мастер. Эффект 2, Лимитер: потолок "),
+        "{}",
+        told[1]
+    );
+    assert_eq!(told[2], "Мастер заглушён.");
     let mut with_items = teacher.project().clone();
     with_items.master.gain_db = -1.5;
     assert_eq!(
@@ -497,25 +528,25 @@ fn the_teachers_effects_are_told_in_chain_order() {
         ],
     });
     teacher.apply(Action::AddEffect {
-        track,
+        chain: track.into(),
         effect: eq,
         index: None,
     });
     let gate = teacher
         .apply(Action::AddEffect {
-            track,
+            chain: track.into(),
             effect: EffectType::Gate.fresh(),
             index: None,
         })
         .effect
         .unwrap();
     teacher.apply(Action::SetEffectEnabled {
-        track,
+        chain: track.into(),
         effect: gate,
         enabled: false,
     });
     teacher.apply(Action::AddEffect {
-        track,
+        chain: track.into(),
         effect: EffectType::Denoise.fresh(),
         index: Some(1),
     });
@@ -536,7 +567,7 @@ fn the_teachers_effects_are_told_in_chain_order() {
     });
     let empty = teacher.track(1);
     teacher.apply(Action::AddEffect {
-        track: empty,
+        chain: empty.into(),
         effect: EffectType::Equalizer.fresh(),
         index: None,
     });

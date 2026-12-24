@@ -1,8 +1,9 @@
-//! Эффекты дорожки в звуке: эквалайзер, шумоподавление и гейт здесь, компрессор, де-эссер и
-//! лимитер — в `dynamics`, ревербератор — в `reverb`; здесь же цепочка, которая их связывает.
+//! Эффекты дорожек и мастера в звуке: эквалайзер, шумоподавление и гейт здесь, компрессор,
+//! де-эссер и лимитер — в `dynamics`, ревербератор — в `reverb`; здесь же цепочка, которая их
+//! связывает.
 //!
 //! Эффект помнит звук между блоками (фильтры, огибающая гейта, окна спектра, отзвук), поэтому
-//! цепочка дорожки живёт в сведении от блока к блоку. Если следующий блок начинается не там, где
+//! цепочка живёт в сведении от блока к блоку. Если следующий блок начинается не там, где
 //! кончился прежний (пуск с другого места, перемотка, повтор), цепочка начинается заново и
 //! сначала прогоняет через себя звук перед этим местом: полсекунды, а с ревербератором ещё и
 //! его хвост (не больше шести секунд). Так звук с любого места такой же, как при непрерывном
@@ -18,8 +19,8 @@ use crate::fft::{fft, inverse_fft};
 use crate::mix::{Mixer, SourceBank};
 use crate::reverb::ReverbStage;
 use mixpilot_editor_core::{
-    Band, BandKind, Denoise, Effect, EffectId, EffectKind, Equalizer, Gate, NoiseProfile, Project, Time,
-    TrackId, TICKS_PER_SECOND,
+    Band, BandKind, ChainOf, Denoise, Effect, EffectId, EffectKind, Equalizer, Gate, NoiseProfile, Project,
+    Time, TICKS_PER_SECOND,
 };
 use std::f64::consts::{LN_2, PI};
 
@@ -613,26 +614,26 @@ pub fn noise_profile(stereo: &[f32], rate: u32) -> Option<Vec<f32>> {
 /// Больше этого звука в отпечаток не берётся: дольше считать незачем.
 pub const LEARN_MAX: Time = Time(30 * TICKS_PER_SECOND);
 
-/// Снять отпечаток шума для шумоподавления `effect` дорожки `track` по отрезкам ленты `ranges`.
-/// Отпечаток снимается с того звука, который приходит на вход этого шумоподавления: записи
-/// дорожки через включённые эффекты выше него, до громкости и панорамы, на частоте проекта.
-/// Отрезки, которые заходят друг на друга, считаются один раз; больше 30 секунд звука не
-/// берётся.
+/// Снять отпечаток шума для шумоподавления `effect` на дорожке или на мастере по отрезкам ленты
+/// `ranges`. Отпечаток снимается с того звука, который приходит на вход этого шумоподавления
+/// (`Mixer::effect_input`), на частоте проекта. Отрезки, которые заходят друг на друга, считаются
+/// один раз; больше 30 секунд звука не берётся.
 pub fn learn_noise(
     project: &Project,
     bank: &SourceBank,
-    track: TrackId,
+    chain: impl Into<ChainOf>,
     effect: EffectId,
     ranges: &[(Time, Time)],
 ) -> Result<NoiseProfile, String> {
-    let Some(track) = project.track(track) else {
+    let chain = chain.into();
+    if project.chain(chain).is_none() {
         return Err("такой дорожки нет".into());
-    };
+    }
     if !matches!(
-        track.effect(effect).map(|e| &e.kind),
+        project.effect(chain, effect).map(|e| &e.kind),
         Some(EffectKind::Denoise(_))
     ) {
-        return Err("отпечаток шума снимает шумоподавление, а его на дорожке нет".into());
+        return Err("отпечаток шума снимает шумоподавление, а его в этой цепочке нет".into());
     }
     let rate = project.sample_rate.max(1);
     let mut spans: Vec<(Time, Time)> = ranges
@@ -666,7 +667,7 @@ pub fn learn_noise(
         whole_window |= last - first >= noise_window(rate) as i64;
         sound.clear();
         sound.resize((last - first).max(0) as usize * 2, 0.0);
-        mixer.effect_input(track, bank, effect, first, &mut sound);
+        mixer.effect_input(project, bank, chain, effect, first, &mut sound);
         learner.add(&sound);
         taken += to - from;
     }
@@ -799,7 +800,7 @@ impl Stage {
     }
 }
 
-/// Цепочка эффектов одной дорожки: включённые эффекты по порядку, с их памятью.
+/// Цепочка эффектов дорожки или мастера: включённые эффекты по порядку, с их памятью.
 #[derive(Clone)]
 pub struct Chain {
     rate: f64,

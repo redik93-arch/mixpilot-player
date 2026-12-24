@@ -9,8 +9,8 @@
 //! - `measure` — измерение записи или готового файла: пики, громкость, тишина по краям, щелчки,
 //!   гул, звон, полоса речи;
 //! - `fft` — быстрое преобразование Фурье;
-//! - `fx` — эффекты дорожки в звуке: эквалайзер, шумоподавление по отпечатку, гейт и цепочка,
-//!   которая связывает все эффекты дорожки;
+//! - `fx` — эффекты дорожек и мастера в звуке: эквалайзер, шумоподавление по отпечатку, гейт и
+//!   цепочка, которая связывает все эффекты;
 //! - `dynamics` — компрессор, де-эссер и лимитер;
 //! - `reverb` — ревербератор: комната, зал и пластина;
 //! - `playback` — воспроизведение: звук считается заранее в своём потоке, звуковая карта только
@@ -41,7 +41,10 @@ pub use fx::{
     equalizer_response, learn_noise, noise_profile, noise_window, Chain, Coefficients, NoiseLearner,
 };
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
-pub use mix::{db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_TRACKS};
+pub use mix::{
+    db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_MASTER_EFFECTS,
+    METER_TRACKS,
+};
 pub use peaks::{MinMax, Peaks};
 pub use playback::{Output, Player, PlayerState};
 pub use render::{render_to_file, RenderError, RenderReport, RenderSpec};

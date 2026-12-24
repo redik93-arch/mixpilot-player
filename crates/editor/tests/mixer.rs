@@ -14,7 +14,7 @@ use egui::{vec2, Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::editor::db_text;
 use mixpilot_editor::mixer::{fader_db, fader_share};
-use mixpilot_editor_core::{Action, JournalEvent};
+use mixpilot_editor_core::{Action, ChainOf, JournalEvent};
 use std::time::{Duration, Instant};
 
 fn open(harness: &Window) -> bool {
@@ -232,9 +232,9 @@ fn a_strip_has_the_same_buttons_and_numbers_as_the_track_panel() {
     assert!(harness.state().editor.project().tracks[1].solo);
     assert!(!harness.state().editor.project().tracks[0].solo);
     click(&mut harness, "Эффекты дорожки 2 в микшере");
-    assert_eq!(harness.state().editor.effects_track(), Some(second));
+    assert_eq!(harness.state().editor.effects_of(), Some(second.into()));
     click(&mut harness, "Эффекты дорожки 2 в микшере");
-    assert_eq!(harness.state().editor.effects_track(), None);
+    assert_eq!(harness.state().editor.effects_of(), None);
     // те же кнопки снимают заглушение и соло
     click(&mut harness, "M дорожки 1 в микшере");
     click(&mut harness, "S дорожки 2 в микшере");
@@ -305,11 +305,15 @@ fn a_strip_has_the_same_buttons_and_numbers_as_the_track_panel() {
     );
     assert_eq!(harness.state().editor.selected_track(), Some(second));
 
-    // мастер: кнопка M и громкость числом
+    // мастер: кнопки M и FX и громкость числом
     click(&mut harness, "M мастера в микшере");
     assert!(harness.state().editor.project().master.mute);
     click(&mut harness, "M мастера в микшере");
     assert!(!harness.state().editor.project().master.mute);
+    click(&mut harness, "FX мастера в микшере");
+    assert_eq!(harness.state().editor.effects_of(), Some(ChainOf::Master));
+    click(&mut harness, "FX мастера в микшере");
+    assert_eq!(harness.state().editor.effects_of(), None);
     let master = harness
         .get_by_label("Громкость мастера в микшере")
         .rect()
