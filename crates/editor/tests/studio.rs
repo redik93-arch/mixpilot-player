@@ -5,6 +5,7 @@ mod common;
 #[path = "common/studio.rs"]
 mod studio;
 
+use common::mic::Mic;
 use common::window::{click, key, type_text, CTRL};
 use common::{tone, RATE};
 use egui::accesskit::{Role, Toggled};
@@ -13,6 +14,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::lesson::Stage;
 use mixpilot_editor::probe;
 use mixpilot_editor::studio::shell::Screen;
+use mixpilot_editor_audio::{clock, InputError};
 use mixpilot_editor_lesson::ReferenceFiles;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -391,6 +393,45 @@ fn an_own_project_is_kept_in_the_recents() {
     click(harness, "Убрать «Интервью» из недавних");
     assert!(!shown(harness, "Недавние"));
     assert!(file.is_file());
+}
+
+#[test]
+fn the_journal_knows_of_recordings_but_not_what_they_are_called() {
+    let world = World::new("record");
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    let mic = Mic::new(RATE, 1);
+    let folder = world.dir.join("Музыка");
+    let editor = &mut harness.state_mut().app.editor;
+    editor.use_inputs(mic.clone(), Some(folder.clone()));
+    click(harness, "Новый проект");
+    let track = harness.state_mut().app.editor.add_track(true).unwrap();
+    harness.state_mut().app.editor.rename_track(track, "Голос Анны");
+
+    key(harness, CTRL, Key::R);
+    wait(harness, "запись идёт", |harness| {
+        harness.state().app.editor.recording()
+    });
+    mic.say(&vec![0.25; 2 * RATE as usize], clock::now());
+    key(harness, CTRL, Key::R);
+    assert!(folder.join("Голос Анны, запись 1.wav").is_file());
+    // запись, которая не началась: вход занят
+    mic.refuse(Some(InputError::Busy));
+    key(harness, CTRL, Key::R);
+    wait(harness, "ответ входа", |harness| {
+        !harness.state().app.editor.record_waits()
+    });
+
+    let journal = world.journal();
+    for line in [
+        "\"record.done\"",
+        "\"tracks\":1",
+        "\"record.failed\"",
+        "вход занят другой программой",
+    ] {
+        assert!(journal.contains(line), "{line}: {journal}");
+    }
+    assert!(!journal.contains("Анны"), "{journal}");
 }
 
 #[test]

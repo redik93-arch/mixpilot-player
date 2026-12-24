@@ -704,6 +704,8 @@ impl Editor {
             };
         }
         if !quiet {
+            // журнал узнаёт причину, а как называется вход, знает только человек
+            self.tell(Happened::RecordFailed(why.to_string()));
             let text = self.input_trouble(&why);
             self.error(text);
         }
@@ -942,7 +944,7 @@ impl Editor {
         }
         if let Err(why) = self.start_take() {
             self.release_hired();
-            self.error(format!("Запись не началась. {why}"));
+            self.record_failed(format!("Запись не началась. {why}"));
         }
     }
 

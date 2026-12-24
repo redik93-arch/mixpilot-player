@@ -550,6 +550,12 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
         text.starts_with("Вход отключился. Записано на дорожку «Вокал»"),
         "{text}"
     );
+    let done = Happened::Recorded {
+        seconds: 0.3,
+        tracks: 1,
+    };
+    let broken = Happened::RecordFailed("Вход отключился".into());
+    assert_eq!(editor.take_happened(), [done, broken]);
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     // пока входа нет, программа пробует снова и больше об этом не говорит
     editor.notify(NoticeKind::Info, "");
@@ -559,6 +565,7 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     });
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     assert_eq!(said(&editor), (NoticeKind::Info, String::new()));
+    assert_eq!(editor.take_happened(), []);
     mic.refuse(None);
     wait(&mut editor, "вход вернулся", opened);
     assert_eq!(said(&editor).1, "Вход «Микрофон ноутбука» снова работает");
@@ -575,6 +582,10 @@ fn an_input_that_does_not_open_says_why_and_creates_nothing() {
     assert_eq!(
         said(&editor),
         (NoticeKind::Error, "Вход занят другой программой".into())
+    );
+    assert_eq!(
+        editor.take_happened(),
+        [Happened::RecordFailed("вход занят другой программой".into())]
     );
     assert!(!editor.recording() && editor.project().tracks.is_empty());
     assert_eq!(editor.input_state(), InputState::Closed);
@@ -756,7 +767,8 @@ fn a_recording_shorter_than_a_blink_leaves_nothing() {
             "Запись слишком короткая: на дорожку ничего не легло".into()
         )
     );
-    assert!(empty(&dir));
+    // Windows убирает файл, когда его допишет диск
+    wait(&mut editor, "файла не осталось", |_| empty(&dir));
     assert_eq!(editor.session().serial(), steps);
     assert_eq!(editor.cursor(), Time::ZERO);
 }
