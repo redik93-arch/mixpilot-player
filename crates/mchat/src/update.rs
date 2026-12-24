@@ -7,6 +7,9 @@
 //! закрыт самим человеком. Установщик ставит новую версию тихо и открывает программу снова.
 //!
 //! Права администратора не нужны: программа стоит в папке пользователя.
+//!
+//! На Mac вместо установщика образ `.dmg` с готовой программой. Ставит её короткий скрипт
+//! (`update_mac.sh`): ждёт, пока программа закроется, и заменяет её папку `.app` новой.
 
 use crate::journal::Journal;
 use crate::log::Log;
@@ -29,8 +32,13 @@ pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const STALL: Duration = Duration::from_secs(60);
 /// `latest.json` с разделом «что нового» — единицы килобайт.
 const LATEST_MAX: usize = 256 * 1024;
-/// Файл установщика: `MixPilot-Studio-Setup-0.2.0.exe`.
-const SETUP_NAME: &str = "MixPilot-Studio-Setup-";
+/// Файл установщика: `MixPilot-Studio-Setup-0.2.0.exe`, у Mac — образ `MixPilot-Studio-0.2.0.dmg`.
+const SETUP_NAME: &str = if cfg!(target_os = "macos") {
+    "MixPilot-Studio-"
+} else {
+    "MixPilot-Studio-Setup-"
+};
+const SETUP_KIND: &str = if cfg!(target_os = "macos") { "dmg" } else { "exe" };
 /// Лог последней установки: его прикладывает «Сообщить о проблеме».
 pub const INSTALL_LOG: &str = "install.log";
 /// Отметка о начатой установке: по ней следующий запуск узнаёт, чем она кончилась.
@@ -266,9 +274,15 @@ impl Updater {
 
     /// Проверить, есть ли новая версия. `by_hand` — попросил человек: тогда без паузы.
     pub async fn check(&self, by_hand: bool) {
-        let Some(address) = self.address.clone() else {
-            return;
-        };
+        if let Some(address) = self.start_check(by_hand) {
+            self.finish_check(&address).await;
+        }
+    }
+
+    /// Начать проверку: экран показывает её с этой минуты, а сайт спросит [`Updater::finish_check`] по
+    /// адресу, который отсюда вернулся. `None` — проверять незачем или проверка уже идёт.
+    pub fn start_check(&self, by_hand: bool) -> Option<reqwest::Url> {
+        let address = self.address.clone()?;
         {
             let mut state = lock(&self.state);
             let view = &mut state.view;
@@ -276,13 +290,18 @@ impl Updater {
                 .checked_at
                 .is_some_and(|at| (0..CHECK_PAUSE_MS).contains(&(files::now_ms() - at)));
             if view.phase != Phase::Idle || (fresh && !by_hand) {
-                return;
+                return None;
             }
             view.phase = Phase::Checking;
             view.check_error.clear();
         }
         (self.wake)();
-        let found = self.ask(&address).await;
+        Some(address)
+    }
+
+    /// Спросить сайт о новой версии и показать, что он ответил.
+    pub async fn finish_check(&self, address: &reqwest::Url) {
+        let found = self.ask(address).await;
         self.set(|state| {
             state.view.phase = Phase::Idle;
             state.view.checked_at = Some(files::now_ms());
@@ -403,7 +422,9 @@ impl Updater {
 
     async fn fetch(&self, latest: &Latest) -> Result<PathBuf, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| format!("не создаётся папка обновления: {e}"))?;
-        let setup = self.dir.join(format!("{SETUP_NAME}{}.exe", latest.version));
+        let setup = self
+            .dir
+            .join(format!("{SETUP_NAME}{}.{SETUP_KIND}", latest.version));
         let partial = self.dir.join(format!("{SETUP_NAME}{}.part", latest.version));
         let sum = |file: PathBuf| async move {
             tokio::task::spawn_blocking(move || files::sha256(&file))
@@ -520,13 +541,83 @@ pub fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-/// Запустить установщик: он сделан для Windows.
-#[cfg(not(windows))]
+/// Поставить новую версию на Mac с образа `setup`. Работает скрипт, а программа сразу закрывается;
+/// что он делал, видно в `log`.
+#[cfg(target_os = "macos")]
+pub fn launch(setup: &Path, log: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let app = mac::bundle(&exe).map_err(std::io::Error::other)?;
+    mac::swap(setup, app, std::process::id(), log)?
+        .spawn()
+        .map(|_| ())
+}
+
+/// Запустить установщик: на этой системе его нет.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn launch(_setup: &Path, _log: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "обновление ставится только на Windows",
+        "обновление ставится только на Windows и macOS",
     ))
+}
+
+/// Замена программы на Mac. Собирается и на Linux: там это проверяют тесты.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod mac {
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const SWAP: &str = include_str!("update_mac.sh");
+
+    /// Папка `.app`, в которой лежит программа `exe`, если её можно заменить.
+    pub(super) fn bundle(exe: &Path) -> Result<&Path, String> {
+        let app = exe
+            .ancestors()
+            .nth(3)
+            .filter(|dir| dir.extension().is_some_and(|kind| kind == "app"))
+            .ok_or("программа запущена не из папки .app")?;
+        // Программу, которую из «Загрузок» никуда не перенесли, macOS открывает из временной копии
+        if app
+            .components()
+            .any(|part| part.as_os_str() == "AppTranslocation")
+        {
+            return Err(
+                "программа открыта не из папки «Программы». Перетащите её туда и откройте оттуда".into(),
+            );
+        }
+        let place = app.parent().unwrap_or(app);
+        let probe = PathBuf::from(place).join(format!(".mixpilot-{}", std::process::id()));
+        std::fs::write(&probe, "").map_err(|_| {
+            format!(
+                "в папку {} нельзя записать. Скачайте образ со страницы загрузки и перетащите программу в \
+                 «Программы»",
+                place.display()
+            )
+        })?;
+        let _ = std::fs::remove_file(&probe);
+        Ok(app)
+    }
+
+    /// Скрипт, который заменит `app` программой с образа `image`, когда кончится процесс `pid`.
+    pub(super) fn swap(image: &Path, app: &Path, pid: u32, log: &Path) -> std::io::Result<Command> {
+        let log = std::fs::File::create(log)?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", SWAP, "mixpilot-update"])
+            .arg(pid.to_string())
+            .arg(image)
+            .arg(app)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            // своя группа: когда программа закрывается, система убирает всю её группу
+            .process_group(0);
+        Ok(command)
+    }
 }
 
 #[cfg(test)]
@@ -589,5 +680,127 @@ mod tests {
         );
         assert!(setup_line(Path::new("C:\\Папка с пробелом\\install.log"))
             .ends_with("/LOG=\"C:\\Папка с пробелом\\install.log\""));
+    }
+
+    /// Папка с программой `Studio.app` и подставные команды системы: образ — просто папка, а «открыть
+    /// программу» и «убрать образ» — строки в файле `opened`.
+    #[cfg(unix)]
+    fn mac(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mixpilot-update-mac-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (place, version) in [("Программы", "0.2.0"), ("образ", "0.3.0")] {
+            let program = dir.join(place).join("Studio.app/Contents/MacOS");
+            std::fs::create_dir_all(&program).unwrap();
+            std::fs::write(program.join("Studio"), version).unwrap();
+        }
+        let tools = dir.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for (tool, script) in [
+            // hdiutil attach <образ> -mountpoint <папка> … и hdiutil detach <папка> …
+            (
+                "hdiutil",
+                "if [ \"$1\" = detach ]; then echo detach >> \"$OPENED\"; else cp -R \"$2\"/. \"$4\"/; fi",
+            ),
+            ("ditto", "cp -R \"$1\" \"$2\""),
+            // первая просьба открыть программу не проходит: macOS ещё не поняла, что прежняя закрылась
+            (
+                "open",
+                "echo \"$*\" >> \"$OPENED\"; [ -e \"$OPENED.once\" ] || { : > \"$OPENED.once\"; exit 1; }",
+            ),
+            // папка образа не настоящий диск: после «извлечения» она не пустая
+            ("rmdir", "rm -rf \"$1\""),
+        ] {
+            let tool = tools.join(tool);
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    }
+
+    /// Прогнать скрипт замены из программы со своей папкой данных `data`; `true` — он кончился удачей.
+    #[cfg(unix)]
+    fn swapped(dir: &Path, image: &str, pid: u32, data: Option<&str>) -> bool {
+        let app = dir.join("Программы/Studio.app");
+        let mut swap = mac::swap(&dir.join(image), &app, pid, &dir.join("install.log")).unwrap();
+        swap.env("PATH", format!("{}:/usr/bin:/bin", dir.join("tools").display()))
+            .env("TMPDIR", dir)
+            .env("OPENED", dir.join("opened"));
+        match data {
+            Some(data) => swap.env("MIXPILOT_STUDIO_DATA", data),
+            None => swap.env_remove("MIXPILOT_STUDIO_DATA"),
+        };
+        swap.status().unwrap().success()
+    }
+
+    #[cfg(unix)]
+    fn installed(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("Программы/Studio.app/Contents/MacOS/Studio")).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_program_is_replaced_after_it_closes() {
+        let dir = mac("swap");
+        // программа ещё открыта: скрипт ждёт её конца
+        let mut program = std::process::Command::new("sleep").arg("1").spawn().unwrap();
+        let pid = program.id();
+        let waiting = std::thread::spawn(move || program.wait().unwrap());
+        assert!(swapped(&dir, "образ", pid, None));
+        waiting.join().unwrap();
+        assert_eq!(installed(&dir), "0.3.0");
+        // своя папка данных достаётся и новой версии
+        assert!(swapped(&dir, "образ", u32::MAX >> 1, Some("/проба/мои данные")));
+        let app = dir.join("Программы/Studio.app").display().to_string();
+        let opened = std::fs::read_to_string(dir.join("opened")).unwrap();
+        // образ убирают, когда программа уже открыта: macOS, бывает, держит его секунд десять
+        assert_eq!(
+            opened.lines().collect::<Vec<_>>(),
+            [
+                app.as_str(),
+                app.as_str(),
+                "detach",
+                format!("--env MIXPILOT_STUDIO_DATA=/проба/мои данные {app}").as_str(),
+                "detach",
+            ]
+        );
+        assert_eq!(files::names(&dir.join("Программы")), ["Studio.app"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_image_leaves_the_old_program_and_opens_it() {
+        let dir = mac("broken");
+        std::fs::create_dir_all(dir.join("пусто")).unwrap();
+        for image in ["нет такого образа", "пусто"] {
+            assert!(!swapped(&dir, image, u32::MAX >> 1, None), "{image}");
+            assert_eq!(installed(&dir), "0.2.0", "{image}");
+        }
+        let opened = std::fs::read_to_string(dir.join("opened")).unwrap();
+        let app = dir.join("Программы/Studio.app").display().to_string();
+        // прежняя версия открыта снова: в первый раз со второй попытки, во второй — и образ убран
+        assert_eq!(
+            opened.lines().collect::<Vec<_>>(),
+            [app.as_str(), app.as_str(), app.as_str(), "detach"]
+        );
+        assert_eq!(files::names(&dir.join("Программы")), ["Studio.app"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mac_program_must_stand_where_it_can_be_replaced() {
+        let dir = mac("place");
+        let app = dir.join("Программы/Studio.app");
+        assert_eq!(mac::bundle(&app.join("Contents/MacOS/Studio")).unwrap(), app);
+        let refused = |exe: &str| mac::bundle(Path::new(exe)).unwrap_err();
+        assert!(refused("/work/target/release/mixpilot-editor").contains(".app"));
+        assert!(
+            refused("/private/var/folders/x/AppTranslocation/1/d/Studio.app/Contents/MacOS/Studio")
+                .contains("«Программы»")
+        );
+        assert!(refused("/нет такой папки/Studio.app/Contents/MacOS/Studio").contains("нельзя записать"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

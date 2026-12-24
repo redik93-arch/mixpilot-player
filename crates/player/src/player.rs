@@ -1095,7 +1095,7 @@ impl Player {
                 });
                 return;
             }
-            // карта по умолчанию сменилась (её выдернули или выбрали другую в Windows)
+            // карту выдернули или по умолчанию теперь выбрана другая
             if let Some((code, message)) = open.device.check() {
                 let serial = self.open_serial;
                 self.device_lost(DeviceLost {

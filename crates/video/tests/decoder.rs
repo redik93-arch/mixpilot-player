@@ -1,17 +1,19 @@
-//! Media Foundation расшифровывает пробное видео `tests/data/probe.mp4`: 2 с, 25 кадров в секунду,
-//! 320×180, H.264 High с B-кадрами, ключевой кадр раз в секунду, как у видео уроков. Цвет кадра
-//! номер k — RGB (5k, 128, 255 − 5k). Сделано так:
+//! Системный декодер (Media Foundation в Windows, AVFoundation на Mac) расшифровывает пробное видео
+//! `tests/data/probe.mp4`: 2 с, 25 кадров в секунду, 320×180, H.264 High с B-кадрами, ключевой кадр
+//! раз в секунду, как у видео уроков. Цвет кадра номер k — RGB (5k, 128, 255 − 5k). Сделано так:
 //!
 //! ```text
 //! ffmpeg -f lavfi -i "color=c=black:s=320x180:r=25:d=2" \
 //!   -vf "format=rgb24,geq=r='mod(N*5\,256)':g='128':b='255-mod(N*5\,256)',format=yuv420p" \
 //!   -c:v libx264 -preset veryslow -crf 18 -g 25 -movflags +faststart -an probe.mp4
 //! ```
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "macos"))]
 
 use mixpilot_video::mp4::timeline_of_file;
-use mixpilot_video::{open, Frame, Player, Source};
+use mixpilot_video::{open, Frame, Player, Source, State};
+#[cfg(windows)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,7 +84,8 @@ fn every_frame_comes_in_order_with_its_colour() {
 }
 
 /// Кадры после перемотки к `target`: каждый со своим цветом, первый — не позже чем на 0.1 с
-/// после `target` (Windows начинает с ключевого кадра до него, Wine — около него).
+/// после `target` (Windows начинает с ключевого кадра до него, macOS — с кадра чуть раньше, Wine —
+/// около него).
 fn after_seek(video: &mut dyn Source, target: f64) -> Vec<f64> {
     video.seek(target).expect("перемотка");
     let mut times = Vec::new();
@@ -102,7 +105,7 @@ fn after_seek(video: &mut dyn Source, target: f64) -> Vec<f64> {
         first <= target + 0.1,
         "первый кадр после перемотки к {target} — {first} с"
     );
-    // Wine подписывает первый кадр после перемотки временем перемотки: первый шаг бывает короче
+    // Wine и macOS могут подписать первый кадр временем начала чтения: первый шаг бывает короче
     assert!(
         times
             .windows(2)
@@ -132,6 +135,16 @@ fn after_a_seek_every_frame_has_its_own_time() {
 #[test]
 fn the_player_shows_the_frame_of_the_clock() {
     let mut player = Player::start(|| Ok(open_probe()), Arc::new(|| {}));
+    // Открытие ждём отдельно от показа: самое первое видео Windows на машине GitHub открывала и 10 с.
+    let until = Instant::now() + Duration::from_secs(60);
+    while player.state() == State::Opening && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        matches!(player.state(), State::Ready { .. }),
+        "видео не открылось: {:?}",
+        player.state()
+    );
     for (t, playing, late) in [(1.0, true, 0.0), (0.4, false, 0.1), (1.52, false, 0.0)] {
         let want = (t * 25.0_f64 + 1e-9).floor() / 25.0;
         let fits = |shown: f64| shown > want - 0.002 && shown < want + late + 0.002;
@@ -156,6 +169,7 @@ fn the_player_shows_the_frame_of_the_clock() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn the_video_comes_over_http_as_from_the_program() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("порт");
@@ -175,6 +189,7 @@ fn the_video_comes_over_http_as_from_the_program() {
 }
 
 /// Отдавать файл, как сервер программы MixPilot: GET и HEAD, куски по `Range`.
+#[cfg(windows)]
 fn serve(stream: TcpStream, body: &[u8]) {
     let mut reader = BufReader::new(stream.try_clone().expect("поток"));
     let mut stream = stream;
@@ -232,4 +247,12 @@ fn serve(stream: TcpStream, body: &[u8]) {
             return;
         }
     }
+}
+
+/// На Mac декодер читает только файлы: чего нет на диске, того он и не открывает.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_video_is_named() {
+    let error = open("/нет/такого.mp4", None).err().expect("файла нет");
+    assert!(error.contains("/нет/такого.mp4"), "{error}");
 }

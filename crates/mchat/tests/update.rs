@@ -117,7 +117,12 @@ async fn a_new_version_is_downloaded_checked_and_started() {
         .unwrap();
     let (exe, log) = started.borrow_mut().take().unwrap();
     assert_eq!(std::fs::read(&exe).unwrap(), SETUP);
-    assert_eq!(exe.file_name().unwrap(), "MixPilot-Studio-Setup-0.3.0.exe");
+    let name = if cfg!(target_os = "macos") {
+        "MixPilot-Studio-0.3.0.dmg"
+    } else {
+        "MixPilot-Studio-Setup-0.3.0.exe"
+    };
+    assert_eq!(exe.file_name().unwrap(), name);
     assert_eq!(log, t.dir.join("update").join(INSTALL_LOG));
     assert_eq!(t.updater.view().phase, Phase::Installing);
     assert_eq!(
@@ -209,6 +214,24 @@ async fn a_spoiled_installer_is_never_started() {
     assert!(why.contains("занят антивирусом"), "{why}");
     let view = t.updater.view();
     assert_eq!((view.phase, view.error.as_str()), (Phase::Idle, why.as_str()));
+    clean(t.dir);
+}
+
+#[tokio::test]
+async fn a_check_is_seen_before_the_site_answers_and_goes_alone() {
+    let site = Site::new(storage("0.3.0", files::sha256_of(SETUP)));
+    let t = setup(&site.url, "update-seen");
+    let address = t.updater.start_check(true).unwrap();
+    assert_eq!(t.updater.view().phase, Phase::Checking);
+    // пока идёт эта, другой нет: ни по просьбе, ни своей
+    assert!(t.updater.start_check(true).is_none());
+    t.updater.check(false).await;
+    assert!(site.asked("latest.json").is_empty());
+
+    t.updater.finish_check(&address).await;
+    let view = t.updater.view();
+    assert_eq!((view.phase, view.latest.as_str()), (Phase::Idle, "0.3.0"));
+    assert_eq!(site.asked("latest.json").len(), 1);
     clean(t.dir);
 }
 

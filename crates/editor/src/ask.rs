@@ -11,6 +11,7 @@
 //! эти слова присылает MixPilot, а редактор говорит сам, только когда не достучался до него.
 
 use crate::commands::Command;
+use mixpilot_ui::os;
 use serde_json::{json, Value};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -521,7 +522,7 @@ Ctrl+J — набрать время), выделенное время и кно
 
 /// Справка о программе для ИИ: окно, слова программы, меню и клавиши.
 pub fn about() -> String {
-    let mut text = String::from(WINDOW);
+    let mut text = os::keys(WINDOW).into_owned();
     text.push_str("\n\nМеню и клавиши:");
     for (menu, commands, more) in MENUS {
         let items: Vec<String> = commands

@@ -1,7 +1,7 @@
 [package]
 name = "mixpilot-editor"
 description = "MixPilot Studio — редактор звука MixPilot: лента с дорожками, монтаж, уроки"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -39,9 +39,11 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Вид окна, который редактор помнит между запусками (`view.json`).
 serde_json = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
-# Окна выбора файла. Только Windows: на других системах редактор открывает файлы из командной строки.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Окна выбора файла. На других системах редактор открывает файлы из командной строки.
 rfd = { version = "0.18", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
 # Второй запуск Studio выводит вперёд открытое окно; установщик видит, что программа открыта.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

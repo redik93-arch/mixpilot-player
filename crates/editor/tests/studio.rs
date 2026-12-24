@@ -220,7 +220,7 @@ fn a_lesson_goes_from_the_list_to_the_course_in_mchat() {
 #[test]
 fn a_lesson_passed_in_mixpilot_stays_passed() {
     let world = World::new("earlier");
-    let mixpilot = world.dir.join("ProgramData").join("MixPilot");
+    let mixpilot = world.mixpilot();
     let folder = mixpilot.join("students").join("Аня");
     std::fs::create_dir_all(mixpilot.join("account")).unwrap();
     std::fs::create_dir_all(&folder).unwrap();
@@ -254,8 +254,8 @@ fn a_lesson_passed_in_mixpilot_stays_passed() {
 
     // другой человек на том же компьютере чужих занятий не видит
     let other = World::new("earlier-other");
-    std::fs::create_dir_all(other.dir.join("ProgramData")).unwrap();
-    std::fs::rename(&mixpilot, other.dir.join("ProgramData").join("MixPilot")).unwrap();
+    std::fs::create_dir_all(other.mixpilot().parent().unwrap()).unwrap();
+    std::fs::rename(&mixpilot, other.mixpilot()).unwrap();
     let window = other.home(BORIS);
     window.harness.get_by_label("Пройдено 0 из 3 уроков");
 }
@@ -492,7 +492,12 @@ fn a_new_version_is_downloaded_and_started() {
     });
     let setup = window.installed.borrow()[0].clone();
     assert_eq!(std::fs::read(&setup).unwrap(), SETUP);
-    assert_eq!(setup.file_name().unwrap(), "MixPilot-Studio-Setup-0.3.0.exe");
+    let name = if cfg!(target_os = "macos") {
+        "MixPilot-Studio-0.3.0.dmg"
+    } else {
+        "MixPilot-Studio-Setup-0.3.0.exe"
+    };
+    assert_eq!(setup.file_name().unwrap(), name);
     assert!(window.updating.load(Ordering::SeqCst));
     assert!(harness.state().app.closing(), "окно закрывается само");
 }
@@ -503,9 +508,11 @@ fn the_update_window_tells_about_the_last_version_and_about_a_failure() {
     let mut window = world.home(ANNA);
     let harness = &mut window.harness;
     menu(harness, "Справка", "Обновление…");
-    wait(harness, "версия последняя", |harness| {
-        shown(harness, "Стоит последняя версия, 0.2.0.")
+    // открытое окно само спрашивает сайт, и пока он не ответил, на кнопке стоит «Проверяю…»
+    wait(harness, "окно проверило версию", |harness| {
+        shown(harness, "Проверить ещё раз")
     });
+    assert!(shown(harness, "Стоит последняя версия, 0.2.0."));
     assert!(says(harness, "Проверено сегодня"));
     // вышла новая: окно узнаёт о ней по кнопке
     world.tell(|knows| knows.release = Some("0.3.0"));

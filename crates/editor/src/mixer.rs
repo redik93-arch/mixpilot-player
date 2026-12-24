@@ -664,7 +664,13 @@ impl Mixer {
                  число («30 л», «30 п»); двойной щелчок — центр",
             ),
         };
+        let padding = ui.spacing().button_padding;
+        if matches!(field, Field::Pan(_)) {
+            // слева стоит ручка: с обычными полями «100% Л» не помещается и заходит на неё
+            ui.spacing_mut().button_padding.x = 2.0;
+        }
         let response = ui.put(rect, drag).on_hover_text(hint);
+        ui.spacing_mut().button_padding = padding;
         response.widget_info(|| {
             let mut info = WidgetInfo::drag_value(true, f64::from(value));
             info.label = Some(name.clone());

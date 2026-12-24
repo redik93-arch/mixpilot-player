@@ -20,5 +20,17 @@ serde_json = { workspace = true }
 cpal = { workspace = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media", "Win32_System_Threading"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = "0.14.2"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioUnitProperties"] }
+objc2-core-audio = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AudioHardware",
+    "AudioHardwareDeprecated",
+    "HostTime",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"] }
+
 [dev-dependencies]
 hound = "3.5"

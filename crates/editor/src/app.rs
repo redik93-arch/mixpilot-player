@@ -23,6 +23,7 @@ use mixpilot_editor_core::{format_clock, ItemId, MarkerId, Time, TrackId};
 use mixpilot_editor_lesson::ghost::Ghost;
 use mixpilot_editor_lesson::session::Hint;
 use mixpilot_editor_lesson::{Anchor, View};
+use mixpilot_ui::{mac, os};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -375,6 +376,11 @@ impl EditorApp {
         self.lesson.as_ref().is_some_and(LessonRun::recording_reference)
     }
 
+    /// Закрыть окно молча нельзя: идёт урок или есть несохранённые правки.
+    fn asks_before_closing(&self) -> bool {
+        self.recording_reference() || self.lesson_running() || self.editor.session().is_dirty()
+    }
+
     /// Предложить вернуть проект без файла, если его копия осталась после сбоя. Так окно делает
     /// при запуске без проекта и без урока.
     pub fn offer_leftovers(&mut self) {
@@ -412,6 +418,7 @@ impl EditorApp {
     /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
     pub fn background(&mut self, ctx: &egui::Context) {
         self.editor.tick();
+        mac::has_a_question(self.asks_before_closing());
         // правки ждут автосохранения: окно проснётся к сроку, даже если его никто не трогает
         if let Some(due) = self.editor.autosave().due() {
             ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
@@ -458,12 +465,10 @@ impl EditorApp {
         });
         self.open_paths(&dropped, &ctx);
 
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
-            let busy = self.recording_reference() || self.lesson_running();
-            if busy || self.editor.session().is_dirty() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.part(Pending::Close, &ctx);
-            }
+        let closing = ctx.input(|i| i.viewport().close_requested()) && !self.closing;
+        if closing && self.asks_before_closing() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.part(Pending::Close, &ctx);
         }
         if self.question.is_none()
             && self.recovery.is_none()
@@ -639,7 +644,11 @@ impl EditorApp {
                     Some(path) => {
                         self.editor.export_wav(&path);
                     }
-                    None => self.no_dialogs("Готовый файл в этой сборке можно записать только в Windows."),
+                    None => {
+                        self.no_dialogs(
+                            "Готовый файл в этой сборке можно записать только в Windows и macOS.",
+                        );
+                    }
                 }
             }
             Command::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -1486,7 +1495,9 @@ impl EditorApp {
                         egui::Label::new(RichText::new(self.editor.summary()).color(theme::text_dim()))
                             .sense(Sense::click()),
                     )
-                    .on_hover_text("Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)");
+                    .on_hover_text(os::keys(
+                        "Частота проекта и его длина. Щелчок — параметры проекта (Alt+Enter)",
+                    ));
                 anchor::mark(ui.ctx(), Anchor::ProjectInfo, summary.rect);
                 if summary.clicked() {
                     self.open_project_settings();
@@ -1696,10 +1707,10 @@ impl EditorApp {
                 )
                 .sense(Sense::click()),
             )
-            .on_hover_text(
+            .on_hover_text(os::keys(
                 "Место курсора, а во время звука — место, которое звучит. Двойной щелчок (или Ctrl+J) — \
                  набрать время",
-            );
+            ));
         if response.double_clicked() {
             self.open_clock();
         }
@@ -1711,9 +1722,9 @@ impl EditorApp {
         let button = Button::new("Микшер")
             .selected(on)
             .min_size(vec2(72.0, TRANSPORT_BUTTON.y));
-        let response = ui.add(button).on_hover_text(
+        let response = ui.add(button).on_hover_text(os::keys(
             "Микшер (Ctrl+M): у каждой дорожки свой фейдер громкости и индикатор уровня, слева мастер",
-        );
+        ));
         anchor::mark(ui.ctx(), Anchor::MixerButton, response.rect);
         if response.clicked() {
             self.editor.set_mixer_open(!on);
@@ -1832,7 +1843,7 @@ impl EditorApp {
             None => {
                 let mut checked = on;
                 ui.checkbox(&mut checked, "Привязка к маркерам и краям")
-                    .on_hover_text(hint)
+                    .on_hover_text(os::keys(&hint))
                     .clicked()
             }
         };
@@ -2160,7 +2171,8 @@ impl EditorApp {
                 NoticeKind::Warning => theme::warning(),
                 NoticeKind::Error => theme::error(),
             };
-            ui.add(egui::Label::new(RichText::new(&notice.text).color(color)).truncate());
+            let text = os::keys(&notice.text);
+            ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
         }
     }
 
@@ -2334,7 +2346,7 @@ fn zoom_menu(ui: &mut Ui) {
     }
     ui.separator();
     ui.label(
-        RichText::new("Ctrl+плюс — крупнее, Ctrl+минус — мельче")
+        RichText::new(os::keys("Ctrl+плюс — крупнее, Ctrl+минус — мельче"))
             .small()
             .color(theme::text_dim()),
     );
@@ -2659,7 +2671,7 @@ fn tool_button(
         icon,
         color,
     );
-    response.on_hover_text(hint)
+    response.on_hover_text(os::keys(hint))
 }
 
 /// Кнопка транспорта со значком. `fill` — цвет кнопки, пока она горит: пуск, пока звук идёт,
@@ -2694,5 +2706,5 @@ fn transport_button(ui: &mut Ui, name: &str, hint: &str, fill: Option<Color32>, 
         icon,
         icon_color,
     );
-    response.on_hover_text(hint)
+    response.on_hover_text(os::keys(hint))
 }

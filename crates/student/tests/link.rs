@@ -367,6 +367,7 @@ fn stem_piece(stream: &mut TcpStream, channel: &str, head: &str) {
     let body = &wav[from..=to];
     let mut reply = format!(
         "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {from}-{to}/{total}\r\n\
+         X-MixPilot-File: /%D0%9F%D0%B5%D1%81%D0%BD%D1%8F%20100%25/{channel}.wav\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
@@ -905,4 +906,19 @@ fn the_lesson_summary_comes_by_http() {
     assert_eq!(levels.channels[0].peak, SILENCE_DB);
     assert_eq!(levels.master.clips, 1);
     assert_eq!(levels.master.advice(), Some("перегруз — убавить гейн"));
+}
+
+/// Системный декодер Mac читает видео только из файла: где он лежит, окну говорит программа.
+#[test]
+fn the_program_names_the_file_it_serves() {
+    let program = FakeMixPilot::start();
+    let address = Address::local(program.port);
+    let file = http::file_of(&address, "/media/probe-rf/stem/5/0").unwrap();
+    assert_eq!(file, "/Песня 100%/5/0.wav");
+    // прежняя программа пути не называет
+    let silent = http::file_of(&address, "/api/lessons").unwrap_err();
+    assert_eq!(
+        silent.to_string(),
+        "программа MixPilot не сказала, где лежит файл"
+    );
 }

@@ -119,7 +119,8 @@ impl Mixdown {
 }
 
 /// Числа у самого нуля (денормализованные: хвосты реверба и фильтров) процессор x86 считает в
-/// десятки раз медленнее обычных. Браузер в своём звуковом потоке их выключает, и мы тоже.
+/// десятки раз медленнее обычных. Браузер в своём звуковом потоке их выключает, и мы тоже — на
+/// всех процессорах, чтобы звук считался одинаково.
 #[cfg(target_arch = "x86_64")]
 fn flush_denormals() {
     const FTZ_DAZ: u32 = 0x8040;
@@ -135,7 +136,22 @@ fn flush_denormals() {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+fn flush_denormals() {
+    // бит FZ регистра FPCR: и на входе, и на выходе операций вместо денормализованных чисел ноль
+    const FZ: u64 = 1 << 24;
+    let mut fpcr: u64;
+    // SAFETY: читаем и пишем только регистр управления плавающей точкой этого потока.
+    unsafe {
+        std::arch::asm!("mrs {0}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+        if fpcr & FZ == 0 {
+            fpcr |= FZ;
+            std::arch::asm!("msr fpcr, {0}", in(reg) fpcr, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn flush_denormals() {}
 
 #[cfg(test)]

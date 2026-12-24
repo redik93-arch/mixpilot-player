@@ -4,8 +4,12 @@
 //! одни и те же записи. Кто первый, решает замок на файле `studio.lock`: его держит работающая
 //! программа, и он пропадает вместе с ней, как бы она ни кончилась. Просьбы второго запуска —
 //! файлы в папке `open`: открыть проект, начать урок или просто показать окно.
+//!
+//! На Mac второй программы не бывает: проект из Finder и урок из MixPilot приносит открытой система
+//! ([`Opened`]). Дальше они идут тем же путём, просьбой.
 
 use mixpilot_mchat::files;
+use mixpilot_ui::mac::Opened;
 use serde_json::{json, Value};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -18,6 +22,8 @@ use std::time::Duration;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// Просьба старше этого не нужна: тот, кто просил, давно ушёл.
 const STALE_MS: i64 = 60_000;
+/// Ссылка, которой MixPilot на Mac показывает урок: дальше его имя.
+const LESSON_LINK: &str = "mixpilot-studio:go/";
 
 /// С чем запустили программу.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +54,25 @@ impl Ask {
                 .map(PathBuf::from)
                 .collect(),
             lesson: value.get("lesson").and_then(Value::as_str).map(str::to_string),
+        }
+    }
+}
+
+impl From<Opened> for Ask {
+    /// Ссылка, в которой урока нет, — просьба просто показать окно.
+    fn from(opened: Opened) -> Ask {
+        match opened {
+            Opened::File(path) => Ask {
+                paths: vec![path],
+                lesson: None,
+            },
+            Opened::Link(link) => Ask {
+                paths: Vec::new(),
+                lesson: link
+                    .strip_prefix(LESSON_LINK)
+                    .filter(|lesson| !lesson.is_empty())
+                    .map(str::to_string),
+            },
         }
     }
 }
@@ -224,6 +249,33 @@ mod tests {
         drop(place);
         assert!(enter(&data).unwrap().is_some());
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn what_a_mac_opens_is_an_errand_too() {
+        let project = PathBuf::from("/Users/a/Моя запись.mixproj");
+        assert_eq!(
+            Ask::from(Opened::File(project.clone())),
+            Ask {
+                paths: vec![project],
+                lesson: None
+            }
+        );
+        let link = |link: &str| Ask::from(Opened::Link(link.into()));
+        assert_eq!(
+            link("mixpilot-studio:go/edit-trim-01"),
+            Ask {
+                paths: Vec::new(),
+                lesson: Some("edit-trim-01".into())
+            }
+        );
+        for other in [
+            "mixpilot-studio:",
+            "mixpilot-studio:go/",
+            "https://mchat-ai.com/go/x",
+        ] {
+            assert!(link(other).is_empty(), "{other}");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Задания и теория курса написаны простым Markdown. Из него здесь разбирается ровно то, что в
 //! уроках встречается; остальное показывается как написано.
 
-use crate::theme;
+use crate::{os, theme};
 use egui::text::LayoutJob;
 use egui::{vec2, Align, Color32, FontId, Layout, TextFormat, Ui};
 
@@ -117,7 +117,8 @@ pub fn spans(text: &str) -> Vec<Span<'_>> {
     out
 }
 
-/// Строка с разметкой, готовая к показу. `size` — кегль, `color` — цвет обычного текста.
+/// Строка с разметкой, готовая к показу: на Mac — с его клавишами ([`os::keys`]). `size` — кегль,
+/// `color` — цвет обычного текста.
 pub fn job(text: &str, size: f32, color: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for span in spans(text) {
@@ -132,7 +133,7 @@ pub fn job(text: &str, size: f32, color: Color32) -> LayoutJob {
                 },
             ),
         };
-        job.append(text, 0.0, format);
+        job.append(&os::keys(text), 0.0, format);
     }
     job
 }

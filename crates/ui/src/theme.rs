@@ -9,6 +9,7 @@
 //! Цвета берутся функциями (`theme::text()`, `theme::accent()`): что вернёт функция, зависит от
 //! темы, которая стоит в окне сейчас. Тему ставит [`Look::follow`] в начале каждого кадра.
 
+use crate::os::Os;
 use egui::epaint::Shadow;
 use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
@@ -878,23 +879,15 @@ impl Choice {
 const CHOICE_FILE: &str = "theme.json";
 
 /// Где лежит выбор темы: один файл на все окна MixPilot этого пользователя, рядом с их папками
-/// (`%LOCALAPPDATA%\MixPilot\theme.json`). `None` — такой папки нет, и выбор не запоминается.
+/// (`%LOCALAPPDATA%\MixPilot\theme.json`, на Mac `~/Library/Application Support/MixPilot`). `None` —
+/// такой папки нет, и выбор не запоминается.
 pub fn choice_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    choice_file_for(cfg!(windows), env)
+    choice_file_for(Os::HERE, env)
 }
 
-fn choice_file_for(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let named = |name: &str| {
-        env(name)
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from)
-    };
-    if windows {
-        Some(named("LOCALAPPDATA")?.join("MixPilot").join(CHOICE_FILE))
-    } else {
-        let state = named("XDG_STATE_HOME").or_else(|| Some(named("HOME")?.join(".local").join("state")))?;
-        Some(state.join("mixpilot").join(CHOICE_FILE))
-    }
+fn choice_file_for(os: Os, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let folder = if os == Os::Unix { "mixpilot" } else { "MixPilot" };
+    Some(os.user_data(env)?.join(folder).join(CHOICE_FILE))
 }
 
 /// Прочитать выбор темы. Нет файла или он испорчен — светлая, как без выбора.
@@ -1001,7 +994,10 @@ mod tests {
     #[test]
     fn the_choice_lives_next_to_the_windows_folders() {
         assert_eq!(
-            choice_file_for(true, &env(&[("LOCALAPPDATA", r"C:\Users\Аня\AppData\Local")])),
+            choice_file_for(
+                Os::Windows,
+                &env(&[("LOCALAPPDATA", r"C:\Users\Аня\AppData\Local")])
+            ),
             Some(
                 PathBuf::from(r"C:\Users\Аня\AppData\Local")
                     .join("MixPilot")
@@ -1009,10 +1005,16 @@ mod tests {
             )
         );
         assert_eq!(
-            choice_file_for(false, &env(&[("HOME", "/h")])),
+            choice_file_for(Os::Unix, &env(&[("HOME", "/h")])),
             Some(PathBuf::from("/h/.local/state/mixpilot/theme.json"))
         );
-        assert_eq!(choice_file_for(true, &env(&[("LOCALAPPDATA", " ")])), None);
+        assert_eq!(
+            choice_file_for(Os::MacOs, &env(&[("HOME", "/Users/anya")])),
+            Some(PathBuf::from(
+                "/Users/anya/Library/Application Support/MixPilot/theme.json"
+            ))
+        );
+        assert_eq!(choice_file_for(Os::Windows, &env(&[("LOCALAPPDATA", " ")])), None);
     }
 
     #[test]

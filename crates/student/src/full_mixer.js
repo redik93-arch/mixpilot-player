@@ -1,7 +1,9 @@
-// Программа, которую окно MixPilot добавляет в страницу пульта (WebView2). Говорит окну, когда
-// пульт на странице живой, и отдаёт ему клавиши урока.
+// Программа, которую окно MixPilot добавляет в страницу пульта. Говорит окну, когда пульт на странице
+// живой, и отдаёт ему клавиши урока.
 (() => {
-  const say = (line) => window.chrome?.webview?.postMessage(line);
+  // окно слушает на Windows через WebView2, на Mac — через WebKit
+  const listener = window.chrome?.webview ?? window.webkit?.messageHandlers?.mixpilot;
+  const say = (line) => listener?.postMessage(line);
   if (window.top !== window) return;
 
   // Пробел, PageUp и PageDown — это урок, где бы ни была клавиатура. Остальные клавиши пульта — его.
@@ -24,6 +26,17 @@
       },
       true,
     );
+  }
+
+  // WebKit на Mac обводит дугу мимо области обрезки, если кроме дуги в пути ничего нет: кольцо вокруг
+  // точки эквалайзера вылезало за график и оставляло след. Дуга, у которой поставлено начало,
+  // обрезается, а рисунок тот же: черту к своему началу arc проводит и сам.
+  if (window.webkit) {
+    const { arc } = CanvasRenderingContext2D.prototype;
+    CanvasRenderingContext2D.prototype.arc = function (x, y, radius, from, ...rest) {
+      this.lineTo(x + radius * Math.cos(from), y + radius * Math.sin(from));
+      arc.call(this, x, y, radius, from, ...rest);
+    };
   }
 
   // Интерфейс Ui24R, пока не соединился, показывает пульт таким, каким он был при съёмке. Живой он,

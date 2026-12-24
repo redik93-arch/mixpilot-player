@@ -2,8 +2,8 @@
 //! нет планшета.
 //!
 //! Страница пульта — та же, что открывает планшет: на стенде её отдаёт сам Ui24R, дома — программа
-//! MixPilot (копия его интерфейса, а за ней виртуальный пульт урока). Показывает её WebView2
-//! ([`mixpilot_webview`]). Под страницей остаётся полоса урока: шаг и его проверки, транспорт, вся
+//! MixPilot (копия его интерфейса, а за ней виртуальный пульт урока). Показывает её браузер, вложенный в
+//! окно: WebView2 на Windows, WebKit на Mac ([`mixpilot_webview`]). Под страницей остаётся полоса урока: шаг и его проверки, транспорт, вся
 //! песня и «К видео».
 //!
 //! Страница живёт, пока идёт урок: «К видео» её только прячет, и назад пульт приходит сразу. Она —
@@ -19,6 +19,7 @@ use egui::{
     pos2, vec2, Color32, FontId, Galley, Id, Label, Margin, Rect, RichText, Role, Sense, Stroke, StrokeKind,
     TextFormat, Ui, UiBuilder, WidgetInfo,
 };
+use mixpilot_ui::os::Os;
 use mixpilot_ui::{markdown, theme};
 use mixpilot_webview::{Area, Event, Failure, Place, Setup};
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ const CHECKS_SHARE: f32 = 0.3;
 /// Если над полным размером пульта остаётся больше этой доли окна, подробная полоса берёт только её.
 const SPARE_SHARE: f32 = 0.15;
 
-/// Страница пульта в окне. Настоящая — WebView2, у тестов своя.
+/// Страница пульта в окне. Настоящую показывает встроенный браузер, у тестов своя.
 pub trait MixerPage {
     fn place(&mut self, place: Place);
     /// Вернуть страницу на её адрес, если она с него ушла.
@@ -104,9 +105,9 @@ pub(crate) struct Board {
     place: Option<Rect>,
     /// Высота шага с проверками в полосе и для чего её намерили.
     row: Option<(Measured, f32)>,
-    /// Чем открывать страницу; `None` — нечем (вне Windows).
+    /// Чем открывать страницу; `None` — нечем: у этой системы встроенного браузера нет.
     opener: Option<OpenPage>,
-    /// Где WebView2 держит своё.
+    /// Где встроенный браузер держит своё.
     folder: PathBuf,
 }
 
@@ -853,10 +854,19 @@ struct Words {
 
 fn words(failure: Option<&Failure>, target: &Target) -> Words {
     let mixer = match &target.host {
-        Some(host) => format!(
-            "Проверь, что пульт {host} включён и в одной сети с этим компьютером, а его адрес в MixPilot \
-             верный."
-        ),
+        Some(host) => {
+            let permission = match Os::HERE {
+                Os::MacOs => {
+                    " И что Mac пускает MixPilot к устройствам сети: «Системные настройки» → \
+                     «Конфиденциальность и безопасность» → «Локальная сеть»."
+                }
+                _ => "",
+            };
+            format!(
+                "Проверь, что пульт {host} включён и в одной сети с этим компьютером, а его адрес в MixPilot \
+                 верный.{permission}"
+            )
+        }
         None => "Пульт отдаёт сама программа MixPilot. Если не помогает, перезапусти её.".into(),
     };
     match failure {
@@ -869,7 +879,9 @@ fn words(failure: Option<&Failure>, target: &Target) -> Words {
         },
         Some(Failure::Start(why)) => Words {
             head: "Пульт здесь не открылся".into(),
-            text: format!("WebView2 не запустился: {why}. Пульт можно открыть и в браузере."),
+            text: format!(
+                "Встроенный браузер не запустился: {why}. Пульт можно открыть и в браузере компьютера."
+            ),
             runtime: false,
         },
         Some(Failure::Address(why)) => Words {

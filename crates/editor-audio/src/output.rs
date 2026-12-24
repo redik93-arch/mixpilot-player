@@ -1,9 +1,9 @@
 //! Выход на звуковую карту.
 //!
-//! На Windows звук идёт в устройство вывода, выбранное в системе (через библиотеку cpal, обычный
-//! вывод Windows). Если устройства нет или оно не открылось, а также на других системах, работает
-//! «карта без звука»: она забирает звук в том же темпе, что и настоящая, так что курсор едет и
-//! всё проверяется, только ничего не слышно.
+//! На Windows и macOS звук идёт в устройство вывода, выбранное в системе (через библиотеку cpal,
+//! обычный вывод системы). Если устройства нет или оно не открылось, а также на других системах,
+//! работает «карта без звука»: она забирает звук в том же темпе, что и настоящая, так что курсор
+//! едет и всё проверяется, только ничего не слышно.
 
 use crate::playback::{AudioCallback, Output};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -15,7 +15,7 @@ pub const NULL_NAME: &str = "Без звука";
 
 enum Kind {
     Null,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Cpal {
         device: cpal::Device,
         format: cpal::SampleFormat,
@@ -43,13 +43,13 @@ pub fn silent(rate: u32, note: Option<String>) -> OutputConfig {
     }
 }
 
-/// Настройки выхода по умолчанию: устройство, выбранное в Windows, иначе «карта без звука».
+/// Настройки выхода по умолчанию: устройство, выбранное в системе, иначе «карта без звука».
 pub fn default_config() -> OutputConfig {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         cpal_out::default_config().unwrap_or_else(|why| silent(48_000, Some(why)))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         silent(48_000, None)
     }
@@ -59,7 +59,7 @@ pub fn default_config() -> OutputConfig {
 pub fn start(config: OutputConfig, callback: AudioCallback) -> Result<Box<dyn Output>, String> {
     match config.kind {
         Kind::Null => Ok(Box::new(NullOutput::start(config.rate, config.note, callback)?)),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         Kind::Cpal { device, format } => cpal_out::start(
             device,
             format,
@@ -145,7 +145,7 @@ impl Drop for NullOutput {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod cpal_out {
     use super::{Kind, OutputConfig};
     use crate::playback::{AudioCallback, Output};
@@ -157,12 +157,17 @@ mod cpal_out {
 
     /// Кадров за один проход; блок карты длиннее делится на части.
     const CHUNK: usize = 8192;
+    const NO_DEVICE: &str = if cfg!(target_os = "macos") {
+        "в macOS не выбрано устройство вывода звука"
+    } else {
+        "в Windows не выбрано устройство вывода звука"
+    };
 
     pub fn default_config() -> Result<OutputConfig, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
-            .ok_or_else(|| "в Windows не выбрано устройство вывода звука".to_string())?;
+            .ok_or_else(|| NO_DEVICE.to_string())?;
         let name = device
             .description()
             .map(|d| d.name().to_string())

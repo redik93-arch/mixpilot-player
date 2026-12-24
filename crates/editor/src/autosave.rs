@@ -9,6 +9,7 @@
 
 use mixpilot_editor_core::{file, Project};
 use mixpilot_editor_lesson::stamp::{self, Civil};
+use mixpilot_ui::os::Os;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -39,26 +40,18 @@ fn lock_of(copy: &Path) -> PathBuf {
 /// Папка для копий проектов без файла: среди данных программ этого пользователя. `None` —
 /// такой папки нет, и проекты без файла не копируются.
 pub fn default_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    dir_for(cfg!(windows), env)
+    dir_for(Os::HERE, env)
 }
 
-fn dir_for(windows: bool, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let named = |name: &str| {
-        env(name)
-            .filter(|value| !value.trim().is_empty())
-            .map(PathBuf::from)
+fn dir_for(os: Os, env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let data = os.user_data(env)?;
+    let folder = match os {
+        Os::Windows => data.join("MixPilot").join("editor"),
+        // на Mac всё, что пишет Studio, лежит в одной её папке
+        Os::MacOs => data.join("MixPilot Studio"),
+        Os::Unix => data.join("mixpilot-editor"),
     };
-    if windows {
-        Some(
-            named("LOCALAPPDATA")?
-                .join("MixPilot")
-                .join("editor")
-                .join("autosave"),
-        )
-    } else {
-        let state = named("XDG_STATE_HOME").or_else(|| Some(named("HOME")?.join(".local").join("state")))?;
-        Some(state.join("mixpilot-editor").join("autosave"))
-    }
+    Some(folder.join("autosave"))
 }
 
 /// Когда менялся файл, в миллисекундах от 1970 года.
@@ -384,7 +377,7 @@ mod tests {
     fn copies_of_unsaved_projects_live_with_the_users_program_data() {
         let windows = env(&[("LOCALAPPDATA", r"C:\Users\ученик\AppData\Local"), ("HOME", "/h")]);
         assert_eq!(
-            dir_for(true, &windows),
+            dir_for(Os::Windows, &windows),
             Some(
                 PathBuf::from(r"C:\Users\ученик\AppData\Local")
                     .join("MixPilot")
@@ -392,31 +385,30 @@ mod tests {
                     .join("autosave")
             )
         );
-        assert_eq!(dir_for(true, &env(&[("LOCALAPPDATA", " ")])), None);
-        assert_eq!(dir_for(true, &env(&[])), None);
+        assert_eq!(dir_for(Os::Windows, &env(&[("LOCALAPPDATA", " ")])), None);
+        assert_eq!(dir_for(Os::Windows, &env(&[])), None);
         assert_eq!(
-            dir_for(false, &env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])),
+            dir_for(Os::Unix, &env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])),
             Some(PathBuf::from("/s/mixpilot-editor/autosave"))
         );
         assert_eq!(
-            dir_for(false, &env(&[("XDG_STATE_HOME", ""), ("HOME", "/h")])),
+            dir_for(Os::Unix, &env(&[("XDG_STATE_HOME", ""), ("HOME", "/h")])),
             Some(PathBuf::from("/h/.local/state/mixpilot-editor/autosave"))
         );
-        assert_eq!(dir_for(false, &env(&[])), None);
+        assert_eq!(dir_for(Os::Unix, &env(&[])), None);
+        assert_eq!(
+            dir_for(Os::MacOs, &env(&[("HOME", "/Users/anya")])),
+            Some(PathBuf::from(
+                "/Users/anya/Library/Application Support/MixPilot Studio/autosave"
+            ))
+        );
     }
 
     #[test]
     fn the_folder_is_chosen_by_the_system_the_editor_runs_on() {
         let both = env(&[("LOCALAPPDATA", r"C:\L"), ("HOME", "/h")]);
-        let expected = if cfg!(windows) {
-            PathBuf::from(r"C:\L")
-                .join("MixPilot")
-                .join("editor")
-                .join("autosave")
-        } else {
-            PathBuf::from("/h/.local/state/mixpilot-editor/autosave")
-        };
-        assert_eq!(default_dir(&both), Some(expected));
+        assert_eq!(default_dir(&both), dir_for(Os::HERE, &both));
+        assert!(default_dir(&both).is_some());
     }
 
     #[test]

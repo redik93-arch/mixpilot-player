@@ -11,5 +11,5 @@ mixpilot-editor-core = { path = "../editor-core" }
 rtrb = "0.4.1"
 serde = { workspace = true }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = { workspace = true }

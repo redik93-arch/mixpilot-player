@@ -11,6 +11,8 @@
 // приходят в stdin, ответы и события уходят в stdout (описание — docs/protocol.md). Когда
 // приложение закрывается, stdin кончается, плеер останавливает звук и отпускает драйвер.
 
+#[cfg(target_os = "macos")]
+mod coreaudio;
 #[cfg(windows)]
 mod cpal_backend;
 mod device;

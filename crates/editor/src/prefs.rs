@@ -123,15 +123,8 @@ mod tests {
             "HOME" => Some("/h".to_string()),
             _ => None,
         };
-        let expected = if cfg!(windows) {
-            PathBuf::from(r"C:\L")
-                .join("MixPilot")
-                .join("editor")
-                .join("view.json")
-        } else {
-            PathBuf::from("/h/.local/state/mixpilot-editor/view.json")
-        };
-        assert_eq!(default_file(&env), Some(expected));
+        let autosave = autosave::default_dir(&env).unwrap();
+        assert_eq!(default_file(&env), Some(autosave.with_file_name("view.json")));
         assert_eq!(default_file(&|_| None), None);
     }
 

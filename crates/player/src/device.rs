@@ -1,6 +1,7 @@
 //! Звуковые карты, в которые плеер умеет играть.
 //!
 //! - `asio`, `wasapi` — настоящие драйверы Windows через библиотеку cpal (см. `cpal_backend`);
+//! - `coreaudio` — звук macOS (см. `coreaudio`);
 //! - `null` — карта без звука. С часами она ведёт себя как настоящая (для разработки и проверки
 //!   приложения без пульта), а в ручном режиме считает звук только по команде `render` и
 //!   сообщает уровни по выходам: так тесты проверяют плеер целиком, до сэмпла.
@@ -73,6 +74,8 @@ pub enum ThreadPriority {
     TimeCritical = 2,
     /// Windows не дала ни того ни другого: поток с обычным приоритетом.
     Normal = 3,
+    /// Звуковой поток macOS: реальное время, его даёт сама система.
+    Realtime = 4,
 }
 
 impl ThreadPriority {
@@ -81,6 +84,7 @@ impl ThreadPriority {
             1 => ThreadPriority::ProAudio,
             2 => ThreadPriority::TimeCritical,
             3 => ThreadPriority::Normal,
+            4 => ThreadPriority::Realtime,
             _ => ThreadPriority::Unknown,
         }
     }
@@ -92,6 +96,7 @@ impl ThreadPriority {
             ThreadPriority::ProAudio => Some("pro-audio"),
             ThreadPriority::TimeCritical => Some("time-critical"),
             ThreadPriority::Normal => Some("normal"),
+            ThreadPriority::Realtime => Some("realtime"),
         }
     }
 }
@@ -144,6 +149,7 @@ mod stats_tests {
             ThreadPriority::ProAudio,
             ThreadPriority::TimeCritical,
             ThreadPriority::Normal,
+            ThreadPriority::Realtime,
         ] {
             assert_eq!(ThreadPriority::from_u8(p as u8), p);
         }
@@ -248,6 +254,9 @@ pub fn hosts() -> Vec<&'static str> {
     if cfg!(windows) {
         list.push("wasapi");
     }
+    if cfg!(target_os = "macos") {
+        list.push("coreaudio");
+    }
     list.push("null");
     list
 }
@@ -258,6 +267,8 @@ pub fn list() -> (Vec<DeviceEntry>, Vec<String>) {
     let (mut devices, mut problems) = (Vec::new(), Vec::new());
     #[cfg(windows)]
     crate::cpal_backend::list(&mut devices, &mut problems);
+    #[cfg(target_os = "macos")]
+    crate::coreaudio::list(&mut devices, &mut problems);
     devices.push(DeviceEntry {
         host: "null",
         name: NULL_NAME.into(),
@@ -312,6 +323,8 @@ pub fn open(
         "null" => open_null(req, clock, console),
         #[cfg(windows)]
         "asio" | "wasapi" => crate::cpal_backend::open(req, clock, events, serial, console),
+        #[cfg(target_os = "macos")]
+        crate::coreaudio::HOST => crate::coreaudio::open(req, clock, console),
         other => {
             let _ = (events, serial, console);
             Err(OpenError::new(

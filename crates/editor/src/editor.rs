@@ -2621,11 +2621,12 @@ pub(crate) fn capitalize(text: &str) -> String {
     }
 }
 
-/// Один и тот же файл, записанный по-разному: в Windows регистр букв и вид черты не важны.
+/// Один и тот же файл, записанный по-разному: в Windows и macOS регистр букв не важен, а в Windows и
+/// вид черты.
 fn same_file(a: &str, b: &str) -> bool {
     let norm = |p: &str| {
         let p = p.replace('\\', "/");
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             p.to_lowercase()
         } else {
             p

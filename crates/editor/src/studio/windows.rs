@@ -6,7 +6,7 @@ use mixpilot_mchat::text;
 use mixpilot_mchat::update::{Phase, Update};
 use mixpilot_mchat::upload::Sending;
 use mixpilot_ui::page::{dialog, muted, notice, primary, progress_line, small, tinted, Part};
-use mixpilot_ui::{markdown, people, theme};
+use mixpilot_ui::{markdown, os, people, theme};
 
 use egui::{
     Align, Button, Context, Label, Layout, RichText, TextEdit, TextStyle, TextWrapMode, Ui, WidgetText,
@@ -19,7 +19,7 @@ const WHAT: &str =
                     записей";
 /// Чего в журнале нет.
 const NOT: &str =
-    "Имён, оценок, названий проектов и файлов, звука, имени компьютера и пользователя Windows в журнале \
+    "Имён, оценок, названий проектов и файлов, звука, имени компьютера и его пользователя в журнале \
                    нет: пути к папкам заменены метками. После входа в нём есть номер вашего аккаунта MChat.";
 
 // ---------------------------------------------------------------- человек
@@ -436,7 +436,10 @@ fn write(ui: &mut Ui, issue: &mut Issue, site: bool) {
     ui.label(RichText::new("Что уйдёт вместе с текстом").font(theme::strong(14.0)));
     small(
         ui,
-        "Сведения о программе: версия, Windows, звук, очередь и связь.",
+        format!(
+            "Сведения о программе: версия, {}, звук, очередь и связь.",
+            os::NAME
+        ),
     );
     let of = |part: Attachment| -> Vec<&Attached> {
         issue

@@ -544,11 +544,11 @@ fn the_silent_card_drives_playback_in_real_time() {
     let stopped = player.state().position;
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(player.state().position, stopped);
-    // в Windows «карта без звука» работает только взамен настоящей, и плеер говорит почему;
-    // на других системах она и есть обычный выход
+    // в Windows и macOS «карта без звука» работает только взамен настоящей, и плеер говорит
+    // почему; на других системах она и есть обычный выход
     assert_eq!(
         player.output_problem().is_some(),
-        cfg!(windows),
+        cfg!(any(windows, target_os = "macos")),
         "{:?}",
         player.output_problem()
     );

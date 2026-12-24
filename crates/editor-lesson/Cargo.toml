@@ -17,3 +17,7 @@ yaml-rust2 = { version = "0.13", default-features = false }
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # Случайные байты для номеров итога урока и элемента очереди. Уже есть в сборке: его берёт egui.
 getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# Время по часам компьютера: им подписаны папка и файлы занятия.
+libc = "0.2"

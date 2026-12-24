@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/redik93-arch/mixpilot-player"
@@ -35,3 +35,8 @@ codegen-units = 1
 # Звуковой обработчик вызывается из драйвера (C++): раскручивать панику через эту границу нельзя.
 panic = "abort"
 strip = "debuginfo"
+
+# Макросы, которые компилятор загружает во время сборки, остаются как есть: обрезанные Rust 1.97 файлы
+# macOS 27 не открывает («mis-aligned LINKEDIT string pool»), и сборка на Mac останавливается.
+[profile.release.build-override]
+strip = "none"

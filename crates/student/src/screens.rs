@@ -10,6 +10,7 @@ use egui::{
     vec2, Align, Button, Color32, Label, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind,
     Ui, UiBuilder, Vec2, WidgetInfo,
 };
+use mixpilot_ui::os::Os;
 use mixpilot_ui::theme;
 
 /// Режим на карточке первого экрана: курс, название, что это.
@@ -207,7 +208,12 @@ pub(crate) fn connecting(ui: &mut Ui, connected: bool, starting: bool) {
         } else if !connected {
             muted(
                 ui,
-                "Если MixPilot не запущен, запусти его с ярлыка на рабочем столе: окно подключится само.",
+                match Os::HERE {
+                    Os::MacOs => "Если MixPilot не запускается, закрой эту программу и открой её ещё раз.",
+                    _ => {
+                        "Если MixPilot не запущен, запусти его с ярлыка на рабочем столе: окно подключится само."
+                    }
+                },
             );
         }
     });

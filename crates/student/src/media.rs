@@ -8,6 +8,7 @@ use crate::link::Call;
 use crate::model::Media;
 use crate::screens::{muted, primary, small, tinted};
 use egui::{Button, Label, RichText, Ui};
+use mixpilot_ui::os::Os;
 use mixpilot_ui::theme;
 
 /// Что окно знает о записях сверх того, что говорит программа.
@@ -160,10 +161,18 @@ pub(crate) fn dialog(app: &StudentApp, ctx: &egui::Context, actions: &mut Vec<Ac
                 tinted(ui, retry, theme::warning());
             }
             if media.speed.is_some_and(|s| s > 0.0 && s < 200.0 * 1024.0) {
+                let folder = match Os::HERE {
+                    Os::MacOs => {
+                        "~/Library/Application Support/MixPilot (в Finder: «Переход» → «Переход к папке…»)"
+                    }
+                    _ => "C:\\ProgramData\\MixPilot",
+                };
                 small(
                     ui,
-                    "Интернет здесь медленный. Быстрее принести записи на флешке: скопировать папки «Мультитреки» и \
-                     «Материалы» в C:\\ProgramData\\MixPilot — уже скопированное программа не качает.",
+                    format!(
+                        "Интернет здесь медленный. Быстрее принести записи на флешке: скопировать папки \
+                         «Мультитреки» и «Материалы» в {folder} — уже скопированное программа не качает."
+                    ),
                 );
             }
             small(

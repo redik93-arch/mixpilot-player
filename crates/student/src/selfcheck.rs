@@ -9,6 +9,7 @@ use crate::model::{CheckItem, CheckResult, CheckStatus, LessonListItem};
 use crate::screens::{self, plural};
 use crate::steps;
 use egui::{vec2, Label, RichText, Ui};
+use mixpilot_ui::os::Os;
 use mixpilot_ui::theme;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Mutex};
@@ -260,10 +261,13 @@ pub(crate) fn check_video(
                 TITLE,
                 "fail",
                 format!("окно не открыло видео ({why})"),
-                Some(
-                    "Видео урока расшифровывает Windows. Нет записей урока на диске — скачай их; в выпусках \
-                     Windows N нужен ещё «Пакет компонентов мультимедиа» (Media Feature Pack)",
-                ),
+                Some(match Os::HERE {
+                    Os::MacOs => "Нет записей урока на диске — скачай их",
+                    _ => {
+                        "Видео урока расшифровывает Windows. Нет записей урока на диске — скачай их; в выпусках \
+                         Windows N нужен ещё «Пакет компонентов мультимедиа» (Media Feature Pack)"
+                    }
+                }),
             ),
             Err(_) => item("video", TITLE, "fail", "видео не открылось за 8 с".into(), None),
         };

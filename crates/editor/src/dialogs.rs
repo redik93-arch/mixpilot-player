@@ -34,14 +34,14 @@ pub trait Dialogs {
     fn export_audio(&mut self, name: &str) -> Option<PathBuf>;
 }
 
-/// Обычные окна Windows. На других системах их нет: файлы открываются перетаскиванием в окно
-/// и из командной строки.
+/// Обычные окна Windows и macOS. На других системах их нет: файлы открываются перетаскиванием в
+/// окно и из командной строки.
 #[derive(Default)]
 pub struct SystemDialogs {
     /// Делает окно редактора хозяином окна выбора файла.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     owner: Option<Box<dyn Fn(rfd::FileDialog) -> rfd::FileDialog>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     folders: Folders,
 }
 
@@ -50,7 +50,7 @@ impl SystemDialogs {
     /// принимает нажатий (иначе они сработали бы все разом после выбора файла) и не может
     /// заслонить его собой.
     pub fn new(cc: &eframe::CreationContext<'_>) -> SystemDialogs {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             // слабая ссылка: окно редактора живёт столько, сколько решит eframe
             let window = cc.winit_window().map(std::sync::Arc::downgrade);
@@ -65,7 +65,7 @@ impl SystemDialogs {
                 folders: Folders::default(),
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = cc;
             SystemDialogs::default()
@@ -73,7 +73,7 @@ impl SystemDialogs {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl SystemDialogs {
     /// Окно выбора файла с заголовком `title`, открытое в папке `folder`, если она есть.
     fn dialog(&self, title: &str, folder: Option<&PathBuf>) -> rfd::FileDialog {
@@ -88,7 +88,7 @@ impl SystemDialogs {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Dialogs for SystemDialogs {
     fn set_folders(&mut self, folders: Folders) {
         self.folders = folders;
@@ -122,7 +122,7 @@ impl Dialogs for SystemDialogs {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Dialogs for SystemDialogs {
     fn available(&self) -> bool {
         false
