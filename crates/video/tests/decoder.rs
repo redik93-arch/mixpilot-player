@@ -10,7 +10,7 @@
 #![cfg(any(windows, target_os = "macos"))]
 
 use mixpilot_video::mp4::timeline_of_file;
-use mixpilot_video::{open, Frame, Player, Source};
+use mixpilot_video::{open, Frame, Player, Source, State};
 #[cfg(windows)]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
@@ -135,6 +135,16 @@ fn after_a_seek_every_frame_has_its_own_time() {
 #[test]
 fn the_player_shows_the_frame_of_the_clock() {
     let mut player = Player::start(|| Ok(open_probe()), Arc::new(|| {}));
+    // Открытие ждём отдельно от показа: самое первое видео Windows на машине GitHub открывала и 10 с.
+    let until = Instant::now() + Duration::from_secs(60);
+    while player.state() == State::Opening && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        matches!(player.state(), State::Ready { .. }),
+        "видео не открылось: {:?}",
+        player.state()
+    );
     for (t, playing, late) in [(1.0, true, 0.0), (0.4, false, 0.1), (1.52, false, 0.0)] {
         let want = (t * 25.0_f64 + 1e-9).floor() / 25.0;
         let fits = |shown: f64| shown > want - 0.002 && shown < want + late + 0.002;
