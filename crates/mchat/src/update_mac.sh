@@ -20,19 +20,23 @@ say() {
 }
 
 finish() {
-    if [ -n "$disk" ]; then
-        hdiutil detach "$disk" -quiet || hdiutil detach "$disk" -force -quiet
-        rmdir "$disk"
-    fi
+    code=$1
     rm -rf "$new"
     say "открываю $app"
-    if [ -n "$MIXPILOT_STUDIO_DATA" ]; then
-        # своя папка данных (так проверяют сборку) остаётся той же
-        open --env "MIXPILOT_STUDIO_DATA=$MIXPILOT_STUDIO_DATA" "$app"
-    else
-        open "$app"
+    # своя папка данных (так проверяют сборку) остаётся той же
+    set -- ${MIXPILOT_STUDIO_DATA:+--env "MIXPILOT_STUDIO_DATA=$MIXPILOT_STUDIO_DATA"} "$app"
+    # сразу после закрытия macOS, бывает, ещё считает программу открытой и отвечает ошибкой
+    for again in 1 2 3 4 5; do
+        open "$@" && break
+        sleep 1
+    done
+    # Образ — последним: прежде чем его отпустить, macOS спрашивает программы, которые следят за
+    # дисками, и ждёт ответа до десяти секунд. Человеку ждать этого незачем
+    if [ -n "$disk" ]; then
+        hdiutil detach "$disk" -quiet || hdiutil detach "$disk" -force -quiet
+        rmdir "$disk" && say "образ убран"
     fi
-    exit "$1"
+    exit "$code"
 }
 
 say "ставлю $image вместо $app, жду, пока закроется процесс $pid"

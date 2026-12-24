@@ -682,8 +682,8 @@ mod tests {
             .ends_with("/LOG=\"C:\\Папка с пробелом\\install.log\""));
     }
 
-    /// Папка с программой `Studio.app` версии `version` и подставные команды системы: образ — просто
-    /// папка, «открыть» — строка в файле `opened`.
+    /// Папка с программой `Studio.app` и подставные команды системы: образ — просто папка, а «открыть
+    /// программу» и «убрать образ» — строки в файле `opened`.
     #[cfg(unix)]
     fn mac(name: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -697,10 +697,17 @@ mod tests {
         let tools = dir.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         for (tool, script) in [
-            // hdiutil attach <образ> -mountpoint <папка> …
-            ("hdiutil", "[ \"$1\" = detach ] || cp -R \"$2\"/. \"$4\"/"),
+            // hdiutil attach <образ> -mountpoint <папка> … и hdiutil detach <папка> …
+            (
+                "hdiutil",
+                "if [ \"$1\" = detach ]; then echo detach >> \"$OPENED\"; else cp -R \"$2\"/. \"$4\"/; fi",
+            ),
             ("ditto", "cp -R \"$1\" \"$2\""),
-            ("open", "echo \"$*\" >> \"$OPENED\""),
+            // первая просьба открыть программу не проходит: macOS ещё не поняла, что прежняя закрылась
+            (
+                "open",
+                "echo \"$*\" >> \"$OPENED\"; [ -e \"$OPENED.once\" ] || { : > \"$OPENED.once\"; exit 1; }",
+            ),
             // папка образа не настоящий диск: после «извлечения» она не пустая
             ("rmdir", "rm -rf \"$1\""),
         ] {
@@ -746,11 +753,15 @@ mod tests {
         assert!(swapped(&dir, "образ", u32::MAX >> 1, Some("/проба/мои данные")));
         let app = dir.join("Программы/Studio.app").display().to_string();
         let opened = std::fs::read_to_string(dir.join("opened")).unwrap();
+        // образ убирают, когда программа уже открыта: macOS, бывает, держит его секунд десять
         assert_eq!(
             opened.lines().collect::<Vec<_>>(),
             [
-                app.clone(),
-                format!("--env MIXPILOT_STUDIO_DATA=/проба/мои данные {app}")
+                app.as_str(),
+                app.as_str(),
+                "detach",
+                format!("--env MIXPILOT_STUDIO_DATA=/проба/мои данные {app}").as_str(),
+                "detach",
             ]
         );
         assert_eq!(files::names(&dir.join("Программы")), ["Studio.app"]);
@@ -767,7 +778,12 @@ mod tests {
             assert_eq!(installed(&dir), "0.2.0", "{image}");
         }
         let opened = std::fs::read_to_string(dir.join("opened")).unwrap();
-        assert_eq!(opened.lines().count(), 2, "прежняя версия открыта снова");
+        let app = dir.join("Программы/Studio.app").display().to_string();
+        // прежняя версия открыта снова: в первый раз со второй попытки, во второй — и образ убран
+        assert_eq!(
+            opened.lines().collect::<Vec<_>>(),
+            [app.as_str(), app.as_str(), app.as_str(), "detach"]
+        );
         assert_eq!(files::names(&dir.join("Программы")), ["Studio.app"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
