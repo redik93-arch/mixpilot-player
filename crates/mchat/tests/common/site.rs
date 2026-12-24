@@ -48,6 +48,8 @@ pub struct Answer {
     pub body: Vec<u8>,
     /// Отдать только столько байтов и оборвать соединение.
     pub cut: Option<usize>,
+    /// Ответ потоком: куски и пауза перед каждым. Длина тогда заранее не известна.
+    pub pieces: Vec<(Duration, Vec<u8>)>,
 }
 
 impl Answer {
@@ -57,6 +59,7 @@ impl Answer {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: body.to_string().into_bytes(),
             cut: None,
+            pieces: Vec::new(),
         }
     }
 
@@ -66,6 +69,16 @@ impl Answer {
             headers: Vec::new(),
             body,
             cut: None,
+            pieces: Vec::new(),
+        }
+    }
+
+    /// Поток: события JSON, каждое — своей строкой и своим куском после паузы.
+    pub fn stream(pause: Duration, events: &[Value]) -> Answer {
+        let piece = |event: &Value| (pause, format!("{event}\n").into_bytes());
+        Answer {
+            pieces: events.iter().map(piece).collect(),
+            ..Answer::bytes(Vec::new())
         }
     }
 
@@ -75,6 +88,7 @@ impl Answer {
             headers: Vec::new(),
             body: Vec::new(),
             cut: None,
+            pieces: Vec::new(),
         }
     }
 
@@ -186,15 +200,21 @@ fn serve(stream: TcpStream, asked: &Mutex<Vec<Asked>>, handler: &Mutex<Arc<Handl
         asked.lock().unwrap().push(request.clone());
         let handler = handler.lock().unwrap().clone();
         let answer = handler(&request);
-        let mut head = format!(
-            "HTTP/1.1 {} X\r\nContent-Length: {}\r\n",
-            answer.status,
-            answer.body.len()
-        );
+        let length = match answer.pieces.len() {
+            0 => format!("Content-Length: {}", answer.body.len()),
+            _ => "Transfer-Encoding: chunked".into(),
+        };
+        let mut head = format!("HTTP/1.1 {} X\r\n{length}\r\n", answer.status);
         for (name, value) in &answer.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("\r\n");
+        if !answer.pieces.is_empty() {
+            if out.write_all(head.as_bytes()).is_err() || !pour(&mut out, &answer) {
+                return;
+            }
+            continue;
+        }
         let body = match answer.cut {
             Some(bytes) => &answer.body[..bytes.min(answer.body.len())],
             None => &answer.body[..],
@@ -203,6 +223,24 @@ fn serve(stream: TcpStream, asked: &Mutex<Vec<Asked>>, handler: &Mutex<Arc<Handl
             return;
         }
     }
+}
+
+/// Отдать ответ кусками. `cut` считает здесь куски: после стольких соединение рвётся. `false` — его
+/// больше нет.
+fn pour(out: &mut TcpStream, answer: &Answer) -> bool {
+    for (n, (pause, piece)) in answer.pieces.iter().enumerate() {
+        if answer.cut == Some(n) {
+            return false;
+        }
+        std::thread::sleep(*pause);
+        let mut chunk = format!("{:x}\r\n", piece.len()).into_bytes();
+        chunk.extend_from_slice(piece);
+        chunk.extend_from_slice(b"\r\n");
+        if out.write_all(&chunk).is_err() {
+            return false;
+        }
+    }
+    out.write_all(b"0\r\n\r\n").is_ok()
 }
 
 fn read(reader: &mut BufReader<TcpStream>) -> Option<Asked> {

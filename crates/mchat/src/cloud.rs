@@ -8,6 +8,7 @@ use crate::account::{Current, Known, Store};
 use crate::api::{self, Api, Request};
 use crate::ask::{self, Answer};
 use crate::courses::{self, CatalogLesson, Course, Credited};
+use crate::ears::{self, Ears, EarsSync};
 use crate::issue::{Attached, Issues, Report, Sent};
 use crate::journal::Journal;
 use crate::log::Log;
@@ -17,7 +18,7 @@ use crate::scrub::{Folder, Keep, Scrubber};
 use crate::signin::{Link, SignIn, Verify};
 use crate::update::{self, Update, Updater};
 use crate::upload::{Sending, Upload};
-use crate::{files, install, lock, media, outbox, signin, system, Event, Wake};
+use crate::{agent, files, install, lock, media, outbox, signin, system, Event, Wake};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -78,6 +79,8 @@ pub struct Config {
     pub recordings: PathBuf,
     /// Где записи уже могут лежать: их читаем, но туда не пишем.
     pub recordings_also: Vec<PathBuf>,
+    /// Из чего собирается слух: обычно [`ears::parts`].
+    pub ears: Vec<ears::Part>,
     /// Папка с отчётами учеников.
     pub students: PathBuf,
     /// Ещё известные папки: программы, уроков. Для журнала они — метки.
@@ -112,6 +115,7 @@ struct Inner {
     upload: Upload,
     updater: Arc<Updater>,
     media: Arc<MediaSync>,
+    ears: Arc<EarsSync>,
     issues: Issues,
     heard: Mutex<Heard>,
     timing: Timing,
@@ -210,6 +214,15 @@ impl Cloud {
             journal.clone(),
             wake.clone(),
         );
+        let ears = EarsSync::new(
+            client.clone(),
+            &config.data,
+            config.ears.clone(),
+            log.clone(),
+            journal.clone(),
+            config.timing.media.clone(),
+            wake.clone(),
+        );
         let media = MediaSync::new(
             client,
             config.storage.as_deref(),
@@ -240,6 +253,7 @@ impl Cloud {
             upload,
             updater,
             media,
+            ears,
             issues,
             heard: Mutex::new(Heard::default()),
             timing: config.timing,
@@ -478,6 +492,66 @@ impl Cloud {
         self.inner.media.stop();
     }
 
+    // --- чат с ИИ и слух ---------------------------------------------------------------------
+
+    /// Открыт ли выбранному человеку чат с ИИ, который нарезает записи.
+    pub fn chat_open(&self) -> bool {
+        self.inner.chat()
+    }
+
+    /// Чем говорить с ИИ: разговор, флаг «Стоп» и кому отдавать события. Зовут из своего потока: ответ
+    /// ждут в нём же, события приходят туда же. Ошибка — слова для человека.
+    pub fn agent(&self) -> impl Fn(&Value, &Arc<AtomicBool>, &mut dyn FnMut(Value)) -> Result<(), String> {
+        let inner = self.inner.clone();
+        let handle: Option<Handle> = self.runtime.as_ref().map(|runtime| runtime.handle().clone());
+        move |record, stop, on| {
+            let closing = inner.closing.load(Ordering::SeqCst);
+            let Some(handle) = handle.as_ref().filter(|_| !closing) else {
+                return Err(agent::SAYS_NO_ANSWER.into());
+            };
+            enum Said {
+                Event(Value),
+                Over(Result<(), String>),
+            }
+            let (say, said) = std::sync::mpsc::channel();
+            let (inner, record, stop) = (inner.clone(), record.clone(), stop.clone());
+            handle.spawn(async move {
+                let token = inner.token();
+                let mut event = |event| {
+                    let _ = say.send(Said::Event(event));
+                };
+                let over = agent::step(&inner.api, token, &record, &stop, &inner.log, &mut event).await;
+                let _ = say.send(Said::Over(over));
+            });
+            loop {
+                match said.recv() {
+                    Ok(Said::Event(event)) => on(event),
+                    Ok(Said::Over(over)) => return over,
+                    // программа закрывается посреди ответа
+                    Err(_) => return Err(agent::SAYS_NO_ANSWER.into()),
+                }
+            }
+        }
+    }
+
+    /// Слух: скачан ли он и как идёт скачивание.
+    pub fn ears(&self) -> Ears {
+        self.inner.ears.view()
+    }
+
+    /// Папка с файлами слуха: её называют программе, которая слушает.
+    pub fn ears_dir(&self) -> PathBuf {
+        self.inner.ears.dir().to_path_buf()
+    }
+
+    pub fn download_ears(&self) {
+        self.spawn(|inner| async move { inner.ears.start() });
+    }
+
+    pub fn stop_ears(&self) {
+        self.inner.ears.stop();
+    }
+
     // --- вопрос ИИ ---------------------------------------------------------------------------
 
     /// Чем спрашивать ИИ из урока. Зовут из своего потока: ответ ждут в нём же.
@@ -509,6 +583,7 @@ impl Cloud {
         self.inner.closing.store(true, Ordering::SeqCst);
         self.inner.sign_in.cancel();
         self.inner.media.stop();
+        self.inner.ears.stop();
         self.inner.log.say(&format!("программа закрывается ({why})"));
         self.inner.journal.close(why);
         if let Some(runtime) = self.runtime.take() {
@@ -563,6 +638,10 @@ impl Inner {
         let store = lock(&self.store);
         let current = store.current()?;
         store.token(&current.user_id)
+    }
+
+    fn chat(&self) -> bool {
+        lock(&self.store).chat()
     }
 
     /// Человек вошёл, выбран или ушёл: журнал узнаёт его номер и прячет имена.
@@ -653,6 +732,10 @@ impl Inner {
 
     /// Сайт рассказал о человеке.
     fn heard_of(self: Arc<Self>, user_id: String, data: &Value) {
+        // старый сайт про чат не говорит: тогда всё остаётся как было
+        if let Some(open) = data.get("agent").and_then(Value::as_bool) {
+            lock(&self.store).set_chat(&user_id, open);
+        }
         let catalog = {
             let mut heard = lock(&self.heard);
             if let Some(list) = courses::parse(data.get("courses")) {
@@ -777,10 +860,11 @@ impl Inner {
             Link::Failed(_) => "failed",
         };
         let free = system::free_space(&self.data);
-        let (queue, update, media, sending) = (
+        let (queue, update, media, ears, sending) = (
             self.outbox.queue(),
             self.updater.view(),
             self.media.view(),
+            self.ears.view(),
             self.upload.view(),
         );
         let missing = media.missing(None);
@@ -814,6 +898,7 @@ impl Inner {
                 "missingBytes": missing.bytes,
                 "failed": !media.error.is_empty(),
             },
+            "chat": { "open": self.chat(), "ears": ears.ready, "earsFailed": !ears.error.is_empty() },
         });
         match about {
             Value::Object(about) => about,

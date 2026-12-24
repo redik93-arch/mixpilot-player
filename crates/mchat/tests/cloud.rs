@@ -9,10 +9,11 @@ use mixpilot_mchat::issue::{Report, Sent};
 use mixpilot_mchat::outbox::Status;
 use mixpilot_mchat::signin::Link;
 use mixpilot_mchat::update::Phase;
-use mixpilot_mchat::{ask, files, media, outbox, signin};
+use mixpilot_mchat::{agent, ask, files, media, outbox, signin};
 use serde_json::{json, Map, Value};
 use site::{clean, scratch, wait_for, Answer, Asked, Site};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,6 +91,7 @@ fn config(data: &Path, site: &str) -> Config {
         storage: Some(format!("{site}/media/")),
         recordings: data.join("Материалы"),
         recordings_also: Vec::new(),
+        ears: Vec::new(),
         students: data.join("students"),
         folders: Vec::new(),
         send_journal: None,
@@ -241,6 +243,73 @@ fn what_is_ready_leaves_at_the_exit() {
     cloud.close("window_closed");
     assert_eq!(site.asked(RESULT).len(), 1);
     assert!(data.join(format!("outbox/sent/{RESULT}.json")).exists());
+    clean(data);
+}
+
+#[test]
+fn the_chat_is_open_to_those_whom_the_site_names() {
+    let with_chat = |open: Option<bool>| {
+        move |asked: &Asked| match (asked.path.ends_with("/me"), asked.path.ends_with("/agent")) {
+            (true, _) => {
+                let mut me: Value = serde_json::from_slice(&mchat(asked).body).unwrap();
+                if let Some(open) = open {
+                    me["agent"] = json!(open);
+                }
+                Answer::json(200, me)
+            }
+            (_, true) => Answer::stream(
+                Duration::from_millis(5),
+                &[
+                    json!({ "t": "text", "d": "Да" }),
+                    json!({ "t": "end", "stop": "done" }),
+                ],
+            ),
+            _ => mchat(asked),
+        }
+    };
+    let site = Site::new(with_chat(Some(true)));
+    let data = scratch("cloud-chat");
+    let cloud = start(&data, &site.url);
+    let talk = cloud.agent();
+    let never = Arc::new(AtomicBool::new(false));
+    // не вошли: запрос никуда не уходит
+    assert!(!cloud.chat_open());
+    assert_eq!(
+        talk(&json!({}), &never, &mut |_| ()),
+        Err(agent::SAYS_SIGN_IN.into())
+    );
+    sign_in(&cloud);
+    wait_for("чат открыт", || cloud.chat_open());
+
+    // разговор идёт в потоке того, кто спросил, от имени человека
+    let (mut heard, record) = (Vec::new(), json!({ "schema": "mixpilot.agent" }));
+    assert_eq!(talk(&record, &never, &mut |event| heard.push(event)), Ok(()));
+    assert_eq!((heard.len(), heard[0]["d"].as_str()), (2, Some("Да")));
+    assert_eq!(site.asked("/agent").len(), 1);
+    assert_eq!(site.asked("/agent")[0].token(), token());
+    cloud.close("window_closed");
+    assert_eq!(
+        talk(&record, &never, &mut |_| ()),
+        Err(agent::SAYS_NO_ANSWER.into()),
+        "программа закрыта"
+    );
+
+    // без интернета и со старым сайтом чат на месте, закрыли — его нет
+    site.set_down(true);
+    let cloud = start(&data, &site.url);
+    assert!(cloud.chat_open());
+    drop(cloud);
+    site.set_down(false);
+    for (said, open) in [(None, true), (Some(false), false)] {
+        site.answer(with_chat(said));
+        let before = site.asked("me").len();
+        let cloud = start(&data, &site.url);
+        wait_for("сайт ответил о человеке", || {
+            site.asked("me").len() > before && cloud.courses().is_some()
+        });
+        assert_eq!(cloud.chat_open(), open, "{said:?}");
+        cloud.close("window_closed");
+    }
     clean(data);
 }
 

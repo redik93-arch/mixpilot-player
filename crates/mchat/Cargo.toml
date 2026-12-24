@@ -28,6 +28,9 @@ sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Случайные байты для номеров. Уже есть в сборке: их берёт egui.
 getrandom = "0.4"
+# Модели слуха лежат в архивах .tar.bz2. Обе библиотеки без C.
+bzip2 = "0.6"
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Место на диске, а на Mac и имя компьютера, память, версия системы.

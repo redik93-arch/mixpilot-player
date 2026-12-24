@@ -250,14 +250,50 @@ impl Api {
     }
 
     pub async fn send(&self, request: Request) -> Reply {
+        let (max, timeout) = (request.reply_max, request.timeout);
+        let builder = match self.prepare(request) {
+            Ok(builder) => builder,
+            Err(reply) => return *reply,
+        };
+        let work = async {
+            let answer = builder.send().await?;
+            Ok::<_, reqwest::Error>(whole(answer, max).await)
+        };
+        match tokio::time::timeout(timeout, work).await {
+            Err(_) => late(timeout),
+            Ok(Err(why)) => lost(&why),
+            Ok(Ok(reply)) => reply,
+        }
+    }
+
+    /// Начать запрос, на который сайт отвечает потоком: тело читает тот, кто спросил. Срок запроса —
+    /// сколько ждать начала ответа. Отказ сайта и обрыв связи — [`Reply`], как у [`Api::send`].
+    pub async fn open(&self, request: Request) -> Result<reqwest::Response, Box<Reply>> {
+        let (max, timeout) = (request.reply_max, request.timeout);
+        let builder = self.prepare(request)?;
+        let answer = match tokio::time::timeout(timeout, builder.send()).await {
+            Err(_) => return Err(Box::new(late(timeout))),
+            Ok(Err(why)) => return Err(Box::new(lost(&why))),
+            Ok(Ok(answer)) => answer,
+        };
+        if answer.status().is_success() {
+            return Ok(answer);
+        }
+        match tokio::time::timeout(timeout, whole(answer, max)).await {
+            Err(_) => Err(Box::new(late(timeout))),
+            Ok(reply) => Err(Box::new(reply)),
+        }
+    }
+
+    /// Запрос с заголовками программы. Ошибка — слать его некуда.
+    fn prepare(&self, request: Request) -> Result<reqwest::RequestBuilder, Box<Reply>> {
         let Some(site) = &self.site else {
-            return Reply::failed(ReplyKind::Offline, "адрес MChat не задан в настройках");
+            let why = "адрес MChat не задан в настройках";
+            return Err(Box::new(Reply::failed(ReplyKind::Offline, why)));
         };
         if !is_api_path(&request.path) {
-            return Reply::failed(
-                ReplyKind::Reject,
-                format!("адрес {} не под {API_PREFIX}", request.path),
-            );
+            let why = format!("адрес {} не под {API_PREFIX}", request.path);
+            return Err(Box::new(Reply::failed(ReplyKind::Reject, why)));
         }
         let query = request
             .query
@@ -277,43 +313,40 @@ impl Api {
         if let Some(key) = &request.key {
             builder = builder.header("Idempotency-Key", key);
         }
-        builder = match request.body {
+        Ok(match request.body {
             Body::Empty => builder,
             Body::Json(body) => builder
                 .header("Content-Type", "application/json; charset=utf-8")
                 .body(body.to_string()),
             Body::Bytes(body, content_type) => builder.header("Content-Type", content_type).body(body),
-        };
-        let max = request.reply_max;
-        let work = async {
-            let answer = builder.send().await?;
-            let status = answer.status().as_u16();
-            let retry = answer
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(retry_after);
-            let body = read_up_to(answer, max).await;
-            Ok::<_, reqwest::Error>((status, retry, body))
-        };
-        match tokio::time::timeout(request.timeout, work).await {
-            Err(_) => Reply::failed(
-                ReplyKind::Offline,
-                format!(
-                    "MChat не ответил за {}",
-                    text::wait(request.timeout.as_millis() as i64)
-                ),
-            ),
-            Ok(Err(why)) => {
-                let trouble = net_trouble(&why);
-                let mut reply =
-                    Reply::failed(ReplyKind::Offline, format!("нет связи с MChat ({})", trouble.why));
-                reply.no_network = trouble.no_network;
-                reply
-            }
-            Ok(Ok((status, retry, body))) => read_reply(status, retry, &body),
-        }
+        })
     }
+}
+
+/// Ответа нет слишком долго.
+fn late(timeout: Duration) -> Reply {
+    let wait = text::wait(timeout.as_millis() as i64);
+    Reply::failed(ReplyKind::Offline, format!("MChat не ответил за {wait}"))
+}
+
+/// Запрос не дошёл или ответ оборвался.
+fn lost(why: &reqwest::Error) -> Reply {
+    let trouble = net_trouble(why);
+    let mut reply = Reply::failed(ReplyKind::Offline, format!("нет связи с MChat ({})", trouble.why));
+    reply.no_network = trouble.no_network;
+    reply
+}
+
+/// Дочитать ответ целиком и понять его.
+async fn whole(answer: reqwest::Response, max: usize) -> Reply {
+    let status = answer.status().as_u16();
+    let retry = answer
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(retry_after);
+    let body = read_up_to(answer, max).await;
+    read_reply(status, retry, &body)
 }
 
 /// Прочитать тело ответа, но не больше `max` байтов: остальное не нужно.

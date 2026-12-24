@@ -7,15 +7,15 @@
 //!
 //! Записи, которые уже скачал MixPilot, второй раз не качаются: они читаются из его папки.
 
+use crate::fetch::{fetch, on_disk, Remote, Speed, Trouble};
 use crate::journal::Journal;
 use crate::log::Log;
 use crate::{api, files, lock, text, Wake};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 /// Папка записей: так она называется и в хранилище, и на диске.
@@ -28,8 +28,6 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_FRESH_MS: i64 = 60_000;
 /// Список уроков — десятки килобайт.
 const LIST_MAX: usize = 4 * 1024 * 1024;
-/// За столько последних секунд считается скорость.
-const SPEED_OVER: Duration = Duration::from_secs(10);
 
 /// Файл из списка хранилища.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,8 +134,7 @@ struct State {
     /// Что качается сейчас или уже скачано в этот раз: сколько байтов.
     got: HashMap<usize, u64>,
     workers: usize,
-    /// Скачано к такому времени: по этому считается скорость.
-    samples: VecDeque<(Instant, u64)>,
+    speed: Speed,
     told_at: Option<Instant>,
     started_at: Option<Instant>,
 }
@@ -185,15 +182,6 @@ impl End {
         state.queue.clear();
         end
     }
-}
-
-/// Почему не скачался файл.
-enum Trouble {
-    /// Связь: подождать и продолжить.
-    Net(String),
-    /// Повторять незачем: файла нет в хранилище или он не записывается на диск.
-    Fatal(String),
-    Stopped,
 }
 
 /// Путь внутри папки записей для пути из списка. `None` — путь не оттуда: список чужой, и
@@ -419,7 +407,7 @@ impl MediaSync {
             let fresh = state.view.phase == Phase::Idle;
             if fresh {
                 state.got.clear();
-                state.samples.clear();
+                state.speed.clear();
                 state.queue.clear();
                 state.told_at = None;
                 state.started_at = Some(Instant::now());
@@ -561,25 +549,8 @@ impl MediaSync {
         }
         state.told_at = Some(at);
         let done: u64 = state.got.values().sum();
-        state.samples.push_back((at, done));
-        while state.samples.len() > 2
-            && state
-                .samples
-                .front()
-                .is_some_and(|(first, _)| at.duration_since(*first) > SPEED_OVER)
-        {
-            state.samples.pop_front();
-        }
-        let speed = state.samples.front().map_or(0.0, |(first, bytes)| {
-            let seconds = at.duration_since(*first).as_secs_f64();
-            if seconds < 0.2 {
-                0.0
-            } else {
-                done.saturating_sub(*bytes) as f64 / seconds
-            }
-        });
         state.view.done = done;
-        state.view.speed = speed as u64;
+        state.view.speed = state.speed.count(at, done);
         true
     }
 
@@ -633,138 +604,47 @@ impl MediaSync {
         file: &Recording,
         stopped: &mut watch::Receiver<u64>,
     ) -> Result<(), Trouble> {
-        let on_disk = |e: std::io::Error| Trouble::Fatal(format!("не записывается на диск ({e})"));
         let place = inside(&file.path).ok_or_else(|| Trouble::Fatal("путь не из папки записей".into()))?;
         let whole = self.dir.join(place);
         let mut partial = whole.as_os_str().to_owned();
         partial.push(".part");
         let partial = PathBuf::from(partial);
-        if let Some(dir) = whole.parent() {
-            std::fs::create_dir_all(dir).map_err(on_disk)?;
-        }
-        let mut have = std::fs::metadata(&partial).map_or(0, |meta| meta.len());
-        if have > file.size {
-            have = 0;
-        }
-        if have < file.size {
-            self.pour(index, file, have, &partial, stopped).await?;
-        }
-        let sum = {
-            let partial = partial.clone();
-            tokio::task::spawn_blocking(move || files::sha256(&partial))
-                .await
-                .ok()
-                .and_then(Result::ok)
+        let relative: Vec<String> = file.path.split('/').map(text::encode).collect();
+        let address = self
+            .address
+            .as_ref()
+            .and_then(|address| address.join(&relative.join("/")).ok())
+            .ok_or_else(|| Trouble::Fatal("неверный адрес хранилища".into()))?;
+        let remote = Remote {
+            address,
+            size: file.size,
+            sha256: &file.sha256,
         };
-        if sum.as_deref() != Some(file.sha256.as_str()) {
-            let _ = std::fs::remove_file(&partial);
-            return Err(Trouble::Net("файл скачался с ошибкой, качаю заново".into()));
-        }
-        files::rename(&partial, &whole).map_err(on_disk)
-    }
-
-    /// Дописать `partial` с байта `have` до конца файла.
-    async fn pour(
-        &self,
-        index: usize,
-        file: &Recording,
-        have: u64,
-        partial: &Path,
-        stopped: &mut watch::Receiver<u64>,
-    ) -> Result<(), Trouble> {
-        let on_disk = |e: std::io::Error| Trouble::Fatal(format!("не записывается на диск ({e})"));
-        let net = |e: &reqwest::Error| Trouble::Net(api::net_error(e));
-        let stalled = || Trouble::Net("хранилище не отвечает".into());
-        let address = {
-            let relative: Vec<String> = file.path.split('/').map(text::encode).collect();
-            self.address
-                .as_ref()
-                .and_then(|address| address.join(&relative.join("/")).ok())
-                .ok_or_else(|| Trouble::Fatal("неверный адрес хранилища".into()))?
-        };
-        let mut request = self.client.get(address);
-        if have > 0 {
-            request = request.header("Range", format!("bytes={have}-"));
-        }
-        let mut answer = tokio::select! {
-            answer = tokio::time::timeout(self.timing.stall, request.send()) => {
-                answer.map_err(|_| stalled())?.map_err(|e| net(&e))?
-            }
-            _ = stopped.changed() => return Err(Trouble::Stopped),
-        };
-        let status = answer.status().as_u16();
-        let mut have = have;
-        match status {
-            206 => {}
-            // хранилище не умеет продолжать: с начала
-            200 => have = 0,
-            403 | 404 | 410 => {
-                return Err(Trouble::Fatal(format!(
-                    "в хранилище нет такого файла (HTTP {status})"
-                )))
-            }
-            // начатое длиннее, чем теперь файл в хранилище
-            416 => {
-                let _ = std::fs::remove_file(partial);
-                return Err(Trouble::Net("файл в хранилище сменился".into()));
-            }
-            _ => return Err(Trouble::Net(format!("HTTP {status}"))),
-        }
-        let mut out = tokio::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(have > 0)
-            .truncate(have == 0)
-            .open(partial)
-            .await
-            .map_err(on_disk)?;
-        let mut got = have;
-        self.set(|state| {
-            state.got.insert(index, have);
-            self.count(state, true);
-        });
-        let ended = loop {
-            let chunk = tokio::select! {
-                chunk = tokio::time::timeout(self.timing.stall, answer.chunk()) => chunk,
-                _ = stopped.changed() => break Err(Trouble::Stopped),
+        let mut got = |bytes: u64| {
+            let told = {
+                let mut state = lock(&self.state);
+                state.got.insert(index, bytes);
+                state.view.retry.clear();
+                self.count(&mut state, false)
             };
-            match chunk {
-                Err(_) => break Err(stalled()),
-                Ok(Err(e)) => break Err(net(&e)),
-                Ok(Ok(None)) => break Ok(()),
-                Ok(Ok(Some(chunk))) => {
-                    got += chunk.len() as u64;
-                    if got > file.size {
-                        break Err(Trouble::Net("пришло больше, чем должно".into()));
-                    }
-                    out.write_all(&chunk).await.map_err(on_disk)?;
-                    let told = {
-                        let mut state = lock(&self.state);
-                        state.got.insert(index, got);
-                        state.view.retry.clear();
-                        self.count(&mut state, false)
-                    };
-                    if told {
-                        (self.wake)();
-                    }
-                }
+            if told {
+                (self.wake)();
             }
         };
-        // что пришло, пригодится в следующий раз
-        out.flush().await.map_err(on_disk)?;
-        drop(out);
+        let result = fetch(
+            &self.client,
+            &remote,
+            &partial,
+            self.timing.stall,
+            stopped,
+            &mut got,
+        )
+        .await;
         self.set(|state| {
             self.count(state, true);
         });
-        ended?;
-        if got != file.size {
-            return Err(Trouble::Net(format!(
-                "пришло {} из {}",
-                text::size(got),
-                text::size(file.size)
-            )));
-        }
-        Ok(())
+        result?;
+        files::rename(&partial, &whole).map_err(on_disk)
     }
 }
 
