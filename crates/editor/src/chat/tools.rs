@@ -14,7 +14,7 @@ use crate::editor::Editor;
 use mixpilot_assistant::cut::{Tape, REMOVED};
 use mixpilot_assistant::map::{clock, Map};
 use mixpilot_assistant::plan::{self, Plan};
-use mixpilot_assistant::talk::Call;
+use mixpilot_assistant::talk::{Call, Reply};
 use mixpilot_editor_core::{Item, Project, TrackId};
 use mixpilot_ui::page::plural;
 use serde_json::{json, Value};
@@ -26,30 +26,24 @@ const UNNAMED: f64 = 15.0;
 /// Дорожка почти такой же длины, как послушанная, — скорее всего, та же запись с другого микрофона.
 const AS_LONG: f64 = 0.8;
 
-/// Ответ на просьбу.
-pub(super) struct Done {
-    pub text: String,
-    /// В ответе расшифровка.
-    pub heard: bool,
+/// Не вышло: ИИ читает почему и поправляется.
+fn refused(why: impl AsRef<str>) -> Reply {
+    format!("Ошибка: {}.", why.as_ref().trim_end_matches('.')).into()
 }
 
-impl Done {
-    fn new(text: impl Into<String>) -> Done {
-        Done {
-            text: text.into(),
-            heard: false,
-        }
-    }
-
-    /// Не вышло: ИИ читает почему и поправляется.
-    fn refused(why: impl AsRef<str>) -> Done {
-        Done::new(format!("Ошибка: {}.", why.as_ref().trim_end_matches('.')))
+/// Ответ с нынешним планом. Со следующей просьбой от него остаётся `head`: план к тому времени может
+/// стать другим, и ИИ увидит его в сведениях о ленте.
+fn with_plan(head: String, plan: &str) -> Reply {
+    Reply {
+        text: format!("{head}\n\nПлан теперь:\n{plan}"),
+        later: head,
+        ..Reply::default()
     }
 }
 
 impl Chat {
     /// Исполнить просьбу. `None` — она долгая: ответ придёт позже.
-    pub(super) fn run(&mut self, editor: &mut Editor, call: &Call) -> Option<Done> {
+    pub(super) fn run(&mut self, editor: &mut Editor, call: &Call) -> Option<Reply> {
         let input = &call.input;
         let done = match call.name.as_str() {
             "listen_recording" => return self.listen(editor, call),
@@ -60,17 +54,17 @@ impl Chat {
             "read_lines" => self.read_lines(input),
             "propose_plan" => self.propose(editor, input),
             "edit_plan" => self.edit(editor, input),
-            "apply_plan" => self.cut(editor),
-            "show_number" => self.show_asked(editor, input),
+            "apply_plan" => self.cut(editor).map(Reply::from),
+            "show_number" => self.show_asked(editor, input).map(Reply::from),
             "undo" => self.go_back(editor),
             other => Err(format!("такой просьбы программа не знает: {other}")),
         };
-        Some(done.map_or_else(Done::refused, Done::new))
+        Some(done.unwrap_or_else(refused))
     }
 
     // ---- послушать ----
 
-    fn listen(&mut self, editor: &Editor, call: &Call) -> Option<Done> {
+    fn listen(&mut self, editor: &Editor, call: &Call) -> Option<Reply> {
         let project = editor.project();
         let place = call.input.get("track").and_then(whole);
         let cut = self.work.as_ref().and_then(|work| work.cut(editor));
@@ -79,7 +73,7 @@ impl Chat {
                 Some(track) => track.id,
                 None => {
                     let count = project.tracks.len();
-                    return Some(Done::refused(format!("дорожки {place} нет, всего их {count}")));
+                    return Some(refused(format!("дорожки {place} нет, всего их {count}")));
                 }
             },
             // нарезанную запись слушать незачем: её расшифровка есть
@@ -87,7 +81,7 @@ impl Chat {
             None => match self.recording(project) {
                 Some(track) => track,
                 None => {
-                    return Some(Done::refused(
+                    return Some(refused(
                         "на ленте нет ни одной записи: её надо положить на дорожку",
                     ))
                 }
@@ -101,7 +95,7 @@ impl Chat {
             return self.lines_of_work(editor);
         }
         let Some(tape) = tape_of(editor, track) else {
-            return Some(Done::refused("на этой дорожке нет записи"));
+            return Some(refused("на этой дорожке нет записи"));
         };
         let mut wanted = Vec::new();
         for source in tape.sources() {
@@ -111,7 +105,7 @@ impl Chat {
                 .unwrap_or_default();
             let Some(file) = editor.file_of(source) else {
                 let why = editor.missing(source).unwrap_or("файла нет на месте");
-                return Some(Done::refused(format!(
+                return Some(refused(format!(
                     "запись «{}» не открылась: {why}",
                     name_of(&path)
                 )));
@@ -165,11 +159,11 @@ impl Chat {
             self.doing = Doing::Ears(call);
             return self.changed();
         };
-        let done = match end {
+        let reply = match end {
             Err(why) => {
                 self.world.note("chat.hear_failed", json!({ "why": why }));
                 self.trouble(&format!("Запись не послушана: {why}"));
-                Done::refused(why)
+                refused(why)
             }
             Ok(known) => {
                 self.known
@@ -178,12 +172,12 @@ impl Chat {
                 self.note_heard(editor, tape.track, shown.of, took)
             }
         };
-        self.talk.result(&call, &done.text, done.heard);
+        self.talk.result(&call, reply);
         self.go_on(editor);
     }
 
     /// Запись послушана: составить её карту и отдать расшифровку.
-    fn note_heard(&mut self, editor: &Editor, track: TrackId, seconds: f64, took: f64) -> Done {
+    fn note_heard(&mut self, editor: &Editor, track: TrackId, seconds: f64, took: f64) -> Reply {
         // пока слушали, на дорожке могло стать другое
         let tape = tape_of(editor, track);
         let all = |tape: &Tape| {
@@ -192,14 +186,14 @@ impl Chat {
                 .all(|source| self.known.contains_key(source))
         };
         let Some(tape) = tape.filter(all) else {
-            return Done::refused("пока запись слушали, она на дорожке сменилась: послушай ещё раз");
+            return refused("пока запись слушали, она на дорожке сменилась: послушай ещё раз");
         };
         if self.work.as_ref().is_none_or(|work| work.tape != tape) {
             let map = self.map_of(&tape);
             self.work = Some(Work::new(tape, map));
         }
         let Some(work) = &self.work else {
-            return Done::refused("карта записи не составилась");
+            return refused("карта записи не составилась");
         };
         let map = work.map.clone();
         let words = map.words().len();
@@ -219,13 +213,13 @@ impl Chat {
         tape.map(|source| self.known.get(&source).map(|known| &*known.hearing))
     }
 
-    fn lines_of_work(&self, editor: &Editor) -> Option<Done> {
+    fn lines_of_work(&self, editor: &Editor) -> Option<Reply> {
         let map = self.work.as_ref()?.map.clone();
         Some(self.lines(editor, &map))
     }
 
     /// Вся расшифровка.
-    fn lines(&self, editor: &Editor, map: &Map) -> Done {
+    fn lines(&self, editor: &Editor, map: &Map) -> Reply {
         let count = map.lines().len();
         let mut text = format!(
             "Запись послушана: длина {}, строк {count}.\n",
@@ -250,10 +244,14 @@ impl Chat {
         }
         text.push('\n');
         text += &map.read(0..count);
-        Done { text, heard: true }
+        Reply {
+            text,
+            heard: true,
+            ..Reply::default()
+        }
     }
 
-    fn read_lines(&self, input: &Value) -> Result<String, String> {
+    fn read_lines(&self, input: &Value) -> Result<Reply, String> {
         let work = self
             .work
             .as_ref()
@@ -269,25 +267,33 @@ impl Chat {
         if from > to {
             return Err(format!("таких строк нет, всего их {count}"));
         }
-        Ok(work.map.read(from - 1..to))
+        Ok(Reply {
+            text: work.map.read(from - 1..to),
+            later: format!("Здесь были строки {from}–{to}; их можно перечитать."),
+            ..Reply::default()
+        })
     }
 
     // ---- план ----
 
-    fn propose(&mut self, editor: &Editor, input: &Value) -> Result<String, String> {
+    fn propose(&mut self, editor: &Editor, input: &Value) -> Result<Reply, String> {
         let work = self
             .work
             .as_mut()
             .ok_or("запись ещё не послушана: сначала listen_recording")?;
         let made = work.propose(editor, input)?;
         let count = made.plan.numbers.len();
-        let mut text = format!("План показан человеку: {count} {}.\n", numbers_word(count));
-        text += &told(work, &made.plan, &made.remarks);
+        let head = format!("План показан человеку: {count} {}.", numbers_word(count));
+        let text = format!("{head}\n{}", told(work, &made.plan, &made.remarks));
         self.show_plan();
-        Ok(text)
+        Ok(Reply {
+            text,
+            later: head,
+            ..Reply::default()
+        })
     }
 
-    fn edit(&mut self, editor: &mut Editor, input: &Value) -> Result<String, String> {
+    fn edit(&mut self, editor: &mut Editor, input: &Value) -> Result<Reply, String> {
         let work = self.work.as_mut().ok_or(work::NO_PLAN)?;
         let before = editor.session().serial();
         let made = work.edit(editor, input)?;
@@ -308,13 +314,10 @@ impl Chat {
         if changes.is_empty() {
             changes = "Название набора изменено".into();
         }
-        let text = format!(
-            "Сделано: {changes}.\n\nПлан теперь:\n{}",
-            told(work, &made.plan, &made.remarks)
-        );
+        let plan = told(work, &made.plan, &made.remarks);
         self.push_step(&changes, None, back);
         self.show_plan();
-        Ok(text)
+        Ok(with_plan(format!("Сделано: {changes}."), &plan))
     }
 
     /// Нарезать по плану: по просьбе ИИ или по кнопке «Да, делай».
@@ -340,7 +343,7 @@ impl Chat {
     }
 
     /// Отменить последнее, что сделал чат.
-    pub(super) fn go_back(&mut self, editor: &mut Editor) -> Result<String, String> {
+    pub(super) fn go_back(&mut self, editor: &mut Editor) -> Result<Reply, String> {
         let work = self.work.as_mut().ok_or("отменять нечего")?;
         let undone = work.back(editor)?;
         let now = work.now(editor);
@@ -359,7 +362,7 @@ impl Chat {
         let plan = now.map(|now| now.plan.tell(&work.map)).unwrap_or_default();
         self.step_done(person);
         self.show_plan();
-        Ok(format!("{told}\n\nПлан теперь:\n{plan}"))
+        Ok(with_plan(told.into(), &plan))
     }
 
     // ---- показать ----

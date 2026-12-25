@@ -466,7 +466,7 @@ impl Chat {
             }
         }
         for call in std::mem::take(&mut self.calls) {
-            self.talk.result(&call, STOPPED, false);
+            self.talk.result(&call, STOPPED);
         }
         self.step_done("Остановлено");
     }
@@ -475,7 +475,7 @@ impl Chat {
         if let Doing::Ears(call) = std::mem::replace(&mut self.doing, Doing::Nothing) {
             self.world.stop_ears();
             let text = "Человек пока не хочет скачивать слух. Без него запись не послушать.";
-            self.talk.result(&call, text, false);
+            self.talk.result(&call, text);
             self.go_on(editor);
         }
     }
@@ -543,7 +543,7 @@ impl Chat {
         self.changed();
         while let Some(call) = self.calls.pop_front() {
             match self.run(editor, &call) {
-                Some(done) => self.talk.result(&call, &done.text, done.heard),
+                Some(reply) => self.talk.result(&call, reply),
                 // долгое: продолжит tick
                 None => return,
             }
@@ -589,7 +589,7 @@ impl Chat {
                     if let Doing::Making(making) = std::mem::replace(&mut self.doing, Doing::Nothing) {
                         let text = self.files_made(end);
                         if let Some(call) = making.call {
-                            self.talk.result(&call, &text, false);
+                            self.talk.result(&call, text);
                             self.go_on(editor);
                         }
                     }

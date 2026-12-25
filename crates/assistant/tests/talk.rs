@@ -1,6 +1,6 @@
 //! Разговор с ИИ: что уходит на сайт и что из ответа читается.
 
-use mixpilot_assistant::talk::{Answer, Call, Event, Message, Stop, Talk};
+use mixpilot_assistant::talk::{Answer, Call, Event, Message, Reply, Stop, Talk};
 use serde_json::{json, Value};
 
 fn listened() -> Answer {
@@ -24,8 +24,11 @@ fn planned() -> Talk {
     talk.answer(&answer);
     talk.result(
         &answer.calls[0],
-        "1 00:00 тишина -72\n2 00:04 речь -30: Мир вам",
-        true,
+        Reply {
+            text: "1 00:00 тишина -72\n2 00:04 речь -30: Мир вам".into(),
+            heard: true,
+            ..Reply::default()
+        },
     );
     let call = Call {
         id: "b".into(),
@@ -39,7 +42,14 @@ fn planned() -> Talk {
         ..answer
     };
     talk.answer(&plan);
-    talk.result(&call, "1. Хор | без названия", false);
+    talk.result(
+        &call,
+        Reply {
+            text: "План показан человеку: 1 номер.\n1. Хор | без названия".into(),
+            later: "План показан человеку: 1 номер.".into(),
+            ..Reply::default()
+        },
+    );
     talk.answer(&Answer {
         text: "Вышел один номер. Резать?".into(),
         calls: vec![],
@@ -150,8 +160,9 @@ fn a_new_request_drops_what_is_out_of_date() {
     assert_eq!(messages[0], json!({ "role": "user", "text": "Нарежь служение" }));
     assert!(messages.iter().all(|message| message.get("raw").is_none()));
     assert!(messages[2]["text"].as_str().unwrap().contains("read_lines"));
-    // а ответы на другие вызовы и сами вызовы на месте
-    assert_eq!(messages[4]["text"], "1. Хор | без названия");
+    // от ответа с планом осталось, что он сделан: нынешний план — в новых сведениях о ленте
+    assert_eq!(messages[4]["text"], "План показан человеку: 1 номер.");
+    assert_eq!(messages[3]["calls"][0]["name"], "propose_plan");
     assert_eq!(
         messages[6],
         json!({ "role": "user", "text": "7 и 8 склей", "state": "План: …" })
@@ -163,6 +174,18 @@ fn a_new_request_drops_what_is_out_of_date() {
     let kept =
         matches!(&early.messages()[2], Message::Tool { text, heard: true, .. } if text.contains("Мир вам"));
     assert!(kept);
+
+    // сказанное до прошлой просьбы больше не меняется: по нему ИИ и узнаёт разговор в кеше
+    let start = |talk: &Talk| {
+        talk.record("", &["undo"], "0.4.0", None)["messages"]
+            .as_array()
+            .unwrap()[..6]
+            .to_vec()
+    };
+    let before = start(&talk);
+    talk.result(&listened().calls[0], "готово");
+    talk.say("ещё", "План: другой".into(), true);
+    assert_eq!(start(&talk), before);
 }
 
 #[test]
@@ -174,7 +197,7 @@ fn a_long_talk_loses_its_oldest_turns_whole() {
         starts.push(talk.messages()[0].clone());
         let answer = listened();
         talk.answer(&answer);
-        talk.result(&answer.calls[0], "готово", false);
+        talk.result(&answer.calls[0], "готово");
         talk.answer(&Answer {
             calls: vec![],
             ..answer
@@ -218,7 +241,7 @@ fn calls_left_open_are_closed() {
         calls: vec![call("a"), call("b")],
         ..listened()
     });
-    talk.result(&call("a"), "готово", false);
+    talk.result(&call("a"), "готово");
     talk.close_calls("Программу закрыли.");
     let told: Vec<(&str, &str)> = talk.messages()[2..]
         .iter()

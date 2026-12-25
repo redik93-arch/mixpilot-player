@@ -51,15 +51,41 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         raw: Vec<Value>,
     },
-    /// Что программа ответила на вызов. `heard` — в ответе расшифровка: она длинная и нужна ИИ,
-    /// только пока он составляет план.
+    /// Что программа ответила на вызов ([`Reply`]).
     Tool {
         id: String,
         name: String,
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         heard: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        later: String,
     },
+}
+
+/// Ответ программы на вызов.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    /// В ответе расшифровка: она длинная и нужна ИИ, только пока он составляет план.
+    pub heard: bool,
+    /// Что останется от ответа со следующей просьбой. Пусто — он весь.
+    pub later: String,
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Reply {
+        Reply {
+            text,
+            ..Reply::default()
+        }
+    }
+}
+
+impl From<&str> for Reply {
+    fn from(text: &str) -> Reply {
+        text.to_string().into()
+    }
 }
 
 /// Почему ИИ замолчал.
@@ -170,9 +196,9 @@ impl Talk {
         self.messages.is_empty()
     }
 
-    /// Человек написал. `state` — что сейчас на ленте; прежние такие сведения устарели и из
-    /// разговора уходят. `forget` — план уже есть: расшифровку ИИ, если понадобится, перечитает по
-    /// строкам, а с каждым шагом её слать дорого.
+    /// Человек написал. `state` — что сейчас на ленте; прежние такие сведения и планы в прежних
+    /// ответах устарели и из разговора уходят. `forget` — план уже есть: расшифровку ИИ, если
+    /// понадобится, перечитает по строкам, а с каждым шагом её слать дорого.
     pub fn say(&mut self, text: &str, state: String, forget: bool) {
         for message in &mut self.messages {
             match message {
@@ -183,6 +209,7 @@ impl Talk {
                     *text = "Здесь была расшифровка. План по ней составлен; нужные строки можно перечитать: read_lines."
                         .into();
                 }
+                Message::Tool { text, later, .. } if !later.is_empty() => *text = std::mem::take(later),
                 Message::Tool { .. } => {}
             }
         }
@@ -214,13 +241,15 @@ impl Talk {
         });
     }
 
-    /// Вызов исполнен. `heard` — в ответе расшифровка.
-    pub fn result(&mut self, call: &Call, text: &str, heard: bool) {
+    /// Вызов исполнен.
+    pub fn result(&mut self, call: &Call, reply: impl Into<Reply>) {
+        let Reply { text, heard, later } = reply.into();
         self.messages.push(Message::Tool {
             id: call.id.clone(),
             name: call.name.clone(),
-            text: cut(text, RESULT_MAX),
+            text: cut(&text, RESULT_MAX),
             heard,
+            later,
         });
     }
 
@@ -255,7 +284,7 @@ impl Talk {
         };
         let open: Vec<Call> = calls.iter().filter(|call| !answered(call)).cloned().collect();
         for call in open {
-            self.result(&call, why, false);
+            self.result(&call, why);
         }
     }
 
