@@ -168,8 +168,10 @@ fn a_new_request_drops_what_is_out_of_date() {
 #[test]
 fn a_long_talk_loses_its_oldest_turns_whole() {
     let mut talk = Talk::default();
+    let mut starts = Vec::new();
     for n in 0..30 {
         talk.say(&format!("просьба {n}"), String::new(), true);
+        starts.push(talk.messages()[0].clone());
         let answer = listened();
         talk.answer(&answer);
         talk.result(&answer.calls[0], "готово", false);
@@ -180,8 +182,11 @@ fn a_long_talk_loses_its_oldest_turns_whole() {
     }
     talk.say("последняя", String::new(), true);
     let messages = talk.messages();
-    assert!((30..=40).contains(&messages.len()), "{}", messages.len());
+    assert!((30..=80).contains(&messages.len()), "{}", messages.len());
     assert!(matches!(&messages[0], Message::User { .. }));
+    // начало меняется редко: пока оно прежнее, ИИ читает разговор из кеша
+    starts.dedup();
+    assert_eq!(starts.len(), 2, "{starts:?}");
     assert!(matches!(messages.last(), Some(Message::User { text, .. }) if text == "последняя"));
     // длинная вставка обрезается до того, что принимает сайт
     talk.say(&"я".repeat(30_000), String::new(), true);

@@ -17,8 +17,12 @@ pub const TEXT_MAX: usize = 20_000;
 const STATE_MAX: usize = 40_000;
 const RESULT_MAX: usize = 700_000;
 const ABOUT_MAX: usize = 16_000;
-/// Столько прежних реплик и результатов уходит с новой: план ИИ всегда видит в сведениях о ленте.
+/// Столько прежних реплик и результатов остаётся, когда разговор стал длинным: план ИИ всегда видит в
+/// сведениях о ленте.
 const KEPT: usize = 40;
+/// Длинный он с этого числа. Лишнее уходит разом, а не с каждой репликой: пока начало разговора
+/// прежнее, ИИ читает его из кеша, и это в двадцать раз дешевле, чем заново.
+const KEPT_MOST: usize = 80;
 
 /// Просьба ИИ: вызов инструмента.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,7 +196,10 @@ impl Talk {
     /// Самые старые реплики уходят. Разговор всегда начинается с человека: иначе в нём остались бы
     /// результаты без вызовов.
     fn shorten(&mut self) {
-        let extra = self.messages.len().saturating_sub(KEPT);
+        if self.messages.len() <= KEPT_MOST {
+            return;
+        }
+        let extra = self.messages.len() - KEPT;
         let person = |message: &Message| matches!(message, Message::User { .. });
         let from = self.messages[extra..].iter().position(person).unwrap_or(0) + extra;
         self.messages.drain(..from);
