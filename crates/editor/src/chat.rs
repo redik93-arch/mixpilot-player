@@ -21,9 +21,11 @@ mod tour;
 pub mod work;
 
 use crate::editor::Editor;
+use crate::timeline::Listened;
 use files::{Job, Made};
 use hearing::{Known, News, Progress, Shelf, Wanted};
 use mixpilot_assistant::cut::Tape;
+use mixpilot_assistant::names;
 use mixpilot_assistant::plan::Plan;
 use mixpilot_assistant::talk::{Answer, Call, Event, Stop, Talk};
 use mixpilot_editor_core::SourceId;
@@ -313,6 +315,18 @@ impl Chat {
     /// Номер, который сейчас играет из чата.
     pub fn playing(&self) -> Option<u32> {
         self.tour.as_ref().and_then(Tour::number)
+    }
+
+    /// Его участок на ленте. Он виден целиком и тогда, когда слушают один край.
+    pub fn listened(&self) -> Option<Listened> {
+        let place = self.tour.as_ref()?.place();
+        let rows = &self.card.as_ref()?.rows;
+        let at = rows.iter().position(|row| Some(row.id) == self.playing())?;
+        Some(Listened {
+            from: place.from,
+            to: place.to,
+            name: names::track(at + 1, &rows[at].kind),
+        })
     }
 
     pub fn cover(&self) -> Option<&Path> {

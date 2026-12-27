@@ -3,19 +3,26 @@
 //! ИИ называет номера строками расшифровки, а точные края здесь ищет [`crate::edges`]. План можно
 //! править и до нарезки, и после: каждая правка — новый план, прежний остаётся для отмены.
 
-use crate::edges::{self, Rough};
+use crate::edges::{self, Rough, FADE_IN, SPEECH_OUT};
 use crate::map::{clock, Line, Map, Sound};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// Номер короче этого — ошибка, с.
+/// Номер короче этого — ошибка, с, и если звука в нём меньше этого, тоже.
 const LEAST: f64 = 2.0;
-/// Соседние номера заходят друг на друга не дальше, с: дальше в одном из них слышно другой.
+const LEAST_SOUND: f64 = 1.0;
+/// Звук соседних номеров заходит друг на друга не дальше, с: дальше в одном из них слышно другой…
 const OVERLAP: f64 = 0.5;
-/// Между склеенными номерами пауза короче этой остаётся как была, с.
-const KEPT_PAUSE: f64 = 2.0;
+/// …а слова поверх вступления следующей песни — не дальше этого, с.
+const TALKS_OVER: f64 = 10.0;
+/// Между склеенными номерами пауза короче этой остаётся как была, с…
+const KEPT_PAUSE: f64 = 3.0;
+/// …а где между ними что-то вырезано, с каждой стороны остаётся столько тишины, с.
+const JOINT_REST: f64 = 0.5;
+/// Край, который подвинули туда, где ещё звучит, получает такой фейд, с.
+const MOVED_FADE: f64 = 0.3;
 /// Короче этого остаток между номерами в список убранного не попадает, с.
 const LEAST_REST: f64 = 0.05;
 /// Строка принадлежит куску, если в нём больше стольких её секунд.
@@ -66,6 +73,23 @@ pub struct Number {
     pub performer: String,
     /// Из чего номер состоит, по порядку. Обычно это один кусок, у склеенного больше.
     pub pieces: Vec<Span>,
+    /// Фейды, с. Первый кончается на первом звуке номера, второй начинается после последнего.
+    #[serde(default = "old_fade_in")]
+    pub fade_in: f64,
+    #[serde(default = "old_fade_out")]
+    pub fade_out: f64,
+    /// Когда договорили последние слова, если номер кончается речью.
+    #[serde(default)]
+    pub spoken_to: Option<f64>,
+}
+
+/// Такие фейды ложились на номера раньше: в планах того времени этих чисел нет.
+fn old_fade_in() -> f64 {
+    1.3
+}
+
+fn old_fade_out() -> f64 {
+    2.0
 }
 
 impl Number {
@@ -75,6 +99,11 @@ impl Number {
 
     pub fn to(&self) -> f64 {
         self.pieces.last().map_or(0.0, |piece| piece.to)
+    }
+
+    /// От первого звука номера до последнего.
+    fn sound(&self) -> Span {
+        Span::new(self.from() + self.fade_in, self.to() - self.fade_out)
     }
 
     /// Сколько номер звучит, с.
@@ -166,12 +195,16 @@ impl Plan {
             return Err("не назван вид (kind)".into());
         }
         let span = lines(map, said)?.ok_or("не названы строки from_line и to_line")?;
+        let place = find(map, said, span, remarks)?;
         let number = Number {
             id: self.next,
             kind,
             title: text(said, "title"),
             performer: text(said, "performer"),
-            pieces: vec![find(map, said, span, remarks)?],
+            pieces: vec![place.span],
+            fade_in: place.fade_in,
+            fade_out: place.fade_out,
+            spoken_to: place.spoken_to,
         };
         self.next += 1;
         Ok(number)
@@ -191,23 +224,28 @@ impl Plan {
                 continue;
             }
             let (left, right) = self.numbers.split_at_mut(n);
-            let (Some(before), Some(after)) = (left.last_mut(), right.first_mut()) else {
+            let (Some(before), Some(after)) = (left.last_mut(), right.first()) else {
                 continue;
             };
-            let over = before.to() - after.from();
-            if over <= OVERLAP {
+            // тишину между ними могут делить оба: чужого звука в ней нет
+            let starts = after.sound().from;
+            if before.sound().to - starts <= OVERLAP {
                 continue;
             }
-            if over > 5.0 {
+            let over = before.spoken_to.unwrap_or(before.sound().to) - starts;
+            if over > TALKS_OVER {
                 remarks.push(format!(
                     "номера {n} и {} пересекались на {over:.0} с: конец {n} сдвинут к началу следующего",
                     n + 1
                 ));
             }
-            let edge = after.from() + OVERLAP;
-            if let Some(piece) = before.pieces.last_mut() {
-                *piece = Span::new(piece.from, edge.max(piece.from + LEAST));
-            }
+            // следующая песня нередко вступает ещё под словами: договорить надо дать
+            let spoken = before.spoken_to.filter(|_| over <= TALKS_OVER && !stood(before));
+            let ends = spoken.map_or(starts, |spoken| starts.max(spoken + MOVED_FADE));
+            let quiet = spoken.map_or(MOVED_FADE, |spoken| ends - spoken);
+            let least = before.pieces.last().map_or(0.0, |piece| piece.from + LEAST);
+            before.cut_after(ends.max(least));
+            before.fade_out = before.fade_out.min(quiet.max(MOVED_FADE));
         }
     }
 
@@ -362,24 +400,33 @@ impl Plan {
             });
             *field = value;
         }
-        let moved = ["from_line", "to_line", "first_words", "last_words"];
-        if moved
-            .iter()
-            .any(|key| said.get(key).is_some_and(|value| !value.is_null()))
-        {
+        let named = |keys: [&str; 2]| keys.iter().any(|key| said.get(key).is_some_and(|v| !v.is_null()));
+        let start = named(["from_line", "first_words"]);
+        let end = named(["to_line", "last_words"]);
+        let no_amen = without_amen(said);
+        if start || end || no_amen {
             let (from, to) = (number.from(), number.to());
-            let span = Span {
+            let mut span = Span {
                 from: line(map, said, "from_line")?.map_or(from, |line| line.from),
                 to: line(map, said, "to_line")?.map_or(to, |line| line.to),
             };
-            let found = find(map, said, span, remarks)?;
-            let touches =
-                |keys: [&str; 2]| keys.iter().any(|key| said.get(key).is_some_and(|v| !v.is_null()));
-            if touches(["from_line", "first_words"]) {
-                number.cut_before(found.from);
+            let mut said = said.clone();
+            if no_amen && !end {
+                // попросили только убрать «аминь»: номер кончается словами, которые были перед ним
+                let (spoken, words) = edges::before_amen(map, from, to)
+                    .ok_or_else(|| format!("номер {place} кончается не на «аминь»"))?;
+                span.to = spoken;
+                said["last_words"] = words.into();
             }
-            if touches(["to_line", "last_words"]) {
-                number.cut_after(found.to);
+            let found = find(map, &said, span, remarks)?;
+            if start {
+                number.cut_before(found.span.from);
+                number.fade_in = found.fade_in;
+            }
+            if end || no_amen {
+                number.cut_after(found.span.to);
+                number.fade_out = found.fade_out;
+                number.spoken_to = found.spoken_to;
             }
             if number.from() != from {
                 done.push(format!("начало {}", clock(number.from())));
@@ -394,10 +441,15 @@ impl Plan {
                 continue;
             }
             let end = map.seconds();
+            // звук номера на месте, меняется тишина у края: фейд остаётся в ней
             if start {
                 number.cut_before((number.from() + shift).clamp(0.0, end));
+                let most = number.fade_in.max(FADE_IN);
+                number.fade_in = (number.fade_in - shift).clamp(MOVED_FADE, most);
             } else {
                 number.cut_after((number.to() + shift).clamp(0.0, end));
+                let most = number.fade_out.max(SPEECH_OUT);
+                number.fade_out = (number.fade_out + shift).clamp(MOVED_FADE, most);
             }
             let edge = if start { "начало" } else { "конец" };
             let way = if shift < 0.0 { "раньше" } else { "позже" };
@@ -421,15 +473,24 @@ impl Plan {
         let mut pieces: Vec<Span> = Vec::new();
         let mut parts: Vec<Number> = places.iter().map(|&(_, at)| self.numbers[at].clone()).collect();
         parts.sort_by(|a, b| a.from().total_cmp(&b.from()));
-        for span in parts.iter().flat_map(|number| &number.pieces) {
-            match pieces.last_mut() {
-                // короткая пауза между ними остаётся: вырезать нечего
-                Some(last) if span.from - last.to <= KEPT_PAUSE => last.to = last.to.max(span.to),
-                _ => pieces.push(*span),
+        for (n, part) in parts.iter().enumerate() {
+            let mut next = part.pieces.iter().copied();
+            if let Some((before, last)) = n.checked_sub(1).map(|n| &parts[n]).zip(pieces.last_mut()) {
+                let (ended, starts) = (before.sound().to, part.sound().from);
+                if starts - ended <= KEPT_PAUSE {
+                    // короткая пауза между ними остаётся: вырезать нечего
+                    last.to = next.next().map_or(last.to, |first| last.to.max(first.to));
+                } else if let Some(first) = next.next() {
+                    *last = Span::new(last.from, last.to.min(ended + JOINT_REST));
+                    pieces.push(Span::new(first.from.max(starts - JOINT_REST), first.to));
+                }
             }
+            pieces.extend(next);
         }
         let mut joined = parts[0].clone();
         joined.pieces = pieces;
+        let last = &parts[parts.len() - 1];
+        (joined.fade_out, joined.spoken_to) = (last.fade_out, last.spoken_to);
         for (key, field) in [
             ("kind", &mut joined.kind),
             ("title", &mut joined.title),
@@ -471,9 +532,21 @@ impl Plan {
         let found = find(map, said, whole, remarks)?;
         // разрез только делит куски: убранное между ними остаётся убранным. Тишина и чужие слова
         // перед второй половиной остаются за первой: её конец ИИ назовёт сам
+        let starts = found.span.from + found.fade_in;
         let (mut left, mut right) = (number.clone(), number.clone());
-        left.pieces = number.within(number.from(), found.from);
-        right.pieces = number.within(found.from, number.to());
+        left.pieces = number.within(number.from(), starts);
+        right.pieces = number.within(found.span.from, number.to());
+        // край, который лёг на вырезанное между кусками, остаётся там, где был стык
+        let fade = |at: f64, edge: f64| {
+            if (at - edge).abs() < 0.01 {
+                found.fade_in
+            } else {
+                JOINT_REST
+            }
+        };
+        left.fade_out = fade(left.to(), starts);
+        left.spoken_to = None;
+        right.fade_in = fade(right.from(), found.span.from);
         right.id = self.next;
         self.next += 1;
         (right.kind, right.title, right.performer) = (
@@ -488,7 +561,7 @@ impl Plan {
         }
         self.numbers[at] = left;
         self.numbers.insert(at + 1, right);
-        Ok(format!("Номер {place} разделён на {}", clock(found.from)))
+        Ok(format!("Номер {place} разделён на {}", clock(starts)))
     }
 
     /// Всё, что в номера не вошло: `seconds` — длина записи.
@@ -684,18 +757,28 @@ impl Number {
     }
 }
 
+/// Найденное место номера.
+struct Place {
+    span: Span,
+    fade_in: f64,
+    fade_out: f64,
+    spoken_to: Option<f64>,
+}
+
 /// Найти точные края: строки говорят где примерно, слова — где именно.
-fn find(map: &Map, said: &Value, span: Span, remarks: &mut Vec<String>) -> Result<Span, String> {
+fn find(map: &Map, said: &Value, span: Span, remarks: &mut Vec<String>) -> Result<Place, String> {
     let words = |key| Some(text(said, key)).filter(|words| !words.is_empty());
     let rough = Rough {
         from: span.from,
         to: span.to,
         first: words("first_words"),
         last: words("last_words"),
+        no_amen: without_amen(said),
     };
     let edges = edges::find(map, &rough);
     let (from, to) = (edges.from, edges.to);
-    if to - from < LEAST {
+    let (first, last) = (from + edges.fade_in, to - edges.fade_out);
+    if last - first < LEAST_SOUND {
         return Err(format!(
             "между {} и {} не нашлось звука: проверь строки и слова",
             clock(span.from),
@@ -709,7 +792,24 @@ fn find(map: &Map, said: &Value, span: Span, remarks: &mut Vec<String>) -> Resul
             clock(to)
         ));
     }
-    Ok(Span::new(from, to))
+    if edges.amen {
+        remarks.push(format!(
+            "«аминь» сразу после номера с {} до {} уже вошло в него, спрашивать о нём не нужно",
+            clock(from),
+            clock(to)
+        ));
+    }
+    Ok(Place {
+        span: Span::new(from, to),
+        fade_in: edges.fade_in,
+        fade_out: edges.fade_out,
+        spoken_to: edges.spoken_to,
+    })
+}
+
+/// Человек попросил кончить номер до «аминь».
+fn without_amen(said: &Value) -> bool {
+    said.get("no_amen").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Строки `from_line` и `to_line` как время. Без них — `None`.

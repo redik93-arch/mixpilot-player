@@ -17,11 +17,6 @@ use serde::{Deserialize, Serialize};
 
 /// Дорожка со всем, что в номера не вошло.
 pub const REMOVED: &str = "Убрано";
-/// Плавный вход номера и плавный уход, с.
-const FADE_IN: f64 = 1.3;
-const FADE_OUT: f64 = 2.0;
-/// Короткому номеру фейд достаётся не длиннее такой его доли.
-const FADE_SHARE: f64 = 0.25;
 /// Склеенные куски заходят друг на друга, с: на стыке не слышно, что шум зала другой.
 const JOINT: f64 = 0.1;
 /// Где звук обрывается не в нуле, такой фейд убирает щелчок, с.
@@ -181,7 +176,7 @@ impl Tape {
                     let named = (&old.kind, &old.title) == (&number.kind, &number.title);
                     (!named).then(|| rename(track, number))
                 }
-                _ => Some(self.lay(number, project.sample_rate, track)),
+                _ => Some(self.lay(number, project.sample_rate, old.zip(track))),
             };
             tracks.push(NewTrack {
                 keep: track.map(|track| track.id),
@@ -217,9 +212,9 @@ impl Tape {
         Action::Arrange { remove, tracks }
     }
 
-    /// Элементы номера. Если он уже лежал на дорожке `before`, громкость, каналы и фейды берутся
-    /// оттуда: человек мог их поправить.
-    fn lay(&self, number: &Number, rate: u32, before: Option<&Track>) -> Vec<NewItem> {
+    /// Элементы номера. Если он уже лежал на дорожке, громкость, каналы и фейды, которые поправил
+    /// человек, берутся оттуда. `before` — каким номер был и его дорожка.
+    fn lay(&self, number: &Number, rate: u32, before: Option<(&Number, &Track)>) -> Vec<NewItem> {
         let name = names::item(&number.kind, &number.title);
         let joint = Fade {
             len: Time::from_secs_f64(JOINT).snap_to_frames(rate),
@@ -238,12 +233,10 @@ impl Tape {
             items.append(&mut next);
             end = start + (to - from);
         }
-        let fade = |seconds: f64| Fade {
-            len: Time::from_secs_f64(seconds.min(number.seconds() * FADE_SHARE)).snap_to_frames(rate),
-            // громкость растёт сразу, без ступеньки: так сделано в монтажах хозяина записей
-            shape: FadeShape::Fast,
-        };
-        let before = before.map(|track| track.items.as_slice()).unwrap_or_default();
+        let old = before.map(|(old, _)| fades(old, rate));
+        let before = before
+            .map(|(_, track)| track.items.as_slice())
+            .unwrap_or_default();
         for item in &mut items {
             let same = |old: &&Item| {
                 let common = (old.source_end().min(item.offset + item.len)) - old.offset.max(item.offset);
@@ -253,11 +246,19 @@ impl Tape {
                 (item.gain_db, item.channels, item.mute) = (old.gain_db, old.channels, old.mute);
             }
         }
+        let (fade_in, fade_out) = fades(number, rate);
+        let by_hand = |fade: Fade, ours: Option<Fade>| Some(fade).filter(|fade| ours != Some(*fade));
         if let Some(first) = items.first_mut() {
-            first.fade_in = before.first().map_or(fade(FADE_IN), |old| old.fade_in);
+            let own = before
+                .first()
+                .and_then(|item| by_hand(item.fade_in, old.map(|old| old.0)));
+            first.fade_in = own.unwrap_or(fade_in);
         }
         if let Some(last) = items.last_mut() {
-            last.fade_out = before.last().map_or(fade(FADE_OUT), |old| old.fade_out);
+            let own = before
+                .last()
+                .and_then(|item| by_hand(item.fade_out, old.map(|old| old.1)));
+            last.fade_out = own.unwrap_or(fade_out);
         }
         // звук из других записей, который человек положил рядом, остаётся на месте
         let foreign = before.iter().filter(|item| self.place(item).is_none());
@@ -379,6 +380,16 @@ impl Tape {
 fn frames(span: Span, rate: u32) -> (Time, Time) {
     let on_frame = |seconds: f64| Time::from_secs_f64(seconds).max(Time::ZERO).snap_to_frames(rate);
     (on_frame(span.from), on_frame(span.to))
+}
+
+/// Плавный вход номера и плавный уход.
+fn fades(number: &Number, rate: u32) -> (Fade, Fade) {
+    let fade = |seconds: f64| Fade {
+        len: Time::from_secs_f64(seconds).snap_to_frames(rate),
+        // громкость растёт сразу, без ступеньки: так сделано в монтажах хозяина записей
+        shape: FadeShape::Fast,
+    };
+    (fade(number.fade_in), fade(number.fade_out))
 }
 
 /// Стык, на котором звук может оборваться не в нуле, получает фейд, если его ещё нет.

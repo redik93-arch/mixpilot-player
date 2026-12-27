@@ -3,11 +3,12 @@
 use super::work::Place;
 use super::Chat;
 use crate::editor::Editor;
+use mixpilot_assistant::plan::Number;
 use mixpilot_editor_core::Time;
 use std::collections::VecDeque;
 
-/// Сколько играть у края, с: хватает, чтобы услышать, не съедено ли слово.
-const EDGE: f64 = 3.5;
+/// Сколько звука играть у края, с, кроме фейда: хватает, чтобы услышать, не съедено ли слово.
+const EDGE: f64 = 3.0;
 /// Столько места видно вокруг края, с, и такая доля окна — под номер целиком.
 const AROUND: f64 = 12.0;
 const FILLS: f64 = 0.8;
@@ -54,6 +55,11 @@ impl Tour {
     /// Номер, который играет.
     pub fn number(&self) -> Option<u32> {
         Some(self.now.number)
+    }
+
+    /// Где он лежит на ленте.
+    pub fn place(&self) -> Place {
+        self.now.place
     }
 
     /// Перейти к следующему отрезку, если нынешний кончился. `false` — всё проиграно или человек
@@ -107,15 +113,16 @@ fn reveal(editor: &mut Editor, leg: &Leg) {
 impl Chat {
     /// Показать номер и проиграть его: целиком или один край.
     pub(super) fn show(&mut self, editor: &mut Editor, number: u32, edge: Option<Edge>) {
-        let leg = |place: Place| match edge {
-            None => whole(number, place),
-            Some(edge) => at_edge(number, place, edge),
-        };
         let now = self.now(editor);
-        let place = now
-            .zip(self.work.as_ref())
-            .and_then(|(now, work)| work.place(editor, &now, number));
-        self.tour = place.and_then(|place| Tour::start(editor, vec![leg(place)]));
+        let leg = now.zip(self.work.as_ref()).and_then(|(now, work)| {
+            let place = work.place(editor, &now, number)?;
+            let number = now.plan.numbers.iter().find(|known| known.id == number)?;
+            Some(match edge {
+                None => whole(number, place),
+                Some(edge) => at_edge(number, place, edge),
+            })
+        });
+        self.tour = leg.and_then(|leg| Tour::start(editor, vec![leg]));
     }
 
     /// Проиграть подряд начало и конец каждого номера.
@@ -125,7 +132,7 @@ impl Chat {
         };
         let legs = now.plan.numbers.iter().filter_map(|number| {
             let place = work.place(editor, &now, number.id)?;
-            Some([Edge::Start, Edge::End].map(|edge| at_edge(number.id, place, edge)))
+            Some([Edge::Start, Edge::End].map(|edge| at_edge(number, place, edge)))
         });
         let legs = legs.flatten().collect();
         self.tour = Tour::start(editor, legs);
@@ -138,9 +145,9 @@ impl Chat {
     }
 }
 
-fn whole(number: u32, place: Place) -> Leg {
+fn whole(number: &Number, place: Place) -> Leg {
     Leg {
-        number,
+        number: number.id,
         place,
         from: place.from,
         to: place.to,
@@ -148,14 +155,18 @@ fn whole(number: u32, place: Place) -> Leg {
     }
 }
 
-fn at_edge(number: u32, place: Place, edge: Edge) -> Leg {
-    let long = Time::from_secs_f64(EDGE).min(place.to - place.from);
+fn at_edge(number: &Number, place: Place, edge: Edge) -> Leg {
+    let fade = match edge {
+        Edge::Start => number.fade_in,
+        Edge::End => number.fade_out,
+    };
+    let long = Time::from_secs_f64(fade + EDGE).min(place.to - place.from);
     let (from, to) = match edge {
         Edge::Start => (place.from, place.from + long),
         Edge::End => (place.to - long, place.to),
     };
     Leg {
-        number,
+        number: number.id,
         place,
         from,
         to,

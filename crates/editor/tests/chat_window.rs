@@ -117,15 +117,18 @@ fn a_wish_is_typed_and_the_plan_is_cut_with_a_button() {
     // щелчок по строке плана играет номер и показывает его дорожку
     assert!(talking
         .harness
-        .query_by_label("Номер 1: Ведущий, 00:21")
+        .query_by_label("Номер 1: Ведущий, 00:24")
         .is_some());
-    let row = "Номер 3: Хор Утро наступает, 00:51";
+    let row = "Номер 3: Хор Утро наступает, 00:54";
     click(&mut talking.harness, row);
     let id = talking.chat().card().unwrap().rows[2].id;
     assert_eq!(talking.chat().playing(), Some(id));
     assert!(talking.harness.state().editor.playing());
+    // пока он играет, его участок подписан на линейке
+    assert!(talking.harness.query_by_label("Играет 03 Хор").is_some());
     click(&mut talking.harness, "Остановить");
     assert!(!talking.harness.state().editor.playing());
+    assert!(talking.harness.query_by_label("Играет 03 Хор").is_none());
 
     click(&mut talking.harness, "Да, делай");
     talking.rest();
@@ -449,6 +452,14 @@ fn shots() {
     talking.site.slow.store(false, SeqCst);
     talking.rest();
     shoot(&mut talking, "5-план.png");
+    let id = talking.chat().card().unwrap().rows[2].id;
+    talking.harness.state_mut().chat_act(Act::Show(id));
+    talking.harness.run_steps(4);
+    shoot(&mut talking, "5-слушают.png");
+    talking.harness.state_mut().chat_act(Act::Edges);
+    talking.harness.run_steps(4);
+    shoot(&mut talking, "5-края.png");
+    talking.harness.state_mut().chat_act(Act::Quiet);
     talking.harness.state_mut().chat_act(Act::Cut);
     talking.rest();
     shoot(&mut talking, "6-нарезано.png");

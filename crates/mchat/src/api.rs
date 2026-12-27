@@ -10,9 +10,12 @@
 //! новый вход; сайт отверг запрос — повторять его незачем; сломалось на сайте — попробуем позже.
 
 use crate::text;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::Method;
 use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Всё, что программы MixPilot просят у MChat, живёт под этим адресом.
@@ -28,9 +31,11 @@ const PING_WAIT: Duration = Duration::from_secs(20);
 /// Сколько ждать, пока соединение откроется, вместе с шифрованием. Обычно хватает долей секунды, а
 /// система сдаётся только через 21 секунду.
 const CONNECT: Duration = Duration::from_secs(5);
-/// Сколько раз открывать соединение. Бывает, что одно так и молчит, а следующее открывается сразу: в
-/// замере 27.12.2026 с одного компьютера молчали 7 из 25. Все попытки вместе — короче [`TIMEOUT`].
-const KNOCKS: u32 = 5;
+/// Сколько раз ждать соединения по [`CONNECT`] и на сколько попыток делить каждое ожидание. Бывает, что
+/// соединение так и молчит, а следующее открывается сразу: 28.12.2026 с одного компьютера молчали 23 из
+/// 48, а остальные открывались за 0,15 с. Поэтому сначала попытки короткие, а к концу длинные — для сети,
+/// где ответа и правда ждут секунды. Все вместе — короче [`TIMEOUT`].
+const KNOCKS: [usize; 5] = [4, 4, 2, 2, 1];
 /// Сколько ждать ответа на обычный запрос.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Обычный ответ читается до этого размера.
@@ -62,6 +67,7 @@ pub fn client_with(connect: Duration) -> reqwest::Client {
     });
     reqwest::Client::builder()
         .redirect(redirects)
+        .dns_resolver(Arc::new(Tries))
         .connect_timeout(connect)
         .pool_idle_timeout(POOL_IDLE)
         .http2_keep_alive_interval(PING_EVERY)
@@ -74,14 +80,36 @@ pub fn client_with(connect: Duration) -> reqwest::Client {
 /// Отправить запрос, а соединение, которое молчит, открыть заново. По нему запрос ещё не ушёл, поэтому
 /// повторить можно любой. Нет сети или сайт сам отказал в соединении — это ответ сразу.
 pub async fn deliver(request: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
-    for _ in 1..KNOCKS {
+    let [knocks @ .., last] = KNOCKS;
+    for tries in knocks {
         let Some(once) = request.try_clone() else { break };
-        match once.send().await {
+        match TRIES.scope(tries, once.send()).await {
             Err(why) if why.is_connect() && why.is_timeout() => {}
             done => return done,
         }
     }
-    request.send().await
+    TRIES.scope(last, request.send()).await
+}
+
+tokio::task_local! {
+    /// На сколько попыток делится это ожидание соединения.
+    static TRIES: usize;
+}
+
+/// Адреса сайта из DNS, каждый — столько раз, сколько дано попыток: соединение открывают по ним по
+/// очереди, и [`CONNECT`] делится между ними поровну.
+struct Tries;
+
+impl Resolve for Tries {
+    fn resolve(&self, name: Name) -> Resolving {
+        let tries = TRIES.try_with(|tries| *tries).unwrap_or(1);
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let found: Vec<SocketAddr> = found.collect();
+            let all: Vec<SocketAddr> = (0..tries).flat_map(|_| found.clone()).collect();
+            Ok(Box::new(all.into_iter()) as Addrs)
+        })
+    }
 }
 
 /// Чем кончился запрос.

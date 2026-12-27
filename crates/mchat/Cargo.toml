@@ -21,7 +21,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-native-roots",
 ] }
 # Очередь, вход, обновление и записи работают в фоне, не мешая окну и звуку.
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 # Контрольные суммы установщика и записей.
 sha2 = "0.11"
 # Время по UTC для сайта и по часам компьютера для лога.
@@ -31,10 +31,6 @@ getrandom = "0.4"
 # Модели слуха лежат в архивах .tar.bz2. Обе библиотеки без C.
 bzip2 = "0.6"
 tar = { version = "0.4", default-features = false }
-
-[dev-dependencies]
-# Сайт, который не открывает соединения.
-tokio = { version = "1", features = ["net"] }
 
 [target.'cfg(unix)'.dependencies]
 # Место на диске, а на Mac и имя компьютера, память, версия системы.
