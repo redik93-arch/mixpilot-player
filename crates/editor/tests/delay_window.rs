@@ -475,7 +475,9 @@ fn a_recording_on_the_go_is_followed_by_the_reminder() {
         "запись ничего не прерывает"
     );
     card.play_heard_at(harness.state().editor.player(), 9_600, begin);
-    mic.say(&vec![0.25; 9_600], begin);
+    // сказано уже во время записи, а не с начала музыки: на медленном компьютере между ними
+    // проходит больше, чем длится сам звук
+    mic.say(&vec![0.25; 9_600], clock::now());
     key(&mut harness, CTRL, Key::R);
     assert_eq!(harness.state().editor.delay_reminder(), Some(Reminder::After));
     harness.run_steps(2);
