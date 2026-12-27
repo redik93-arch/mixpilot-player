@@ -6,6 +6,7 @@
 //! тоже с номерами, но все файлы одной длины: они ложатся рядом, каждый на свою дорожку.
 
 use mixpilot_editor_core::Time;
+use mixpilot_ffmpeg::kinds;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,8 @@ pub struct Incoming {
     pub rate: u32,
     pub channels: u16,
     pub frames: u64,
+    /// Запись сжатая: лента читает её рабочую копию.
+    pub packed: bool,
 }
 
 impl Incoming {
@@ -30,8 +33,8 @@ impl Incoming {
     }
 }
 
-/// Вместо папок — записи WAV, которые лежат прямо в них, по порядку имён. Второе — имена папок, в
-/// которых записей нет.
+/// Вместо папок — записи, которые лежат прямо в них, по порядку имён. Второе — имена папок, в которых
+/// записей нет.
 pub fn unfold(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let (mut files, mut empty) = (Vec::new(), Vec::new());
     for path in paths {
@@ -46,6 +49,13 @@ pub fn unfold(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
             .map(|entry| entry.path())
             .filter(|path| is_recording(path))
             .collect();
+        // рядом с WAV часто лежит он же, сжатый: второй раз на ленте он не нужен
+        let whole: Vec<String> = inside
+            .iter()
+            .filter(|path| is_wav(path))
+            .map(|path| stem(path))
+            .collect();
+        inside.retain(|path| is_wav(path) || !whole.contains(&stem(path)));
         if inside.is_empty() {
             empty.push(
                 path.file_name()
@@ -60,12 +70,14 @@ pub fn unfold(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     (files, empty)
 }
 
-/// Файл WAV. Файлы с точки macOS кладёт рядом с настоящими на флешках: звука в них нет.
+/// Файл со звуком. Файлы с точки macOS кладёт рядом с настоящими на флешках: звука в них нет.
 fn is_recording(path: &Path) -> bool {
-    let extension = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"));
-    extension && !stem(path).starts_with('.') && path.is_file()
+    kinds::is_sound(path) && !stem(path).starts_with('.') && path.is_file()
+}
+
+fn is_wav(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"))
 }
 
 /// Одна запись, которую рекордер разбил на файлы: их формат одинаков, имена отличаются только
@@ -144,6 +156,7 @@ mod tests {
                 rate: 48_000,
                 channels: 2,
                 frames: (minutes * 60.0 * 48_000.0) as u64,
+                packed: false,
             })
             .collect()
     }

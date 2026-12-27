@@ -4,6 +4,7 @@
 //! мастера. Файлы делаются по нескольку сразу и появляются под своими именами только целыми. Что уже
 //! сделано и не изменилось, второй раз не делается.
 
+use super::tools::unopened;
 use super::work::Place;
 use super::{name_of, numbers_word};
 use crate::editor::{db_text, Editor};
@@ -149,11 +150,7 @@ impl Job {
                     .source(source)
                     .map(|source| source.path.clone())
                     .unwrap_or_default();
-                let why = editor.missing(source).unwrap_or("файла нет на месте");
-                return Err(format!(
-                    "запись «{}» не открылась: {why}",
-                    name_of(Path::new(&path))
-                ));
+                return Err(unopened(editor, source, Path::new(&path)));
             }
             let title = if number.title.is_empty() {
                 &number.kind

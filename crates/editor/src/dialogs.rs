@@ -1,5 +1,7 @@
 //! Окна выбора файла: какой проект открыть, куда сохранить, какие записи взять.
 
+#[cfg(any(windows, target_os = "macos"))]
+use mixpilot_ffmpeg::kinds;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -108,10 +110,15 @@ impl Dialogs for SystemDialogs {
     }
 
     fn import_audio(&mut self) -> Vec<PathBuf> {
-        self.dialog("Импорт записи", self.folders.audio.as_ref())
-            .add_filter("Записи WAV", &["wav", "wave"])
-            .pick_files()
-            .unwrap_or_default()
+        let kinds: Vec<&str> = kinds::SOUND.iter().chain(&kinds::VIDEO).copied().collect();
+        let dialog = self
+            .dialog("Импорт записи", self.folders.audio.as_ref())
+            .add_filter("Звук и видео", &kinds);
+        // Studio смотрит, что внутри файла, поэтому годится и файл с чужим расширением. На Mac второй
+        // строки не бывает: там все расширения складываются в один список
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("Все файлы", &["*"]);
+        dialog.pick_files().unwrap_or_default()
     }
 
     fn export_audio(&mut self, name: &str) -> Option<PathBuf> {

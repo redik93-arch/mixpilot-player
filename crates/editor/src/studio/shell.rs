@@ -922,6 +922,9 @@ impl StudioApp {
             match what {
                 Happened::OpenFailed(why) => journal.event("project.open_failed", json!({ "message": why })),
                 Happened::SaveFailed(why) => journal.event("project.save_failed", json!({ "message": why })),
+                Happened::ImportFailed { extension, why } => {
+                    journal.event("import.failed", json!({ "message": why, "type": extension }))
+                }
                 Happened::Exported { seconds, rate } => {
                     let lesson = self.going.is_some();
                     let seconds = seconds.round();

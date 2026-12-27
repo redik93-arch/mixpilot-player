@@ -154,7 +154,7 @@ fn a_folder_of_recorder_files_is_one_long_recording() {
         notice_of(&editor),
         (
             NoticeKind::Error,
-            "Не открылось: в папке «Другое» нет записей WAV".into()
+            "Не открылось: в папке «Другое» нет записей".into()
         )
     );
 }
@@ -168,15 +168,26 @@ fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
     tone(&good, RATE, 2, 0.5);
     let (mut editor, _card) = editor();
 
+    // внутри не WAV: вдруг это другой звук под чужим именем — разбирается распаковка
     assert_eq!(editor.import_files(std::slice::from_ref(&bad)), 0);
-    let (kind, text) = notice_of(&editor);
-    assert_eq!(kind, NoticeKind::Error);
-    assert!(text.starts_with("Не открылось: письмо.wav: "), "{text}");
+    wait(&mut editor, "ответ распаковки", |editor| {
+        !editor.importing()
+    });
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Error,
+            "Не открылось: письмо.wav: это не звук и не видео, или файл испорчен".into()
+        )
+    );
     assert!(editor.project().is_empty());
     assert!(!editor.session().is_dirty() && !editor.session().can_undo());
 
     // плохой файл не мешает хорошему рядом, и о плохом всё равно сказано
-    assert_eq!(editor.import_files(&[bad.clone(), good]), 1);
+    editor.import_files(&[bad.clone(), good]);
+    wait(&mut editor, "импорт обоих", |editor| {
+        !editor.importing()
+    });
     let (kind, text) = notice_of(&editor);
     assert_eq!(kind, NoticeKind::Error);
     assert!(text.starts_with("Импортировано: звук.wav"), "{text}");

@@ -73,9 +73,9 @@ const GENERIC: &str = "administrator admin user users root guest owner default p
     гость ученик учитель преподаватель оператор звукооператор редактор звук студия школа класс стенд пульт \
     компьютер пк ноутбук дом сеть путь файл проект урок";
 const EXTENSIONS: &str =
-    "json jsonl log txt md yaml yml xml csv ini cfg toml lock html wav wave mp3 flac ogg \
-    aif aiff m4a mid mp4 mov avi mkv png jpg jpeg gif svg ico bmp pdf zip 7z rar exe dll msi cmd bat ps1 lnk \
-    tmp part bak mixproj autosave rs token";
+    "json jsonl log txt md yaml yml xml csv ini cfg toml lock html wav wave w64 mp3 mp2 flac ogg oga opus \
+    aif aiff caf m4a m4b aac ac3 wma ape amr 3gp mid mp4 mov avi mkv webm wmv png jpg jpeg gif svg ico bmp pdf \
+    zip 7z rar exe dll msi cmd bat ps1 lnk tmp part bak mixproj autosave rs token";
 /// Длиннее этого подряд без пробелов бывают ключи и отпечатки, а не слова.
 const KEY_LEN: usize = 32;
 

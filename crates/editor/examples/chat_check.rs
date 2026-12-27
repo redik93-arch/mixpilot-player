@@ -2,7 +2,7 @@
 //! идёт и стоит. Так сравнивают модели и правила на записях, у которых уже есть монтаж.
 //!
 //! ```text
-//! cargo run --release -p mixpilot-editor --example chat_check -- <папка итогов> [--hear] <запись.wav>…
+//! cargo run --release -p mixpilot-editor --example chat_check -- <папка итогов> [--hear] <запись>…
 //! ```
 //!
 //! Записи только читаются, всё остальное ложится в папку итогов: услышанное, проект с нарезкой и
@@ -80,14 +80,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         let rules = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         says[0] = format!("{}\n\nПоправки к правилам:\n{}", says[0], rules.trim());
     }
-    for wav in records {
-        let name = wav.file_stem().unwrap_or_default().to_string_lossy();
+    for record in records {
+        let name = record.file_stem().unwrap_or_default().to_string_lossy();
         println!("== {name}");
         if only_hear {
-            hear(&site, &out, wav)?;
+            hear(&site, &out, record)?;
             continue;
         }
-        let result = check(&site, &out, &name, wav, &says)?;
+        let result = check(&site, &out, &name, record, &says)?;
         std::fs::write(
             out.join(format!("{name}.json")),
             serde_json::to_string_pretty(&result)?,
@@ -96,14 +96,30 @@ fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Только послушать запись.
-fn hear(site: &Site, out: &Path, wav: &Path) -> Result<(), Box<dyn Error>> {
+/// Редактор, в котором запись уже лежит на ленте. Сжатая сначала распаковывается.
+fn open(record: &Path) -> Result<Editor, Box<dyn Error>> {
     let mut editor = Editor::new(Player::new(RATE).0);
-    editor.import_files(&[wav.to_path_buf()]);
-    let wanted = editor.project().sources.iter().map(|source| Wanted {
-        source: source.id,
-        path: source.path.clone().into(),
-        seconds: source.frames as f64 / f64::from(source.sample_rate.max(1)),
+    editor.import_files(&[record.to_path_buf()]);
+    while editor.importing() {
+        editor.tick();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if editor.project().sources.is_empty() {
+        return Err(format!("{} не открылась", record.display()).into());
+    }
+    Ok(editor)
+}
+
+/// Только послушать запись.
+fn hear(site: &Site, out: &Path, record: &Path) -> Result<(), Box<dyn Error>> {
+    let editor = open(record)?;
+    let wanted = editor.project().sources.iter().filter_map(|source| {
+        Some(Wanted {
+            source: source.id,
+            path: source.path.clone().into(),
+            sound: editor.file_of(source.id)?.path().to_path_buf(),
+            seconds: source.frames as f64 / f64::from(source.sample_rate.max(1)),
+        })
     });
     let wanted: Vec<Wanted> = wanted.collect();
     let shelf = Shelf {
@@ -129,13 +145,10 @@ fn check(
     site: &Arc<Site>,
     out: &Path,
     name: &str,
-    wav: &Path,
+    record: &Path,
     says: &[String],
 ) -> Result<Value, Box<dyn Error>> {
-    let mut editor = Editor::new(Player::new(RATE).0);
-    if editor.import_files(&[wav.to_path_buf()]) != 1 {
-        return Err(format!("{} не открылась", wav.display()).into());
-    }
+    let mut editor = open(record)?;
     // у проекта с файлом всё ложится рядом с ним, а не рядом с записью
     if !editor.save_as(&out.join(format!("{name}.mixproj"))) {
         return Err("проект не сохранился".into());

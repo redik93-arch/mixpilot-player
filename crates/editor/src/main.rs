@@ -1,7 +1,7 @@
 //! MixPilot Studio: запуск программы.
 //!
 //! * `mixpilot-editor [файлы]` — Studio: вход через MChat и начальный экран с уроками и проектами;
-//!   названные файлы — проект или записи WAV — откроются сразу после входа;
+//!   названные файлы — проект или записи — откроются сразу после входа;
 //! * `mixpilot-editor --go <урок>` — то же, а в списке раскрыт этот урок;
 //! * `mixpilot-editor --from-setup` — так Studio открывает установщик: он ещё работает, но файлы уже
 //!   на месте;
@@ -11,7 +11,9 @@
 //! * `mixpilot-editor --check-lessons <папка>` — открываются ли уроки этой папки: их проверяет сборка
 //!   установщика;
 //! * `mixpilot-editor --smoke` — проверка сборки: окно само проходит короткий сценарий и
-//!   закрывается, итог уходит в стандартный вывод и в код завершения.
+//!   закрывается, итог уходит в стандартный вывод и в код завершения;
+//! * `mixpilot-editor --unpack <запись> <копия>` — распаковать сжатую запись в WAV: так Studio
+//!   запускает сама себя ([`mixpilot_editor::unpack`]).
 //!
 //! На Mac проект из Finder и урок из MixPilot приходят не ключами, а сообщением системы: их слушает
 //! [`mixpilot_ui::mac`].
@@ -31,6 +33,7 @@ use mixpilot_editor::studio::course::Course;
 use mixpilot_editor::studio::settings::Settings;
 use mixpilot_editor::studio::shell::StudioApp;
 use mixpilot_editor::studio::single::{self, Ask};
+use mixpilot_editor::unpack::{self, Unpacker};
 use mixpilot_editor_audio::{Player, SystemInputs};
 use mixpilot_editor_lesson::session::Regime;
 use mixpilot_mchat::cloud::Cloud;
@@ -54,7 +57,7 @@ static JOURNAL: OnceLock<Arc<Journal>> = OnceLock::new();
 const HELP: &str = "\
 MixPilot Studio — монтаж записей и уроки по нему
 
-  mixpilot-editor [файлы]     открыть Studio; проект (.mixproj) или записи WAV откроются сразу
+  mixpilot-editor [файлы]     открыть Studio; проект (.mixproj) или записи откроются сразу
   mixpilot-editor --go <урок> открыть Studio и раскрыть в списке этот урок
   mixpilot-editor --version   показать версию
   mixpilot-editor --check-lessons <папка>   проверить, что уроки из этой папки открываются
@@ -72,6 +75,9 @@ MixPilot Studio — монтаж записей и уроки по нему
 const LESSON_KEYS: [&str; 5] = ["--lesson", "--regime", "--data", "--students", "--student"];
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).is_some_and(|key| key == unpack::KEY) {
+        return unpack::child(std::env::args_os().skip(2));
+    }
     if Os::HERE == Os::MacOs {
         os::mac_keyboard();
     }
@@ -221,6 +227,13 @@ fn window_error(error: eframe::Error) -> String {
     format!("Окно MixPilot Studio не открылось: {error}.\n\n{advice}")
 }
 
+/// Сжатые записи распаковывает отдельный процесс, а копии лежат в папке `dir`.
+fn unpack_into(app: &mut EditorApp, dir: Option<PathBuf>) {
+    if let Ok(program) = std::env::current_exe() {
+        app.editor.set_unpacker(Unpacker::new(program, dir));
+    }
+}
+
 /// Окно редактора со звуком, автосохранением и видом, которые человек выбрал в прошлый раз.
 fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
     // имя дорожки набирают в окне: без фокуса клавиатуры Windows пищала бы на каждую букву
@@ -236,6 +249,7 @@ fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
     app.remember_input(prefs::input_file(&env));
     app.editor
         .set_autosave(Autosave::new(autosave::default_dir(&env), autosave::EVERY));
+    unpack_into(&mut app, unpack::default_dir(&env));
     // масштаб окна и размер текста урока — как в прошлый раз
     app.remember_view(prefs::default_file(&env), &cc.egui_ctx);
     // тема — та же, что у окна MixPilot
@@ -365,6 +379,7 @@ fn run_smoke() -> Result<(), String> {
                 Box::new(Scripted::default()),
             );
             app.editor.follow_output(Player::open_default);
+            unpack_into(&mut app, Some(dir.join("копии")));
             Ok(Box::new(Smoke::new(app, dir, true, graphics, seen)))
         }),
     )

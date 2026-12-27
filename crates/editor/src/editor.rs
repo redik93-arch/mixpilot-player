@@ -3,6 +3,7 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+mod import;
 mod record;
 
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
@@ -10,13 +11,12 @@ pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as REC
 use crate::autosave::{self, Autosave, Leftover};
 use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
-use crate::incoming::{self, Incoming};
 use crate::media::{Media, Spectrum, Wave};
 use crate::meters::Meters;
 use crate::view::{TimeView, MAX_PX_PER_SEC, MIN_PX_PER_SEC};
 use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
-    RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
+    RenderReport, RenderSpec, SampleFormat, SourceBank, Unopened, WavFile,
 };
 use mixpilot_editor_core::{
     file, format_clock, parse_clock, Action, ActionError, ChainOf, EffectId, EffectKind, EffectType, Item,
@@ -108,6 +108,11 @@ pub struct ExportEnded {
 pub enum Happened {
     OpenFailed(String),
     SaveFailed(String),
+    /// Запись не распаковалась: какое расширение у её файла и почему.
+    ImportFailed {
+        extension: String,
+        why: String,
+    },
     /// Готовый файл записан: сколько в нём секунд и какой он частоты.
     Exported {
         seconds: f64,
@@ -301,6 +306,8 @@ pub struct Editor {
     recorder: record::Recorder,
     /// Как часто пробовать открыть вход снова, пока он не работает, а дорожка его ждёт.
     pub input_retry: Duration,
+    /// Импорт сжатых записей. Стоит последним: папку с копиями он убирает, когда их уже никто не читает.
+    importer: import::Importer,
 }
 
 fn file_name(path: &Path) -> String {
@@ -393,6 +400,7 @@ impl Editor {
             autosave: Autosave::off(),
             recorder: record::Recorder::default(),
             input_retry: Duration::from_secs(2),
+            importer: import::Importer::default(),
         };
         editor.show_drawn_envelopes();
         if let Some(problem) = editor.player.output_problem() {
@@ -625,11 +633,13 @@ impl Editor {
             || self.export.is_some()
             || self.collect.is_some()
             || self.recorder.active()
+            || self.importer.active()
     }
 
     /// Чем будить экран, когда фоновая работа закончилась.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.media.set_wake(wake);
+        self.media.set_wake(wake.clone());
+        self.importer.set_wake(wake);
     }
 
     // ---- сообщения ----
@@ -676,13 +686,14 @@ impl Editor {
 
     // ---- каждый кадр ----
 
-    /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны, замечает конец
-    /// проекта и конец экспорта, следит за входом и записью с него.
+    /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны и распакованные записи,
+    /// замечает конец проекта и конец экспорта, следит за входом и записью с него.
     pub fn tick(&mut self) {
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.media.poll();
         self.watch_output();
         self.recorder_tick(Instant::now());
+        self.importer_tick();
         self.sync_loop();
         let state = self.player.state();
         if let Some(learning) = &mut self.learning {
@@ -844,7 +855,15 @@ impl Editor {
         // проект переменился: жест, начатый над прежним, продолжать не с чего
         self.drag = None;
         let project = self.session.snapshot();
-        let (bank, missing) = self.library.bank(&project);
+        let (bank, unopened) = self.library.bank(&project);
+        self.missing.clear();
+        for (id, why) in unopened {
+            match (why, project.source(id)) {
+                // звук станет слышен, когда запись распакуется
+                (Unopened::Packed(_), Some(source)) => self.importer.request(&source.path),
+                (why, _) => self.missing.push((id, why.why().to_string())),
+            }
+        }
         for source in &project.sources {
             if let Some(file) = bank.get(source.id) {
                 self.media.request(&source.path, file);
@@ -854,7 +873,6 @@ impl Editor {
             }
         }
         self.bank = bank;
-        self.missing = missing;
         self.play_shown();
         self.selection.retain(|id| project.find_item(*id).is_some());
         // дорожки не стало (отмена, удаление): её номер может достаться новой дорожке, а та
@@ -931,7 +949,9 @@ impl Editor {
         self.meters.clear();
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
-        // уже остановлен, потоки волн останавливает `clear`, а поток сведения дожидаемся в конце
+        // уже остановлен, потоки распаковки и волн останавливает `clear`, а поток сведения дожидаемся
+        // в конце
+        self.importer.clear();
         self.library = Library::default();
         self.media.clear();
         self.sync();
@@ -961,17 +981,21 @@ impl Editor {
         if self.missing.is_empty() {
             self.info(done);
         } else {
-            let names: Vec<String> = self
-                .missing
-                .iter()
-                .filter_map(|(id, _)| self.project().source(*id))
-                .map(|source| file_name(Path::new(&source.path)))
-                .collect();
-            self.warn(format!(
-                "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
-                names.join(", ")
-            ));
+            self.warn_of_missing();
         }
+    }
+
+    fn warn_of_missing(&mut self) {
+        let names: Vec<String> = self
+            .missing
+            .iter()
+            .filter_map(|(id, _)| self.project().source(*id))
+            .map(|source| file_name(Path::new(&source.path)))
+            .collect();
+        self.warn(format!(
+            "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
+            names.join(", ")
+        ));
     }
 
     /// Сохранить проект в его файл.
@@ -1015,129 +1039,6 @@ impl Editor {
         }
     }
 
-    /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Папка — это записи,
-    /// которые в ней лежат, а запись, разбитая рекордером на файлы, ложится подряд на одну дорожку.
-    /// Возвращает, сколько записей легло.
-    pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
-        if self.held_by_recording() {
-            return 0;
-        }
-        let pristine = self.project().sources.is_empty();
-        // первая запись ложится на выбранную дорожку, остальные — каждая на свою новую
-        let mut target = self.selected_track();
-        let onto = target
-            .and_then(|track| self.project().track(track))
-            .map(|track| track.name.clone());
-        let (paths, empty) = incoming::unfold(paths);
-        let mut failed: Vec<String> = empty
-            .iter()
-            .map(|folder| format!("в папке «{folder}» нет записей WAV"))
-            .collect();
-        let mut files = Vec::new();
-        for path in &paths {
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            let text = absolute.to_string_lossy();
-            match self.library.open(&text) {
-                Ok(file) => {
-                    let info = file.info();
-                    files.push(Incoming {
-                        path: absolute,
-                        rate: info.sample_rate,
-                        channels: info.channels,
-                        frames: info.frames,
-                    });
-                }
-                Err(why) => {
-                    // неудачу не запоминаем: файл могут поправить и попробовать ещё раз
-                    self.library.forget(&text);
-                    failed.push(format!("{}: {why}", file_name(&absolute)));
-                }
-            }
-        }
-        let in_a_row = incoming::is_one_recording(&files);
-        if in_a_row {
-            files.sort_by(|a, b| incoming::by_name(&a.path, &b.path));
-        }
-        let mut actions = Vec::new();
-        let mut pos = self.cursor;
-        for file in &files {
-            let action = Action::ImportFile {
-                path: file.path.to_string_lossy().into_owned(),
-                sample_rate: file.rate,
-                channels: file.channels,
-                frames: file.frames,
-                track: target,
-                pos,
-            };
-            if in_a_row {
-                // номер новой дорожки проект назовёт сам: он будет тем же и при настоящем импорте
-                target = target.or_else(|| self.project().applied(&action).ok()?.1.track);
-                pos += file.length();
-            } else {
-                target = None;
-            }
-            actions.push(action);
-        }
-        let first = files.first().map(|file| {
-            let channels = match file.channels {
-                1 => "моно".to_string(),
-                2 => "стерео".to_string(),
-                n => format!("{n} каналов"),
-            };
-            let (name, rate) = (file_name(&file.path), rate_text(file.rate));
-            (
-                file.rate,
-                format!("{name} ({rate}, {channels}, {})", format_clock(file.length())),
-            )
-        });
-        let count = actions.len();
-        if let Some((rate, _)) = &first {
-            // первая запись задаёт частоту проекта: тогда её сэмплы идут в готовый файл как есть
-            if pristine && *rate != self.project().sample_rate {
-                actions.push(Action::SetSampleRate { rate: *rate });
-            }
-        }
-        let mut imported = 0;
-        if count > 0 {
-            match self.session.apply_all(actions) {
-                Ok(outcomes) => {
-                    imported = count;
-                    self.sync();
-                    self.selection = outcomes.iter().flat_map(|o| o.items.iter().copied()).collect();
-                    if pristine {
-                        self.fit_pending = true;
-                    }
-                }
-                Err(e) => failed.push(e.to_string()),
-            }
-        }
-        let done = match (&first, imported) {
-            (Some((_, text)), 1) => match &onto {
-                Some(name) => format!("Импортировано на дорожку «{name}»: {text}"),
-                None => format!("Импортировано: {text}"),
-            },
-            (_, n) if n > 1 && in_a_row => {
-                let length = format_clock(pos - self.cursor);
-                format!("Запись из {n} файлов легла подряд на одну дорожку: {length}")
-            }
-            (_, n) if n > 1 => format!("Импортировано записей: {n}"),
-            _ => String::new(),
-        };
-        if failed.is_empty() {
-            if !done.is_empty() {
-                self.info(done);
-            }
-        } else {
-            let prefix = if done.is_empty() {
-                String::new()
-            } else {
-                format!("{done}. ")
-            };
-            self.error(format!("{prefix}Не открылось: {}", failed.join("; ")));
-        }
-        imported
-    }
-
     // ---- записи в папке проекта ----
 
     /// Собрать записи в папку проекта: те, что лежат вне её, копируются туда в фоне, потом проект
@@ -1159,7 +1060,7 @@ impl Editor {
             if collect::inside(&folder, &path) {
                 continue;
             }
-            if self.bank.get(source.id).is_some() {
+            if self.missing(source.id).is_none() {
                 sources.push((source.id, path));
             } else {
                 missing.push(file_name(&path));
@@ -1257,6 +1158,7 @@ impl Editor {
             .into_iter()
             .map(|(id, place)| (id, place.path().to_string_lossy().into_owned()))
             .collect();
+        self.keep_unpacked(&paths);
         match self.session.apply(Action::CollectMedia { paths }) {
             Ok(_) => self.sync(),
             Err(ActionError::Nothing(_)) => {}
@@ -1294,6 +1196,10 @@ impl Editor {
         let project = self.session.snapshot();
         if project.end().is_zero() {
             self.warn("Экспортировать нечего: на ленте нет ни одной записи");
+            return false;
+        }
+        if self.opening() {
+            self.warn("Записи проекта ещё распаковываются: подождите и повторите экспорт");
             return false;
         }
         // запись, из которой собран проект, перезаписать нельзя: она нужна, чтобы его собрать

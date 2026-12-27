@@ -49,7 +49,7 @@ pub use fx::{
 pub use input::{Access, Input, InputCallback, InputDevice, InputError, InputTroubles, Inputs, SystemInputs};
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{
-    db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_MASTER_EFFECTS,
+    db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, Unopened, METER_EFFECTS, METER_MASTER_EFFECTS,
     METER_TRACKS,
 };
 pub use peaks::{MinMax, Peaks};

@@ -198,6 +198,11 @@ fn copy(from: &Path, to: &Path, done: &AtomicU64, cancel: &AtomicBool) -> io::Re
             target.write_all(&buffer[..read])?;
             done.fetch_add(read as u64, Relaxed);
         }
+        // время правки у копии прежнее: по нему и по содержимому узнаётся запись, которую уже
+        // распаковывали
+        if let Ok(changed) = source.metadata().and_then(|meta| meta.modified()) {
+            let _ = target.set_modified(changed);
+        }
         // данные должны дойти до диска раньше, чем файл встанет под своим именем
         target.sync_all()?;
         Ok(true)

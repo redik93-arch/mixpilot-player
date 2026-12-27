@@ -15,10 +15,10 @@ use mixpilot_assistant::cut::{Tape, REMOVED};
 use mixpilot_assistant::map::{clock, Map};
 use mixpilot_assistant::plan::{self, Plan};
 use mixpilot_assistant::talk::{Call, Reply};
-use mixpilot_editor_core::{Item, Project, TrackId};
+use mixpilot_editor_core::{Item, Project, SourceId, TrackId};
 use mixpilot_ui::page::plural;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Неназванный звук длиннее этого, с, — повод переспросить ИИ: не номер ли он пропустил.
@@ -104,16 +104,13 @@ impl Chat {
                 .map(|source| PathBuf::from(&source.path))
                 .unwrap_or_default();
             let Some(file) = editor.file_of(source) else {
-                let why = editor.missing(source).unwrap_or("файла нет на месте");
-                return Some(refused(format!(
-                    "запись «{}» не открылась: {why}",
-                    name_of(&path)
-                )));
+                return Some(refused(unopened(editor, source, &path)));
             };
             let info = file.info();
             wanted.push(Wanted {
                 source,
                 path,
+                sound: file.path().to_path_buf(),
                 seconds: info.frames as f64 / f64::from(info.sample_rate.max(1)),
             });
         }
@@ -473,6 +470,16 @@ fn told(work: &Work, plan: &Plan, remarks: &[String]) -> String {
         }
     }
     text
+}
+
+/// Почему звука записи `path` нет.
+pub(super) fn unopened(editor: &Editor, source: SourceId, path: &Path) -> String {
+    let name = name_of(path);
+    if editor.preparing(source).is_some() {
+        return format!("запись «{name}» ещё распаковывается: повторите через несколько секунд");
+    }
+    let why = editor.missing(source).unwrap_or("файла нет на месте");
+    format!("запись «{name}» не открылась: {why}")
 }
 
 /// Запись на дорожке, с проверкой, где рекордер просто начал новый файл.

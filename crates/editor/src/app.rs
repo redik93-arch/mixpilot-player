@@ -733,7 +733,7 @@ impl EditorApp {
                 if !paths.is_empty() {
                     self.editor.import_files(&paths);
                 } else {
-                    self.no_dialogs("Перетащите запись WAV в окно Studio.");
+                    self.no_dialogs("Перетащите запись в окно Studio.");
                 }
             }
             Command::Export => {
@@ -2119,8 +2119,8 @@ impl EditorApp {
         }
     }
 
-    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись WAV,
-    /// кнопками «Импорт записи…» и «Открыть проект…» и подсказкой, что звук можно записать самому.
+    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись, кнопками
+    /// «Импорт записи…» и «Открыть проект…» и подсказкой, что звук можно записать самому.
     /// Пока над окном несут файл, рамка горит.
     fn empty_project(&mut self, ui: &mut Ui, place: Rect) {
         let zone = Rect::from_min_max(
@@ -2157,7 +2157,7 @@ impl EditorApp {
         );
         inner.add_space(((zone.height() - 32.0 - content) / 2.0).floor().max(0.0));
         inner.label(
-            RichText::new("Перетащите сюда запись WAV")
+            RichText::new("Перетащите сюда запись: WAV, MP3, M4A, FLAC…")
                 .size(17.0)
                 .color(theme::text_dim()),
         );
@@ -2173,8 +2173,8 @@ impl EditorApp {
                     theme::primary_button(RichText::new("Импорт записи…").size(16.0)).min_size(EMPTY_BUTTON),
                 )
                 .on_hover_text(match Command::Import.shortcut_text() {
-                    Some(keys) => format!("Выбрать запись WAV ({keys})"),
-                    None => "Выбрать запись WAV".to_string(),
+                    Some(keys) => format!("Выбрать файл со звуком ({keys})"),
+                    None => "Выбрать файл со звуком".to_string(),
                 });
             if import.clicked() {
                 command = Some(Command::Import);
@@ -2338,7 +2338,9 @@ impl EditorApp {
             });
         });
         if compact {
-            let busy = self.editor.export_progress().is_some() || self.editor.collect_progress().is_some();
+            let busy = self.editor.export_progress().is_some()
+                || self.editor.collect_progress().is_some()
+                || self.editor.unpack_progress().is_some();
             let notice = self.fresh_notice(ui);
             if busy || notice {
                 ui.horizontal(|ui| {
@@ -2354,7 +2356,7 @@ impl EditorApp {
         }
     }
 
-    /// Ход экспорта и копирования записей с кнопками «Отмена» (в строке справа налево).
+    /// Ход экспорта, копирования и распаковки записей с кнопками «Отмена» (в строке справа налево).
     fn progress(&mut self, ui: &mut Ui) {
         if let Some(progress) = self.editor.export_progress() {
             if ui.button("Отмена").clicked() {
@@ -2382,6 +2384,22 @@ impl EditorApp {
                 egui::ProgressBar::new(progress)
                     .desired_width(160.0)
                     .text(format!("Копирование: {:.0}%", progress * 100.0)),
+            );
+        }
+        if let Some(progress) = self.editor.unpack_progress() {
+            // записи открытого проекта распаковываются сами: отменять тут нечего
+            if self.editor.importing()
+                && ui
+                    .button("Отмена")
+                    .on_hover_text("Не класть на ленту записи, которые распаковываются")
+                    .clicked()
+            {
+                self.editor.cancel_import();
+            }
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(160.0)
+                    .text(format!("Распаковка: {:.0}%", progress * 100.0)),
             );
         }
     }

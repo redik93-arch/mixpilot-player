@@ -164,7 +164,11 @@ impl Shelf {
 #[derive(Debug, Clone)]
 pub struct Wanted {
     pub source: SourceId,
+    /// Файл записи: по нему она называется и узнаётся.
     pub path: PathBuf,
+    /// Откуда читать звук. У сжатой записи это её рабочая копия: слова и лента считают одни и те же
+    /// секунды.
+    pub sound: PathBuf,
     pub seconds: f64,
 }
 
@@ -234,7 +238,7 @@ pub fn hear(
             .place(&one.path, &key)
             .ok_or("некуда записать услышанное".to_string())
             .and_then(|out| {
-                world.listen(&one.path, &out, stop, &mut |progress| {
+                world.listen(&one.sound, &out, stop, &mut |progress| {
                     tell(match progress {
                         Progress::Read(share) => News::Read(share),
                         Progress::Heard { seconds, words } => News::Heard {

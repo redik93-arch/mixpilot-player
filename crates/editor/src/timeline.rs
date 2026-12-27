@@ -4286,6 +4286,10 @@ impl Timeline {
             note(&format!("запись не открылась: {why}"));
             return;
         }
+        if let Some(share) = editor.preparing(item.source) {
+            note(&format!("распаковываю запись: {:.0}%", share * 100.0));
+            return;
+        }
         if editor.spectrogram()
             && self.spectrum(
                 painter,

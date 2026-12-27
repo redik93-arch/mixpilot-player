@@ -39,6 +39,7 @@ pub mod probe;
 pub mod smoke;
 pub mod studio;
 pub mod timeline;
+pub mod unpack;
 pub mod view;
 
 // Вид окна, текст урока и значки общие с окном ученика: они живут в `mixpilot-ui`, а здесь

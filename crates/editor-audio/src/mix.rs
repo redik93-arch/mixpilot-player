@@ -12,7 +12,7 @@
 use crate::dynamics::FxMeter;
 use crate::fx::Chain;
 use crate::resample::Kernel;
-use crate::wav::WavFile;
+use crate::wav::{WavError, WavFile};
 use mixpilot_editor_core::{
     ChainOf, Effect, EffectId, Item, Project, SourceId, Time, Track, TrackId, TICKS_PER_SECOND,
 };
@@ -76,25 +76,54 @@ impl SourceBank {
     }
 }
 
+/// Почему запись не открылась.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unopened {
+    /// Файл на месте и читается, но это не WAV: звук из него сначала надо распаковать.
+    Packed(String),
+    /// Файла нет, или он не читается.
+    Broken(String),
+}
+
+impl Unopened {
+    /// Причина словами.
+    pub fn why(&self) -> &str {
+        match self {
+            Unopened::Packed(why) | Unopened::Broken(why) => why,
+        }
+    }
+}
+
+impl From<WavError> for Unopened {
+    fn from(e: WavError) -> Self {
+        match e {
+            WavError::Io(e) => Unopened::Broken(e.to_string()),
+            WavError::Format(why) => Unopened::Packed(why),
+        }
+    }
+}
+
 /// Все записи, которые редактор открывал: файл открывается один раз, сколько бы проектов и
 /// элементов на него ни ссылалось.
 #[derive(Default)]
 pub struct Library {
-    files: HashMap<String, Result<Arc<WavFile>, String>>,
+    files: HashMap<String, Result<Arc<WavFile>, Unopened>>,
 }
 
 impl Library {
     /// Открыть запись или вернуть уже открытую. Ошибка запоминается: файл, которого нет, не
     /// ищется на диске при каждой перерисовке.
-    pub fn open(&mut self, path: &str) -> Result<Arc<WavFile>, String> {
+    pub fn open(&mut self, path: &str) -> Result<Arc<WavFile>, Unopened> {
         self.files
             .entry(path.to_string())
-            .or_insert_with(|| {
-                WavFile::open(Path::new(path))
-                    .map(Arc::new)
-                    .map_err(|e| e.to_string())
-            })
+            .or_insert_with(|| Ok(Arc::new(WavFile::open(Path::new(path))?)))
             .clone()
+    }
+
+    /// Что отвечать на [`Library::open`] про эту запись: распакованный звук вместо самого файла или
+    /// причина, по которой он не распаковался.
+    pub fn put(&mut self, path: &str, opened: Result<Arc<WavFile>, Unopened>) {
+        self.files.insert(path.to_string(), opened);
     }
 
     /// Забыть запись: следующий `open` прочитает файл заново.
@@ -102,9 +131,16 @@ impl Library {
         self.files.remove(path);
     }
 
+    /// Забыть запись, если она не открылась: следующий `open` попробует ещё раз.
+    pub fn forget_failure(&mut self, path: &str) {
+        if self.files.get(path).is_some_and(Result::is_err) {
+            self.files.remove(path);
+        }
+    }
+
     /// Записи проекта. Те, что не открылись, в набор не попадают и звучат тишиной; их список
     /// с причинами идёт вторым значением.
-    pub fn bank(&mut self, project: &Project) -> (SourceBank, Vec<(SourceId, String)>) {
+    pub fn bank(&mut self, project: &Project) -> (SourceBank, Vec<(SourceId, Unopened)>) {
         let mut bank = SourceBank::default();
         let mut problems = Vec::new();
         for source in &project.sources {
