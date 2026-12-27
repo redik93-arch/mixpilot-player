@@ -6,6 +6,7 @@
 mod delay;
 mod import;
 mod record;
+mod ticks;
 
 pub use crate::media::Prepared;
 pub use delay::{Correction, DelayState, DelayTrouble, Reminder, Route, DELAY_RANGE};
@@ -314,6 +315,8 @@ pub struct Editor {
     collect: Option<Collect>,
     /// Выбранная дорожка: импорт кладёт запись на неё, новая дорожка встаёт под ней.
     selected_track: Option<TrackId>,
+    /// Дорожки с галочками: их удаляют все сразу.
+    ticks: ticks::Ticks,
     /// Дорожки, под которыми видна полоса огибающей громкости.
     envelopes: BTreeSet<TrackId>,
     /// Чьё окно эффектов открыто: дорожки или мастера.
@@ -421,6 +424,7 @@ impl Editor {
             happened: Vec::new(),
             collect: None,
             selected_track: None,
+            ticks: ticks::Ticks::default(),
             envelopes: BTreeSet::new(),
             effects_of: None,
             chosen_effect: None,
@@ -924,6 +928,7 @@ impl Editor {
         {
             self.selected_track = None;
         }
+        self.ticks.retain(|track| project.track(track).is_some());
         self.envelopes.retain(|track| project.track(*track).is_some());
         self.retain_armed();
         // дорожки или эффекта не стало (отмена, удаление): окно эффектов показывает то, что есть
@@ -981,6 +986,7 @@ impl Editor {
         self.played_from = Time::ZERO;
         self.selection.clear();
         self.selected_track = None;
+        self.ticks.clear();
         self.show_drawn_envelopes();
         // окно эффектов прежнего проекта закрывается, а шум, который запоминали, забывается
         self.effects_of = None;
@@ -1698,7 +1704,7 @@ impl Editor {
         } else {
             "куски внутри выделены"
         };
-        self.selection = inside;
+        self.choose_items(inside);
         self.info(format!(
             "Разрезано по краям выделения {}–{}, {pieces}",
             format_clock(from),
@@ -1973,8 +1979,13 @@ impl Editor {
         ));
     }
 
-    /// Удалить выделенные элементы. С `ripple` всё, что правее на той же дорожке, подтягивается.
+    /// Удалить выделенное: дорожки с галочками, а без них элементы. С `ripple` удаляются только
+    /// элементы, и всё, что правее на той же дорожке, подтягивается.
     pub fn delete(&mut self, ripple: bool) {
+        if self.any_ticked() && !ripple {
+            self.remove_ticked_tracks();
+            return;
+        }
         if self.selection.is_empty() {
             self.info("Ничего не выделено: щёлкните по элементу, который нужно удалить");
             return;
@@ -2124,7 +2135,7 @@ impl Editor {
     /// под ней.
     pub fn select_track(&mut self, track: TrackId) {
         if self.project().track(track).is_some() {
-            self.selected_track = Some(track);
+            self.choose_track(track);
         }
     }
 
@@ -2146,7 +2157,7 @@ impl Editor {
                 index,
             })?
             .track?;
-        self.selected_track = Some(track);
+        self.choose_track(track);
         let name = self
             .project()
             .track(track)
@@ -2306,7 +2317,7 @@ impl Editor {
             self.session.note("fx-window");
         }
         if let Some(track) = of.track() {
-            self.selected_track = Some(track);
+            self.choose_track(track);
         }
     }
 
@@ -2593,7 +2604,9 @@ impl Editor {
     }
 
     /// Щелчок по элементу: выделить его одного, а с `add` — добавить к выделению или убрать.
+    /// Галочки с дорожек снимаются: дальше речь об элементах.
     pub fn click_item(&mut self, item: ItemId, add: bool) {
+        self.untick();
         if add {
             if !self.selection.remove(&item) {
                 self.selection.insert(item);
@@ -2604,17 +2617,10 @@ impl Editor {
         }
     }
 
-    pub fn clear_selection(&mut self) {
-        self.selection.clear();
-    }
-
-    pub fn select_all(&mut self) {
-        self.selection = self
-            .project()
-            .tracks
-            .iter()
-            .flat_map(|track| track.items.iter().map(|item| item.id))
-            .collect();
+    /// Выделить элементы, которые только что появились или остались после команды.
+    fn choose_items(&mut self, items: BTreeSet<ItemId>) {
+        self.selection = items;
+        self.ticks.clear();
     }
 
     // ---- звук ----

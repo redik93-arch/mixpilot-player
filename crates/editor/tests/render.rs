@@ -607,6 +607,57 @@ fn the_track_panels() {
     assert_eq!(accent_pixels(&image, other), 0, "другая дорожка не выбрана");
 }
 
+/// Дорожки с галочками: подсвечены они, а выбранную видно по полоске с номером. Потом Ctrl+A при
+/// открытом микшере и меню «Дорожка», в котором видно, сколько дорожек удалится.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_ticked_tracks() {
+    let mut harness = window_sized(Vec2::new(1280.0, 800.0), 1.0);
+    busy_project(&mut harness, "render-ticks");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    for _ in 0..3 {
+        editor.add_track(true);
+    }
+    let tracks: Vec<_> = editor.project().tracks.iter().map(|track| track.id).collect();
+    editor.apply(Action::SetTrackDelay {
+        track: tracks[1],
+        delay: Time::from_millis(-42),
+    });
+    editor.select_track(tracks[0]);
+    harness.run_steps(2);
+    let tick = |harness: &Window, number: usize| {
+        let name = format!("Выделить дорожку {number}");
+        harness.get_by_label(&name).rect()
+    };
+    for number in [2, 4] {
+        let place = tick(&harness, number).center();
+        down(&mut harness, place, Modifiers::NONE);
+        up(&mut harness, place);
+    }
+    move_to(&mut harness, Pos2::new(700.0, 740.0));
+    let (chosen, ticked, other) = (tick(&harness, 1), tick(&harness, 2), tick(&harness, 3));
+    let image = shoot(&mut harness, "79-галочки.png");
+    looks_right(&image).unwrap();
+    // квадрат отмеченной дорожки залит цветом акцента, у остальных он пуст
+    let lit = |place: egui::Rect| accent_pixels(&image, place);
+    assert!(lit(ticked) > 90, "{}", lit(ticked));
+    assert_eq!(lit(other), 0);
+    assert!(lit(chosen) > 300, "полоска выбранной дорожки: {}", lit(chosen));
+    // подсвечена панель отмеченной дорожки, а не выбранной
+    let fill = |place: egui::Rect| image[(place.right() as usize + 3, place.top() as usize + 3)];
+    assert_eq!(fill(ticked), theme::panel_selected());
+    assert_eq!(
+        (fill(chosen), fill(other)),
+        (theme::track_panel(), theme::track_panel())
+    );
+
+    key(&mut harness, CTRL, Key::M);
+    key(&mut harness, CTRL, Key::A);
+    click(&mut harness, "Дорожка");
+    shoot(&mut harness, "80-выделено-всё.png");
+}
+
 /// Режим каналов: одна и та же запись, у которой звучит только левый канал, на двух дорожках.
 /// Сверху стерео (две волны, правая пустая), снизу моно из левого канала (одна волна посередине
 /// и подпись «моно L» у имени). Потом меню элемента с подменю «Режим каналов».

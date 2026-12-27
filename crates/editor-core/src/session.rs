@@ -161,14 +161,21 @@ impl Session {
     }
 
     /// Несколько действий одним шагом: выполняются либо все, либо ни одно, а «Отменить»
-    /// возвращает проект к состоянию до первого из них. Шаг называется по первому действию.
+    /// возвращает проект к состоянию до первого из них. Шаг называется по первому действию, а
+    /// удаление нескольких дорожек — «Удалить дорожки».
     /// В журнал каждое действие идёт своей записью; если одно не выполнилось, записано только оно
     /// со своей ошибкой.
     pub fn apply_all(&mut self, actions: Vec<Action>) -> Result<Vec<Outcome>, ActionError> {
         let Some(first) = actions.first() else {
             return Ok(Vec::new());
         };
-        let (code, label) = (first.code(), first.label_in(&self.project));
+        let removal = |action: &Action| matches!(action, Action::RemoveTrack { .. });
+        let label = if actions.len() > 1 && actions.iter().all(removal) {
+            "Удалить дорожки"
+        } else {
+            first.label_in(&self.project)
+        };
+        let code = first.code();
         let mut project = (*self.project).clone();
         let mut outcomes = Vec::with_capacity(actions.len());
         for action in &actions {

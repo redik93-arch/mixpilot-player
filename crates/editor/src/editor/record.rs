@@ -1289,10 +1289,8 @@ impl Editor {
             }
         };
         self.sync();
-        self.selection = outcomes
-            .iter()
-            .filter_map(|made| made.items.first().copied())
-            .collect();
+        let recorded = outcomes.iter().filter_map(|made| made.items.first().copied());
+        self.choose_items(recorded.collect());
         self.cursor = self.on_grid(place.pos + length);
         self.tell(Happened::Recorded {
             seconds: length.as_secs_f64(),

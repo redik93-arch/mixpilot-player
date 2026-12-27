@@ -691,24 +691,26 @@ impl EditorApp {
             Command::Results => editor.last_export().is_some(),
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
-            Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
+            Command::Delete => !editor.selection().is_empty() || editor.any_ticked(),
+            Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::DeleteTimeSelection | Command::Region | Command::SplitAtSelection => {
                 editor.time_selection().is_some()
             }
             Command::RenameItem => editor.selection().len() == 1,
             Command::Normalize => !editor.selection().is_empty(),
-            Command::RenameTrack | Command::RemoveTrack | Command::TrackDelay => {
-                editor.selected_track().is_some()
-            }
+            Command::RenameTrack | Command::TrackDelay => editor.selected_track().is_some(),
+            Command::RemoveTrack => editor.selected_track().is_some() || editor.any_ticked(),
             Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
-            Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
+            Command::SelectAll => !editor.project().tracks.is_empty(),
+            Command::Split | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
             Command::Chat => self.chat.is_some() && self.lesson.is_none(),
             _ => true,
         }
     }
 
-    /// Название пункта меню. У отмены в нём видно, что именно отменится.
+    /// Название пункта меню. У отмены в нём видно, что именно отменится, а у удаления — сколько
+    /// дорожек оно удалит.
     fn label(&self, command: Command) -> String {
         match command {
             Command::Undo => match self.editor.session().undo_label() {
@@ -719,6 +721,7 @@ impl EditorApp {
                 Some(what) => format!("Вернуть: {what}"),
                 None => "Вернуть".into(),
             },
+            Command::Delete | Command::RemoveTrack if self.editor.any_ticked() => self.editor.removal_label(),
             Command::Record if self.editor.recording() => "Закончить запись".into(),
             Command::VolumeEnvelope => match self.editor.envelope_target() {
                 Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
@@ -815,7 +818,9 @@ impl EditorApp {
                 ),
             },
             Command::RemoveTrack => {
-                if let Some(track) = self.editor.selected_track() {
+                if self.editor.any_ticked() {
+                    self.editor.remove_ticked_tracks();
+                } else if let Some(track) = self.editor.selected_track() {
                     self.editor.remove_track(track);
                 }
             }

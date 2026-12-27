@@ -9,8 +9,8 @@ use crate::editor::{db_text, Editor};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
 use crate::timeline::{
-    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan,
-    solo_button, toggle_text, KnobDrag, GAIN_RANGE,
+    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, panel_fill, parse_db,
+    parse_pan, pick_track, solo_button, toggle_text, KnobDrag, GAIN_RANGE,
 };
 use crate::track_delay::DelayField;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
@@ -262,7 +262,8 @@ impl Mixer {
     }
 
     /// Столбик дорожки: панорама, задержка, кнопки M, S и FX, кнопка записи, цифра пика, фейдер с
-    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку.
+    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку, с Ctrl и Shift —
+    /// ставит галочки, как и щелчок по панели дорожки.
     fn track_strip(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let number = index + 1;
         let selected = editor.selected_track() == Some(track.id);
@@ -280,18 +281,10 @@ impl Mixer {
             )
         });
         if panel.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            0.0,
-            if selected {
-                theme::panel_selected()
-            } else {
-                theme::track_panel()
-            },
-        );
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
 
         // ручка панорамы и панорама числом

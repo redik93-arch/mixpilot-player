@@ -1,7 +1,10 @@
 //! Запись на дорожку в окне: красная кнопка на дорожке, полоса входа под ней и волна, которая
 //! рисуется, пока звук пишется.
 
-use super::{screen_x, truncated, wave_band, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW, TITLE_HEIGHT};
+use super::{
+    panel_fill, pick_track, screen_x, truncated, wave_band, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW,
+    TITLE_HEIGHT,
+};
 use crate::delay;
 use crate::editor::{Editor, InputChannels, InputChoice, InputState};
 use crate::meters::{self, peak_number, PeakOf};
@@ -17,7 +20,7 @@ use mixpilot_ui::os;
 /// Высота полосы входа под дорожкой, которая готова к записи.
 pub(super) const INPUT_HEIGHT: f32 = 34.0;
 /// Где красная кнопка стоит в панели дорожки: на сколько её середина ниже верха.
-pub(super) const ARM_DOWN: f32 = 44.0;
+pub(super) const ARM_DOWN: f32 = 55.0;
 /// Место, на котором красную кнопку берёт указатель.
 const ARM: egui::Vec2 = vec2(20.0, 22.0);
 /// Выбор канала входа.
@@ -288,15 +291,10 @@ impl Timeline {
             WidgetInfo::labeled(Role::Group, true, format!("Полоса входа дорожки {}", index + 1))
         });
         if row.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         let painter = ui.painter_at(rect);
-        let panel = if selected {
-            theme::panel_selected()
-        } else {
-            theme::track_panel()
-        };
-        painter.rect_filled(rect, 0.0, panel);
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         // полоска с номером тянется и вдоль входа: видно, чья это полоса
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),

@@ -1,7 +1,7 @@
 //! История отмены, отметка «сохранено» и журнал действий.
 
 use mixpilot_editor_core::session::UNDO_DEPTH;
-use mixpilot_editor_core::{Action, ActionError, ItemId, JournalEvent, Project, Session, Time};
+use mixpilot_editor_core::{Action, ActionError, ItemId, JournalEvent, Project, Session, Time, TrackId};
 use std::path::PathBuf;
 
 fn secs(s: f64) -> Time {
@@ -307,6 +307,30 @@ fn several_actions_can_be_one_step() {
     // пустой список ничего не делает
     assert!(session.apply_all(Vec::new()).unwrap().is_empty());
     assert_eq!(session.serial(), 1);
+}
+
+#[test]
+fn a_step_that_removes_several_tracks_says_so() {
+    let mut session = Session::new(Project::new(48_000));
+    session.apply_all(vec![import(), import(), import()]).unwrap();
+    let project = session.project().clone();
+    let tracks: Vec<TrackId> = project.tracks.iter().map(|track| track.id).collect();
+    let remove = |track: usize| Action::RemoveTrack { track: tracks[track] };
+
+    session.apply_all(vec![remove(0), remove(2)]).unwrap();
+    let left: Vec<TrackId> = session.project().tracks.iter().map(|track| track.id).collect();
+    assert_eq!(left, [tracks[1]]);
+    assert_eq!(session.undo_label(), Some("Удалить дорожки"));
+    assert!(session.undo());
+    assert_eq!(*session.project(), project);
+    assert_eq!(session.redo_label(), Some("Удалить дорожки"));
+
+    // одна дорожка — обычное удаление, а смешанный шаг, как и всякий, называется по первому
+    // действию
+    session.apply_all(vec![remove(1)]).unwrap();
+    assert_eq!(session.undo_label(), Some("Удалить дорожку"));
+    session.apply_all(vec![remove(0), import()]).unwrap();
+    assert_eq!(session.undo_label(), Some("Удалить дорожку"));
 }
 
 #[test]

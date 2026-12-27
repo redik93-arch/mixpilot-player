@@ -1,13 +1,15 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
-//! в `record`, поле, которое двигают зажатым колёсиком, — в `hand`, участок, который слушают из
-//! чата, — в `listened`.
+//! в `record`, галочки дорожек — в `ticks`, поле, которое двигают зажатым колёсиком, — в `hand`,
+//! участок, который слушают из чата, — в `listened`.
 
 mod hand;
 mod listened;
 mod record;
+mod ticks;
 
 pub use listened::Listened;
 pub(crate) use record::{arm_button, delay_item, input_choices, input_field};
+pub(crate) use ticks::{panel_fill, pick_track};
 
 use crate::anchor;
 use crate::drag::{length_text, Grip, Held};
@@ -48,6 +50,9 @@ use std::sync::Arc;
 pub const HEADER_WIDTH: f32 = 260.0;
 /// Полоска с номером дорожки у левого края её панели.
 const NUMBER_STRIP: f32 = 22.0;
+/// Где в этой полоске номер: на сколько его середина ниже верха. Над ним галочка (`ticks`), под ним
+/// красная кнопка записи (`record`) и часы задержки (`track_delay`).
+const NUMBER_DOWN: f32 = 37.0;
 /// Полоса у правого края панели дорожки под её индикатор уровня.
 const METER_STRIP: f32 = 16.0;
 /// Строка кнопок в панели дорожки: имя и M, S, FX; громкость и панорама; огибающая.
@@ -1306,8 +1311,9 @@ impl Timeline {
         if editor.fit_pending {
             editor.zoom_fit();
         }
-        // Escape снимает выделение времени, если клавиша не нужна ничему другому: жесту, полю ввода
-        // или меню, которое она закрывает. Смотрим, что было, до того, как Escape это закроет
+        // Escape снимает галочки с дорожек, а потом выделение времени, если клавиша не нужна ничему
+        // другому: жесту, полю ввода или меню, которое она закрывает. Смотрим, что было, до того,
+        // как Escape это закроет
         let escape_is_free = self.span.is_none()
             && self.grab.is_none()
             && self.point_drag.is_none()
@@ -1395,9 +1401,13 @@ impl Timeline {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
 
-        if escape_is_free && editor.time_selection().is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            editor.clear_time_selection();
-            editor.info("Выделение времени снято");
+        if escape_is_free && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if editor.any_ticked() {
+                editor.clear_selection();
+            } else if editor.time_selection().is_some() {
+                editor.clear_time_selection();
+                editor.info("Выделение времени снято");
+            }
         }
         self.popup_was_open = Popup::is_any_open(ui.ctx());
     }
@@ -2357,7 +2367,7 @@ impl Timeline {
     }
 
     /// Пустое место под панелями дорожек: кнопка новой дорожки. Двойной щелчок по этому месту
-    /// тоже добавляет дорожку, а щелчок снимает выбор дорожки.
+    /// тоже добавляет дорожку, а щелчок снимает выбор дорожки и галочки.
     fn below_headers(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
         if rect.height() < 1.0 || rect.width() < 1.0 {
             return;
@@ -2367,6 +2377,9 @@ impl Timeline {
             editor.add_track(true);
         } else if response.clicked() {
             editor.unselect_track();
+            if editor.any_ticked() {
+                editor.clear_selection();
+            }
         }
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -2413,8 +2426,19 @@ impl Timeline {
             ui.close();
         }
         ui.separator();
-        if ui.button("Удалить дорожку").clicked() {
-            editor.remove_track(track);
+        // у дорожки с галочкой меню удаляет все, на которых стоят галочки, у другой — её одну
+        let ticked = editor.ticked(track);
+        let remove = if ticked {
+            editor.removal_label()
+        } else {
+            "Удалить дорожку".into()
+        };
+        if ui.button(remove).clicked() {
+            if ticked {
+                editor.remove_ticked_tracks();
+            } else {
+                editor.remove_track(track);
+            }
             ui.close();
         }
     }
@@ -2469,17 +2493,18 @@ impl Timeline {
         );
         let response =
             response.on_hover_text(format!("{}. Двойной щелчок — переименовать дорожку", track.name));
-        if response.double_clicked() {
+        // с Ctrl и Shift щелчки ставят галочки, даже если идут подряд
+        if response.double_clicked() && !ui.input(|i| ticks::ticking(i.modifiers)) {
             self.name_track(editor, track.id);
         } else if response.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
     }
 
-    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером,
-    /// красной кнопкой записи и часами задержки, имя в рамке и кнопки M, S, FX; ползунок громкости,
-    /// громкость числом и ручка панорамы; кнопка огибающей и панорама числом; справа индикатор
-    /// уровня.
+    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с галочкой,
+    /// номером, красной кнопкой записи и часами задержки, имя в рамке и кнопки M, S, FX; ползунок
+    /// громкости, громкость числом и ручка панорамы; кнопка огибающей и панорама числом; справа
+    /// индикатор уровня.
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let selected = editor.selected_track() == Some(track.id);
         // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
@@ -2497,19 +2522,11 @@ impl Timeline {
             )
         });
         if panel.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         panel.context_menu(|ui| self.track_menu(ui, editor, track.id));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            0.0,
-            if selected {
-                theme::panel_selected()
-            } else {
-                theme::track_panel()
-            },
-        );
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
         painter.rect_filled(
             strip,
@@ -2517,8 +2534,8 @@ impl Timeline {
             if selected { theme::accent() } else { theme::strip() },
         );
         painter.text(
-            strip.center_top() + vec2(0.0, 9.0),
-            Align2::CENTER_TOP,
+            strip.center_top() + vec2(0.0, NUMBER_DOWN),
+            Align2::CENTER_CENTER,
             format!("{}", index + 1),
             theme::strong(12.0),
             if selected {
@@ -2558,6 +2575,8 @@ impl Timeline {
 
         // подсказки урока показывают на части панели первой дорожки
         let marked = index == 0;
+        let tick = ticks::tick_box(ui, editor, (index + 1, track.id), selected, strip);
+        tick.context_menu(|ui| self.track_menu(ui, editor, track.id));
         let arm = arm_button(
             ui,
             editor,
@@ -2939,22 +2958,14 @@ impl Timeline {
             )
         });
         if panel.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         if panel.secondary_clicked() {
             self.envelope_menu = Some((track.id, None));
         }
         panel.context_menu(|ui| self.envelope_menu_rows(ui, editor, track.id));
         let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            0.0,
-            if selected {
-                theme::panel_selected()
-            } else {
-                theme::track_panel()
-            },
-        );
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         // полоска с номером тянется и вдоль огибающей: видно, чья это полоса
         painter.rect_filled(
             Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),
@@ -3608,7 +3619,11 @@ impl Timeline {
                 Some((item, grip)) if !add => {
                     on_item = true;
                     let collapse = editor.is_selected(item);
-                    if !collapse {
+                    if collapse {
+                        // тянуть будут всё выделенное, а галочки с дорожек снимаются, как при
+                        // любом нажатии на ленту
+                        editor.untick();
+                    } else {
                         editor.click_item(item, false);
                     }
                     self.grab = Some(Grab {
@@ -3665,8 +3680,9 @@ impl Timeline {
         });
 
         let painter = ui.painter_at(rect);
-        // полоса выбранной дорожки чуть светлее: видно, куда ляжет импорт
-        let lane = if editor.selected_track() == Some(track.id) {
+        // полоса выбранной дорожки чуть светлее: видно, куда ляжет импорт. А при галочках — полосы
+        // отмеченных: видно, что с ними удалится
+        let lane = if editor.highlighted(track.id) {
             theme::lane_selected()
         } else {
             theme::lane()

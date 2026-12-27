@@ -855,7 +855,9 @@ fn delete_removes_the_selection_with_or_without_closing_the_gap() {
     assert_eq!(editor.project().end(), secs(2.0));
     assert_eq!(notice_of(&editor).1, "Элемент удалён, правая часть подтянута");
 
-    editor.select_all();
+    let left: Vec<_> = editor.project().tracks[0].items.iter().map(|it| it.id).collect();
+    editor.click_item(left[0], false);
+    editor.click_item(left[1], true);
     assert_eq!(editor.selection().len(), 2);
     editor.delete(false);
     assert_eq!(editor.project().item_count(), 0);

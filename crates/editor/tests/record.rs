@@ -360,7 +360,10 @@ fn cutting_waits_for_the_end_of_a_recording_and_mixing_goes_on() {
         );
     };
     refused("разрез", &mut |editor| editor.split());
-    refused("удаление", &mut |editor| editor.delete(false));
+    refused("удаление дорожек с галочками", &mut |editor| editor.delete(false));
+    refused("удаление элементов", &mut |editor| {
+        editor.delete(true)
+    });
     refused("отмена", &mut |editor| editor.undo());
     refused("возврат", &mut |editor| editor.redo());
     refused("курсор", &mut |editor| editor.set_cursor(secs(1.0)));

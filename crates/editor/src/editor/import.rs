@@ -385,7 +385,7 @@ impl Editor {
                 Ok(outcomes) => {
                     imported = count;
                     self.sync();
-                    self.selection = outcomes.iter().flat_map(|o| o.items.iter().copied()).collect();
+                    self.choose_items(outcomes.iter().flat_map(|o| o.items.iter().copied()).collect());
                     if pristine {
                         self.fit_pending = true;
                     }
