@@ -5,19 +5,17 @@
 //! слушают. Файл лежит рядом с проектом, а у проекта без файла — в данных Studio.
 
 use super::World;
+pub use crate::content::key;
+use crate::helper::{self, End};
 use mixpilot_assistant::hearing::Hearing;
 use mixpilot_editor_audio::WavFile;
 use mixpilot_editor_core::SourceId;
 use mixpilot_mchat::files;
 use serde_json::Value;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Папка рядом с проектом: что услышано в его записях и разговор о них.
 pub const FOLDER: &str = "Расшифровка";
@@ -75,85 +73,31 @@ impl Helper {
                 self.program.file_name().unwrap_or_default().to_string_lossy()
             ));
         }
-        let mut child = self
-            .start(models, wav, out)
-            .map_err(|e| format!("слух не запустился: {e}"))?;
-        // пока этот конец открыт, программа знает, что Studio жива
-        let alive = child.stdin.take();
-        let lines = child.stdout.take().map(BufReader::new);
-        let (say, said) = channel();
-        std::thread::spawn(move || {
-            for line in lines.into_iter().flat_map(BufRead::lines).map_while(Result::ok) {
-                if say.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let args = [
+            OsStr::new("--models"),
+            models.as_os_str(),
+            OsStr::new("--out"),
+            out.as_os_str(),
+            wav.as_os_str(),
+        ];
         let mut end = None;
-        loop {
-            if stop.load(SeqCst) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(STOPPED.into());
-            }
-            match said.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => match read(&line) {
-                    Some(Said::Progress(progress)) => on(progress),
-                    Some(Said::End(result)) => end = Some(result),
-                    None => {}
-                },
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+        let closed = helper::run(&self.program, &args, stop, &mut |line| match read(line) {
+            Some(Said::Progress(progress)) => on(progress),
+            Some(Said::End(result)) => end = Some(result),
+            None => {}
+        })
+        .map_err(|e| format!("слух не запустился: {e}"))?;
+        match (closed, end) {
+            (End::Stopped, _) => Err(STOPPED.into()),
+            (End::Closed(_), Some(end)) => end,
+            (End::Closed(code), None) => {
+                let code = code.map_or("без кода".into(), |code| format!("код {code}"));
+                Err(format!(
+                    "программа, которая слушает, закрылась раньше времени ({code})"
+                ))
             }
         }
-        drop(alive);
-        let status = child.wait();
-        end.unwrap_or_else(|| {
-            let code = status.ok().and_then(|status| status.code());
-            let code = code.map_or("без кода".into(), |code| format!("код {code}"));
-            Err(format!(
-                "программа, которая слушает, закрылась раньше времени ({code})"
-            ))
-        })
     }
-
-    fn start(&self, models: &Path, wav: &Path, out: &Path) -> io::Result<Child> {
-        let mut command = quiet(&self.program);
-        command
-            .arg("--models")
-            .arg(models)
-            .arg("--out")
-            .arg(out)
-            .arg(wav)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-    }
-}
-
-/// Запуск без чёрного окна и с низким приоритетом: звук и окно Studio важнее.
-#[cfg(windows)]
-fn quiet(program: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = Command::new(program);
-    command.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
-    command
-}
-
-/// Запуск с низким приоритетом: звук и окно Studio важнее. `nice` становится самой программой, поэтому
-/// остановить её можно как обычно.
-#[cfg(not(windows))]
-fn quiet(program: &Path) -> Command {
-    let nice = Path::new("/usr/bin/nice");
-    if !nice.is_file() {
-        return Command::new(program);
-    }
-    let mut command = Command::new(nice);
-    command.args(["-n", "10"]).arg(program);
-    command
 }
 
 enum Said {
@@ -181,32 +125,6 @@ fn read(line: &str) -> Option<Said> {
         "error" => Said::End(Err(text("message"))),
         _ => return None,
     })
-}
-
-/// Сколько мест записи смотреть, чтобы её узнать, и по сколько байтов.
-const PLACES: u64 = 64;
-const PLACE: usize = 4096;
-
-/// По чему узнаётся запись: её длина и байты в [`PLACES`] местах. Имя и папка не важны: запись могли
-/// переложить к проекту.
-pub fn key(wav: &Path) -> io::Result<String> {
-    let mut file = File::open(wav)?;
-    let size = file.metadata()?.len();
-    let mut seen = size.to_le_bytes().to_vec();
-    let mut place = vec![0u8; PLACE];
-    for n in 0..PLACES {
-        let at = size.saturating_sub(PLACE as u64) as u128 * u128::from(n) / u128::from(PLACES - 1);
-        file.seek(SeekFrom::Start(at as u64))?;
-        let mut got = 0;
-        while got < place.len() {
-            match file.read(&mut place[got..])? {
-                0 => break,
-                more => got += more,
-            }
-        }
-        seen.extend_from_slice(&place[..got]);
-    }
-    Ok(files::sha256_of(&seen)[..12].to_string())
 }
 
 /// Где лежит услышанное: папки по порядку, пишется в первую.
