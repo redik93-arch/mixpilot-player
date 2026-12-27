@@ -610,6 +610,8 @@ impl EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 places = Some(timeline::places(ui.available_rect_before_wrap()));
+                self.timeline
+                    .listen_to(self.chat.as_ref().and_then(Chat::listened));
                 self.timeline.show(ui, &mut self.editor, solution);
             });
         if let Some(places) = places {

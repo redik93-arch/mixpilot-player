@@ -1,8 +1,10 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
-//! в `record`.
+//! в `record`, участок, который слушают из чата, — в `listened`.
 
+mod listened;
 mod record;
 
+pub use listened::Listened;
 pub(crate) use record::{arm_button, input_choices};
 
 use crate::anchor;
@@ -182,6 +184,8 @@ pub struct Timeline {
     /// В проекте нет дорожек: место ленты под мастером, где окно рисует приглашение перетащить
     /// запись. Ставится заново на каждом кадре.
     empty: Option<Rect>,
+    /// Участок, который сейчас слушают из чата.
+    listened: Option<Listened>,
 }
 
 /// Громкость элементов, которую крутят колесом с Alt: элемента под указателем, а если он
@@ -1712,6 +1716,7 @@ impl Timeline {
             k += 1;
         }
 
+        self.listened_on_ruler(ui, &painter, editor, rect);
         // выделение времени: полоса под полосой маркеров (регион на выделенном времени виден
         // своим цветом), края — линии во всю высоту линейки
         if let Some((from, to)) = editor.time_selection() {
@@ -3993,6 +3998,7 @@ impl Timeline {
     fn lines(&self, painter: &Painter, editor: &Editor, project: &Project, rect: Rect) {
         let view = editor.view;
         let visible = |x: f32| x >= rect.left() - 1.0 && x <= rect.right() + 1.0;
+        self.listened_on_lane(painter, editor, rect);
         // выделение времени: лёгкая заливка поверх волны, чтобы её было видно сквозь неё
         if let Some((from, to)) = editor.time_selection() {
             let (x0, x1) = (screen_x(rect, &view, from), screen_x(rect, &view, to));

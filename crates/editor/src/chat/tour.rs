@@ -56,6 +56,11 @@ impl Tour {
         Some(self.now.number)
     }
 
+    /// Где он лежит на ленте.
+    pub fn place(&self) -> Place {
+        self.now.place
+    }
+
     /// Перейти к следующему отрезку, если нынешний кончился. `false` — всё проиграно или человек
     /// остановил звук сам.
     pub fn tick(&mut self, editor: &mut Editor) -> bool {
