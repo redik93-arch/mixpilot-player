@@ -42,6 +42,8 @@ pub struct Site {
     /// Какие записи слушали.
     pub listened: Mutex<Vec<PathBuf>>,
     pub notes: Mutex<Vec<(String, Value)>>,
+    /// Слова просьб можно записывать.
+    pub words: AtomicBool,
 }
 
 impl Site {
@@ -58,6 +60,7 @@ impl Site {
             slow: AtomicBool::new(false),
             listened: Mutex::default(),
             notes: Mutex::default(),
+            words: AtomicBool::new(false),
         })
     }
 
@@ -169,7 +172,24 @@ impl World for Site {
     }
 
     fn note(&self, code: &str, data: Value) {
-        self.notes.lock().unwrap().push((code.to_string(), data));
+        let mut notes = self.notes.lock().unwrap();
+        notes.push((code.to_string(), without_nothing(data)));
+    }
+
+    fn keeps_words(&self) -> bool {
+        self.words.load(SeqCst)
+    }
+}
+
+/// Пустых полей в журнале не остаётся.
+fn without_nothing(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.into_iter().filter(|(_, value)| !value.is_null());
+            fields.map(|(key, value)| (key, without_nothing(value))).collect()
+        }
+        Value::Array(list) => list.into_iter().map(without_nothing).collect(),
+        value => value,
     }
 }
 

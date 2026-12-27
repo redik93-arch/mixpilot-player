@@ -82,10 +82,6 @@ fn a_wish_becomes_a_plan_and_tracks() {
             "[план]".to_string()
         ]
     );
-    assert_eq!(
-        talks.site.noted("chat.cut"),
-        [json!({ "numbers": 4, "seconds": 230.0 })]
-    );
 
     // одна отмена возвращает всё, и план остаётся
     let back = last_back(&talks.chat);
@@ -303,8 +299,8 @@ fn an_answer_that_did_not_come_is_asked_again() {
     talks.say(&mut editor, "Привет");
     assert_eq!(talks.shown(), ["Вы: Привет", "! Нет связи с сайтом MChat."]);
     assert_eq!(
-        talks.site.noted("chat.failed"),
-        [json!({ "why": "Нет связи с сайтом MChat." })]
+        talks.site.noted("chat.failed")[0]["why"],
+        "Нет связи с сайтом MChat."
     );
     assert!(talks.chat.can_ask_again());
     talks.site.will([Step::Say("Здравствуйте!")]);

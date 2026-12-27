@@ -11,6 +11,8 @@
 //! Звук с компьютера не уходит: ИИ получает слова, которые услышала программа, их время, громкость,
 //! план и имена дорожек.
 
+mod corrections;
+mod diary;
 pub mod files;
 pub mod hearing;
 mod keep;
@@ -22,6 +24,8 @@ pub mod work;
 
 use crate::editor::Editor;
 use crate::timeline::Listened;
+use corrections::Marks;
+use diary::Asked;
 use files::{Job, Made};
 use hearing::{Known, News, Progress, Shelf, Wanted};
 use mixpilot_assistant::cut::Tape;
@@ -31,6 +35,7 @@ use mixpilot_assistant::talk::{Answer, Call, Event, Stop, Talk};
 use mixpilot_editor_core::SourceId;
 use mixpilot_mchat::agent::SAYS_NO_ANSWER;
 use mixpilot_mchat::ears::Ears;
+use mixpilot_mchat::journal::seconds;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -38,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tour::Tour;
 use work::{Now, Work};
 
@@ -78,8 +83,12 @@ pub trait World: Send + Sync {
     ) -> Result<(), String>;
     /// Папка данных Studio: услышанное и разговор о проекте без файла лежат в ней.
     fn home(&self) -> PathBuf;
-    /// Событие для журнала работы. Слов людей в нём нет.
+    /// Событие для журнала работы. Слова человека в нём бывают, только если это разрешено.
     fn note(&self, code: &str, data: Value);
+    /// Можно ли записать в журнал сам текст просьб вошедшего человека: это решает сайт.
+    fn keeps_words(&self) -> bool {
+        false
+    }
 }
 
 /// Чем разбудить окно, когда поток что-то принёс.
@@ -218,6 +227,8 @@ struct Asking {
     stop: Arc<AtomicBool>,
     news: Receiver<FromSite>,
     since: Instant,
+    /// Через сколько он отозвался.
+    first: Option<Duration>,
     /// Что он уже написал.
     text: String,
     tool: Option<String>,
@@ -247,6 +258,7 @@ struct Making {
     files: usize,
     stop: Arc<AtomicBool>,
     news: Receiver<files::News>,
+    since: Instant,
     done: f32,
 }
 
@@ -261,6 +273,9 @@ pub struct Chat {
     calls: VecDeque<Call>,
     /// Который шаг ИИ делает по последней просьбе человека.
     steps: usize,
+    /// Она сама, пока на неё не ответили.
+    asked: Option<Asked>,
+    marks: Marks,
     tour: Option<Tour>,
     /// Услышанное записей проекта.
     known: BTreeMap<SourceId, Known>,
@@ -289,6 +304,8 @@ impl Chat {
             doing: Doing::Nothing,
             calls: VecDeque::new(),
             steps: 0,
+            asked: None,
+            marks: Marks::default(),
             tour: None,
             known: BTreeMap::new(),
             made: Made::default(),
@@ -394,6 +411,7 @@ impl Chat {
             Act::Say(text) => self.say(editor, &text),
             Act::Again => {
                 self.forget_trouble();
+                self.asked(true);
                 self.ask();
             }
             Act::Cut => match self.cut(editor) {
@@ -437,9 +455,11 @@ impl Chat {
             return;
         }
         self.forget_trouble();
+        self.tell_corrections();
         self.entries.push(Entry::Person {
             text: text.to_string(),
         });
+        self.asked(false);
         let planned = self.now(editor).is_some();
         let state = self.state(editor);
         self.talk.say(text, state, planned);
@@ -453,6 +473,7 @@ impl Chat {
             Doing::Nothing => return,
             Doing::Asking(asking) => {
                 asking.stop.store(true, SeqCst);
+                self.ai_was_awaited(&asking);
                 let text = asking.text.trim();
                 if !text.is_empty() {
                     let text = format!("{text}…");
@@ -473,7 +494,7 @@ impl Chat {
                 // потоки смотрят на это по много раз в секунду: готовое надо забрать
                 while let Ok(news) = making.news.recv() {
                     if let files::News::End(end) = news {
-                        self.files_made(end);
+                        self.files_made(end, making.since);
                         break;
                     }
                 }
@@ -483,6 +504,7 @@ impl Chat {
         for call in std::mem::take(&mut self.calls) {
             self.talk.result(&call, STOPPED);
         }
+        self.asked_over("stopped");
         self.step_done("Остановлено");
     }
 
@@ -504,6 +526,7 @@ impl Chat {
         if self.steps > STEPS_MOST {
             self.world
                 .note("chat.failed", json!({ "why": "слишком много шагов подряд" }));
+            self.asked_over("failed");
             return self
                 .trouble("ИИ не справился за много шагов подряд. Скажите иначе или попросите по частям.");
         }
@@ -524,6 +547,7 @@ impl Chat {
             stop,
             news,
             since: Instant::now(),
+            first: None,
             text: String::new(),
             tool: None,
             answer: None,
@@ -532,11 +556,15 @@ impl Chat {
     }
 
     fn answered(&mut self, editor: &mut Editor, asking: Asking, end: Result<(), String>) {
+        self.ai_was_awaited(&asking);
         let Some(answer) = asking.answer else {
             let words = end.err().unwrap_or(SAYS_NO_ANSWER.into());
             // причину отказа ИИ называет сайт, человеку она ни к чему
             let why = asking.failed.as_ref().unwrap_or(&words);
-            self.world.note("chat.failed", json!({ "why": why }));
+            let took = seconds(asking.since.elapsed());
+            self.world
+                .note("chat.failed", json!({ "why": why, "took": took }));
+            self.asked_over("failed");
             return self.trouble(&words);
         };
         self.cents += answer.cents;
@@ -557,6 +585,7 @@ impl Chat {
     fn go_on(&mut self, editor: &mut Editor) {
         self.changed();
         while let Some(call) = self.calls.pop_front() {
+            self.does(&call);
             match self.run(editor, &call) {
                 Some(reply) => self.talk.result(&call, reply),
                 // долгое: продолжит tick
@@ -565,6 +594,8 @@ impl Chat {
         }
         if self.talk.waits() {
             self.ask();
+        } else {
+            self.asked_over("done");
         }
     }
 
@@ -602,7 +633,7 @@ impl Chat {
             Doing::Making(making) => {
                 if let Some(end) = making.poll() {
                     if let Doing::Making(making) = std::mem::replace(&mut self.doing, Doing::Nothing) {
-                        let text = self.files_made(end);
+                        let text = self.files_made(end, making.since);
                         if let Some(call) = making.call {
                             self.talk.result(&call, text);
                             self.go_on(editor);
@@ -627,6 +658,7 @@ impl Chat {
             return;
         }
         self.card_of = Some(key);
+        self.watch_corrections(editor);
         self.card = self.now(editor).zip(self.work.as_ref()).map(|(now, work)| Card {
             rows: now
                 .plan
@@ -712,6 +744,8 @@ impl Drop for Chat {
             Doing::Making(making) => making.stop.store(true, SeqCst),
         }
         self.keeper.save_now();
+        self.tell_corrections();
+        self.asked_over("stopped");
     }
 }
 
@@ -720,13 +754,19 @@ impl Asking {
     fn poll(&mut self) -> Option<Result<(), String>> {
         loop {
             match self.news.try_recv() {
-                Ok(FromSite::Event(event)) => match Event::read(&event) {
-                    Some(Event::Text(more)) => self.text.push_str(&more),
-                    Some(Event::Tool(name)) => self.tool = Some(name),
-                    Some(Event::End(answer)) => self.answer = Some(answer),
-                    Some(Event::Failed(why)) => self.failed = Some(why),
-                    Some(Event::Alive) | None => {}
-                },
+                Ok(FromSite::Event(event)) => {
+                    let event = Event::read(&event);
+                    if let Some(Event::Text(_) | Event::Tool(_)) = &event {
+                        self.first.get_or_insert_with(|| self.since.elapsed());
+                    }
+                    match event {
+                        Some(Event::Text(more)) => self.text.push_str(&more),
+                        Some(Event::Tool(name)) => self.tool = Some(name),
+                        Some(Event::End(answer)) => self.answer = Some(answer),
+                        Some(Event::Failed(why)) => self.failed = Some(why),
+                        Some(Event::Alive) | None => {}
+                    }
+                }
                 Ok(FromSite::End(end)) => return Some(end),
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => return Some(Ok(())),

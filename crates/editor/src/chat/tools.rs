@@ -16,6 +16,7 @@ use mixpilot_assistant::map::{clock, Map};
 use mixpilot_assistant::plan::{self, Plan};
 use mixpilot_assistant::talk::{Call, Reply};
 use mixpilot_editor_core::{Item, Project, SourceId, TrackId};
+use mixpilot_mchat::journal::seconds;
 use mixpilot_ui::page::plural;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -59,7 +60,10 @@ impl Chat {
             "undo" => self.go_back(editor),
             other => Err(format!("такой просьбы программа не знает: {other}")),
         };
-        Some(done.unwrap_or_else(refused))
+        Some(done.unwrap_or_else(|why| {
+            self.refused(&why);
+            refused(why)
+        }))
     }
 
     // ---- послушать ----
@@ -153,6 +157,7 @@ impl Chat {
         } = listening;
         let Some(end) = end else {
             // карточка спросит человека, скачать ли слух
+            self.waits_for_person();
             self.doing = Doing::Ears(call);
             return self.changed();
         };
@@ -319,15 +324,12 @@ impl Chat {
 
     /// Нарезать по плану: по просьбе ИИ или по кнопке «Да, делай».
     pub(super) fn cut(&mut self, editor: &mut Editor) -> Result<String, String> {
+        let since = Instant::now();
         let work = self.work.as_mut().ok_or(work::NO_PLAN)?;
         work.apply(editor)?;
         let count = work.cut(editor).map_or(0, |cut| cut.plan.numbers.len());
-        let seconds = work.map.seconds();
         let back = Some(Back::Tape(editor.session().serial()));
-        self.world.note(
-            "chat.cut",
-            json!({ "numbers": count, "seconds": seconds.round() }),
-        );
+        self.note_cut(editor, since);
         let word = numbers_word(count);
         let text =
             format!("Нарезано: {count} {word}, каждый на своей дорожке. Остальное — на дорожке «{REMOVED}»");
@@ -418,21 +420,26 @@ impl Chat {
             files,
             stop,
             news,
+            since: Instant::now(),
             done: 0.0,
         });
+        // за файлами приходят, когда всё поправлено
+        self.tell_corrections();
         self.changed();
         Ok(())
     }
 
-    /// Файлы готовы или работа остановлена. Возвращает, что сказать ИИ.
-    pub(super) fn files_made(&mut self, end: files::End) -> String {
+    /// Файлы, которые начали делать в `since`, готовы, или работа остановлена. Возвращает, что сказать
+    /// ИИ.
+    pub(super) fn files_made(&mut self, end: files::End, since: Instant) -> String {
         let text = files::in_words(&end);
         let folder = end.made.as_ref().and_then(|made| made.folder.clone());
         if let Some(made) = end.made {
             self.made = made;
         }
         if end.written > 0 {
-            let data = json!({ "files": end.written, "seconds": end.seconds.round() });
+            let took = seconds(since.elapsed());
+            let data = json!({ "files": end.written, "seconds": end.seconds.round(), "took": took });
             self.world.note("chat.files", data);
             self.push_step(&text, folder, None);
         }

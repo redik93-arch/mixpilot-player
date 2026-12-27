@@ -59,4 +59,8 @@ impl World for Site {
     fn note(&self, code: &str, data: Value) {
         self.cloud.journal().event(code, data);
     }
+
+    fn keeps_words(&self) -> bool {
+        self.cloud.words_kept()
+    }
 }

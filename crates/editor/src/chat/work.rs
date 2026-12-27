@@ -5,6 +5,7 @@
 //! вместе со всем, что человек сделал там руками, и правка словами сразу меняет ленту одним шагом
 //! отмены.
 
+use super::corrections::{looks, History};
 use crate::editor::Editor;
 use mixpilot_assistant::cut::{Laid, Tape};
 use mixpilot_assistant::map::Map;
@@ -26,6 +27,9 @@ pub struct Cut {
     pub laid: Laid,
     /// Сколько предложений было к этому времени: следующие новее нарезки.
     pub offers: usize,
+    /// Каким номера положил ИИ и что с ними было потом: для журнала работы.
+    #[serde(default)]
+    pub history: History,
     /// Состояние проекта сразу после неё. Живёт, пока открыта программа: история отмены в файл не
     /// пишется.
     #[serde(skip)]
@@ -120,6 +124,11 @@ impl Work {
             .find(|cut| editor.session().came_through(cut.serial))
     }
 
+    fn cut_mut(&mut self, editor: &Editor) -> Option<&mut Cut> {
+        let mut cuts = self.cuts.iter_mut().rev();
+        cuts.find(|cut| editor.session().came_through(cut.serial))
+    }
+
     /// План на ленте вместе с правками руками.
     fn on_tape(&self, editor: &Editor) -> Option<(&Cut, Plan)> {
         let cut = self.cut(editor)?;
@@ -153,17 +162,24 @@ impl Work {
     pub fn edit(&mut self, editor: &mut Editor, said: &Value) -> Result<Made, String> {
         let now = self.now(editor).ok_or(NO_PLAN)?;
         let made = now.plan.edit(&self.map, said)?;
+        let before = now
+            .laid
+            .as_ref()
+            .map(|laid| looks(&now.plan, laid, editor.project()));
+        let history = self.cut(editor).map(|cut| cut.history.clone());
         match now.laid {
             None => self.offers.push(made.plan.clone()),
             Some(_) if same_on_tape(&now.plan, &made.plan) => {
                 // исполнителя и названия альбома на ленте нет: менять в ней нечего
-                let session = editor.session();
-                let cuts = self.cuts.iter_mut().rev();
-                if let Some(cut) = cuts.into_iter().find(|cut| session.came_through(cut.serial)) {
+                if let Some(cut) = self.cut_mut(editor) {
                     cut.plan = made.plan.clone();
                 }
             }
             Some(laid) => self.lay(editor, &made.plan, Some((&now.plan, &laid)))?,
+        }
+        if let Some((before, cut)) = before.zip(self.cut_mut(editor)) {
+            let after = looks(&cut.plan, &cut.laid, editor.project());
+            cut.history = history.unwrap_or_default().said(&before, &after);
         }
         Ok(made)
     }
@@ -182,7 +198,11 @@ impl Work {
             editor,
             &now.plan,
             before.as_ref().map(|(plan, laid)| (plan, laid)),
-        )
+        )?;
+        if let Some(cut) = self.cut_mut(editor) {
+            cut.history = History::new(looks(&cut.plan, &cut.laid, editor.project()));
+        }
+        Ok(())
     }
 
     fn lay(
@@ -200,6 +220,7 @@ impl Work {
             laid: Laid::new(plan, &outcome.tracks),
             plan: plan.clone(),
             offers: self.offers.len(),
+            history: History::default(),
             serial: editor.session().serial(),
         });
         Ok(())

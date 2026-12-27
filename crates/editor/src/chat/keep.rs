@@ -4,6 +4,7 @@
 //! своей копией автосохранения: вернули копию после сбоя — вернулся и разговор. Слова людей с записи
 //! лежат только здесь: сайт разговора не хранит.
 
+use super::corrections::Marks;
 use super::hearing::{self, Known};
 use super::work::{Cut, Work};
 use super::{files::Made, Chat, Doing, Entry};
@@ -112,6 +113,9 @@ impl Chat {
             Doing::Listening(listening) => listening.stop.store(true, std::sync::atomic::Ordering::SeqCst),
             Doing::Making(making) => making.stop.store(true, std::sync::atomic::Ordering::SeqCst),
         }
+        self.tell_corrections();
+        self.asked_over("stopped");
+        self.marks = Marks::default();
         if self.epoch == 0 {
             if let Some(dir) = editor.autosave().dir() {
                 prune(dir);
@@ -183,6 +187,7 @@ impl Chat {
         if self.epoch == editor.epoch() {
             self.keep(editor);
             self.keeper.save_now();
+            self.tell_corrections();
         }
     }
 
