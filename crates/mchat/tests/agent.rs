@@ -3,7 +3,9 @@
 #[path = "common/site.rs"]
 mod site;
 
-use mixpilot_mchat::agent::{self, SAYS_BROKEN, SAYS_NOT_YET, SAYS_NO_ANSWER, SAYS_SIGN_IN, SAYS_TOO_LONG};
+use mixpilot_mchat::agent::{
+    self, SAYS_BROKEN, SAYS_NOT_YET, SAYS_NO_SITE, SAYS_SIGN_IN, SAYS_SITE_DOWN, SAYS_TOO_LONG,
+};
 use mixpilot_mchat::api::{self, Api};
 use mixpilot_mchat::log::Log;
 use serde_json::{json, Value};
@@ -158,7 +160,8 @@ fn refusals_are_told_in_words() {
         says(400, "Нет сообщений"),
         "Сайт не принял просьбу: Нет сообщений"
     );
-    assert_eq!(says(500, "Сломалось"), SAYS_NO_ANSWER);
+    assert_eq!(says(500, "Сломалось"), SAYS_SITE_DOWN);
+    assert_eq!(ask(Answer::status(502)), SAYS_SITE_DOWN, "сайт перезапускается");
     let busy = Answer::json(429, json!({ "error": "Много" })).header("Retry-After", "120");
     assert_eq!(
         ask(busy),
@@ -174,7 +177,12 @@ fn refusals_are_told_in_words() {
         step(None, Some(TOKEN), &never, |_| {}).1,
         Err(SAYS_SIGN_IN.into())
     );
-    // сайт не отвечает на соединение
-    let (heard, result, _) = step(Some("http://127.0.0.1:9"), Some(TOKEN), &never, |_| {});
-    assert!(heard.is_empty() && result.is_err());
+    // до сайта не достучаться: дело не в ИИ
+    let (heard, result, log) = step(Some("http://127.0.0.1:9"), Some(TOKEN), &never, |_| {});
+    assert!(heard.is_empty());
+    assert_eq!(result, Err(SAYS_NO_SITE.into()));
+    assert!(
+        log.contains("сайт отказал") && log.contains("соединение отклонено"),
+        "{log}"
+    );
 }

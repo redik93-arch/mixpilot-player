@@ -80,7 +80,7 @@ async fn pour(
         request = request.header("Range", format!("bytes={have}-"));
     }
     let mut answer = tokio::select! {
-        answer = tokio::time::timeout(stall, request.send()) => {
+        answer = tokio::time::timeout(stall, api::deliver(request)) => {
             answer.map_err(|_| stalled())?.map_err(|e| net(&e))?
         }
         _ = stopped.changed() => return Err(Trouble::Stopped),

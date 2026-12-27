@@ -19,6 +19,8 @@ pub struct Outer {
     pub covered: bool,
     /// Название и версия программы для меню «Справка».
     pub about: String,
+    /// Кто вошёл через MChat — там же.
+    pub person: Option<String>,
 }
 
 /// Строка об итоге урока на пути в MChat.

@@ -323,6 +323,18 @@ fn pieces_of_a_recorder_in_any_format_are_one_recording() {
     let items = &project.tracks[0].items;
     assert_eq!((items[0].name.as_str(), items[1].pos), ("ZOOM0001", secs(605.0)));
     assert!(notice(&editor).1.starts_with("Запись из 2 файлов легла подряд"));
+
+    // третий файл принесли позже: он ложится за концом, где бы ни стоял курсор
+    let third = dir.join("ZOOM0003.au");
+    au(&third, 8000, 1, 20 * 8000, &[]);
+    editor.set_cursor(secs(100.0));
+    import(&mut editor, &[third]);
+    assert_eq!(editor.project().tracks[0].items[2].pos, secs(635.0));
+    let said = notice(&editor).1;
+    assert!(
+        said.starts_with("Продолжение записи легло сразу за её началом"),
+        "{said}"
+    );
 }
 
 #[test]

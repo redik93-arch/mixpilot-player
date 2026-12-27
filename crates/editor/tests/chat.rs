@@ -302,6 +302,10 @@ fn an_answer_that_did_not_come_is_asked_again() {
     talks.site.will([Step::Fail("Нет связи с сайтом MChat.")]);
     talks.say(&mut editor, "Привет");
     assert_eq!(talks.shown(), ["Вы: Привет", "! Нет связи с сайтом MChat."]);
+    assert_eq!(
+        talks.site.noted("chat.failed"),
+        [json!({ "why": "Нет связи с сайтом MChat." })]
+    );
     assert!(talks.chat.can_ask_again());
     talks.site.will([Step::Say("Здравствуйте!")]);
     talks.act(&mut editor, Act::Again);

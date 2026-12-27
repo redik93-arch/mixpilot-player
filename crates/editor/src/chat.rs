@@ -27,6 +27,7 @@ use mixpilot_assistant::cut::Tape;
 use mixpilot_assistant::plan::Plan;
 use mixpilot_assistant::talk::{Answer, Call, Event, Stop, Talk};
 use mixpilot_editor_core::SourceId;
+use mixpilot_mchat::agent::SAYS_NO_ANSWER;
 use mixpilot_mchat::ears::Ears;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -518,11 +519,11 @@ impl Chat {
 
     fn answered(&mut self, editor: &mut Editor, asking: Asking, end: Result<(), String>) {
         let Some(answer) = asking.answer else {
-            if let Some(why) = asking.failed {
-                self.world.note("chat.failed", json!({ "why": why }));
-            }
-            let no_answer = mixpilot_mchat::agent::SAYS_NO_ANSWER;
-            return self.trouble(&end.err().unwrap_or(no_answer.into()));
+            let words = end.err().unwrap_or(SAYS_NO_ANSWER.into());
+            // причину отказа ИИ называет сайт, человеку она ни к чему
+            let why = asking.failed.as_ref().unwrap_or(&words);
+            self.world.note("chat.failed", json!({ "why": why }));
+            return self.trouble(&words);
         };
         self.cents += answer.cents;
         self.talk.answer(&answer);
