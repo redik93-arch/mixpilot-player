@@ -300,6 +300,9 @@ pub(super) struct Recorder {
     fed: Option<Instant>,
     /// Запись попросили, а вход ещё открывается: начнётся, как только он откроется.
     wanted: bool,
+    /// Дорожку подготовили к записи, а вход ещё открывается: о задержке, которая не настроена,
+    /// напомним, как только он откроется.
+    prepared: bool,
     /// Эту дорожку подготовила сама команда «Запись»: после записи она снова обычная.
     hired: Option<TrackId>,
     running: Option<Running>,
@@ -320,6 +323,7 @@ impl Default for Recorder {
             levels: Vec::new(),
             fed: None,
             wanted: false,
+            prepared: false,
             hired: None,
             running: None,
         }
@@ -357,6 +361,7 @@ impl Recorder {
         }
         self.levels.clear();
         self.fed = None;
+        self.prepared = false;
     }
 
     /// Каналы для новой дорожки: первый канал, который не взяла другая.
@@ -504,7 +509,7 @@ impl Editor {
         if self.recorder.choice == choice || self.held_by_recording() {
             return;
         }
-        self.stop_measuring();
+        self.forget_measured();
         self.recorder.choice = choice;
         if self.recorder.active() {
             self.recorder.close();
@@ -549,6 +554,18 @@ impl Editor {
         &self.recorder.levels
     }
 
+    /// Вход, который откроется для следующей записи. `None` — какой из них выбран в системе, пока
+    /// неизвестно.
+    pub(super) fn next_input(&self) -> Option<&str> {
+        match &self.recorder.choice {
+            Some(choice) => Some(&choice.name),
+            None => {
+                let system = self.recorder.devices.iter().find(|device| device.default);
+                system.map(|device| device.name.as_str())
+            }
+        }
+    }
+
     /// Имя и частота открытого входа.
     pub(super) fn input_line(&self) -> Option<(String, u32)> {
         match &self.recorder.line {
@@ -568,6 +585,7 @@ impl Editor {
     /// начинается.
     pub(super) fn open_input_for_delay(&mut self) {
         self.call_off();
+        self.recorder.prepared = false;
         self.open_input();
         self.refresh_inputs();
     }
@@ -597,7 +615,8 @@ impl Editor {
         })
     }
 
-    /// Подготовить дорожку к записи: открыть вход и показывать его уровень.
+    /// Подготовить дорожку к записи: открыть вход и показывать его уровень. Если задержка записи не
+    /// настроена, самое время о ней напомнить.
     pub fn arm(&mut self, track: TrackId) {
         let Some(name) = self.project().track(track).map(|found| found.name.clone()) else {
             return;
@@ -609,10 +628,21 @@ impl Editor {
         self.info(format!(
             "Дорожка «{name}» готова к записи. Начать: Ctrl+R или красная кнопка внизу"
         ));
+        self.recorder.prepared = true;
         // о том, что вход не открылся, скажет `open_input`: это важнее
         self.open_input();
         // следом — список входов: к тому времени, как его откроют, он уже пришёл
         self.refresh_inputs();
+        if self.input_open() {
+            self.remind_prepared();
+        }
+    }
+
+    /// Вход открыт: напомнить о задержке тому, кто только что подготовил дорожку.
+    fn remind_prepared(&mut self) {
+        if std::mem::take(&mut self.recorder.prepared) {
+            self.remind(Reminder::Armed);
+        }
     }
 
     fn wire(&mut self, track: TrackId) {
@@ -763,6 +793,7 @@ impl Editor {
     pub(super) fn close_idle_input(&mut self) {
         if !self.input_awaited() && !self.recorder.wanted && !self.recording() {
             self.recorder.close();
+            self.renew_reminder();
         }
     }
 
@@ -843,7 +874,12 @@ impl Editor {
                 }
                 self.recorder.line = Line::Open(input);
                 self.fit_channels();
-                self.begin_or_remind();
+                if self.recorder.wanted {
+                    self.recorder.prepared = false;
+                    self.begin_or_remind();
+                } else {
+                    self.remind_prepared();
+                }
             }
             Err(why) => self.input_failed(why, after.is_some()),
         }
@@ -952,11 +988,11 @@ impl Editor {
         }
     }
 
-    /// Вход открыт: начать запись, если её ждут. Пока задержку не измеряли, программа сначала
+    /// Вход открыт: начать запись, которую ждут. Пока задержка не настроена, программа сначала
     /// напоминает о ней, и запись ждёт ответа. Под музыку, которая уже играет, запись включают на
     /// ходу, в нужном месте: тут ждать нельзя, и напоминание придёт после неё.
     fn begin_or_remind(&mut self) {
-        if self.recorder.wanted && (self.playing() || !self.remind(Reminder::Before)) {
+        if self.playing() || !self.remind(Reminder::Before) {
             self.begin_awaited();
         }
     }
@@ -1335,7 +1371,7 @@ impl Editor {
         self.recorder.hired = None;
         self.recorder.armed.clear();
         self.recorder.wiring.clear();
-        self.recorder.close();
+        self.close_idle_input();
     }
 
     /// Дорожек не стало (отмена, удаление): их номера могут достаться новым, а те к записи не

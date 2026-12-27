@@ -168,7 +168,7 @@ pub struct EditorApp {
     prefs_file: Option<PathBuf>,
     /// Окно «Задержка записи».
     delay: DelayWindow,
-    /// Вход для записи и измеренные задержки, которые запомнены, и куда они записываются.
+    /// Вход для записи и её задержки, которые запомнены, и куда они записываются.
     input: InputPrefs,
     input_file: Option<PathBuf>,
     /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
@@ -387,7 +387,7 @@ impl EditorApp {
         }
     }
 
-    /// Помнить вход для записи, измеренные задержки и то, напоминать ли о них, в файле `file`: взять
+    /// Помнить вход для записи, её задержки и то, напоминать ли о них, в файле `file`: взять
     /// их оттуда сейчас и записывать туда, когда они переменятся.
     pub fn remember_input(&mut self, file: Option<PathBuf>) {
         self.input = file.as_deref().map(prefs::load_input).unwrap_or_default();
@@ -1671,6 +1671,10 @@ impl EditorApp {
                 }
                 timeline::delay_item(ui, &mut self.editor);
             });
+            if menu.response.clicked() {
+                // какой вход выбран в системе, знает она сама: по нему строка о задержке находит свою
+                self.editor.refresh_inputs();
+            }
             anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
             if self.lesson.is_some() {
                 let menu = ui.menu_button("Урок", |ui| self.lesson_menu(ui));

@@ -128,16 +128,27 @@ pub(crate) fn input_choices(ui: &mut Ui, editor: &mut Editor) {
     }
 }
 
-/// Строка меню, которая открывает окно «Задержка записи». Когда для этих выхода и входа она
-/// измерена, строка её называет.
+/// Строка меню, которая открывает окно «Задержка записи». Когда для этих выхода и входа задержка
+/// применена, строка её называет.
 pub(crate) fn delay_item(ui: &mut Ui, editor: &mut Editor) {
-    let text = match editor.delay_correction() {
-        Some(ms) => format!("{}: {}…", delay::TITLE, delay::ms_text(ms)),
-        None => format!("{}…", delay::TITLE),
+    let applied = editor.expected_correction();
+    let (text, hint) = match applied {
+        Some(applied) => (
+            format!("{}: {}…", delay::TITLE, delay::ms_text(applied.ms)),
+            format!(
+                "Применена для {} и действует во всех проектах. Измерьте заново, если сменили вход, выход \
+                 или размер буфера карты либо подключили другое аудиоустройство",
+                delay::owner(&applied.route)
+            ),
+        ),
+        None => (
+            format!("{}…", delay::TITLE),
+            "Записанное отстаёт от музыки? Измерьте задержку, и программа будет её учитывать".into(),
+        ),
     };
     let item = ui
         .add_enabled(!editor.recording(), egui::Button::new(text))
-        .on_hover_text("Записанное отстаёт от музыки? Измерьте задержку, и программа будет её учитывать");
+        .on_hover_text(hint);
     if item.clicked() {
         editor.open_delay();
         ui.close();

@@ -2424,8 +2424,8 @@ fn recording_from_an_input() {
     shoot(&mut harness, "76-запись-вход-отключён.png");
 }
 
-/// Напоминание о задержке записи и её окно: до измерения, пока звучат щелчки, после него и когда их
-/// не слышно.
+/// Напоминание о задержке записи и её окно: до измерения, пока звучат щелчки, когда число ждёт, пока
+/// его применят, когда применено и когда щелчков не слышно.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_recording_delay_window() {
@@ -2439,6 +2439,7 @@ fn the_recording_delay_window() {
         };
         let (player, mut speakers, _) = plugged("Out 1-2 (MOTU M Series)");
         let mut harness = window_playing(player, size, scale);
+        harness.state_mut().editor.remind_of_delay(false);
         let mic = ready_to_record(&mut harness, "render-delay");
         mic.plug_in(vec![
             device("laptop", "Микрофон (Realtek High Definition Audio)", 2, true),
@@ -2454,29 +2455,55 @@ fn the_recording_delay_window() {
             shoot(&mut harness, &name("меню"));
             key(&mut harness, Modifiers::NONE, Key::Escape);
         }
-        // запись включили, а задержку ещё не измеряли: программа о ней напоминает
-        key(&mut harness, CTRL, Key::R);
+        // дорожку готовят к записи, а задержка не настроена: программа о ней напоминает
+        for track in ["Запись на дорожку 2", "Запись на дорожку 3"] {
+            click(&mut harness, track);
+        }
+        harness.state_mut().editor.remind_of_delay(true);
+        click(&mut harness, "Запись на дорожку 2");
+        until(&mut harness, open);
+        mic.say(&singing(0.42, 0.6), clock::now());
+        harness.run_steps(2);
         shoot(&mut harness, &name("напоминание"));
         click(&mut harness, "Больше не напоминать");
         shoot(&mut harness, &name("напоминание-галочка"));
+        click(&mut harness, "Больше не напоминать");
+        click(&mut harness, "Позже");
+        // то же перед самой записью, если дорожку к ней не готовили
+        click(&mut harness, "Запись на дорожку 2");
+        key(&mut harness, CTRL, Key::R);
+        until(&mut harness, open);
+        shoot(&mut harness, &name("напоминание-перед-записью"));
+
         click(&mut harness, "Измерить");
         mic.say(&singing(0.2, 0.6), clock::now());
         harness.run_steps(3);
         shoot(&mut harness, &name("до"));
         click(&mut harness, "Измерить");
-        carry(&mut speakers, &mic, 42.05, 0.6);
+        carry(&mut speakers, &mic, 42.31, 0.6);
         harness.run_steps(1);
         // щелчки в этом тесте уже отзвучали: полоска полная
         shoot(&mut harness, &name("слушаю"));
         until(&mut harness, |editor| !editor.measuring_delay());
         shoot(&mut harness, &name("измерено"));
         assert!(harness
-            .query_by_label_contains("Записанное приходило на 42,0 мс позже музыки")
+            .query_by_label_contains("записанное приходит на 42,3 мс позже музыки")
             .is_some());
-        click(&mut harness, "Измерить ещё раз");
-        carry(&mut speakers, &mic, 42.05, 0.0);
+        click(&mut harness, "Применить задержку");
+        shoot(&mut harness, &name("применено"));
+        click(&mut harness, "Измерить заново");
+        carry(&mut speakers, &mic, 42.31, 0.0);
         until(&mut harness, |editor| !editor.measuring_delay());
         shoot(&mut harness, &name("не-слышно"));
+        click(&mut harness, "Измерить заново");
+        carry(&mut speakers, &mic, 20.0, 0.6);
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("измерено-другое"));
+        click(&mut harness, "Закрыть, не применяя");
+        if !small {
+            click(&mut harness, "Транспорт");
+            shoot(&mut harness, &name("меню-применено"));
+        }
     }
 }
 

@@ -3,8 +3,8 @@
 //! Место записи на ленте считается по часам системы (`record.rs`), но драйвер карты часто сообщает
 //! системе не всю свою задержку, и тогда запись ложится позже музыки. Узнать недостающее можно,
 //! только проиграв известный звук: программа играет щелчки, слышит их через вход и находит, на
-//! сколько они опоздали (`mixpilot_editor_audio::delay`). Поправка принадлежит паре «выход и вход»:
-//! на другой карте и на другой частоте она другая.
+//! сколько они опоздали (`mixpilot_editor_audio::delay`). Измеренное число ждёт, пока его применят.
+//! Поправка принадлежит паре «выход и вход»: на другой карте и на другой частоте она другая.
 //!
 //! Щелчки играет тот же плеер, что и музыку: у другого звукового потока, пусть и в ту же карту,
 //! задержка бывает своя. На это время плеер переходит к измерению вместе с картой, а программе
@@ -12,6 +12,7 @@
 //! папке и удаляется, как только его сравнили: это звук с микрофона.
 
 use super::{Editor, Happened};
+use crate::delay::ms_text;
 use mixpilot_editor_audio::clock;
 use mixpilot_editor_audio::delay::{self, Delay, Unfound};
 use mixpilot_editor_audio::{Cue, Library, Output, Player, Recorded, SampleFormat, Take, WavFile, WavWriter};
@@ -46,6 +47,11 @@ pub struct Route {
 pub struct Correction {
     pub route: Route,
     pub ms: f64,
+}
+
+/// Одно ли это число для человека: на экране у него один знак после запятой.
+fn alike(a: f64, b: f64) -> bool {
+    (a * 10.0).round() == (b * 10.0).round()
 }
 
 /// Почему измерить не вышло.
@@ -116,9 +122,11 @@ pub enum DelayState {
     Failed(DelayTrouble),
 }
 
-/// Напоминание, что задержку записи ещё не измеряли.
+/// Напоминание, что задержка записи ещё не настроена.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reminder {
+    /// Дорожку подготовили к записи: сама запись ещё впереди.
+    Armed,
     /// Запись включили, и она начнётся, как только человек ответит.
     Before,
     /// Её включили под музыку, которая уже играла: тут ждать ответа нельзя, и напоминание пришло
@@ -196,7 +204,7 @@ enum Step {
         route: Route,
         answer: Receiver<Answer>,
     },
-    Done(f64),
+    Done(Correction),
     Failed(DelayTrouble),
 }
 
@@ -205,9 +213,13 @@ enum Step {
 pub(super) struct Tuning {
     open: bool,
     step: Step,
+    /// Число, которое измерили или набрали руками, но ещё не применили.
+    draft: Option<Correction>,
     corrections: Vec<Correction>,
-    /// Напоминание, на которое ещё не ответили.
-    reminder: Option<Reminder>,
+    /// Напоминание, на которое ещё не ответили, и путь, о котором оно.
+    reminder: Option<(Reminder, Route)>,
+    /// Об этом пути ответили «Позже»: пока вход открыт, второй раз о нём не напоминаем.
+    put_off: Option<Route>,
     /// Просили больше не напоминать.
     silent: bool,
 }
@@ -265,6 +277,8 @@ impl Editor {
         }
         self.delay.open = true;
         self.delay.step = Step::Idle;
+        // за задержку взялись: если до дела не дойдёт, о ней снова напомним
+        self.delay.put_off = None;
         self.open_input_for_delay();
     }
 
@@ -272,10 +286,10 @@ impl Editor {
         self.delay.open
     }
 
-    /// Закрыть окно. Измерение, которое не кончилось, бросается, а вход закрывается, если больше
-    /// никому не нужен.
+    /// Закрыть окно. Измерение, которое не кончилось, бросается, как и число, которое не применили,
+    /// а вход закрывается, если больше никому не нужен.
     pub fn close_delay(&mut self) {
-        self.stop_measuring();
+        self.forget_measured();
         self.delay.open = false;
         self.close_idle_input();
     }
@@ -287,7 +301,11 @@ impl Editor {
             Step::Idle => DelayState::Idle,
             Step::Listening(clicks) => DelayState::Listening(clicks.passed().min(1.0) as f32),
             Step::Searching { .. } => DelayState::Searching,
-            Step::Done(ms) => DelayState::Done(*ms),
+            Step::Done(found) if self.delay_route().as_ref() == Some(&found.route) => {
+                DelayState::Done(found.ms)
+            }
+            // карту сменили: на этом пути ещё не измеряли
+            Step::Done(_) => DelayState::Idle,
             Step::Failed(why) => DelayState::Failed(why.clone()),
         }
     }
@@ -297,7 +315,7 @@ impl Editor {
         matches!(self.delay.step, Step::Listening(_) | Step::Searching { .. })
     }
 
-    /// Проиграть щелчки, услышать их через вход и запомнить, на сколько они опоздали.
+    /// Проиграть щелчки, услышать их через вход и узнать, на сколько они опоздали.
     pub fn measure_delay(&mut self) {
         if !self.delay.open || self.measuring_delay() {
             return;
@@ -314,6 +332,14 @@ impl Editor {
             self.drop_clicks();
             self.delay.step = Step::Idle;
         }
+    }
+
+    /// Бросить измерение и то, что оно нашло, вместе с числом, которое не применили. Поправка, с
+    /// которой встают записи, остаётся.
+    pub(super) fn forget_measured(&mut self) {
+        self.stop_measuring();
+        self.delay.step = Step::Idle;
+        self.delay.draft = None;
     }
 
     /// Вход, через который слушали щелчки, перестал работать и сейчас закроется.
@@ -419,9 +445,10 @@ impl Editor {
                 match answer {
                     Ok(found) => {
                         let ms = found.secs * 1000.0;
-                        self.keep_correction(route, Some(ms));
                         self.tell(Happened::DelayMeasured(ms));
-                        self.delay.step = Step::Done(ms);
+                        let found = Correction { route, ms };
+                        self.delay.draft = Some(found.clone());
+                        self.delay.step = Step::Done(found);
                     }
                     Err(why) => self.delay_failed(why),
                 }
@@ -478,20 +505,72 @@ impl Editor {
         })
     }
 
-    /// Поправка пути, по которому сейчас шла бы запись, мс. `None` — её не измеряли.
-    pub fn delay_correction(&self) -> Option<f64> {
-        let route = self.delay_route()?;
+    fn correction_of(&self, route: &Route) -> Option<f64> {
         let known = self.delay.corrections.iter();
         known
-            .filter(|correction| correction.route == route)
+            .filter(|correction| correction.route == *route)
             .map(|correction| correction.ms)
             .next()
     }
 
-    /// Задать эту поправку руками; `None` — убрать её.
-    pub fn set_delay_correction(&mut self, ms: Option<f64>) {
+    /// Поправка пути, по которому сейчас шла бы запись, мс. `None` — она не настроена.
+    pub fn delay_correction(&self) -> Option<f64> {
+        self.correction_of(&self.delay_route()?)
+    }
+
+    /// Поправка, с которой встанет следующая запись, насколько это известно заранее: свою частоту
+    /// знает только открытый вход, и пока он закрыт, подходит самая свежая из его поправок.
+    pub fn expected_correction(&self) -> Option<&Correction> {
+        if self.player.output_problem().is_some() {
+            return None;
+        }
+        let output = self.player.output_name()?;
+        let line = self.input_line();
+        let (input, rate) = match &line {
+            Some((name, rate)) => (name.as_str(), Some(*rate)),
+            None => (self.next_input()?, None),
+        };
+        self.delay.corrections.iter().find(|Correction { route, .. }| {
+            route.output == output
+                && route.output_rate == self.player.rate()
+                && route.input == input
+                && rate.is_none_or(|rate| route.input_rate == rate)
+        })
+    }
+
+    /// Число, которое ждёт, пока его применят, мс: измеренное или набранное. `None` — ждать нечему,
+    /// или такое же уже применено.
+    pub fn delay_draft(&self) -> Option<f64> {
+        let Correction { route, ms } = self.delay.draft.as_ref()?;
+        let applied = self.correction_of(route).is_some_and(|known| alike(known, *ms));
+        (!applied && self.delay_route().as_ref() == Some(route)).then_some(*ms)
+    }
+
+    /// Набрать это число руками.
+    pub fn set_delay_draft(&mut self, ms: f64) {
         if let Some(route) = self.delay_route() {
-            self.keep_correction(route, ms);
+            self.delay.draft = Some(Correction { route, ms });
+        }
+    }
+
+    /// Применить его: с этой поправкой встаёт каждая новая запись на этом пути.
+    pub fn apply_delay(&mut self) {
+        let (Some(ms), Some(route)) = (self.delay_draft(), self.delay_route()) else {
+            return;
+        };
+        self.delay.draft = None;
+        self.keep_correction(route, Some(ms));
+        self.info(format!(
+            "Задержка записи {} применена: новые записи встают точно под музыку",
+            ms_text(ms)
+        ));
+    }
+
+    /// Убрать поправку этого пути: записи снова встают так, как говорит система.
+    pub fn clear_delay(&mut self) {
+        self.forget_measured();
+        if let Some(route) = self.delay_route() {
+            self.keep_correction(route, None);
         }
     }
 
@@ -528,7 +607,7 @@ impl Editor {
 
     // ---- напоминание ----
 
-    /// Напоминает ли программа о задержке, которую ещё не измеряли.
+    /// Напоминает ли программа о задержке, которая не настроена.
     pub fn reminds_of_delay(&self) -> bool {
         !self.delay.silent
     }
@@ -540,15 +619,23 @@ impl Editor {
 
     /// Напоминание, на которое ждут ответа.
     pub fn delay_reminder(&self) -> Option<Reminder> {
-        self.delay.reminder
+        self.delay.reminder.as_ref().map(|(when, _)| *when)
     }
 
-    /// Показать напоминание, если задержку на этом пути ещё не измеряли. Возвращает, показано ли
-    /// оно.
+    /// Путь, о котором оно напоминает.
+    pub fn reminded_route(&self) -> Option<&Route> {
+        self.delay.reminder.as_ref().map(|(_, route)| route)
+    }
+
+    /// Показать напоминание, если задержка на этом пути не настроена. Возвращает, показано ли оно.
     pub(super) fn remind(&mut self, when: Reminder) -> bool {
-        let due = !self.delay.silent && self.delay_route().is_some() && self.delay_correction().is_none();
-        self.delay.reminder = due.then_some(when);
-        due
+        let route = self.delay_route().filter(|route| {
+            !self.delay.silent
+                && self.delay.put_off.as_ref() != Some(route)
+                && self.correction_of(route).is_none()
+        });
+        self.delay.reminder = route.map(|route| (when, route));
+        self.delay.reminder.is_some()
     }
 
     /// Напоминание больше не нужно, а запись, которая ждала ответа, не начнётся.
@@ -556,15 +643,31 @@ impl Editor {
         self.delay.reminder = None;
     }
 
-    /// Ответить на напоминание «Позже»: запись, которая его ждала, начинается.
+    /// Вход закрыли: дорожек, готовых к записи, больше нет. Когда их подготовят снова, снова
+    /// напомним и о задержке.
+    pub(super) fn renew_reminder(&mut self) {
+        self.delay.put_off = None;
+        if self.delay_reminder() == Some(Reminder::Armed) {
+            self.drop_reminder();
+        }
+    }
+
+    /// Ответить на напоминание «Позже»: запись, которая его ждала, начинается. Пока вход открыт, о
+    /// том же второй раз не напоминаем.
     pub fn delay_later(&mut self) {
-        if self.delay.reminder.take() == Some(Reminder::Before) {
+        let Some((when, route)) = self.delay.reminder.take() else {
+            return;
+        };
+        if self.delay_route().as_ref() == Some(&route) {
+            self.delay.put_off = Some(route);
+        }
+        if when == Reminder::Before {
             self.begin_awaited();
         }
     }
 
     /// Ответить «Измерить»: открыть окно «Задержка записи». Запись, которая ждала ответа, включают
-    /// заново, когда задержка измерена.
+    /// заново, когда задержка настроена.
     pub fn delay_now(&mut self) {
         self.drop_reminder();
         self.open_delay();

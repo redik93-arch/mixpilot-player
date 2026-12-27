@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SPEAKERS: &str = "Колонки (USB)";
-const FIELD: &str = "Поправка задержки записи";
+const FIELD: &str = "Задержка записи, мс";
+const APPLY: &str = "Применить задержку";
+const APPLIED: &str = "✓ Применена";
 
 /// Окно, которое играет в колонки и пишет с микрофона ноутбука.
 fn studio(name: &str) -> (Window, Arc<Mic>, Card, PathBuf) {
@@ -78,8 +80,11 @@ fn the_delay_is_measured_from_the_menu_and_remembered() {
     open_from_the_menu(&mut harness, "Задержка записи…");
     assert!(shown(&harness, "Колонки (USB), 48 кГц"));
     assert_eq!(value(&harness, "Вход для измерения"), "Микрофон ноутбука");
-    assert!(shown(&harness, "эти выход и вход ещё не измеряли"));
-    assert!(!enabled(&harness, "Убрать"));
+    assert!(shown(
+        &harness,
+        "Для этих выхода и входа задержку ещё не измеряли."
+    ));
+    assert!(!enabled(&harness, "Убрать") && !enabled(&harness, APPLY));
     // окно поверх всего: ни музыка, ни запись под ним не начинаются
     key(&mut harness, Modifiers::NONE, Key::Space);
     key(&mut harness, CTRL, Key::R);
@@ -101,11 +106,32 @@ fn the_delay_is_measured_from_the_menu_and_remembered() {
     until(&mut harness, "щелчки разобраны", |app| {
         !app.editor.measuring_delay()
     });
-    assert!(shown(&harness, "Записанное приходило на 42,0 мс позже музыки"));
-    assert!(harness.query_by_label("Измерить ещё раз").is_some());
-    assert!(shown(&harness, "для этих выхода и входа"));
+    // измерено, но ещё не применено: об этом сказано, и кнопка ждёт
+    assert!(shown(
+        &harness,
+        "Измерено: записанное приходит на 42,0 мс позже музыки."
+    ));
+    assert_eq!(value(&harness, FIELD), "42,0 мс");
+    assert!(shown(&harness, "Ещё не применена: нажмите «Применить задержку»."));
+    assert!(enabled(&harness, APPLY) && harness.query_by_label("Измерить заново").is_some());
+    assert_eq!(harness.state().editor.delay_correction(), None);
+    // щелчок мимо окна измеренное не теряет
+    down(&mut harness, pos2(20.0, 740.0), Modifiers::NONE);
+    up(&mut harness, pos2(20.0, 740.0));
+    assert!(harness.state().editor.delay_draft().is_some());
+
+    let clear = harness.get_by_label("Убрать").rect();
+    click(&mut harness, APPLY);
     let known = harness.state().editor.delay_correction().unwrap();
     assert!((known - 42.0).abs() < 0.02, "{known}");
+    assert!(harness.query_by_label(APPLY).is_none());
+    assert!(harness.query_by_label(APPLIED).is_some());
+    assert!(shown(
+        &harness,
+        "Задержка сохранена в программе и действует по умолчанию для этих выхода и входа во всех проектах."
+    ));
+    // «Убрать» на месте: второй щелчок по той же кнопке не отменяет первый
+    assert_eq!(harness.get_by_label("Убрать").rect(), clear);
     let kept = prefs::load_input(&file);
     assert_eq!(kept.delays, harness.state().editor.delay_corrections());
     assert_eq!(kept.choice, None);
@@ -113,25 +139,59 @@ fn the_delay_is_measured_from_the_menu_and_remembered() {
     click(&mut harness, "Закрыть");
     assert!(!harness.state().editor.delay_open());
     assert_eq!(harness.state().editor.input_state(), InputState::Closed);
+    assert!(shown(
+        &harness,
+        "Задержка записи 42,0 мс применена: новые записи встают точно под музыку"
+    ));
 
-    // в следующий раз программа помнит её
+    // в следующий раз программа помнит её, и видно это уже в меню, хотя вход закрыт
     let (mut next, _, _, _) = studio("delay-window-next");
     next.state_mut().remember_input(Some(file.clone()));
     next.run_steps(2);
-    open_from_the_menu(&mut next, "Задержка записи…");
+    click(&mut next, "Транспорт");
+    until(
+        &mut next,
+        "вход, выбранный в системе, известен",
+        |app| app.editor.expected_correction().is_some(),
+    );
+    assert_eq!(next.state().editor.input_state(), InputState::Closed);
+    click(&mut next, "Задержка записи: 42,0 мс…");
+    until(&mut next, "вход открывается", opened);
     assert_eq!(next.state().editor.delay_correction(), Some(known));
     assert_eq!(value(&next, FIELD), "42,0 мс");
+    assert!(next.query_by_label(APPLIED).is_some());
+    assert!(next.query_by_label("Измерить заново").is_some());
     click(&mut next, "Убрать");
     assert_eq!(next.state().editor.delay_correction(), None);
-    assert!(shown(&next, "ещё не измеряли"));
+    assert!(shown(&next, "задержку ещё не измеряли"));
     assert!(prefs::load_input(&file).delays.is_empty());
     key(&mut next, Modifiers::NONE, Key::Escape);
     assert!(!next.state().editor.delay_open());
 }
 
 #[test]
+fn a_measurement_that_is_not_applied_changes_nothing() {
+    let (mut harness, mic, mut card, _) = studio("delay-window-unapplied");
+    open_from_the_menu(&mut harness, "Задержка записи…");
+    click(&mut harness, "Измерить");
+    carry(&mut card, &mic, 42.0, 0.5);
+    until(&mut harness, "щелчки разобраны", |app| {
+        !app.editor.measuring_delay()
+    });
+    assert!(harness.query_by_label("Закрыть").is_none());
+    click(&mut harness, "Закрыть, не применяя");
+    let editor = &harness.state().editor;
+    assert!(!editor.delay_open() && editor.delay_corrections().is_empty());
+    open_from_the_menu(&mut harness, "Задержка записи…");
+    assert_eq!(value(&harness, FIELD), "0,0 мс");
+    assert!(harness.query_by_label("Закрыть").is_some());
+    assert!(harness.query_by_label("Измерить").is_some());
+}
+
+#[test]
 fn the_number_is_typed_and_the_track_strip_shows_it() {
     let (mut harness, _mic, _card, _) = studio("delay-window-typed");
+    harness.state_mut().editor.remind_of_delay(false);
     let track = harness.state_mut().editor.add_track(true).unwrap();
     harness.state_mut().editor.arm(track);
     until(&mut harness, "вход открывается", opened);
@@ -141,18 +201,30 @@ fn the_number_is_typed_and_the_track_strip_shows_it() {
     click(&mut harness, "Задержка записи…");
     assert!(harness.state().editor.delay_open());
 
+    // набрали число и сразу нажали кнопку: Enter не нужен
     click(&mut harness, FIELD);
     type_text(&mut harness, "12,5");
     harness.run_steps(2);
     assert_eq!(
         harness.state().editor.delay_correction(),
         None,
-        "пока набирают, поправка прежняя"
+        "набранное число ещё не применили"
     );
+    click(&mut harness, APPLY);
+    assert_eq!(harness.state().editor.delay_correction(), Some(12.5));
+    assert!(harness.query_by_label(APPLIED).is_some());
+
+    // другое число: пока его не применили, действует прежнее
+    click(&mut harness, FIELD);
+    type_text(&mut harness, "20");
     key(&mut harness, Modifiers::NONE, Key::Enter);
     assert_eq!(harness.state().editor.delay_correction(), Some(12.5));
     assert!(harness.state().editor.delay_open(), "Enter окно не закрывает");
-    click(&mut harness, "Закрыть");
+    assert!(shown(
+        &harness,
+        "Ещё не применена: пока действует прежняя, 12,5 мс."
+    ));
+    click(&mut harness, "Закрыть, не применяя");
     assert!(opened(harness.state()), "вход по-прежнему ждёт дорожка");
     click(&mut harness, "Вход записи дорожки 1");
     assert!(harness.query_by_label("Задержка записи: 12,5 мс…").is_some());
@@ -181,7 +253,7 @@ fn trouble_is_said_in_the_window() {
         !app.editor.measuring_delay()
     });
     assert!(shown(&harness, "Щелчков не слышно."));
-    click(&mut harness, "Измерить ещё раз");
+    click(&mut harness, "Измерить заново");
     click(&mut harness, "Остановить");
     assert!(!harness.state().editor.measuring_delay());
     assert!(harness.query_by_label("Измерить").is_some());
@@ -200,18 +272,33 @@ const REMINDER: &str = "Задержка записи не настроена";
 const QUIET: &str = "Больше не напоминать";
 const LATER: &str = "Настроить её всегда можно в меню «Транспорт».";
 
-/// Музыка, дорожка, готовая к записи, и нажатый Ctrl+R: программа напоминает о задержке.
+/// Музыка и красная кнопка новой дорожки: программа напоминает о задержке.
 fn reminded(harness: &mut Window, music: &str) {
     add_recording(harness, music, 2.0);
-    let track = harness.state_mut().editor.add_track(true).unwrap();
-    harness.state_mut().editor.arm(track);
-    until(harness, "вход открывается", opened);
-    ask(harness);
+    harness.state_mut().editor.add_track(true).unwrap();
+    harness.run_steps(2);
+    arm(harness);
 }
 
-/// Включить запись и увидеть напоминание вместо неё.
+/// Нажать красную кнопку дорожки 2 и увидеть напоминание, когда вход откроется.
+fn arm(harness: &mut Window) {
+    click(harness, "Запись на дорожку 2");
+    until(harness, "вход открывается", opened);
+    let editor = &harness.state().editor;
+    assert_eq!(editor.delay_reminder(), Some(Reminder::Armed));
+    assert!(harness.query_by_label(REMINDER).is_some());
+}
+
+/// Убрать дорожку 2 из записи: вход закрывается.
+fn disarm(harness: &mut Window) {
+    click(harness, "Запись на дорожку 2");
+    assert_eq!(harness.state().editor.input_state(), InputState::Closed);
+}
+
+/// Включить запись на выбранную дорожку и увидеть напоминание вместо неё.
 fn ask(harness: &mut Window) {
     key(harness, CTRL, Key::R);
+    until(harness, "вход открывается", opened);
     let editor = &harness.state().editor;
     assert_eq!(editor.delay_reminder(), Some(Reminder::Before));
     assert!(!editor.recording());
@@ -219,10 +306,57 @@ fn ask(harness: &mut Window) {
 }
 
 #[test]
+fn the_red_button_of_a_track_brings_the_reminder() {
+    let (mut harness, _mic, _card, _) = studio("delay-window-armed");
+    reminded(&mut harness, "delay-window-armed-music");
+    assert!(shown(
+        &harness,
+        "Для этих выхода и входа задержку ещё не измеряли, и записанное может лечь чуть позже музыки."
+    ));
+    assert!(shown(
+        &harness,
+        "Studio запомнит её и будет учитывать во всех проектах."
+    ));
+    assert!(
+        !shown(&harness, "запись начнётся сразу"),
+        "записи никто не просил"
+    );
+    // под ним ничего не происходит
+    key(&mut harness, Modifiers::NONE, Key::Space);
+    key(&mut harness, CTRL, Key::R);
+    let editor = &harness.state().editor;
+    assert!(!editor.playing() && !editor.recording() && !editor.record_waits());
+
+    // «Позже»: дорожка готова, и запись начинается без второго вопроса
+    click(&mut harness, "Позже");
+    assert!(harness.query_by_label(REMINDER).is_none());
+    assert!(opened(harness.state()) && !harness.state().editor.recording());
+    key(&mut harness, CTRL, Key::R);
+    assert!(harness.state().editor.recording());
+    key(&mut harness, CTRL, Key::R);
+
+    // дорожку готовят снова: снова напоминаем. «Измерить» ведёт в окно
+    disarm(&mut harness);
+    arm(&mut harness);
+    click(&mut harness, "Измерить");
+    assert!(harness.query_by_label(REMINDER).is_none());
+    assert!(harness.state().editor.delay_open());
+    click(&mut harness, "Закрыть");
+    assert!(opened(harness.state()), "вход по-прежнему ждёт дорожка");
+    assert!(harness.query_by_label(REMINDER).is_none());
+}
+
+#[test]
 fn the_reminder_is_put_off_or_leads_to_the_measurement() {
     let (mut harness, _mic, _card, _) = studio("delay-window-reminder");
     reminded(&mut harness, "delay-window-reminder-music");
-    assert!(shown(&harness, "Новая запись может лечь чуть позже музыки."));
+    click(&mut harness, "Позже");
+    disarm(&mut harness);
+    // теперь дорожку находит сама команда «Запись»
+    let track = harness.state().editor.project().tracks[1].id;
+    harness.state_mut().editor.select_track(track);
+    ask(&mut harness);
+    assert!(shown(&harness, "записанное может лечь чуть позже музыки."));
     assert!(shown(&harness, "После «Позже» запись начнётся сразу."));
     assert!(
         !shown(&harness, LATER),
@@ -293,23 +427,24 @@ fn the_reminder_is_asked_not_to_come_back() {
     assert!(prefs::load_input(&file).remind);
     click(&mut harness, QUIET);
     click(&mut harness, "Позже");
-    assert!(harness.state().editor.recording());
-    key(&mut harness, CTRL, Key::R);
-    assert!(!harness.state().editor.recording());
     assert!(!prefs::load_input(&file).remind);
 
-    // больше оно не появляется
+    // больше оно не появляется: ни перед записью, ни когда дорожку готовят снова
     key(&mut harness, CTRL, Key::R);
     assert!(harness.state().editor.recording());
     assert!(harness.query_by_label(REMINDER).is_none());
     key(&mut harness, CTRL, Key::R);
+    disarm(&mut harness);
+    click(&mut harness, "Запись на дорожку 2");
+    until(&mut harness, "вход открывается", opened);
+    assert!(harness.query_by_label(REMINDER).is_none());
 
     // и в следующий раз тоже, пока его не вернут в окне «Задержка записи»
     let (mut next, _mic, _card, _) = studio("delay-window-quiet-next");
     next.state_mut().remember_input(Some(file.clone()));
     assert!(!next.state().editor.reminds_of_delay());
     open_from_the_menu(&mut next, "Задержка записи…");
-    let again = "Напоминать перед записью, пока задержка не измерена";
+    let again = "Напоминать перед записью, пока задержка не настроена";
     assert_eq!(
         next.get_by_label(again).accesskit_node().toggled(),
         Some(Toggled::False)
@@ -325,13 +460,14 @@ fn a_recording_on_the_go_is_followed_by_the_reminder() {
     let (mut harness, mic, mut card, _) = studio("delay-window-joined");
     add_recording(&mut harness, "delay-window-joined-music", 2.0);
     let track = harness.state_mut().editor.add_track(true).unwrap();
-    harness.state_mut().editor.arm(track);
-    until(&mut harness, "вход открывается", opened);
+    harness.state_mut().editor.select_track(track);
     key(&mut harness, Modifiers::NONE, Key::Space);
     let begin = clock::now();
     card.play_heard_at(harness.state().editor.player(), 4_800, begin);
     key(&mut harness, CTRL, Key::R);
-    assert!(harness.state().editor.recording());
+    until(&mut harness, "запись началась", |app| {
+        app.editor.recording()
+    });
     assert!(
         harness.query_by_label(REMINDER).is_none(),
         "запись ничего не прерывает"
@@ -341,7 +477,11 @@ fn a_recording_on_the_go_is_followed_by_the_reminder() {
     key(&mut harness, CTRL, Key::R);
     assert_eq!(harness.state().editor.delay_reminder(), Some(Reminder::After));
     harness.run_steps(2);
-    assert!(shown(&harness, "Эта запись могла лечь чуть позже музыки."));
+    assert!(shown(&harness, "эта запись могла лечь чуть позже музыки."));
+    assert!(shown(
+        &harness,
+        "Studio запомнит её и следующие записи поставит точно."
+    ));
     assert!(!shown(&harness, "После «Позже» запись начнётся сразу."));
     click(&mut harness, "Позже");
     let editor = &harness.state().editor;

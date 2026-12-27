@@ -1,8 +1,8 @@
-//! Окно «Задержка записи»: измерить, на сколько записанное отстаёт от музыки, и больше об этом не
-//! думать. Пока её не измеряли, программа перед записью об этом напоминает. Само измерение — в
-//! `editor/delay.rs`.
+//! Окно «Задержка записи»: измерить, на сколько записанное отстаёт от музыки, применить это число и
+//! больше об этом не думать. Пока задержка не настроена, программа о ней напоминает: когда дорожку
+//! готовят к записи и перед самой записью. Само измерение — в `editor/delay.rs`.
 
-use crate::editor::{rate_text, DelayState, Editor, InputState, Reminder, DELAY_RANGE};
+use crate::editor::{rate_text, DelayState, Editor, InputState, Reminder, Route, DELAY_RANGE};
 use crate::meters::{self, Channel};
 use crate::theme;
 use crate::timeline::{input_field, parse_db};
@@ -20,12 +20,16 @@ const AROUND: f32 = 130.0;
 const NAMES: f32 = 68.0;
 const NUMBERS: f32 = 14.0;
 const FIELD: f32 = 26.0;
+/// Кнопка «Применить задержку»: на её же месте видно, что задержка применена.
+const APPLY: Vec2 = vec2(166.0, FIELD);
 /// Ширина напоминания.
 const REMINDER: f32 = 400.0;
 /// Кнопки напоминания.
 const ANSWER: Vec2 = vec2(96.0, 28.0);
 /// Где потом найти измерение: об этом напоминание говорит, когда его просят больше не появляться.
 const LATER: &str = "Настроить её всегда можно в меню «Транспорт».";
+/// Чья задержка, когда выход и вход — разные карты.
+const PAIR: &str = "этих выхода и входа";
 
 /// Что сделать, чтобы измерение вышло точным.
 const STEPS: [&str; 3] = [
@@ -33,7 +37,7 @@ const STEPS: [&str; 3] = [
      входом кабелем.",
     "Если на карте включено прослушивание входа (кнопка MON или Direct), на это время выключите его: \
      колонка может засвистеть.",
-    "Нажмите «Измерить» и четыре секунды не двигайте микрофон. Прозвучат шесть коротких щелчков.",
+    "Нажмите «Измерить»: прозвучат шесть щелчков. Микрофон не двигайте.",
 ];
 
 /// Миллисекунды для показа: один знак после запятой, запятая и настоящий минус.
@@ -43,17 +47,39 @@ pub fn ms_text(ms: f64) -> String {
     format!("{sign}{:.1} мс", rounded.abs()).replace('.', ",")
 }
 
-/// Чем кончилось измерение.
+/// Что показало измерение.
 fn verdict(ms: f64) -> String {
     let much = ms_text(ms.abs());
     if ms.abs() < 1.0 {
-        format!("Готово. Карта сообщает свою задержку почти точно: разница {much}, программа учтёт и её.")
+        format!("Измерено: карта сообщает свою задержку почти точно, разница {much}.")
     } else {
         let way = if ms > 0.0 { "позже" } else { "раньше" };
-        format!(
-            "Готово. Записанное приходило на {much} {way} музыки, теперь программа сама ставит его на \
-             место."
-        )
+        format!("Измерено: записанное приходит на {much} {way} музыки.")
+    }
+}
+
+/// Имя карты в названии её выхода или входа. Windows пишет его в скобках: «Динамики (Realtek(R)
+/// Audio)», а у второй такой же карты перед именем ещё и номер: «2- USB Audio Device». На Mac
+/// название — это и есть имя карты.
+fn card_name(device: &str) -> &str {
+    let card = device
+        .split_once(" (")
+        .and_then(|(_, card)| card.strip_suffix(')'))
+        .unwrap_or(device);
+    match card.split_once("- ") {
+        Some((number, name)) if number.parse::<u32>().is_ok() => name,
+        _ => card,
+    }
+}
+
+/// Чья это задержка: карты, если и выход, и вход — её, а иначе этой пары. Имя карты на две строки не
+/// рвётся.
+pub(crate) fn owner(route: &Route) -> String {
+    let card = card_name(&route.output);
+    if card == card_name(&route.input) {
+        card.replace(' ', "\u{a0}")
+    } else {
+        PAIR.into()
     }
 }
 
@@ -84,36 +110,46 @@ fn note(ui: &mut Ui, text: &str, color: Color32) {
     ui.add(Label::new(RichText::new(text).color(color)).wrap());
 }
 
-#[derive(Default)]
-pub(crate) struct DelayWindow {
-    /// Число в поле поправки, пока его меняют: в программу оно идёт, когда поле отпустили.
-    typed: Option<f64>,
+/// То же на месте в `lines` строк, даже если текст короче или его нет вовсе: когда он меняется,
+/// кнопки вокруг него стоят, где стояли.
+fn steady_note(ui: &mut Ui, lines: u8, text: &str, color: Color32) {
+    ui.vertical(|ui| {
+        ui.set_min_height(f32::from(lines) * ui.text_style_height(&TextStyle::Body));
+        if !text.is_empty() {
+            note(ui, text, color);
+        }
+    });
 }
 
-/// Напоминание, что задержку ещё не измеряли. Его можно просто убрать: запись, которая ждала ответа,
-/// тогда начинается, а в следующий раз оно появится снова.
+/// Напоминание, что задержка не настроена. Его можно просто убрать: запись, которая ждала ответа,
+/// тогда начинается, а в другой раз оно появится снова.
 fn remind(ctx: &egui::Context, editor: &mut Editor, when: Reminder) {
     let mut measure = None;
     let modal = egui::Modal::new(egui::Id::unique("delay-reminder")).show(ctx, |ui| {
         ui.set_width(REMINDER);
         ui.heading("Задержка записи не настроена");
         ui.add_space(6.0);
-        let (text, then) = match when {
-            Reminder::Before => (
-                "Новая запись может лечь чуть позже музыки. Измерьте задержку один раз, это займёт меньше \
-                 минуты.",
-                Some("После «Позже» запись начнётся сразу."),
+        let whose = editor.reminded_route().map_or(PAIR.into(), owner);
+        let (late, then) = match when {
+            Reminder::Armed | Reminder::Before => (
+                "записанное может лечь чуть позже музыки",
+                "и будет учитывать во всех проектах",
             ),
             Reminder::After => (
-                "Эта запись могла лечь чуть позже музыки. Измерьте задержку один раз, это займёт меньше \
-                 минуты, и следующие лягут точно.",
-                None,
+                "эта запись могла лечь чуть позже музыки",
+                "и следующие записи поставит точно",
             ),
         };
-        ui.add(Label::new(text).wrap());
-        if let Some(then) = then {
+        ui.add(
+            Label::new(format!(
+                "Для {whose} задержку ещё не измеряли, и {late}. Измерьте её один раз, это займёт меньше \
+                 минуты: Studio запомнит её {then}."
+            ))
+            .wrap(),
+        );
+        if when == Reminder::Before {
             ui.add_space(4.0);
-            note(ui, then, theme::text_dim());
+            note(ui, "После «Позже» запись начнётся сразу.", theme::text_dim());
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
@@ -151,6 +187,13 @@ fn remind(ctx: &egui::Context, editor: &mut Editor, when: Reminder) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct DelayWindow {
+    /// Шло ли измерение в прошлом кадре: когда оно кончилось, число и его кнопка должны быть на
+    /// виду.
+    measuring: bool,
+}
+
 impl DelayWindow {
     /// Нарисовать окно, если его открыли, или напоминание о нём.
     pub fn show(&mut self, ctx: &egui::Context, editor: &mut Editor) {
@@ -158,10 +201,12 @@ impl DelayWindow {
             remind(ctx, editor, when);
         }
         if !editor.delay_open() {
-            self.typed = None;
+            self.measuring = false;
             return;
         }
-        let measuring = editor.measuring_delay();
+        // с микрофоном в руке легко щёлкнуть мимо окна: ни измерение, ни число, которое ждёт кнопки,
+        // от этого не пропадают
+        let held = editor.measuring_delay() || editor.delay_draft().is_some();
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("record-delay")).show(ctx, |ui| {
             ui.set_width(WIDTH);
@@ -172,10 +217,13 @@ impl DelayWindow {
                 self.body(ui, editor);
             });
             ui.add_space(12.0);
-            close = ui.button("Закрыть").clicked();
+            let text = match editor.delay_draft() {
+                Some(_) => "Закрыть, не применяя",
+                None => "Закрыть",
+            };
+            close = ui.button(text).clicked();
         });
-        // одной рукой держат микрофон: щелчок мимо окна измерение не бросает
-        let missed = measuring && modal.backdrop_response.clicked();
+        let missed = held && modal.backdrop_response.clicked();
         if close || modal.should_close() && !missed {
             editor.close_delay();
         }
@@ -184,8 +232,8 @@ impl DelayWindow {
     fn body(&mut self, ui: &mut Ui, editor: &mut Editor) {
         note(
             ui,
-            "Звуковая карта часто сообщает компьютеру не всю свою задержку, и тогда записанное отстаёт от \
-             музыки. Измерьте её один раз, и каждая новая запись будет вставать точно под музыку.",
+            "Звуковая карта сообщает компьютеру не всю свою задержку, и записанное отстаёт от музыки. \
+             Измерьте её один раз, и новые записи встанут точно.",
             theme::text_dim(),
         );
         ui.add_space(8.0);
@@ -205,61 +253,17 @@ impl DelayWindow {
         measuring_row(ui, editor);
         ui.add_space(6.0);
         ui.separator();
-        self.correction_row(ui, editor);
-    }
-
-    /// Поправка числом: её видно, её можно задать самому или убрать.
-    fn correction_row(&mut self, ui: &mut Ui, editor: &mut Editor) {
-        let known = editor.delay_correction();
-        let free = editor.delay_route().is_some() && !editor.measuring_delay();
-        let mut value = self.typed.or(known).unwrap_or(0.0);
-        row(ui, "Поправка", |ui| {
-            let field = DragValue::new(&mut value)
-                .range(DELAY_RANGE)
-                .speed(0.1)
-                .update_while_editing(false)
-                .custom_formatter(|value, _| ms_text(value))
-                .custom_parser(parse_db);
-            let field = ui.add_enabled(free, field).on_hover_text(
-                "На сколько раньше программа ставит новые записи. Потяните в сторону или щёлкните, чтобы \
-                 ввести число",
-            );
-            field.widget_info(|| {
-                let mut info = WidgetInfo::drag_value(free, value);
-                info.label = Some("Поправка задержки записи".into());
-                info
-            });
-            if field.changed() {
-                self.typed = Some(value);
-            }
-            if !field.dragged() && !field.has_focus() {
-                if let Some(ms) = self.typed.take() {
-                    editor.set_delay_correction(Some(ms));
-                }
-            }
-            let clear = ui.add_enabled(free && known.is_some(), Button::new("Убрать"));
-            if clear.clicked() {
-                self.typed = None;
-                editor.set_delay_correction(None);
-            }
-            let about = match known {
-                Some(_) => "для этих выхода и входа",
-                None => "эти выход и вход ещё не измеряли",
-            };
-            ui.label(RichText::new(about).color(theme::text_dim()));
-        });
-        note(
-            ui,
-            "Действует на новые записи, а прежние остаются на своих местах. Если смените размер буфера в \
-             настройках карты, измерьте ещё раз: вместе с ним меняется и задержка.",
-            theme::text_dim(),
-        );
+        let result = ui.scope(|ui| result_rows(ui, editor)).response;
+        let measuring = editor.measuring_delay();
+        if std::mem::replace(&mut self.measuring, measuring) && !measuring {
+            result.scroll_to_me(None);
+        }
         ui.add_space(4.0);
         let mut remind = editor.reminds_of_delay();
         if theme::checkbox(
             ui,
             &mut remind,
-            "Напоминать перед записью, пока задержка не измерена",
+            "Напоминать перед записью, пока задержка не настроена",
         )
         .changed()
         {
@@ -311,7 +315,7 @@ fn input_row(ui: &mut Ui, editor: &mut Editor) {
     });
 }
 
-/// Кнопка «Измерить», ход измерения и чем оно кончилось.
+/// Кнопка «Измерить», ход измерения и что оно показало.
 fn measuring_row(ui: &mut Ui, editor: &mut Editor) {
     let state = editor.delay_state();
     ui.horizontal(|ui| {
@@ -321,11 +325,18 @@ fn measuring_row(ui: &mut Ui, editor: &mut Editor) {
             DelayState::Searching => 1.0,
             _ => {
                 let ready = editor.delay_route().is_some();
+                let known = editor.delay_draft().or(editor.delay_correction()).is_some();
                 let text = match state {
-                    DelayState::Idle => "Измерить",
-                    _ => "Измерить ещё раз",
+                    DelayState::Idle if !known => "Измерить",
+                    _ => "Измерить заново",
                 };
-                let button = theme::primary_button(text).min_size(vec2(120.0, FIELD + 4.0));
+                // когда число уже есть, дальше нужна другая кнопка: та, что его применяет
+                let button = if known {
+                    Button::new(text)
+                } else {
+                    theme::primary_button(text)
+                };
+                let button = button.min_size(vec2(120.0, FIELD + 4.0));
                 if ui.add_enabled(ready, button).clicked() {
                     editor.measure_delay();
                 }
@@ -338,11 +349,85 @@ fn measuring_row(ui: &mut Ui, editor: &mut Editor) {
             editor.stop_measuring();
         }
     });
-    match editor.delay_state() {
-        DelayState::Done(ms) => note(ui, &verdict(ms), theme::ok()),
-        DelayState::Failed(why) => note(ui, &format!("{why}."), theme::error()),
-        _ => {}
-    }
+    let (text, color) = match editor.delay_state() {
+        DelayState::Done(ms) => (verdict(ms), theme::text()),
+        DelayState::Failed(why) => (format!("{why}."), theme::error()),
+        _ => (String::new(), theme::text()),
+    };
+    steady_note(ui, 1, &text, color);
+}
+
+/// Сама задержка: измеренная или набранная, кнопка, которая её применяет, и что из этого вышло.
+fn result_rows(ui: &mut Ui, editor: &mut Editor) {
+    let route = editor.delay_route();
+    let known = editor.delay_correction();
+    let draft = editor.delay_draft();
+    let free = route.is_some() && !editor.measuring_delay();
+    let mut value = draft.or(known).unwrap_or(0.0);
+    row(ui, "Задержка", |ui| {
+        let field = DragValue::new(&mut value)
+            .range(DELAY_RANGE)
+            .speed(0.1)
+            .custom_formatter(|value, _| ms_text(value))
+            .custom_parser(parse_db);
+        let field = ui.add_enabled(free, field).on_hover_text(
+            "На сколько раньше программа ставит новые записи. Потяните в сторону или щёлкните, чтобы ввести \
+             число",
+        );
+        field.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(free, value);
+            info.label = Some("Задержка записи, мс".into());
+            info
+        });
+        if field.changed() {
+            editor.set_delay_draft(value);
+        }
+        if known.is_some() && draft.is_none() {
+            // на месте кнопки: она своё сделала
+            ui.allocate_ui_with_layout(APPLY, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(APPLY.x);
+                ui.label(RichText::new("✓ Применена").color(theme::ok()));
+            });
+        } else {
+            let apply = theme::primary_button("Применить задержку").min_size(APPLY);
+            if ui.add_enabled(free && draft.is_some(), apply).clicked() {
+                editor.apply_delay();
+            }
+        }
+        if ui
+            .add_enabled(free && known.is_some(), Button::new("Убрать"))
+            .clicked()
+        {
+            editor.clear_delay();
+        }
+    });
+    let whose = route.as_ref().map_or(PAIR.into(), owner);
+    let (text, color) = match (draft, known) {
+        _ if route.is_none() => (String::new(), theme::text_dim()),
+        (Some(_), Some(known)) => (
+            format!("Ещё не применена: пока действует прежняя, {}.", ms_text(known)),
+            theme::warning(),
+        ),
+        (Some(_), None) => (
+            "Ещё не применена: нажмите «Применить задержку».".into(),
+            theme::warning(),
+        ),
+        (None, Some(_)) => (
+            format!("Задержка сохранена в программе и действует по умолчанию для {whose} во всех проектах."),
+            theme::ok(),
+        ),
+        (None, None) => (
+            format!("Для {whose} задержку ещё не измеряли."),
+            theme::text_dim(),
+        ),
+    };
+    steady_note(ui, 2, &text, color);
+    note(
+        ui,
+        "Измерить заново нужно, только если смените вход, выход, размер буфера или подключите другое \
+         аудиоустройство. Прежние записи остаются на местах.",
+        theme::text_dim(),
+    );
 }
 
 #[cfg(test)]
@@ -361,8 +446,32 @@ mod tests {
     fn the_verdict_says_which_way_the_sound_was_off() {
         assert!(verdict(41.94).contains("на 41,9 мс позже музыки"));
         assert!(verdict(-3.2).contains("на 3,2 мс раньше музыки"));
-        assert!(verdict(0.3).contains("почти точно: разница 0,3 мс"));
-        assert!(verdict(-0.3).contains("почти точно: разница 0,3 мс"));
+        assert!(verdict(0.3).contains("почти точно, разница 0,3 мс"));
+        assert!(verdict(-0.3).contains("почти точно, разница 0,3 мс"));
+    }
+
+    #[test]
+    fn the_delay_is_named_after_its_card() {
+        let of = |output: &str, input: &str| {
+            let (output, input) = (output.to_string(), input.to_string());
+            let route = Route {
+                output,
+                output_rate: 48_000,
+                input,
+                input_rate: 48_000,
+            };
+            owner(&route).replace('\u{a0}', " ")
+        };
+        let motu = of("Out 1-2 (MOTU M Series)", "In 1-2 (MOTU M Series)");
+        assert_eq!(motu, "MOTU M Series");
+        let realtek = of("Динамики (Realtek(R) Audio)", "Микрофон (Realtek(R) Audio)");
+        assert_eq!(realtek, "Realtek(R) Audio");
+        let second = of("Динамики (2- USB Audio Device)", "Микрофон (2- USB Audio Device)");
+        assert_eq!(second, "USB Audio Device");
+        // на Mac выход и вход называются просто именем карты, и цифра в нём — его часть
+        assert_eq!(of("Scarlett 2i2 USB", "Scarlett 2i2 USB"), "Scarlett 2i2 USB");
+        assert_eq!(of("Out 1-2 (MOTU M Series)", "Микрофон (Realtek(R) Audio)"), PAIR);
+        assert_eq!(of("MacBook Pro Speakers", "MacBook Pro Microphone"), PAIR);
     }
 
     #[test]
