@@ -1,11 +1,11 @@
-//! Что редактор помнит между запусками: вид окна (масштаб и размер текста урока) и вход, с
-//! которого человек пишет звук.
+//! Что редактор помнит между запусками: вид окна (масштаб и размер текста урока), вход, с которого
+//! человек пишет звук, и измеренные задержки записи.
 //!
 //! Это файлы `view.json` и `input.json` рядом с папкой автосохранений этого пользователя. Нет файла
 //! или он испорчен — всё как в первый раз, а файл перепишется при первой перемене.
 
 use crate::autosave;
-use crate::editor::InputChoice;
+use crate::editor::{Correction, InputChoice, Route};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,22 +58,62 @@ pub fn input_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(default_file(env)?.with_file_name(INPUT_FILE))
 }
 
-/// Вход, который выбрали в прошлый раз. `None` — тот, который выбран в системе.
-pub fn load_input(file: &Path) -> Option<InputChoice> {
-    let saved = read(file)?;
-    let text = |key: &str| Some(saved.get(key)?.as_str()?.to_string());
-    Some(InputChoice {
-        id: text("id")?,
-        name: text("name")?,
-    })
+/// Что помнится о записи со входа.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InputPrefs {
+    /// Вход, который выбрали. `None` — тот, который выбран в системе.
+    pub choice: Option<InputChoice>,
+    /// Измеренные задержки записи.
+    pub delays: Vec<Correction>,
 }
 
-/// Запомнить выбранный вход.
-pub fn save_input(file: &Path, choice: Option<&InputChoice>) -> std::io::Result<()> {
-    let saved = match choice {
+/// Вход, который выбрали в прошлый раз, и задержки, которые измерили.
+pub fn load_input(file: &Path) -> InputPrefs {
+    let saved = read(file).unwrap_or_default();
+    let text = |from: &Value, key: &str| Some(from.get(key)?.as_str()?.to_string());
+    let rate = |from: &Value, key: &str| u32::try_from(from.get(key)?.as_u64()?).ok();
+    let choice = || {
+        Some(InputChoice {
+            id: text(&saved, "id")?,
+            name: text(&saved, "name")?,
+        })
+    };
+    let correction = |from: &Value| {
+        Some(Correction {
+            route: Route {
+                output: text(from, "output")?,
+                output_rate: rate(from, "outputRate")?,
+                input: text(from, "input")?,
+                input_rate: rate(from, "inputRate")?,
+            },
+            ms: from.get("ms")?.as_f64()?,
+        })
+    };
+    let delays = saved.get("delays").and_then(Value::as_array);
+    InputPrefs {
+        choice: choice(),
+        delays: delays.into_iter().flatten().filter_map(correction).collect(),
+    }
+}
+
+/// Запомнить выбранный вход и измеренные задержки.
+pub fn save_input(file: &Path, input: &InputPrefs) -> std::io::Result<()> {
+    let mut saved = match &input.choice {
         Some(choice) => json!({ "id": choice.id, "name": choice.name }),
         None => json!({}),
     };
+    if !input.delays.is_empty() {
+        let delay = |Correction { route, ms }: &Correction| {
+            json!({
+                "output": route.output,
+                "outputRate": route.output_rate,
+                "input": route.input,
+                "inputRate": route.input_rate,
+                "ms": ms,
+            })
+        };
+        saved["delays"] = input.delays.iter().map(delay).collect();
+    }
     write(file, &saved)
 }
 
@@ -200,18 +240,56 @@ mod tests {
 
         let dir = scratch("input");
         let file = dir.join("input.json");
-        assert_eq!(load_input(&file), None);
-        let card = InputChoice {
-            id: "{0.0.1.00000000}.{a1}".into(),
-            name: "Линейный вход (Звуковая карта)".into(),
+        assert_eq!(load_input(&file), InputPrefs::default());
+        let mut input = InputPrefs {
+            choice: Some(InputChoice {
+                id: "{0.0.1.00000000}.{a1}".into(),
+                name: "Линейный вход (Звуковая карта)".into(),
+            }),
+            delays: Vec::new(),
         };
-        save_input(&file, Some(&card)).unwrap();
-        assert_eq!(load_input(&file), Some(card));
-        // выбран снова тот, который выбран в системе
-        save_input(&file, None).unwrap();
-        assert_eq!(load_input(&file), None);
-        fs::write(&file, r#"{"id": 5, "name": "Вход"}"#).unwrap();
-        assert_eq!(load_input(&file), None);
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        // выбран снова тот, который выбран в системе, а задержки измерены
+        let measured = |output: &str, ms: f64| Correction {
+            route: Route {
+                output: output.into(),
+                output_rate: 48_000,
+                input: "Линейный вход (Звуковая карта)".into(),
+                input_rate: 44_100,
+            },
+            ms,
+        };
+        input = InputPrefs {
+            choice: None,
+            delays: vec![measured("Колонки", 41.95), measured("Наушники", -2.5)],
+        };
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        fs::write(&file, r#"{"id": 5, "name": "Вход", "delays": 7}"#).unwrap();
+        assert_eq!(load_input(&file), InputPrefs::default());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn odd_delays_are_skipped() {
+        let dir = scratch("odd-delays");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("input.json");
+        fs::write(
+            &file,
+            r#"{"delays": [
+                {"output": "Колонки", "outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": 12},
+                {"output": "Колонки", "outputRate": -1, "input": "Вход", "inputRate": 48000, "ms": 12},
+                {"output": "Колонки", "outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": "12"},
+                {"outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": 12},
+                5
+            ]}"#,
+        )
+        .unwrap();
+        let input = load_input(&file);
+        assert_eq!(input.delays.len(), 1);
+        assert_eq!(input.delays[0].ms, 12.0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

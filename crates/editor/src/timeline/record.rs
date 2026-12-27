@@ -2,6 +2,7 @@
 //! рисуется, пока звук пишется.
 
 use super::{screen_x, truncated, wave_band, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW, TITLE_HEIGHT};
+use crate::delay;
 use crate::editor::{Editor, InputChannels, InputChoice, InputState};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
@@ -123,6 +124,22 @@ pub(crate) fn input_choices(ui: &mut Ui, editor: &mut Editor) {
     }
     if let Some(choice) = picked {
         editor.choose_input(choice);
+        ui.close();
+    }
+}
+
+/// Строка меню, которая открывает окно «Задержка записи». Когда для этих выхода и входа она
+/// измерена, строка её называет.
+pub(crate) fn delay_item(ui: &mut Ui, editor: &mut Editor) {
+    let text = match editor.delay_correction() {
+        Some(ms) => format!("{}: {}…", delay::TITLE, delay::ms_text(ms)),
+        None => format!("{}…", delay::TITLE),
+    };
+    let item = ui
+        .add_enabled(!editor.recording(), egui::Button::new(text))
+        .on_hover_text("Записанное отстаёт от музыки? Измерьте задержку, и программа будет её учитывать");
+    if item.clicked() {
+        editor.open_delay();
         ui.close();
     }
 }
@@ -454,13 +471,29 @@ impl Timeline {
     }
 }
 
-/// Выбор входа. Он один на всю программу: у каждой готовой дорожки показан один и тот же.
-fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
-    let text = match (editor.input_state(), editor.input_choice()) {
+/// Название входа в поле, где его выбирают.
+fn input_name(editor: &Editor) -> String {
+    match (editor.input_state(), editor.input_choice()) {
         (InputState::Open { name, .. }, _) => name,
         (_, Some(choice)) => choice.name.clone(),
         (_, None) => "Выбранный в системе".into(),
-    };
+    }
+}
+
+/// Поле выбора входа в окне «Задержка записи». `name` — имя для экранного диктора и тестов.
+pub(crate) fn input_field(ui: &mut Ui, editor: &mut Editor, place: Rect, name: String, free: bool) {
+    let hint = "Вход, в который включён микрофон. Он один на всю программу";
+    let list = drop_down(ui, place, free, (name, input_name(editor), hint), |ui| {
+        input_choices(ui, editor)
+    });
+    if list.clicked() {
+        editor.refresh_inputs();
+    }
+}
+
+/// Выбор входа. Он один на всю программу: у каждой готовой дорожки показан один и тот же.
+fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
+    let text = input_name(editor);
     let free = !editor.recording();
     let hint = if free {
         "Вход для записи: микрофон или звуковая карта. Он один на всю программу, а каналы у каждой \
@@ -470,7 +503,9 @@ fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
     };
     let name = format!("Вход записи дорожки {}", index + 1);
     let list = drop_down(ui, place, free, (name, text, hint), |ui| {
-        input_choices(ui, editor)
+        input_choices(ui, editor);
+        ui.separator();
+        delay_item(ui, editor);
     });
     if list.clicked() {
         // карту могли вставить, когда программа уже работала

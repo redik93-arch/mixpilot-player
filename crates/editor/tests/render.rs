@@ -13,12 +13,13 @@
 mod common;
 
 use common::mic::{device, Mic};
+use common::room::carry;
 use common::window::{
     click, down, key, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
-    window_with_card, Window, CTRL,
+    window_playing, window_with_card, Window, CTRL,
 };
 use common::{
-    deaf_player, harness_theme, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
+    deaf_player, harness_theme, plugged, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
 };
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -26,7 +27,7 @@ use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
-use mixpilot_editor::editor::{Editor, InputChannels, InputState};
+use mixpilot_editor::editor::{Editor, InputChannels, InputChoice, InputState};
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
@@ -2350,6 +2351,56 @@ fn recording_from_an_input() {
         matches!(editor.input_state(), InputState::Failed(_))
     });
     shoot(&mut harness, "76-запись-вход-отключён.png");
+}
+
+/// Окно «Задержка записи»: до измерения, пока звучат щелчки, после него и когда их не слышно.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_recording_delay_window() {
+    for (size, scale, small) in [
+        (Vec2::new(1280.0, 760.0), 1.0, false),
+        (Vec2::new(853.0, 533.0), 1.5, true),
+    ] {
+        let name = |what: &str| match small {
+            true => format!("задержка-записи-{what}-853x533-150.png"),
+            false => format!("задержка-записи-{what}.png"),
+        };
+        let (player, mut speakers, _) = plugged("Out 1-2 (MOTU M Series)");
+        let mut harness = window_playing(player, size, scale);
+        let mic = ready_to_record(&mut harness, "render-delay");
+        mic.plug_in(vec![
+            device("laptop", "Микрофон (Realtek High Definition Audio)", 2, true),
+            device("motu", "In 1-2 (MOTU M Series)", 2, false),
+        ]);
+        harness.state_mut().editor.choose_input(Some(InputChoice {
+            id: "motu".into(),
+            name: "In 1-2 (MOTU M Series)".into(),
+        }));
+        until(&mut harness, open);
+        if !small {
+            click(&mut harness, "Транспорт");
+            shoot(&mut harness, &name("меню"));
+            key(&mut harness, Modifiers::NONE, Key::Escape);
+        }
+        harness.state_mut().editor.open_delay();
+        mic.say(&singing(0.2, 0.6), clock::now());
+        harness.run_steps(3);
+        shoot(&mut harness, &name("до"));
+        click(&mut harness, "Измерить");
+        carry(&mut speakers, &mic, 42.05, 0.6);
+        harness.run_steps(1);
+        // щелчки в этом тесте уже отзвучали: полоска полная
+        shoot(&mut harness, &name("слушаю"));
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("измерено"));
+        assert!(harness
+            .query_by_label_contains("Записанное приходило на 42,0 мс позже музыки")
+            .is_some());
+        click(&mut harness, "Измерить ещё раз");
+        carry(&mut speakers, &mic, 42.05, 0.0);
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("не-слышно"));
+    }
 }
 
 /// Самое тесное окно: ноутбук с масштабом 150 % и рядом панель урока.

@@ -195,6 +195,11 @@ fn credit(credited: Credited) -> String {
     }
 }
 
+/// Миллисекунды для журнала: десятых хватает.
+fn tenths(ms: f64) -> f64 {
+    (ms * 10.0).round() / 10.0
+}
+
 fn delivery(text: impl Into<String>, tone: Tone) -> Delivery {
     Delivery {
         text: text.into(),
@@ -935,15 +940,21 @@ impl StudioApp {
                     );
                 }
                 Happened::ExportFailed(why) => journal.event("export.failed", json!({ "message": why })),
-                Happened::Recorded { seconds, tracks } => {
+                Happened::Recorded {
+                    seconds,
+                    tracks,
+                    shift,
+                } => {
                     let lesson = self.going.is_some();
                     let seconds = seconds.round();
                     journal.event(
                         "record.done",
-                        json!({ "seconds": seconds, "tracks": tracks, "lesson": lesson }),
+                        json!({ "seconds": seconds, "tracks": tracks, "shift": tenths(shift), "lesson": lesson }),
                     );
                 }
                 Happened::RecordFailed(why) => journal.event("record.failed", json!({ "message": why })),
+                Happened::DelayMeasured(ms) => journal.event("record.delay", json!({ "ms": tenths(ms) })),
+                Happened::DelayFailed(why) => journal.event("record.delay", json!({ "why": why })),
             }
         }
         if self.screen != Screen::Editor {

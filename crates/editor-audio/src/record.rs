@@ -7,8 +7,10 @@
 //! останется целым.
 //!
 //! В файл попадает всё, что пришло со входа с момента [`Input::record`](crate::Input::record), и
-//! вместе с ним время первого кадра. Где запись начинается на ленте, решает тот, кто её просил: он
-//! знает, когда стал слышен проект ([`Player::heard`](crate::Player::heard)).
+//! вместе с ним время первого кадра. Время своего начала называет каждый блок, и у одного блока оно
+//! бывает неточным, поэтому момент считается по первой секунде записи. Где запись начинается на
+//! ленте, решает тот, кто её просил: он знает, когда стал слышен проект
+//! ([`Player::heard`](crate::Player::heard)).
 //!
 //! Звук, который пропал по дороге, заменяется тишиной той же длины. Иначе всё, что записано после
 //! пропуска, уехало бы от музыки.
@@ -33,6 +35,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// По скольким последним блокам видно, что звук пропал: на Mac система говорит о пропуске не
 /// сразу.
 const STAMPS: usize = 8;
+/// По скольким первым блокам считается момент первого кадра: это около секунды.
+const OPENING: usize = 100;
 /// Самый длинный пропуск, который заменяется тишиной, секунд: дольше бывает, когда компьютер спал.
 const GAP_MAX: u64 = 10;
 
@@ -290,8 +294,8 @@ struct Session {
     /// Каналов у входа.
     channels: usize,
     files: Vec<(Take, WavWriter)>,
-    /// Когда записан первый кадр; ноль — звука ещё не было.
-    started: u64,
+    /// Когда записан первый кадр, судя по каждому из первых блоков. Пусто — звука ещё не было.
+    openings: Vec<u64>,
     frames: u64,
     lost: u64,
     /// Последние блоки: когда записан первый кадр и сколько кадров было до него.
@@ -310,7 +314,7 @@ impl Session {
             rate,
             channels,
             files: job.files,
-            started: 0,
+            openings: Vec::with_capacity(OPENING),
             frames: 0,
             lost: 0,
             stamps: VecDeque::with_capacity(STAMPS + 1),
@@ -346,10 +350,9 @@ impl Session {
     }
 
     fn block(&mut self, shared: &Shared, block: &Block, samples: [&[f32]; 2]) -> io::Result<()> {
-        if self.started == 0 {
-            self.started = block.captured.max(1);
+        if self.openings.is_empty() {
             if let Ok(mut live) = shared.live.lock() {
-                live.started = self.started;
+                live.started = block.captured.max(1);
             }
         } else {
             let gap = block.lost.max(if block.broken { self.jump(block) } else { 0 });
@@ -362,6 +365,10 @@ impl Session {
         self.stamps.push_back((block.captured, self.frames));
         if self.stamps.len() > STAMPS {
             self.stamps.pop_front();
+        }
+        if self.openings.len() < OPENING {
+            let before = frames_nanos(self.frames, self.rate);
+            self.openings.push(block.captured.saturating_sub(before).max(1));
         }
         self.write(shared, samples)?;
         self.end = block.captured + frames_nanos(block.frames as u64, self.rate);
@@ -478,13 +485,22 @@ impl Session {
         }
         let recorded = Recorded {
             rate: self.rate,
-            started: self.started,
+            started: middle(self.openings),
             files: done,
             lost: self.lost,
             problem: self.problem.as_ref().map(disk_text),
         };
         (recorded, open)
     }
+}
+
+/// Среднее по порядку: от нескольких неверных значений оно не зависит. Ноль, если их нет.
+fn middle(mut values: Vec<u64>) -> u64 {
+    values.sort_unstable();
+    values
+        .get(values.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Отказ диска словами.

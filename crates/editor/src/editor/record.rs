@@ -199,12 +199,15 @@ struct Running {
     tracks: Vec<(TrackId, PathBuf)>,
     /// Место на ленте, с которого её начали.
     from: Time,
-    /// Место, с которого плеер знает время. Пока музыку не пустили, его нет.
+    /// Место, с которого плеер знает время. Его нет, пока музыку не пустили и когда она дальше
+    /// идёт из другой карты.
     cue: Option<Cue>,
     /// Когда какое место проекта стало слышно. Пока звук не дошёл до карты, неизвестно.
     heard: Option<(u64, Time)>,
     /// Когда звук пустили: если до карты он так и не дошёл, считаем от этого момента.
     asked: u64,
+    /// На сколько звук приходит со входа позже, чем говорит система, наносекунды.
+    late: i64,
     /// Сколько раз карте не хватало звука до начала записи.
     underruns: u64,
     /// Пока шла запись, сменилась звуковая карта.
@@ -220,19 +223,23 @@ struct Place {
 }
 
 impl Running {
-    /// Узнать у плеера, когда стало слышно место, с которого он начал.
+    /// Узнать у плеера, когда стало слышно место, с которого он начал. На первых блоках плеер этот
+    /// момент уточняет, поэтому спрашиваем каждый раз.
     fn listen(&mut self, player: &Player) {
-        if let (None, Some(cue)) = (self.heard, &self.cue) {
-            self.heard = player.heard(cue).map(|at| (at, cue.from));
+        if let Some(cue) = &self.cue {
+            if let Some(at) = player.heard(cue) {
+                self.heard = Some((at, cue.from));
+            }
         }
     }
 
     /// Место записи, первый кадр которой записан в момент `started`. `rate` — её частота, `grid` —
-    /// частота проекта.
+    /// частота проекта. Поправка сдвигает и музыку, которую слышно позже, чем говорит система, и
+    /// звук, который приходит позже: на месте записи видна только их сумма.
     fn place(&self, started: u64, rate: u32, grid: u32) -> Place {
         let (at, place) = self.heard.unwrap_or((self.asked, self.from));
         let ahead = ((self.from - place).as_secs_f64() * 1e9).round() as i64;
-        let heard = at as i64 + ahead;
+        let heard = at as i64 + ahead + self.late;
         let early = heard - started as i64;
         if early >= 0 {
             // вход слушали раньше, чем стала слышна музыка: лишнее остаётся за левым краем
@@ -493,6 +500,7 @@ impl Editor {
         if self.recorder.choice == choice || self.held_by_recording() {
             return;
         }
+        self.stop_measuring();
         self.recorder.choice = choice;
         if self.recorder.active() {
             self.recorder.close();
@@ -530,6 +538,39 @@ impl Editor {
     /// Открыт ли вход: его уровень движется.
     pub fn input_open(&self) -> bool {
         matches!(self.recorder.line, Line::Open(_))
+    }
+
+    /// Уровень каждого канала открытого входа.
+    pub fn input_levels(&self) -> &[Channel] {
+        &self.recorder.levels
+    }
+
+    /// Имя и частота открытого входа.
+    pub(super) fn input_line(&self) -> Option<(String, u32)> {
+        match &self.recorder.line {
+            Line::Open(input) => Some((input.name().to_string(), input.rate())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn line_input(&mut self) -> Option<&mut Input> {
+        match &mut self.recorder.line {
+            Line::Open(input) => Some(input),
+            _ => None,
+        }
+    }
+
+    /// Открыть вход для окна «Задержка записи». Запись, которая его ждала, под окном сама не
+    /// начинается.
+    pub(super) fn open_input_for_delay(&mut self) {
+        self.recorder.wanted = false;
+        self.open_input();
+        self.refresh_inputs();
+    }
+
+    /// Ждёт ли входа хоть кто-то: дорожка, готовая к записи, или окно «Задержка записи».
+    fn input_awaited(&self) -> bool {
+        !self.recorder.armed.is_empty() || self.delay_open()
     }
 
     /// Почему вход не работает, вместе с тем, что с этим делать.
@@ -694,12 +735,13 @@ impl Editor {
         }
     }
 
-    /// Вход не открылся или перестал работать. Пока его ждёт хоть одна дорожка, редактор пробует
-    /// открыть его снова.
+    /// Вход не открылся или перестал работать. Пока его ждёт хоть одна дорожка или окно «Задержка
+    /// записи», редактор пробует открыть его снова.
     fn input_failed(&mut self, why: InputError, quiet: bool) {
+        self.delay_lost_input();
         self.recorder.close();
         self.recorder.wanted = false;
-        if !self.recorder.armed.is_empty() {
+        if self.input_awaited() {
             self.recorder.line = Line::Failed {
                 why: why.clone(),
                 at: Instant::now(),
@@ -714,10 +756,9 @@ impl Editor {
     }
 
     /// Вход больше никому не нужен: закрыть его.
-    fn close_idle_input(&mut self) {
-        let recorder = &mut self.recorder;
-        if recorder.armed.is_empty() && !recorder.wanted && recorder.running.is_none() {
-            recorder.close();
+    pub(super) fn close_idle_input(&mut self) {
+        if !self.input_awaited() && !self.recorder.wanted && !self.recording() {
+            self.recorder.close();
         }
     }
 
@@ -816,7 +857,7 @@ impl Editor {
                 *checked = now;
                 match self.recorder.inputs.access() {
                     Access::NotAsked => {}
-                    Access::Granted if self.recorder.armed.is_empty() => {
+                    Access::Granted if !self.input_awaited() => {
                         self.recorder.close();
                         self.info("Микрофон разрешён: начинайте запись (Ctrl+R)");
                     }
@@ -982,6 +1023,7 @@ impl Editor {
             level.peak = 0.0;
         }
         let from = self.now();
+        let late = self.record_lateness();
         // музыка, которая уже идёт, не прерывается
         let cue = self.player.play_on();
         // место, с которого пишут, на виду, даже если ленту прокрутили в сторону
@@ -992,6 +1034,7 @@ impl Editor {
             cue,
             heard: None,
             asked: clock::now(),
+            late,
             underruns: self.player.state().underruns,
             moved: false,
         });
@@ -1033,10 +1076,17 @@ impl Editor {
     /// Звуковую карту сменили на ходу: запись идёт дальше, а музыка продолжается с места `at`.
     /// Возвращает, шла ли запись.
     pub(super) fn carry_recording(&mut self, at: Time) -> bool {
+        let late = self.record_lateness();
         let Some(running) = &mut self.recorder.running else {
             return false;
         };
-        running.cue = Some(self.player.play_through(at));
+        let cue = self.player.play_through(at);
+        // место записи считается от первой карты, если музыка успела из неё прозвучать
+        running.cue = running.heard.is_none().then_some(cue);
+        if running.heard.is_none() {
+            // музыка станет слышна уже из новой карты, и поправка нужна её
+            running.late = late;
+        }
         running.underruns = 0;
         running.moved = true;
         true
@@ -1183,6 +1233,7 @@ impl Editor {
         self.tell(Happened::Recorded {
             seconds: length.as_secs_f64(),
             tracks: names.len(),
+            shift: running.late as f64 / 1e6,
         });
 
         let clock = format_clock(length);
@@ -1221,6 +1272,10 @@ impl Editor {
         };
         match remark {
             Some(remark) => self.warn(format!("{text}. {remark}")),
+            None if music && self.delay_hint_due() => self.info(format!(
+                "{text}. Если запись отстаёт от музыки, измерьте задержку: меню «Транспорт», «Задержка \
+                 записи»"
+            )),
             None => self.info(text),
         }
     }
@@ -1228,6 +1283,7 @@ impl Editor {
     /// Открывают другой проект, а запись идёт: закрыть файл. Он остаётся на диске, но ни на какую
     /// дорожку уже не ляжет. Экран до этого не доводит: он сначала заканчивает запись.
     pub(super) fn forget_recording(&mut self) {
+        self.close_delay();
         if self.recorder.running.take().is_some() {
             if let Line::Open(input) = &mut self.recorder.line {
                 let _ = input.finish();
@@ -1362,6 +1418,7 @@ mod tests {
             cue: Some(player.play_through(from)),
             heard,
             asked: 1_000_000_000,
+            late: 0,
             underruns: 0,
             moved: false,
         }
@@ -1384,6 +1441,23 @@ mod tests {
         // звук до карты так и не дошёл: считаем от пуска
         let place = running(at, None).place(990_000_000, 48_000, 48_000);
         assert_eq!((place.pos, place.offset), (at, Time::from_frames(480, 48_000)));
+    }
+
+    #[test]
+    fn a_known_delay_moves_the_recording_to_the_left() {
+        let at = Time::from_secs(10);
+        let take = |late: i64| Running {
+            late,
+            ..running(at, Some((2_000_000_000, at)))
+        };
+        // звук приходит на 40 мс позже, чем говорит система: в файле он лежит на столько же правее
+        let place = take(40_000_000).place(1_900_000_000, 48_000, 48_000);
+        assert_eq!((place.pos, place.offset), (at, Time::from_frames(6720, 48_000)));
+        let place = take(40_000_000).place(2_005_000_000, 48_000, 48_000);
+        assert_eq!((place.pos, place.offset), (at, Time::from_frames(1680, 48_000)));
+        // бывает и раньше: тогда запись сдвигается вправо
+        let place = take(-3_000_000).place(2_005_000_000, 48_000, 48_000);
+        assert_eq!((place.pos, place.offset), (at + Time::from_millis(8), Time::ZERO));
     }
 
     #[test]

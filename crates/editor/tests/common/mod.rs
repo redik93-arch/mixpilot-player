@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod mic;
+pub mod room;
 pub mod site;
 pub mod window;
 
@@ -207,6 +208,30 @@ impl Card {
         // пустой блок: карта сообщает, до какого кадра она дошла
         self.callback.fill(&mut [], 2);
         got
+    }
+}
+
+impl Card {
+    /// Забрать у карты звук, который программа только что пустила: `frames` кадров, первый слышен в
+    /// момент `heard_at`. Возвращает его левый канал. Плеера, который его играет, тест не видит.
+    pub fn listen(&mut self, frames: usize, heard_at: u64) -> Vec<f32> {
+        let mut heard = Vec::with_capacity(frames);
+        let mut block = vec![0.0f32; CARD_BLOCK * 2];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while heard.len() < frames {
+            // пустой блок: карта забирает команды плеера
+            self.callback.fill(&mut [], 2);
+            let ready = self.callback.queued().min(frames - heard.len()).min(CARD_BLOCK);
+            if ready == 0 {
+                assert!(Instant::now() < deadline, "звук не пришёл за 20 секунд");
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let at = heard_at + clock::frames_nanos(heard.len() as u64, RATE);
+            let got = self.callback.fill_heard_at(&mut block[..ready * 2], 2, at);
+            heard.extend(block[..got * 2].iter().step_by(2));
+        }
+        heard
     }
 }
 

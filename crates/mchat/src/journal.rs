@@ -43,6 +43,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("export.failed", "error"),
     ("record.done", "info"),
     ("record.failed", "warn"),
+    ("record.delay", "info"),
     ("audio.device", "info"),
     ("audio.problem", "warn"),
     ("update.available", "info"),

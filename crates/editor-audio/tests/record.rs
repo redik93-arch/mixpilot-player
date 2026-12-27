@@ -194,6 +194,28 @@ fn a_gap_that_the_card_did_not_report_changes_nothing() {
 }
 
 #[test]
+fn one_wrong_time_does_not_move_the_recording() {
+    let dir = scratch("record-opening");
+    let (mut input, mut callback) = Input::new("Микрофон", RATE, 1);
+    input.record(vec![take(&dir, "a.wav", &[0])]).unwrap();
+    // первые блоки после открытия входа называют время неверно, дальше оно дрожит вокруг верного
+    let wrong = [-34_000_000i64, 21_000_000];
+    for n in 0..150usize {
+        let trembles = (n * 7 % 11) as i64 * 100_000 - 500_000;
+        let off = wrong.get(n).copied().unwrap_or(trembles);
+        let at = (START + n as u64 * BLOCK_NANOS) as i64 + off;
+        callback.feed(&[0.5; BLOCK], at as u64);
+    }
+    let recorded = input.finish().unwrap();
+    assert!(
+        recorded.started.abs_diff(START) <= 100_000,
+        "{}",
+        recorded.started
+    );
+    assert_eq!((recorded.lost, recorded.files[0].frames), (0, 150 * BLOCK as u64));
+}
+
+#[test]
 fn a_recording_without_sound_leaves_no_file() {
     let dir = scratch("record-empty");
     let (mut input, _callback) = Input::new("Микрофон", RATE, 1);
