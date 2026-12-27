@@ -28,12 +28,10 @@ use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::editor::{Editor, InputChannels, InputChoice, InputState};
-use mixpilot_editor::media::Wave;
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::theme;
-use mixpilot_editor::unpack::Unpacker;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{clock, InputError, SampleFormat, WavWriter};
 use mixpilot_editor_core::{
@@ -149,19 +147,20 @@ fn the_empty_window() {
 
 /// Распаковка, которая дошла до 42 % и стоит: на снимке виден её ход.
 #[cfg(unix)]
-fn stuck_unpacker(dir: &Path) -> Unpacker {
+fn stuck_unpacker(dir: &Path) -> mixpilot_editor::unpack::Unpacker {
     use std::os::unix::fs::PermissionsExt;
     let program = dir.join("распаковка.sh");
     let script = "#!/bin/sh\necho '{\"t\":\"read\",\"share\":0.42}'\nexec sleep 100\n";
     std::fs::write(&program, script).unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Unpacker::new(program, Some(dir.join("копии")))
+    mixpilot_editor::unpack::Unpacker::new(program, Some(dir.join("копии")))
 }
 
 #[test]
 #[cfg(unix)]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn a_recording_that_is_being_unpacked() {
+    use mixpilot_editor::media::Wave;
     let dir = scratch("render-unpack");
     let songs = ["голос ведущего.mp3", "Музыка.m4a", "Хор.flac"].map(|name| dir.join(name));
     for song in &songs {
