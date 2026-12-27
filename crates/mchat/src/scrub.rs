@@ -154,11 +154,23 @@ impl Scrubber {
 
     /// Текст без личного, не длиннее `max` знаков.
     pub fn clean(&self, value: &str, max: usize) -> String {
+        self.scrub(value, max, true)
+    }
+
+    /// Слова самого человека, которые он разрешил записать: названия и имена в них остаются. Пути,
+    /// почта, ключи и имена учётных записей прячутся и здесь.
+    pub fn words(&self, value: &str, max: usize) -> String {
+        self.scrub(value, max, false)
+    }
+
+    fn scrub(&self, value: &str, max: usize, hide_quoted: bool) -> String {
         let value = text::cut(value, max * 4 + 4000);
         let value = value.replace("file:///", "").replace("file://", "");
         let chars: Vec<char> = value.chars().collect();
-        let out = self.paths(&chars);
-        let out = quoted(&out);
+        let mut out = self.paths(&chars);
+        if hide_quoted {
+            out = quoted(&out);
+        }
         let out = self.names(&out);
         let out = emails(&out);
         let out = keys(&out);
@@ -532,6 +544,21 @@ mod tests {
             assert_eq!(clean(text), expected, "{text}");
         }
         assert_eq!(scrubber.clean("абвгдежз", 5), "абвг…");
+    }
+
+    #[test]
+    fn own_words_keep_titles_and_lose_what_is_secret() {
+        let scrubber = scrubber();
+        let words = |text: &str| scrubber.words(text, 500);
+        assert_eq!(
+            words("Номер 5 называется «Первый снег», поёт Мария"),
+            "Номер 5 называется «Первый снег», поёт Мария"
+        );
+        assert_eq!(
+            words(r"возьми D:\Записи\Мария.wav: ключ mxp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, почта a.b@mail.ru"),
+            r"возьми <путь>\*.wav: ключ <ключ>, почта <почта>"
+        );
+        assert_eq!(scrubber.words("абвгдежз", 5), "абвг…");
     }
 
     #[test]

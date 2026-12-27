@@ -194,7 +194,7 @@ impl Issues {
         parts
     }
 
-    /// Журнал за неделю одним файлом. Не влезает — остаются самые свежие события.
+    /// Журнал за неделю одним файлом, без слов человека. Не влезает — остаются самые свежие события.
     fn journal_bytes(&self) -> Vec<u8> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut left = JOURNAL_MAX;
@@ -202,7 +202,7 @@ impl Issues {
             if left == 0 {
                 break;
             }
-            let mut data = tail(file, left);
+            let mut data = journal::without_words(&tail(file, left));
             if data.last().is_some_and(|last| *last != b'\n') {
                 data.push(b'\n');
             }
@@ -442,7 +442,7 @@ mod tests {
         );
         write(
             dir.join(format!("logs/events/editor-{}.jsonl", day(0))),
-            "{\"a\":2}\n",
+            "{\"data\":{\"a\":2,\"text\":\"Поёт Мария\"}}\n",
         );
         write(
             dir.join(format!("logs/events/editor-{}.jsonl", day(9))),
@@ -488,10 +488,10 @@ mod tests {
         assert_eq!(item.body["mode"], "editor");
         assert_eq!(item.body["context"]["files"], json!(["journal.jsonl"]));
         assert_eq!(item.files.len(), 1);
-        // события всех дней подряд, каждое своей строкой
+        // события всех дней подряд, каждое своей строкой и без слов человека
         assert_eq!(
             std::fs::read_to_string(&item.files[0].path).unwrap(),
-            "{\"a\":1}\n{\"a\":2}\n"
+            "{\"a\":1}\n{\"data\":{\"a\":2}}\n"
         );
         let folder = issues.save(&id, &dir.join("стол")).unwrap();
         let words = std::fs::read_to_string(folder.join("обращение.txt")).unwrap();

@@ -34,6 +34,8 @@ pub struct Profile {
     /// Сайт открыл человеку чат с ИИ, который нарезает записи. Помнится, чтобы чат был на месте и без
     /// интернета.
     pub chat: bool,
+    /// Сайт разрешил записывать в журнал, что человек пишет в этом чате.
+    pub words: bool,
 }
 
 /// Человек в списке на экране входа.
@@ -187,6 +189,7 @@ fn parse(text: &str) -> Result<Data, String> {
                 .map(String::from),
             folder,
             chat: item.get("chat") == Some(&Value::Bool(true)),
+            words: item.get("words") == Some(&Value::Bool(true)),
         });
     }
     let active = raw
@@ -242,6 +245,7 @@ impl Store {
                     "deviceId": profile.device_id,
                     "folder": profile.folder,
                     "chat": profile.chat,
+                    "words": profile.words,
                 })
             })
             .collect();
@@ -360,6 +364,7 @@ impl Store {
             user_id: user_id.clone(),
             username,
             chat: old.as_ref().is_some_and(|old| old.chat),
+            words: old.as_ref().is_some_and(|old| old.words),
             linked_at: old
                 .as_ref()
                 .map_or_else(|| now.clone(), |old| old.linked_at.clone()),
@@ -415,23 +420,30 @@ impl Store {
 
     /// Открыт ли выбранному человеку чат с ИИ.
     pub fn chat(&self) -> bool {
-        let active = self.data.active.as_deref();
-        active
-            .and_then(|id| self.find(id))
-            .is_some_and(|profile| profile.chat)
+        self.active().is_some_and(|profile| profile.chat)
     }
 
-    /// Сайт сказал, открыт ли человеку чат с ИИ. `true` — это новость.
-    pub fn set_chat(&mut self, user_id: &str, open: bool) -> bool {
+    /// Можно ли записать в журнал, что выбранный человек пишет в этом чате.
+    pub fn words(&self) -> bool {
+        self.active().is_some_and(|profile| profile.words)
+    }
+
+    fn active(&self) -> Option<&Profile> {
+        self.find(self.data.active.as_deref()?)
+    }
+
+    /// Сайт сказал, открыт ли человеку чат с ИИ и можно ли записывать, что он в нём пишет. `true` — это
+    /// новость.
+    pub fn set_chat(&mut self, user_id: &str, open: bool, words: bool) -> bool {
         let profile = self
             .data
             .profiles
             .iter_mut()
             .find(|profile| profile.user_id == user_id);
-        let Some(profile) = profile.filter(|profile| profile.chat != open) else {
+        let Some(profile) = profile.filter(|profile| (profile.chat, profile.words) != (open, words)) else {
             return false;
         };
-        profile.chat = open;
+        (profile.chat, profile.words) = (open, words);
         self.save_quietly();
         true
     }
@@ -627,24 +639,25 @@ mod tests {
         let anna = json!({ "id": "u-1", "displayName": "Анна" });
         store.link(&anna, None, &token('a')).unwrap();
         assert!(!store.chat());
-        assert!(store.set_chat("u-1", true));
-        assert!(!store.set_chat("u-1", true), "не новость");
-        assert!(!store.set_chat("u-9", true), "такого человека нет");
-        assert!(store.chat());
+        assert!(store.set_chat("u-1", true, false));
+        assert!(!store.set_chat("u-1", true, false), "не новость");
+        assert!(!store.set_chat("u-9", true, true), "такого человека нет");
+        assert!(store.chat() && !store.words());
+        assert!(store.set_chat("u-1", true, true) && store.words());
 
         let mut store = open(&dir);
         store.begin();
-        assert!(store.chat(), "новый запуск помнит");
+        assert!(store.chat() && store.words(), "новый запуск помнит");
         store.link(&anna, None, &token('a')).unwrap();
-        assert!(store.chat(), "новый вход того же человека тоже");
+        assert!(store.chat() && store.words(), "новый вход того же человека тоже");
         store
             .link(&json!({ "id": "u-2", "displayName": "Пётр" }), None, &token('b'))
             .unwrap();
-        assert!(!store.chat(), "у другого человека своё");
+        assert!(!store.chat() && !store.words(), "у другого человека своё");
         store.sign_out();
-        assert!(!store.chat());
+        assert!(!store.chat() && !store.words());
         assert!(store.select("u-1") && store.chat());
-        assert!(store.set_chat("u-1", false) && !store.chat());
+        assert!(store.set_chat("u-1", false, false) && !store.chat() && !store.words());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

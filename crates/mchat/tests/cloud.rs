@@ -248,12 +248,15 @@ fn what_is_ready_leaves_at_the_exit() {
 
 #[test]
 fn the_chat_is_open_to_those_whom_the_site_names() {
-    let with_chat = |open: Option<bool>| {
+    // открыт ли чат и можно ли записывать, что в нём пишут
+    let with_chat = |open: Option<bool>, words: Option<bool>| {
         move |asked: &Asked| match (asked.path.ends_with("/me"), asked.path.ends_with("/agent")) {
             (true, _) => {
                 let mut me: Value = serde_json::from_slice(&mchat(asked).body).unwrap();
-                if let Some(open) = open {
-                    me["agent"] = json!(open);
+                for (key, said) in [("agent", open), ("agentWords", words)] {
+                    if let Some(said) = said {
+                        me[key] = json!(said);
+                    }
                 }
                 Answer::json(200, me)
             }
@@ -267,19 +270,20 @@ fn the_chat_is_open_to_those_whom_the_site_names() {
             _ => mchat(asked),
         }
     };
-    let site = Site::new(with_chat(Some(true)));
+    let site = Site::new(with_chat(Some(true), Some(true)));
     let data = scratch("cloud-chat");
     let cloud = start(&data, &site.url);
     let talk = cloud.agent();
     let never = Arc::new(AtomicBool::new(false));
     // не вошли: запрос никуда не уходит
-    assert!(!cloud.chat_open());
+    assert!(!cloud.chat_open() && !cloud.words_kept());
     assert_eq!(
         talk(&json!({}), &never, &mut |_| ()),
         Err(agent::SAYS_SIGN_IN.into())
     );
     sign_in(&cloud);
     wait_for("чат открыт", || cloud.chat_open());
+    assert!(cloud.words_kept());
 
     // разговор идёт в потоке того, кто спросил, от имени человека
     let (mut heard, record) = (Vec::new(), json!({ "schema": "mixpilot.agent" }));
@@ -297,17 +301,26 @@ fn the_chat_is_open_to_those_whom_the_site_names() {
     // без интернета и со старым сайтом чат на месте, закрыли — его нет
     site.set_down(true);
     let cloud = start(&data, &site.url);
-    assert!(cloud.chat_open());
+    assert!(cloud.chat_open() && cloud.words_kept());
     drop(cloud);
     site.set_down(false);
-    for (said, open) in [(None, true), (Some(false), false)] {
-        site.answer(with_chat(said));
+    // разрешение записывать слова действует, пока сайт его повторяет
+    for (said, words, seen) in [
+        (None, None, (true, true)),
+        (Some(true), None, (true, false)),
+        (Some(false), Some(true), (false, false)),
+    ] {
+        site.answer(with_chat(said, words));
         let before = site.asked("me").len();
         let cloud = start(&data, &site.url);
         wait_for("сайт ответил о человеке", || {
             site.asked("me").len() > before && cloud.courses().is_some()
         });
-        assert_eq!(cloud.chat_open(), open, "{said:?}");
+        assert_eq!(
+            (cloud.chat_open(), cloud.words_kept()),
+            seen,
+            "{said:?} {words:?}"
+        );
         cloud.close("window_closed");
     }
     clean(data);

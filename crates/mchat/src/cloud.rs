@@ -499,6 +499,11 @@ impl Cloud {
         self.inner.chat()
     }
 
+    /// Можно ли записать в журнал, что выбранный человек пишет в этом чате: это решает сайт.
+    pub fn words_kept(&self) -> bool {
+        lock(&self.inner.store).words()
+    }
+
     /// Чем говорить с ИИ: разговор, флаг «Стоп» и кому отдавать события. Зовут из своего потока: ответ
     /// ждут в нём же, события приходят туда же. Ошибка — слова для человека.
     pub fn agent(&self) -> impl Fn(&Value, &Arc<AtomicBool>, &mut dyn FnMut(Value)) -> Result<(), String> {
@@ -625,6 +630,7 @@ impl Inner {
                 },
                 "memMb": system::memory_mb(),
                 "cpus": system::cores(),
+                "cpu": system::processor(),
                 "on": {
                     "mchat": self.api.site().is_some(),
                     "updates": self.updater.view().enabled,
@@ -733,8 +739,11 @@ impl Inner {
     /// Сайт рассказал о человеке.
     fn heard_of(self: Arc<Self>, user_id: String, data: &Value) {
         // старый сайт про чат не говорит: тогда всё остаётся как было
-        if let Some(open) = data.get("agent").and_then(Value::as_bool) {
-            lock(&self.store).set_chat(&user_id, open);
+        let says = |key: &str| data.get(key).and_then(Value::as_bool);
+        if let Some(open) = says("agent") {
+            // без прямого разрешения слова человека в журнал не идут
+            let words = open && says("agentWords").unwrap_or(false);
+            lock(&self.store).set_chat(&user_id, open, words);
         }
         let catalog = {
             let mut heard = lock(&self.heard);
