@@ -189,8 +189,9 @@ pub struct Timeline {
     ghost: Option<Ghost>,
     /// По линейке нажали: протяжка выделяет время.
     span: Option<Span>,
-    /// В прошлом кадре было открыто меню: Escape закрывает его, а не снимает выделение времени.
-    popup_was_open: bool,
+    /// В прошлом кадре было открыто меню, набирали текст или что-то тянули: Escape заканчивает это, а
+    /// не снимает выделение.
+    escape_was_taken: bool,
     /// Точку огибающей взяли мышью.
     point_drag: Option<PointDrag>,
     /// Меню полосы огибающей: на какой дорожке его открыли и над какой точкой.
@@ -1319,8 +1320,7 @@ impl Timeline {
             && self.point_drag.is_none()
             && self.wheel_gain.is_none()
             && self.naming.is_none()
-            && !self.popup_was_open
-            && !ui.ctx().text_edit_focused()
+            && !self.escape_was_taken
             && ui.memory(|memory| memory.is_above_modal_layer(ui.layer_id()));
         self.follow(editor);
         self.hand_gesture(ui, editor, &places);
@@ -1410,7 +1410,11 @@ impl Timeline {
                 editor.info("Выделение времени снято");
             }
         }
-        self.popup_was_open = Popup::is_any_open(ui.ctx());
+        // поле, где набирают, и протяжку в другом окне Escape бросает ещё до кадра: спрашивать в самом
+        // кадре поздно
+        let ctx = ui.ctx();
+        self.escape_was_taken =
+            Popup::is_any_open(ctx) || ctx.text_edit_focused() || ctx.dragged_id().is_some();
     }
 
     /// Нажатие на линейку ставит курсор, протяжка выделяет время, с Shift — от курсора. За край

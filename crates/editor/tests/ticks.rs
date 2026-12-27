@@ -496,3 +496,33 @@ fn a_name_being_typed_keeps_the_keys_and_ctrl_does_not_open_it() {
     assert_eq!(harness.state().naming_track(), None);
     assert_eq!(ticked(&harness), [2]);
 }
+
+#[test]
+fn escape_in_a_number_being_typed_keeps_the_ticks_and_the_time() {
+    let (mut harness, _) = tracks_window("ticks-escape-field");
+    key(&mut harness, CTRL, Key::M);
+    harness.state_mut().editor.select_time(secs(0.2), secs(0.6));
+    tick(&mut harness, 1, NONE);
+    for field in [
+        "Громкость дорожки 1",
+        "Панорама дорожки 1",
+        "Громкость дорожки 2 в микшере",
+        "Громкость мастера",
+    ] {
+        let place = rect(&harness, field).center();
+        press(&mut harness, place, NONE);
+        stroke(&mut harness, NONE, Key::Num5, "5");
+        key(&mut harness, NONE, Key::Escape);
+        assert_eq!(ticked(&harness), [1], "{field}");
+    }
+    // поле закрыто: дальше Escape снимает галочки, а за ними выделение времени
+    key(&mut harness, NONE, Key::Escape);
+    assert!(ticked(&harness).is_empty());
+    assert!(harness.state().editor.time_selection().is_some());
+    let place = rect(&harness, "Громкость дорожки 1").center();
+    press(&mut harness, place, NONE);
+    key(&mut harness, NONE, Key::Escape);
+    assert!(harness.state().editor.time_selection().is_some());
+    key(&mut harness, NONE, Key::Escape);
+    assert!(harness.state().editor.time_selection().is_none());
+}
