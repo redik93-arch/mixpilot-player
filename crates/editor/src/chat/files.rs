@@ -481,6 +481,13 @@ fn encoder() -> io::Result<Encoder> {
     build().map_err(sour)
 }
 
+/// LAME спрашивает, есть ли у процессора AVX2, а компилятор C отвечает из таблицы `__cpu_model`: она лежит в его
+/// собственной библиотеке, которую Rust на Mac не подключает, и без таблицы половина программы для Intel не
+/// собирается. Пустая таблица значит «AVX2 нет». Файлы от этого не меняются: кода для AVX2 в нашей сборке LAME нет.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[export_name = "__cpu_model"]
+static CPU_MODEL: [u32; 4] = [0; 4];
+
 fn sour(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("кодирование mp3: {e}"))
 }
