@@ -407,7 +407,12 @@ fn a_project_with_an_mp3_opens_and_becomes_heard() {
     assert!(first.save_as(&path));
     drop(first);
     assert_eq!(names(&copies).len(), 1, "{:?}", names(&copies));
-    let made = fs::metadata(copies.join(&names(&copies)[0])).unwrap();
+    // метка на копии: сделай её Studio заново, метка бы пропала
+    let copy = copies.join(&names(&copies)[0]);
+    let mut marked = fs::read(&copy).unwrap();
+    let last = marked.len() - 4;
+    marked[last] ^= 1;
+    fs::write(&copy, &marked).unwrap();
 
     // копия ещё лежит: второй раз файл не распаковывают
     let mut second = studio(&copies);
@@ -430,9 +435,8 @@ fn a_project_with_an_mp3_opens_and_becomes_heard() {
     });
     assert_eq!(second.preparing(source), None);
     assert!(!second.session().is_dirty() && !second.importing());
-    let same = fs::metadata(copies.join(&names(&copies)[0])).unwrap();
     assert_eq!(names(&copies).len(), 1);
-    assert_eq!(same.created().ok(), made.created().ok());
+    assert!(fs::read(&copy).unwrap() == marked, "копия прежняя");
     drop(second);
 
     // копии убрали: запись распаковывается снова

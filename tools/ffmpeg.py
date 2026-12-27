@@ -68,7 +68,7 @@ LISTS = [
 # То, что нужно не на Linux: замены заголовков для Windows и Mac.
 ELSEWHERE = [
     "compat/atomics/win32/stdatomic.h", "compat/dispatch_semaphore/semaphore.h", "compat/stdbit/stdbit.h",
-    "compat/w32pthreads.h",
+    "compat/w32pthreads.h", "libavutil/wchar_filename.h",
 ]
 LICENSES = ["COPYING.LGPLv2.1", "LICENSE.md", "RELEASE"]
 
