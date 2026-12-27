@@ -1,6 +1,7 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
-//! в `record`.
+//! в `record`, поле, которое двигают зажатым колёсиком, — в `hand`.
 
+mod hand;
 mod record;
 
 pub(crate) use record::{arm_button, input_choices};
@@ -14,12 +15,13 @@ use crate::mixer;
 use crate::theme;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::containers::menu::SubMenuButton;
+use egui::scroll_area::ScrollSource;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, LayerId,
     Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
     Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    WidgetInfo,
+    Vec2, WidgetInfo,
 };
 use egui::{ColorImage, Galley, TextureHandle, TextureId, TextureOptions};
 use mixpilot_editor_audio::peaks::BASE;
@@ -137,6 +139,12 @@ pub struct Timeline {
     bytes: Vec<u8>,
     /// Тянут ползунок прокрутки: на каком расстоянии от его левого края его взяли.
     scroll_grab: Option<f32>,
+    /// Поле двигают зажатым колёсиком.
+    hand: Option<hand::Hand>,
+    /// Зажатое колёсико ещё и повернулось: этот поворот масштаба не меняет.
+    stray_wheel: bool,
+    /// Как пролистаны дорожки.
+    scrolled: hand::Scrolled,
     /// Тянут громкость дорожки: значение, которое запишется с концом жеста.
     gain_drag: Option<(TrackId, f32)>,
     /// Тянут громкость мастера: значение, которое запишется с концом жеста.
@@ -997,8 +1005,11 @@ fn grip_at(view: &TimeView, item: &Item, lane: Rect, pos: Pos2) -> Option<Grip> 
 
 /// Кнопку мыши нажали над этим местом экрана. Быстрый щелчок (касание сенсорной панели)
 /// приходит нажатием и отпусканием в одном кадре: кнопка в нём уже не нажата, но щелчок засчитан.
+/// Пока поле двигают зажатым колёсиком, левая кнопка не нажимает ничего.
 fn pressed_on(response: &Response, ui: &Ui) -> bool {
-    ui.input(|i| i.pointer.primary_pressed()) && (response.is_pointer_button_down_on() || response.clicked())
+    !hand::is_holding(ui)
+        && ui.input(|i| i.pointer.primary_pressed())
+        && (response.is_pointer_button_down_on() || response.clicked())
 }
 
 /// Над чем откроется меню, если нажать правую кнопку в точке `pos`: над фейдом элемента (там,
@@ -1221,6 +1232,7 @@ impl Timeline {
         self.empty = None;
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
+        let places = places(full);
         let Places {
             corner,
             ruler,
@@ -1229,7 +1241,7 @@ impl Timeline {
             bar,
             bar_corner,
             zoom,
-        } = places(full);
+        } = places;
 
         editor.lane_width = ruler.width().max(1.0) as f64;
         // места ленты для подсказок урока
@@ -1291,6 +1303,7 @@ impl Timeline {
             && !self.popup_was_open
             && !ui.ctx().text_edit_focused();
         self.follow(editor);
+        self.hand_gesture(ui, editor, &places);
         let lanes = Rect::from_min_max(pos2(ruler.left(), body.top()), body.max);
         self.wheel(ui, editor, Rect::from_min_max(ruler.min, zoom.max), lanes);
         // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
@@ -1359,6 +1372,9 @@ impl Timeline {
 
         self.samples.retain(|id, _| project.source(*id).is_some());
         self.readout(ui, editor, full);
+        if self.hand.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        }
 
         if escape_is_free && editor.time_selection().is_some() && ui.input(|i| i.key_pressed(Key::Escape)) {
             editor.clear_time_selection();
@@ -1511,19 +1527,24 @@ impl Timeline {
         painter.galley(rect.min + vec2(7.0, 4.0), galley, theme::text());
     }
 
-    /// Во время звука лента перелистывается, когда звучащее место уходит за правый край.
+    /// Во время звука лента перелистывается, когда звучащее место уходит за правый край. Из-под
+    /// руки она не уезжает: пока поле держат, лента стоит.
     fn follow(&mut self, editor: &mut Editor) {
-        let Some(playhead) = editor.playhead() else {
-            self.playhead_was_visible = false;
-            return;
-        };
-        let width = editor.lane_width;
-        let x = editor.view.x_of(playhead);
-        if self.playhead_was_visible && x >= width {
-            editor.view.left = (playhead.as_secs_f64() - 0.05 * width / editor.view.px_per_sec).max(0.0);
+        if let Some(playhead) = editor.playhead() {
+            let width = editor.lane_width;
+            if self.hand.is_none() && self.playhead_was_visible && editor.view.x_of(playhead) >= width {
+                editor.view.left = (playhead.as_secs_f64() - 0.05 * width / editor.view.px_per_sec).max(0.0);
+            }
         }
-        let x = editor.view.x_of(playhead);
-        self.playhead_was_visible = (0.0..width).contains(&x);
+        self.note_playhead(editor);
+    }
+
+    /// Запомнить, видно ли звучащее место. После прокрутки рукой это нужно сразу: увели ленту от
+    /// него — она остаётся там, куда её увели, а не прыгает обратно вслед за звуком.
+    fn note_playhead(&mut self, editor: &Editor) {
+        self.playhead_was_visible = editor
+            .playhead()
+            .is_some_and(|playhead| (0.0..editor.lane_width).contains(&editor.view.x_of(playhead)));
     }
 
     /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка; с Alt над элементом
@@ -1551,6 +1572,13 @@ impl Timeline {
                 self.commit_wheel_gain(editor);
             }
         }
+        // колёсико, которое зажали, чтобы двигать поле, легко повернуть заодно, и сглаженный
+        // поворот приходит ещё несколько кадров после того, как его отпустили
+        let turning = scroll != Vec2::ZERO || zoom != 1.0;
+        self.stray_wheel = self.hand.is_some() || (self.stray_wheel && turning);
+        if self.stray_wheel {
+            return;
+        }
         // над лентой, а не над тем, что лежит поверх неё: меню или окно измерений
         let Some(pointer) = pointer.filter(|_| ui.rect_contains_pointer(area)) else {
             return;
@@ -1574,6 +1602,7 @@ impl Timeline {
         }
         if scroll.x != 0.0 {
             editor.view.scroll_px(-scroll.x as f64);
+            self.note_playhead(editor);
         }
     }
 
@@ -2215,11 +2244,18 @@ impl Timeline {
                 .layout(Layout::top_down(Align::Min)),
         );
         child.set_clip_rect(body.intersect(ui.clip_rect()));
-        ScrollArea::vertical()
+        // ползунок виден и без указателя над ним: ниже есть ещё дорожки, и это должно быть заметно
+        child.spacing_mut().scroll.dormant_handle_opacity = 0.45;
+        let headers = body.with_max_x(body.left() + HEADER_WIDTH);
+        let list = ScrollArea::vertical()
             .id_salt("tracks")
             .auto_shrink([false, false])
-            // колесо мыши на ленте занято масштабом: дорожки листаются полосой прокрутки
-            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+            .vertical_scroll_offset(self.scrolled.by)
+            // на ленте колесо мыши занято масштабом, а над панелями дорожек листает дорожки
+            .scroll_source(ScrollSource {
+                mouse_wheel: !self.stray_wheel && ui.rect_contains_pointer(headers),
+                ..ScrollSource::SCROLL_BAR
+            })
             .show(&mut child, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
                 self.rows.clear();
@@ -2286,6 +2322,10 @@ impl Timeline {
                     }
                 }
             });
+        self.scrolled = hand::Scrolled {
+            by: list.state.unclamped_offset().y,
+            most: (list.content_size.y - list.inner_rect.height()).max(0.0),
+        };
     }
 
     /// Пустое место под панелями дорожек: кнопка новой дорожки. Двойной щелчок по этому месту
@@ -4639,7 +4679,9 @@ impl Timeline {
     }
 
     fn scrollbar(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
-        let response = ui.interact(rect, ui.scope_id().with("hscroll"), Sense::click_and_drag());
+        let response = ui
+            .interact(rect, ui.scope_id().with("hscroll"), Sense::click_and_drag())
+            .on_hover_text_at_pointer("Ещё ленту двигают зажатым колёсиком мыши или колесом с Shift");
         response.widget_info(|| WidgetInfo::labeled(Role::ScrollBar, true, "Прокрутка ленты"));
         let width = rect.width().max(1.0) as f64;
         let view = editor.view;
@@ -4666,6 +4708,7 @@ impl Timeline {
             if let Some(grab) = self.scroll_grab {
                 let wanted = (x - grab as f64).clamp(0.0, (width - thumb_width).max(0.0));
                 editor.view.left = (wanted / width * total).max(0.0);
+                self.note_playhead(editor);
             }
         }
         if !response.is_pointer_button_down_on() {
