@@ -223,7 +223,8 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
         editor.take_happened(),
         [Happened::Recorded {
             seconds: 1.0,
-            tracks: 1
+            tracks: 1,
+            shift: 0.0,
         }]
     );
 
@@ -553,6 +554,7 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     let done = Happened::Recorded {
         seconds: 0.3,
         tracks: 1,
+        shift: 0.0,
     };
     let broken = Happened::RecordFailed("Вход отключился".into());
     assert_eq!(editor.take_happened(), [done, broken]);

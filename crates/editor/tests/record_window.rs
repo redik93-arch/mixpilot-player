@@ -385,7 +385,7 @@ fn the_chosen_input_is_remembered_for_the_next_start() {
     };
     harness.state_mut().editor.choose_input(Some(card.clone()));
     harness.run_steps(2);
-    assert_eq!(prefs::load_input(&file), Some(card.clone()));
+    assert_eq!(prefs::load_input(&file).choice, Some(card.clone()));
 
     let (mut again, _card, mic, _) = studio("record-window-prefs-again");
     again.state_mut().remember_input(Some(file.clone()));
@@ -397,7 +397,7 @@ fn the_chosen_input_is_remembered_for_the_next_start() {
     // снова тот, что выбран в системе: это тоже запоминается
     again.state_mut().editor.choose_input(None);
     again.run_steps(2);
-    assert_eq!(prefs::load_input(&file), None);
+    assert_eq!(prefs::load_input(&file).choice, None);
 }
 
 #[test]

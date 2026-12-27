@@ -25,7 +25,8 @@
 //!
 //! Под запись со входа звук пускает [`Player::play_through`]: он не останавливается в конце
 //! проекта, а обработчик карты отмечает, в какой момент стал слышен первый кадр ([`Player::heard`]).
-//! От этого момента отсчитывается место записи на ленте.
+//! От этого момента отсчитывается место записи на ленте. Если на первых блоках карте не хватило
+//! звука, музыка дальше идёт позже на весь пропуск, и момент это учитывает: играют под неё такую.
 
 use crate::clock;
 use crate::mix::{crossfade, Levels, Mixer, SourceBank};
@@ -40,6 +41,11 @@ use std::time::{Duration, Instant};
 const BLOCK: usize = 1024;
 /// За сколько кадров старый звук сводится к нулю при сбросе очереди.
 const RAMP_FRAMES: usize = 256;
+/// Пока звучат первые столько кадров эпохи, уточняется, когда слышно её начало: 200 мс, то есть всё,
+/// что карта забирает из очереди сразу, и ещё немного.
+fn opening_frames(rate: u32) -> u64 {
+    u64::from(rate / 5)
+}
 
 /// Сколько кадров лежит в очереди наготове: 150 мс звука.
 fn ring_frames(rate: u32) -> usize {
@@ -273,6 +279,7 @@ impl Player {
             .spawn(move || run(worker_shared, producer, jump_producer, meter_producer, rate))
             .expect("поток сведения запускается");
         let callback = AudioCallback {
+            rate,
             consumer,
             jumps,
             meters,
@@ -734,6 +741,7 @@ fn run(
 
 /// Обработчик звуковой карты: забирает готовый звук из очереди.
 pub struct AudioCallback {
+    rate: u32,
     consumer: Consumer<f32>,
     /// Перескоки повтора: сколько кадров эпохи пройдёт до перескока и на какой кадр проекта.
     jumps: Consumer<(u64, i64)>,
@@ -839,15 +847,14 @@ impl AudioCallback {
             });
             self.moving = ready > 0;
         }
+        if ready > 0 && self.consumed <= opening_frames(self.rate) {
+            let start = heard_at.saturating_sub(clock::frames_nanos(self.consumed, self.rate));
+            self.shared.heard_at.store(start.max(1), SeqCst);
+            self.shared.heard_epoch.store(request, SeqCst);
+        }
         self.consumed += ready as u64;
         self.next = mark_frame + (self.consumed - mark) as i64;
-        if ready > 0 {
-            if !self.started {
-                self.shared.heard_at.store(heard_at, SeqCst);
-                self.shared.heard_epoch.store(request, SeqCst);
-            }
-            self.started = true;
-        }
+        self.started |= ready > 0;
         // блоки, которые карта получила целиком: их пики — то, что звучит сейчас. Экран, который
         // не успевает забирать, пропускает пики, а карта не ждёт
         while let Ok(block) = self.meters.peek() {

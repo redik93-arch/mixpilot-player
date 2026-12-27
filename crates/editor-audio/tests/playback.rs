@@ -4,7 +4,7 @@ mod common;
 
 use common::{bank, import, mix, noise, run, scratch, secs, write_wav};
 use mixpilot_editor_audio::playback::AudioCallback;
-use mixpilot_editor_audio::{Player, SampleFormat, SourceBank};
+use mixpilot_editor_audio::{clock, Player, SampleFormat, SourceBank};
 use mixpilot_editor_core::{Action, EffectKind, Project, Reverb, ReverbKind, Time};
 use std::path::Path;
 use std::sync::Arc;
@@ -923,6 +923,42 @@ fn a_start_for_a_recording_says_when_it_is_heard_and_goes_on_after_the_end() {
     player.play(Time::ZERO);
     pull(&player, &mut callback, CARD_BLOCK);
     assert_eq!(player.heard(&cue), None);
+}
+
+#[test]
+fn music_that_stumbles_at_the_start_is_heard_later() {
+    let dir = scratch("playback-stumble");
+    let project = short_project(&dir);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(Arc::new(project), bank);
+    let cue = player.play_through(Time::ZERO);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // очередь вмещает 150 мс, а карта просит сразу больше: остаток блока — тишина
+    let full = RATE as usize * 3 / 20 - 1024;
+    while callback.queued() <= full {
+        callback.fill(&mut [], 2);
+        assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut block = vec![0.0f32; 8000 * 2];
+    let got = callback.fill_heard_at(&mut block, 2, 5_000_000_000);
+    assert!(got > full && got < 8000, "{got}");
+    assert_eq!(player.heard(&cue), Some(5_000_000_000));
+    // дальше музыка идёт позже на всю эту тишину, и её начало для того, кто под неё играет, тоже
+    while callback.queued() < CARD_BLOCK {
+        assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let next = 5_000_000_000 + clock::frames_nanos(8000, RATE);
+    callback.fill_heard_at(&mut block[..CARD_BLOCK * 2], 2, next);
+    let late = clock::frames_nanos(8000 - got as u64, RATE);
+    let heard = player.heard(&cue).unwrap();
+    assert!(
+        heard.abs_diff(5_000_000_000 + late) <= 1,
+        "{heard}, позже на {late}"
+    );
+    assert_eq!(player.state().underruns, 1);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 mod record;
 
-pub(crate) use record::{arm_button, input_choices};
+pub(crate) use record::{arm_button, delay_item, input_choices, input_field};
 
 use crate::anchor;
 use crate::drag::{length_text, Grip, Held};

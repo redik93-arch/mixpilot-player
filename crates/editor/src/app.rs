@@ -5,17 +5,16 @@ use crate::autosave::Leftover;
 use crate::chat::pane::{self as chat_pane, ChatPane, Pressed};
 use crate::chat::{Act, Chat};
 use crate::commands::Command;
+use crate::delay::DelayWindow;
 use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
-use crate::editor::{
-    db_text, rate_text, Editor, ExportStage, Exported, InputChoice, NoticeKind, Saved, CROSSFADE_MS,
-};
+use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::mixer::{Mixer, MIXER_HEIGHT};
 use crate::outer::{Leave, Outer, Wish};
 use crate::pane::{Pane, PaneAction};
-use crate::prefs::{self, Prefs};
+use crate::prefs::{self, InputPrefs, Prefs};
 use crate::theme;
 use crate::timeline::{self, Timeline};
 use egui::{
@@ -167,8 +166,10 @@ pub struct EditorApp {
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
     prefs_file: Option<PathBuf>,
-    /// Вход для записи, который запомнен, и куда он записывается.
-    input: Option<InputChoice>,
+    /// Окно «Задержка записи».
+    delay: DelayWindow,
+    /// Вход для записи и измеренные задержки, которые запомнены, и куда они записываются.
+    input: InputPrefs,
     input_file: Option<PathBuf>,
     /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
     look: theme::Look,
@@ -241,7 +242,8 @@ impl EditorApp {
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
-            input: None,
+            delay: DelayWindow::default(),
+            input: InputPrefs::default(),
             input_file: None,
             look,
             outer: None,
@@ -380,21 +382,28 @@ impl EditorApp {
         }
     }
 
-    /// Помнить вход для записи в файле `file`: взять его оттуда сейчас и записывать туда, когда
-    /// выберут другой.
+    /// Помнить вход для записи и измеренные задержки в файле `file`: взять их оттуда сейчас и
+    /// записывать туда, когда они переменятся.
     pub fn remember_input(&mut self, file: Option<PathBuf>) {
-        self.input = file.as_deref().and_then(prefs::load_input);
+        self.input = file.as_deref().map(prefs::load_input).unwrap_or_default();
         self.input_file = file;
-        self.editor.choose_input(self.input.clone());
+        self.editor.choose_input(self.input.choice.clone());
+        self.editor.set_delay_corrections(self.input.delays.clone());
     }
 
     fn keep_input(&mut self) {
-        if self.editor.input_choice() == self.input.as_ref() {
+        let known = &self.input;
+        if self.editor.input_choice() == known.choice.as_ref()
+            && self.editor.delay_corrections() == known.delays
+        {
             return;
         }
-        self.input = self.editor.input_choice().cloned();
+        self.input = InputPrefs {
+            choice: self.editor.input_choice().cloned(),
+            delays: self.editor.delay_corrections().to_vec(),
+        };
         if let Some(file) = &self.input_file {
-            if let Err(why) = prefs::save_input(file, self.input.as_ref()) {
+            if let Err(why) = prefs::save_input(file, &self.input) {
                 self.editor.notify(
                     NoticeKind::Warning,
                     format!("Вход для записи не запомнился: {why}"),
@@ -554,6 +563,7 @@ impl EditorApp {
             && self.recovery.is_none()
             && self.lesson_ask.is_none()
             && self.settings.is_none()
+            && !self.editor.delay_open()
             && !self.covered()
         {
             self.shortcuts(&ctx);
@@ -643,6 +653,7 @@ impl EditorApp {
         self.ask_recovery(&ctx);
         self.ask_lesson(&ctx);
         self.project_settings(&ctx);
+        self.delay.show(&ctx, &mut self.editor);
         self.keep_view(&ctx);
         self.keep_input();
 
@@ -1637,6 +1648,7 @@ impl EditorApp {
                 if inputs.response.clicked() || inputs.response.hovered() && inputs.inner.is_none() {
                     self.editor.refresh_inputs();
                 }
+                timeline::delay_item(ui, &mut self.editor);
             });
             anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
             if self.lesson.is_some() {

@@ -61,8 +61,14 @@ fn build(answers: Vec<PathBuf>, frame_secs: Option<f32>) -> (Window, Asked) {
 /// тест «играет» звук картой. `scale` — плотность точек экрана.
 pub fn window_with_card(scale: f32) -> (Window, Card) {
     let (player, callback) = Player::new(RATE);
+    let harness = window_playing(player, Vec2::new(1280.0, 760.0), scale);
+    (harness, Card { callback, peak: 0.0 })
+}
+
+/// Окно редактора размером `size` точек, звук которого играет `player`.
+pub fn window_playing(player: Player, size: Vec2, scale: f32) -> Window {
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(1280.0, 760.0))
+        .with_size(size)
         .with_pixels_per_point(scale)
         .with_theme(harness_theme())
         .build_eframe(|cc| {
@@ -71,7 +77,7 @@ pub fn window_with_card(scale: f32) -> (Window, Card) {
             app
         });
     harness.run_steps(2);
-    (harness, Card { callback, peak: 0.0 })
+    harness
 }
 
 /// Начало занятий в тестах: 28 ноября 2026 года, 12:05:00 по Гринвичу; на часах ученика 19:05.

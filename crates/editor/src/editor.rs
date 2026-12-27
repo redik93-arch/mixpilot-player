@@ -3,8 +3,10 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+mod delay;
 mod record;
 
+pub use delay::{Correction, DelayState, DelayTrouble, Route, DELAY_RANGE};
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
 use crate::autosave::{self, Autosave, Leftover};
@@ -114,12 +116,18 @@ pub enum Happened {
         rate: u32,
     },
     ExportFailed(String),
-    /// Запись со входа легла на дорожки: сколько в ней секунд и сколько дорожек.
+    /// Запись со входа легла на дорожки: сколько в ней секунд, сколько дорожек и на сколько
+    /// миллисекунд раньше её поставила измеренная задержка.
     Recorded {
         seconds: f64,
         tracks: usize,
+        shift: f64,
     },
     RecordFailed(String),
+    /// Задержку записи измерили: на сколько миллисекунд запись приходила позже.
+    DelayMeasured(f64),
+    /// Измерить её не вышло: причина одним словом.
+    DelayFailed(&'static str),
 }
 
 /// Больше стольких событий не держим: редактор сам по себе их никому не отдаёт.
@@ -299,6 +307,8 @@ pub struct Editor {
     autosave: Autosave,
     /// Запись со входа: какие дорожки к ней готовы, что со входом и что пишется сейчас.
     recorder: record::Recorder,
+    /// Окно «Задержка записи» и поправки, которые в нём измерили.
+    delay: delay::Tuning,
     /// Как часто пробовать открыть вход снова, пока он не работает, а дорожка его ждёт.
     pub input_retry: Duration,
 }
@@ -392,6 +402,7 @@ impl Editor {
             started: Instant::now(),
             autosave: Autosave::off(),
             recorder: record::Recorder::default(),
+            delay: delay::Tuning::default(),
             input_retry: Duration::from_secs(2),
         };
         editor.show_drawn_envelopes();
@@ -683,6 +694,7 @@ impl Editor {
         self.media.poll();
         self.watch_output();
         self.recorder_tick(Instant::now());
+        self.delay_tick();
         self.sync_loop();
         let state = self.player.state();
         if let Some(learning) = &mut self.learning {

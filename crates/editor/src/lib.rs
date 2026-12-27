@@ -20,6 +20,7 @@ pub mod autosave;
 pub mod chat;
 pub mod collect;
 pub mod commands;
+pub mod delay;
 pub mod dialogs;
 pub mod drag;
 pub mod editor;
