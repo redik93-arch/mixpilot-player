@@ -111,8 +111,8 @@ impl Editor {
         let packed = self.unpack(&import.paths);
         match packed.as_slice() {
             [] => return self.place(import),
-            [one] => self.info(format!("Распаковывается {}", file_name(Path::new(one)))),
-            many => self.info(format!("Распаковывается записей: {}", many.len())),
+            [one] => self.info(format!("Распаковываю {}", file_name(Path::new(one)))),
+            many => self.info(format!("Распаковываю записи: {}", many.len())),
         }
         self.importer.waiting.push_back(import);
         0

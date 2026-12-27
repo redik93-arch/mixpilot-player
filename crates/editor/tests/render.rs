@@ -28,10 +28,12 @@ use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
 use mixpilot_editor::editor::{Editor, InputChannels, InputChoice, InputState};
+use mixpilot_editor::media::Wave;
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
 use mixpilot_editor::theme;
+use mixpilot_editor::unpack::Unpacker;
 use mixpilot_editor::view::TimeView;
 use mixpilot_editor_audio::{clock, InputError, SampleFormat, WavWriter};
 use mixpilot_editor_core::{
@@ -143,6 +145,76 @@ fn the_empty_window() {
     assert_eq!(image.size, [1280, 760]);
     // записи нет: нет ни элементов, ни волны
     assert!(looks_right(&image).is_err());
+}
+
+/// Распаковка, которая дошла до 42 % и стоит: на снимке виден её ход.
+#[cfg(unix)]
+fn stuck_unpacker(dir: &Path) -> Unpacker {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join("распаковка.sh");
+    let script = "#!/bin/sh\necho '{\"t\":\"read\",\"share\":0.42}'\nexec sleep 100\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Unpacker::new(program, Some(dir.join("копии")))
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_recording_that_is_being_unpacked() {
+    let dir = scratch("render-unpack");
+    let songs = ["голос ведущего.mp3", "Музыка.m4a", "Хор.flac"].map(|name| dir.join(name));
+    for song in &songs {
+        std::fs::write(song, song.to_string_lossy().as_bytes()).unwrap();
+    }
+    let music = dir.join("музыка.wav");
+    tone(&music, 44_100, 2, 9.0);
+    // проект со сжатой записью, которую ещё надо распаковать
+    let mut session = Session::new(mixpilot_editor_core::Project::new(RATE));
+    for (path, rate, channels) in [(&songs[0], 44_100, 1), (&music, 44_100, 2)] {
+        let import = Action::ImportFile {
+            path: path.to_string_lossy().into_owned(),
+            sample_rate: rate,
+            channels,
+            frames: u64::from(rate) * 9,
+            track: None,
+            pos: Time::ZERO,
+        };
+        session.apply(import).unwrap();
+    }
+    let project = dir.join(format!("Служение.{}", file::EXTENSION));
+    file::save(&project, session.project()).unwrap();
+
+    for (size, scale, name) in [
+        (Vec2::new(1280.0, 760.0), 1.0, "02-распаковка.png"),
+        (Vec2::new(1280.0, 649.0), 1.5, "02-распаковка-ноутбук.png"),
+        (Vec2::new(853.0, 533.0), 1.0, "02-распаковка-маленькое-окно.png"),
+    ] {
+        let mut harness = window_sized(size, scale);
+        let editor = &mut harness.state_mut().editor;
+        editor.set_unpacker(stuck_unpacker(&dir));
+        assert!(editor.open_project(&project));
+        editor.import_files(&songs[1..]);
+        for _ in 0..200 {
+            harness.run_steps(1);
+            let editor = &harness.state().editor;
+            let [voice, music] = [0, 1].map(|n| editor.project().sources[n].id);
+            let unpacking = editor.preparing(voice).is_some_and(|share| share > 0.4);
+            if unpacking && matches!(editor.wave_of(music), Some(Wave::Ready(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        harness.run_steps(2);
+        let image = shoot(&mut harness, name);
+        looks_right(&image).unwrap();
+        assert!(
+            harness.query_by_label_contains("Распаковка: ").is_some(),
+            "{name}"
+        );
+        click(&mut harness, "Отмена");
+        assert!(!harness.state().editor.importing());
+    }
 }
 
 #[test]

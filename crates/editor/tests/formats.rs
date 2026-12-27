@@ -95,7 +95,7 @@ fn an_mp3_lands_where_it_was_asked_when_it_is_unpacked() {
     assert!(editor.unpack_progress().is_some());
     assert_eq!(
         notice(&editor),
-        (NoticeKind::Info, "Распаковывается Песня.mp3".into())
+        (NoticeKind::Info, "Распаковываю Песня.mp3".into())
     );
     // пока запись распаковывается, работа идёт дальше
     editor.set_cursor(secs(7.0));
