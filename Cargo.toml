@@ -17,6 +17,7 @@ members = [
     "crates/mchat",
     "crates/assistant",
     "crates/listen",
+    "crates/ffmpeg",
 ]
 
 [workspace.package]
