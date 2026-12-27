@@ -1,11 +1,15 @@
 //! Окно «Задержка записи»: измерить, на сколько записанное отстаёт от музыки, и больше об этом не
-//! думать. Само измерение — в `editor/delay.rs`.
+//! думать. Пока её не измеряли, программа перед записью об этом напоминает. Само измерение — в
+//! `editor/delay.rs`.
 
-use crate::editor::{rate_text, DelayState, Editor, InputState, DELAY_RANGE};
+use crate::editor::{rate_text, DelayState, Editor, InputState, Reminder, DELAY_RANGE};
 use crate::meters::{self, Channel};
 use crate::theme;
 use crate::timeline::{input_field, parse_db};
-use egui::{vec2, Align, Color32, DragValue, Label, Layout, ProgressBar, RichText, Sense, Ui, WidgetInfo};
+use egui::{
+    vec2, Align, Button, Color32, DragValue, Label, Layout, ProgressBar, RichText, Sense, TextStyle,
+    TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText,
+};
 
 /// Название окна и пункта меню, который его открывает.
 pub const TITLE: &str = "Задержка записи";
@@ -16,6 +20,12 @@ const AROUND: f32 = 130.0;
 const NAMES: f32 = 68.0;
 const NUMBERS: f32 = 14.0;
 const FIELD: f32 = 26.0;
+/// Ширина напоминания.
+const REMINDER: f32 = 400.0;
+/// Кнопки напоминания.
+const ANSWER: Vec2 = vec2(96.0, 28.0);
+/// Где потом найти измерение: об этом напоминание говорит, когда его просят больше не появляться.
+const LATER: &str = "Настроить её всегда можно в меню «Транспорт».";
 
 /// Что сделать, чтобы измерение вышло точным.
 const STEPS: [&str; 3] = [
@@ -80,9 +90,73 @@ pub(crate) struct DelayWindow {
     typed: Option<f64>,
 }
 
+/// Напоминание, что задержку ещё не измеряли. Его можно просто убрать: запись, которая ждала ответа,
+/// тогда начинается, а в следующий раз оно появится снова.
+fn remind(ctx: &egui::Context, editor: &mut Editor, when: Reminder) {
+    let mut measure = None;
+    let modal = egui::Modal::new(egui::Id::unique("delay-reminder")).show(ctx, |ui| {
+        ui.set_width(REMINDER);
+        ui.heading("Задержка записи не настроена");
+        ui.add_space(6.0);
+        let (text, then) = match when {
+            Reminder::Before => (
+                "Новая запись может лечь чуть позже музыки. Измерьте задержку один раз, это займёт меньше \
+                 минуты.",
+                Some("После «Позже» запись начнётся сразу."),
+            ),
+            Reminder::After => (
+                "Эта запись могла лечь чуть позже музыки. Измерьте задержку один раз, это займёт меньше \
+                 минуты, и следующие лягут точно.",
+                None,
+            ),
+        };
+        ui.add(Label::new(text).wrap());
+        if let Some(then) = then {
+            ui.add_space(4.0);
+            note(ui, then, theme::text_dim());
+        }
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(theme::primary_button("Измерить").min_size(ANSWER))
+                .clicked()
+            {
+                measure = Some(true);
+            }
+            if ui.add(Button::new("Позже").min_size(ANSWER)).clicked() {
+                measure = Some(false);
+            }
+        });
+        ui.add_space(10.0);
+        let mut quiet = !editor.reminds_of_delay();
+        if theme::checkbox(ui, &mut quiet, "Больше не напоминать").changed() {
+            editor.remind_of_delay(!quiet);
+        }
+        // место под эту строку есть и без галочки: от щелчка по ней ничего не сдвигается
+        let later = WidgetText::from(RichText::new(LATER).color(theme::text_dim()));
+        let later = later.into_galley(ui, Some(TextWrapMode::Wrap), REMINDER, TextStyle::Body);
+        if quiet {
+            ui.label(later);
+        } else {
+            ui.allocate_space(later.size());
+        }
+    });
+    if modal.should_close() {
+        measure = measure.or(Some(false));
+    }
+    match measure {
+        Some(true) => editor.delay_now(),
+        Some(false) => editor.delay_later(),
+        None => {}
+    }
+}
+
 impl DelayWindow {
-    /// Нарисовать окно, если его открыли.
+    /// Нарисовать окно, если его открыли, или напоминание о нём.
     pub fn show(&mut self, ctx: &egui::Context, editor: &mut Editor) {
+        if let Some(when) = editor.delay_reminder() {
+            remind(ctx, editor, when);
+        }
         if !editor.delay_open() {
             self.typed = None;
             return;
@@ -163,7 +237,7 @@ impl DelayWindow {
                     editor.set_delay_correction(Some(ms));
                 }
             }
-            let clear = ui.add_enabled(free && known.is_some(), egui::Button::new("Убрать"));
+            let clear = ui.add_enabled(free && known.is_some(), Button::new("Убрать"));
             if clear.clicked() {
                 self.typed = None;
                 editor.set_delay_correction(None);
@@ -180,6 +254,17 @@ impl DelayWindow {
              настройках карты, измерьте ещё раз: вместе с ним меняется и задержка.",
             theme::text_dim(),
         );
+        ui.add_space(4.0);
+        let mut remind = editor.reminds_of_delay();
+        if theme::checkbox(
+            ui,
+            &mut remind,
+            "Напоминать перед записью, пока задержка не измерена",
+        )
+        .changed()
+        {
+            editor.remind_of_delay(remind);
+        }
     }
 }
 

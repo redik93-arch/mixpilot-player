@@ -22,6 +22,7 @@ pub use effect::{
 pub use model::{
     envelope_db, ChainOf, Channels, EffectId, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId,
     Master, Project, Source, SourceId, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
+    TRACK_DELAY_MAX,
 };
 pub use session::{JournalEntry, JournalEvent, Session};
 pub use time::{format_clock, parse_clock, Time, TICKS_PER_SECOND};

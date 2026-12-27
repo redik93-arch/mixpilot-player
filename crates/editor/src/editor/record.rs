@@ -8,8 +8,9 @@
 //! Открывается вход не сразу: драйвер может думать секунду, а macOS сначала спрашивает человека.
 //! Поэтому входы открывает отдельный поток, а редактор забирает его ответы в `tick`.
 
-use super::{capitalize, db_text, same_file, Editor, Happened, CROSSFADE_MS};
+use super::{capitalize, db_text, same_file, Editor, Happened, Reminder, CROSSFADE_MS};
 use crate::meters::Channel;
+use crate::track_delay::delay_text;
 use mixpilot_editor_audio::clock::{self, nanos_frames};
 use mixpilot_editor_audio::{
     Access, Cue, Input, InputDevice, InputError, Inputs, Peaks, Player, Recorded, Recording, Take,
@@ -212,6 +213,8 @@ struct Running {
     underruns: u64,
     /// Пока шла запись, сменилась звуковая карта.
     moved: bool,
+    /// Запись включили под музыку, которая уже играла.
+    joined: bool,
 }
 
 /// Где на ленте лежит звук записи.
@@ -448,13 +451,14 @@ fn onto(names: &[String]) -> String {
     format!("{word} {}", quoted.join(", "))
 }
 
-/// Можно ли выполнять такое действие, пока идёт запись. Громкость, эффекты и маркеры записи не
-/// мешают, а монтаж ждёт: место, куда ляжет запись, под ней меняться не должно.
+/// Можно ли выполнять такое действие, пока идёт запись. Громкость, задержка дорожек, эффекты и
+/// маркеры записи не мешают, а монтаж ждёт: место, куда ляжет запись, под ней меняться не должно.
 fn goes_with_recording(action: &Action) -> bool {
     matches!(
         action,
         Action::SetTrackGain { .. }
             | Action::SetTrackPan { .. }
+            | Action::SetTrackDelay { .. }
             | Action::SetTrackMute { .. }
             | Action::SetTrackSolo { .. }
             | Action::SetMasterGain { .. }
@@ -563,7 +567,7 @@ impl Editor {
     /// Открыть вход для окна «Задержка записи». Запись, которая его ждала, под окном сама не
     /// начинается.
     pub(super) fn open_input_for_delay(&mut self) {
-        self.recorder.wanted = false;
+        self.call_off();
         self.open_input();
         self.refresh_inputs();
     }
@@ -715,7 +719,7 @@ impl Editor {
     /// Система спрашивает человека о микрофоне. Пока он читает вопрос, запись сама начаться не
     /// должна: он нажмёт её ещё раз.
     fn wait_for_permission(&mut self) {
-        self.recorder.wanted = false;
+        self.call_off();
         self.info(
             "macOS спрашивает, можно ли MixPilot Studio слушать микрофон: разрешите и начните запись \
              ещё раз",
@@ -740,7 +744,7 @@ impl Editor {
     fn input_failed(&mut self, why: InputError, quiet: bool) {
         self.delay_lost_input();
         self.recorder.close();
-        self.recorder.wanted = false;
+        self.call_off();
         if self.input_awaited() {
             self.recorder.line = Line::Failed {
                 why: why.clone(),
@@ -839,9 +843,7 @@ impl Editor {
                 }
                 self.recorder.line = Line::Open(input);
                 self.fit_channels();
-                if std::mem::take(&mut self.recorder.wanted) {
-                    self.begin_take();
-                }
+                self.begin_or_remind();
             }
             Err(why) => self.input_failed(why, after.is_some()),
         }
@@ -896,7 +898,8 @@ impl Editor {
         self.recorder.running()
     }
 
-    /// Запись попросили, и она начнётся, как только откроется вход.
+    /// Запись попросили, и она начнётся, как только откроется вход и человек ответит на
+    /// напоминание о задержке, если оно на экране.
     pub fn record_waits(&self) -> bool {
         self.recorder.wanted
     }
@@ -930,7 +933,8 @@ impl Editor {
             self.stop_recording(false);
             return;
         }
-        if std::mem::take(&mut self.recorder.wanted) {
+        if self.recorder.wanted {
+            self.call_off();
             self.close_idle_input();
             self.info("Запись отменена");
             return;
@@ -943,9 +947,31 @@ impl Editor {
         self.end_preview();
         self.recorder.wanted = true;
         self.open_input();
-        if matches!(self.recorder.line, Line::Open(_)) && std::mem::take(&mut self.recorder.wanted) {
+        if matches!(self.recorder.line, Line::Open(_)) {
+            self.begin_or_remind();
+        }
+    }
+
+    /// Вход открыт: начать запись, если её ждут. Пока задержку не измеряли, программа сначала
+    /// напоминает о ней, и запись ждёт ответа. Под музыку, которая уже играет, запись включают на
+    /// ходу, в нужном месте: тут ждать нельзя, и напоминание придёт после неё.
+    fn begin_or_remind(&mut self) {
+        if self.recorder.wanted && (self.playing() || !self.remind(Reminder::Before)) {
+            self.begin_awaited();
+        }
+    }
+
+    /// Начать запись, которая ждала входа или ответа на напоминание.
+    pub(super) fn begin_awaited(&mut self) {
+        if std::mem::take(&mut self.recorder.wanted) {
             self.begin_take();
         }
+    }
+
+    /// Запись, которую ждали, не начнётся.
+    fn call_off(&mut self) {
+        self.recorder.wanted = false;
+        self.drop_reminder();
     }
 
     /// Куда пишутся файлы: в папку проекта, а у проекта без файла — в общую папку записей.
@@ -1026,6 +1052,7 @@ impl Editor {
         let late = self.record_lateness();
         // музыка, которая уже идёт, не прерывается
         let cue = self.player.play_on();
+        let joined = cue.is_some();
         // место, с которого пишут, на виду, даже если ленту прокрутили в сторону
         self.view.reveal(from, self.lane_width);
         self.recorder.running = Some(Running {
@@ -1037,6 +1064,7 @@ impl Editor {
             late,
             underruns: self.player.state().underruns,
             moved: false,
+            joined,
         });
         // дорожки, на которые идёт запись, молчат: их прежний звук она заменит. Повтор выключен
         self.play_shown();
@@ -1242,6 +1270,19 @@ impl Editor {
         if let Some(peak) = peak.filter(|peak| *peak > NO_PEAK) {
             text += &format!(", пик {} дБ", db_text(20.0 * peak.log10()));
         }
+        // запись лежит точно под музыкой, но звучать будет с задержкой своей дорожки: о ней легко
+        // забыть
+        let mut recorded = running
+            .tracks
+            .iter()
+            .filter_map(|(track, _)| self.project().track(*track));
+        if let Some(track) = recorded.find(|track| !track.delay.is_zero()) {
+            let delay = delay_text(track.delay.as_millis_f64());
+            text += &format!(
+                ". У дорожки «{}» своя задержка {delay}, и запись звучит с ней",
+                track.name
+            );
+        }
         // чем бы запись ни кончилась, то, что успели записать, уже на дорожке
         if let Some(why) = broken {
             self.tell(Happened::RecordFailed(why.clone()));
@@ -1272,11 +1313,12 @@ impl Editor {
         };
         match remark {
             Some(remark) => self.warn(format!("{text}. {remark}")),
-            None if music && self.delay_hint_due() => self.info(format!(
-                "{text}. Если запись отстаёт от музыки, измерьте задержку: меню «Транспорт», «Задержка \
-                 записи»"
-            )),
-            None => self.info(text),
+            None => {
+                self.info(text);
+                if running.joined && music {
+                    self.remind(Reminder::After);
+                }
+            }
         }
     }
 
@@ -1289,7 +1331,7 @@ impl Editor {
                 let _ = input.finish();
             }
         }
-        self.recorder.wanted = false;
+        self.call_off();
         self.recorder.hired = None;
         self.recorder.armed.clear();
         self.recorder.wiring.clear();
@@ -1421,6 +1463,7 @@ mod tests {
             late: 0,
             underruns: 0,
             moved: false,
+            joined: false,
         }
     }
 

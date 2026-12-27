@@ -8,7 +8,7 @@
 use crate::effect::{Band, Compressor, DeEsser, Effect, EffectKind, Gate, Limiter, NoiseProfile, Reverb};
 use crate::model::{
     ChainOf, Channels, EffectId, EnvPoint, Fade, FadeShape, Item, ItemId, Marker, MarkerId, Project, Source,
-    SourceId, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN,
+    SourceId, Track, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, MIN_ITEM_LEN, TRACK_DELAY_MAX,
 };
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -33,11 +33,11 @@ pub struct ItemGain {
 #[serde(rename_all = "camelCase")]
 pub struct NewTrack {
     /// Дорожка, которая остаётся: у неё меняются имя и элементы, а громкость, панорама, кнопки,
-    /// огибающая и эффекты прежние. Без неё дорожка новая.
+    /// задержка, огибающая и эффекты прежние. Без неё дорожка новая.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep: Option<TrackId>,
-    /// Новая дорожка звучит как эта: те же громкость, панорама, огибающая и эффекты. Так запись
-    /// после раскладки не меняет звук, даже если на её дорожке уже что-то настроено.
+    /// Новая дорожка звучит как эта: те же громкость, панорама, задержка, огибающая и эффекты. Так
+    /// запись после раскладки не меняет звук, даже если на её дорожке уже что-то настроено.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub like: Option<TrackId>,
     pub name: String,
@@ -101,6 +101,12 @@ pub enum Action {
     SetTrackPan {
         track: TrackId,
         pan: f32,
+    },
+    /// Задержка дорожки: на сколько весь её звук звучит позже своего места на ленте, со знаком
+    /// минус — раньше. Элементы остаются там, где стоят.
+    SetTrackDelay {
+        track: TrackId,
+        delay: Time,
     },
     SetTrackMute {
         track: TrackId,
@@ -351,6 +357,7 @@ impl Action {
             Action::RenameTrack { .. } => "rename-track",
             Action::SetTrackGain { .. } => "track-gain",
             Action::SetTrackPan { .. } => "track-pan",
+            Action::SetTrackDelay { .. } => "track-delay",
             Action::SetTrackMute { .. } => "track-mute",
             Action::SetTrackSolo { .. } => "track-solo",
             Action::SetMasterGain { .. } => "master-gain",
@@ -408,6 +415,7 @@ impl Action {
             Action::RenameTrack { .. } => "Переименовать дорожку",
             Action::SetTrackGain { .. } => "Громкость дорожки",
             Action::SetTrackPan { .. } => "Панорама дорожки",
+            Action::SetTrackDelay { .. } => "Задержка дорожки",
             Action::SetTrackMute { mute: true, .. } => "Заглушить дорожку",
             Action::SetTrackMute { mute: false, .. } => "Включить дорожку",
             Action::SetTrackSolo { solo: true, .. } => "Соло дорожки",
@@ -680,6 +688,7 @@ impl Project {
                             pan: 0.0,
                             mute: false,
                             solo: false,
+                            delay: Time::ZERO,
                             volume_envelope: Vec::new(),
                             fx: Vec::new(),
                             items: Vec::new(),
@@ -726,6 +735,7 @@ impl Project {
                         pan: 0.0,
                         mute: false,
                         solo: false,
+                        delay: Time::ZERO,
                         volume_envelope: Vec::new(),
                         fx: Vec::new(),
                         items: Vec::new(),
@@ -750,6 +760,10 @@ impl Project {
                     return Err(invalid("панорама должна быть числом"));
                 }
                 self.track_mut(*track)?.pan = pan.clamp(-1.0, 1.0);
+            }
+
+            Action::SetTrackDelay { track, delay } => {
+                self.track_mut(*track)?.delay = (*delay).clamp(-TRACK_DELAY_MAX, TRACK_DELAY_MAX);
             }
 
             Action::SetTrackMute { track, mute } => self.track_mut(*track)?.mute = *mute,
@@ -1421,6 +1435,7 @@ impl Project {
                             pan: 0.0,
                             mute: wanted.mute,
                             solo: false,
+                            delay: Time::ZERO,
                             volume_envelope: Vec::new(),
                             fx: Vec::new(),
                             items: Vec::new(),

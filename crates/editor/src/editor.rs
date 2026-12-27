@@ -8,7 +8,7 @@ mod import;
 mod record;
 
 pub use crate::media::Prepared;
-pub use delay::{Correction, DelayState, DelayTrouble, Route, DELAY_RANGE};
+pub use delay::{Correction, DelayState, DelayTrouble, Reminder, Route, DELAY_RANGE};
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
 use crate::autosave::{self, Autosave, Leftover};

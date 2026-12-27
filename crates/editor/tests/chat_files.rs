@@ -142,6 +142,28 @@ fn every_number_becomes_a_file_with_tags() {
 }
 
 #[test]
+fn a_file_begins_where_the_delayed_number_sounds() {
+    let (mut editor, _card) = editor();
+    let mut talks = cut("chat-mp3-delay", &mut editor);
+    talks.act(&mut editor, Act::Files);
+    let folder = folder(talks.chat.entries());
+    let last = "04. Слово - О доброте.mp3";
+    let before = Mp3::read(&folder.join(last)).samples();
+    let track = editor.project().tracks[3].id;
+    for ms in [-250, 250] {
+        editor.apply(Action::SetTrackDelay {
+            track,
+            delay: Time::from_millis(ms),
+        });
+        talks.act(&mut editor, Act::Files);
+        let made = talks.shown().pop().unwrap();
+        assert!(made.starts_with("· Готово: 1 файл mp3"), "{made}");
+        // весь номер сдвинулся вместе со своими краями: длина файла прежняя
+        assert_eq!(Mp3::read(&folder.join(last)).samples(), before, "{ms} мс");
+    }
+}
+
+#[test]
 fn only_what_changed_is_made_again() {
     let (mut editor, _card) = editor();
     let mut talks = cut("chat-mp3-again", &mut editor);

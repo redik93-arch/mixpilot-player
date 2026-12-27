@@ -49,6 +49,8 @@ pub enum Command {
     Effects,
     /// Открыть или закрыть окно эффектов мастера.
     MasterEffects,
+    /// Сдвинуть звук выбранной дорожки раньше или позже: окошко с числом у её часов.
+    TrackDelay,
     PlayStop,
     StopReturn,
     /// Начать запись со входа или закончить её.
@@ -99,7 +101,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 42] = [
+    pub const ALL: [Command; 43] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -130,6 +132,7 @@ impl Command {
         Command::VolumeEnvelope,
         Command::MasterEffects,
         Command::Effects,
+        Command::TrackDelay,
         Command::Repeat,
         Command::StopReturn,
         Command::PlayStop,
@@ -176,6 +179,7 @@ impl Command {
             Command::VolumeEnvelope => "Огибающая громкости",
             Command::Effects => "Эффекты дорожки (FX)…",
             Command::MasterEffects => "Эффекты мастера (FX)…",
+            Command::TrackDelay => "Задержка дорожки…",
             Command::PlayStop => "Пуск / стоп",
             Command::StopReturn => "Стоп с возвратом",
             Command::Record => "Запись",
@@ -260,6 +264,7 @@ impl Command {
             Command::VolumeEnvelope => &ENVELOPE,
             Command::Effects => &EFFECTS,
             Command::MasterEffects => &MASTER_EFFECTS,
+            Command::TrackDelay => &[],
             Command::PlayStop => &PLAY,
             Command::StopReturn => &STOP_RETURN,
             Command::Record => &RECORD,

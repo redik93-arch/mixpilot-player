@@ -116,6 +116,16 @@ pub enum DelayState {
     Failed(DelayTrouble),
 }
 
+/// Напоминание, что задержку записи ещё не измеряли.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reminder {
+    /// Запись включили, и она начнётся, как только человек ответит.
+    Before,
+    /// Её включили под музыку, которая уже играла: тут ждать ответа нельзя, и напоминание пришло
+    /// после записи.
+    After,
+}
+
 /// Временная папка измерения. Исчезает вместе со звуком, который в ней лежит.
 struct Scratch(PathBuf);
 
@@ -196,8 +206,10 @@ pub(super) struct Tuning {
     open: bool,
     step: Step,
     corrections: Vec<Correction>,
-    /// О том, что задержку можно измерить, уже сказано.
-    hinted: bool,
+    /// Напоминание, на которое ещё не ответили.
+    reminder: Option<Reminder>,
+    /// Просили больше не напоминать.
+    silent: bool,
 }
 
 /// Начало сигнала стало слышно в момент `heard`: найти его в записи.
@@ -514,10 +526,47 @@ impl Editor {
         (self.delay_correction().unwrap_or(0.0) * 1e6).round() as i64
     }
 
-    /// Стоит ли сказать, что задержку можно измерить: на этом пути её ещё не измеряли, и о ней
-    /// сегодня не говорили.
-    pub(super) fn delay_hint_due(&mut self) -> bool {
-        let unknown = self.delay_route().is_some() && self.delay_correction().is_none();
-        unknown && !std::mem::replace(&mut self.delay.hinted, true)
+    // ---- напоминание ----
+
+    /// Напоминает ли программа о задержке, которую ещё не измеряли.
+    pub fn reminds_of_delay(&self) -> bool {
+        !self.delay.silent
+    }
+
+    /// Напоминать о ней или больше не напоминать.
+    pub fn remind_of_delay(&mut self, on: bool) {
+        self.delay.silent = !on;
+    }
+
+    /// Напоминание, на которое ждут ответа.
+    pub fn delay_reminder(&self) -> Option<Reminder> {
+        self.delay.reminder
+    }
+
+    /// Показать напоминание, если задержку на этом пути ещё не измеряли. Возвращает, показано ли
+    /// оно.
+    pub(super) fn remind(&mut self, when: Reminder) -> bool {
+        let due = !self.delay.silent && self.delay_route().is_some() && self.delay_correction().is_none();
+        self.delay.reminder = due.then_some(when);
+        due
+    }
+
+    /// Напоминание больше не нужно, а запись, которая ждала ответа, не начнётся.
+    pub(super) fn drop_reminder(&mut self) {
+        self.delay.reminder = None;
+    }
+
+    /// Ответить на напоминание «Позже»: запись, которая его ждала, начинается.
+    pub fn delay_later(&mut self) {
+        if self.delay.reminder.take() == Some(Reminder::Before) {
+            self.begin_awaited();
+        }
+    }
+
+    /// Ответить «Измерить»: открыть окно «Задержка записи». Запись, которая ждала ответа, включают
+    /// заново, когда задержка измерена.
+    pub fn delay_now(&mut self) {
+        self.drop_reminder();
+        self.open_delay();
     }
 }

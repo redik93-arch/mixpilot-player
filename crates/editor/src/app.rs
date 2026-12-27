@@ -387,25 +387,28 @@ impl EditorApp {
         }
     }
 
-    /// Помнить вход для записи и измеренные задержки в файле `file`: взять их оттуда сейчас и
-    /// записывать туда, когда они переменятся.
+    /// Помнить вход для записи, измеренные задержки и то, напоминать ли о них, в файле `file`: взять
+    /// их оттуда сейчас и записывать туда, когда они переменятся.
     pub fn remember_input(&mut self, file: Option<PathBuf>) {
         self.input = file.as_deref().map(prefs::load_input).unwrap_or_default();
         self.input_file = file;
         self.editor.choose_input(self.input.choice.clone());
         self.editor.set_delay_corrections(self.input.delays.clone());
+        self.editor.remind_of_delay(self.input.remind);
     }
 
     fn keep_input(&mut self) {
         let known = &self.input;
         if self.editor.input_choice() == known.choice.as_ref()
             && self.editor.delay_corrections() == known.delays
+            && self.editor.reminds_of_delay() == known.remind
         {
             return;
         }
         self.input = InputPrefs {
             choice: self.editor.input_choice().cloned(),
             delays: self.editor.delay_corrections().to_vec(),
+            remind: self.editor.reminds_of_delay(),
         };
         if let Some(file) = &self.input_file {
             if let Err(why) = prefs::save_input(file, &self.input) {
@@ -569,6 +572,7 @@ impl EditorApp {
             && self.lesson_ask.is_none()
             && self.settings.is_none()
             && !self.editor.delay_open()
+            && self.editor.delay_reminder().is_none()
             && !self.covered()
         {
             self.shortcuts(&ctx);
@@ -599,10 +603,12 @@ impl EditorApp {
         // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
         // привычных звуковых редакторах
         if self.editor.mixer_open() {
+            // в низком окне микшер открывается ниже: дорожки над ним должны остаться видны
+            let height = MIXER_HEIGHT.min(ui.available_height() * 0.55);
             let mixer = egui::Panel::bottom("mixer")
                 .resizable(true)
-                .default_size(MIXER_HEIGHT)
-                .size_range(220.0..=640.0)
+                .default_size(height)
+                .size_range(240.0..=640.0)
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.mixer.show(ui, &mut self.editor));
             anchor::mark(&ctx, Anchor::Mixer, mixer.response.rect);
@@ -691,7 +697,9 @@ impl EditorApp {
             }
             Command::RenameItem => editor.selection().len() == 1,
             Command::Normalize => !editor.selection().is_empty(),
-            Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
+            Command::RenameTrack | Command::RemoveTrack | Command::TrackDelay => {
+                editor.selected_track().is_some()
+            }
             Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
             Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
             Command::StopReturn => editor.playing(),
@@ -814,6 +822,11 @@ impl EditorApp {
             Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
             Command::Effects => self.editor.toggle_chosen_effects(),
             Command::MasterEffects => self.editor.toggle_effects(ChainOf::Master),
+            Command::TrackDelay => {
+                if let Some(track) = self.editor.selected_track() {
+                    self.timeline.open_track_delay(&mut self.editor, track);
+                }
+            }
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Record => self.editor.toggle_record(),
@@ -1621,6 +1634,7 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::VolumeEnvelope);
                 self.menu_item(ui, Command::Effects);
+                self.menu_item(ui, Command::TrackDelay);
                 ui.separator();
                 self.menu_item(ui, Command::MasterEffects);
                 ui.separator();

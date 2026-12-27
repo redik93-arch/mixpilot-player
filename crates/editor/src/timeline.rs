@@ -16,6 +16,7 @@ use crate::media::{Spectrum, Wave};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::mixer;
 use crate::theme;
+use crate::track_delay::DelayField;
 use crate::view::{tick_label, ticks, TimeView};
 use egui::containers::menu::SubMenuButton;
 use egui::scroll_area::ScrollSource;
@@ -158,12 +159,18 @@ pub struct Timeline {
     slider: Option<SliderDrag>,
     /// Крутят ручку панорамы дорожки.
     knob: Option<KnobDrag>,
+    /// Задержка дорожки, которую меняют в окошке у часов.
+    delay: DelayField,
+    /// Окошко задержки этой дорожки просят открыть из меню.
+    delay_asked: Option<TrackId>,
     /// Меню, открытое правой кнопкой на ленте дорожки: над чем оно открыто.
     menu: Option<(TrackId, MenuOn)>,
     /// В меню элемента меняют его громкость: значение, которое запишется, когда число отпустят.
     item_gain: Option<(ItemId, f32)>,
     /// Меню элемента в этом кадре нарисовано.
     menu_shown: bool,
+    /// Окошко задержки дорожки в этом кадре нарисовано.
+    delay_shown: bool,
     /// Правую кнопку нажали в другом месте ленты этой дорожки, пока меню было открыто: в
     /// следующем кадре оно откроется там.
     menu_reopen: Option<TrackId>,
@@ -1264,6 +1271,7 @@ impl Timeline {
             .slider
             .is_some_and(|drag| drag.of.recorded(project).is_none());
         let knob_gone = self.knob.is_some_and(|drag| project.track(drag.track).is_none());
+        let delay_gone = self.delay.abandon_lost(project);
         if gain_gone {
             self.gain_drag = None;
         }
@@ -1276,7 +1284,7 @@ impl Timeline {
         if knob_gone {
             self.knob = None;
         }
-        if gain_gone || pan_gone || slider_gone || knob_gone {
+        if gain_gone || pan_gone || slider_gone || knob_gone || delay_gone {
             editor.end_preview();
         }
         if editor.spectrogram() {
@@ -1346,7 +1354,13 @@ impl Timeline {
         }
         self.ghost = ghost;
         self.menu_shown = false;
+        self.delay_shown = false;
         self.tracks(ui, editor, &project, body);
+        self.delay_asked = None;
+        if !self.delay_shown {
+            // окошко закрылось, пока в нём меняли число: его уже слышно, и оно записывается
+            self.delay.commit(editor);
+        }
         self.master(ui, editor, &project, master);
         if !self.menu_shown {
             // меню пропало, пока в нём меняли громкость: её уже слышно, и она записывается, чтобы
@@ -2149,6 +2163,14 @@ impl Timeline {
         self.start_naming(Named::Track(track), text);
     }
 
+    /// Открыть окошко, в котором ставят задержку дорожки: у часов в её панели. Дорожка при этом
+    /// становится выбранной, а если её не видно, список дорожек прокручивается к ней.
+    pub fn open_track_delay(&mut self, editor: &mut Editor, track: TrackId) {
+        editor.select_track(track);
+        editor.reveal_track = Some(track);
+        self.delay_asked = Some(track);
+    }
+
     /// Поле имени маркера на линейке, у его флажка.
     fn marker_name_field(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) {
         let Some(Named::Marker(marker)) = self.naming.as_ref().map(|naming| naming.what) else {
@@ -2377,6 +2399,10 @@ impl Timeline {
             editor.open_effects(track);
             ui.close();
         }
+        if ui.button("Задержка дорожки…").clicked() {
+            self.open_track_delay(editor, track);
+            ui.close();
+        }
         let ready = if editor.armed(track).is_some() {
             "Убрать дорожку из записи"
         } else {
@@ -2450,9 +2476,10 @@ impl Timeline {
         }
     }
 
-    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером и
-    /// красной кнопкой записи, имя в рамке и кнопки M, S, FX; ползунок громкости, громкость числом
-    /// и ручка панорамы; кнопка огибающей и панорама числом; справа индикатор уровня.
+    /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с номером,
+    /// красной кнопкой записи и часами задержки, имя в рамке и кнопки M, S, FX; ползунок громкости,
+    /// громкость числом и ручка панорамы; кнопка огибающей и панорама числом; справа индикатор
+    /// уровня.
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let selected = editor.selected_track() == Some(track.id);
         // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
@@ -2541,6 +2568,11 @@ impl Timeline {
         if marked {
             anchor::mark_in(ui, Anchor::Arm, arm.rect);
         }
+        let asked = self.delay_asked.take_if(|asked| *asked == track.id).is_some();
+        let open = self
+            .delay
+            .clock(ui, editor, track, (index + 1, selected), strip, asked);
+        self.delay_shown |= open;
 
         // имя и кнопки M, S, FX
         let mut first = child(ui, row(0.0), "header-name");

@@ -36,6 +36,7 @@ pub enum Icon {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    Delay,
 }
 
 /// Перо: переводит точки сетки 16 × 16 в точки экрана внутри `rect`.
@@ -284,6 +285,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             pen.line(&[(10.0, 2.0), (14.0, 2.0), (14.0, 6.0)]);
             pen.line(&[(14.0, 10.0), (14.0, 14.0), (10.0, 14.0)]);
             pen.line(&[(6.0, 14.0), (2.0, 14.0), (2.0, 10.0)]);
+        }
+        Icon::Delay => {
+            // часы
+            pen.circle(8.0, 8.0, 5.7);
+            pen.line(&[(8.0, 4.8), (8.0, 8.3), (10.6, 8.3)]);
         }
     }
 }

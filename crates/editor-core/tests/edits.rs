@@ -3,7 +3,7 @@
 use mixpilot_editor_core::{
     envelope_db, Action, ActionError, Channels, EffectType, EnvPoint, Fade, FadeShape, ItemGain, ItemId,
     NewItem, NewTrack, Project, SourceId, Time, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, GAIN_MAX_DB,
-    MIN_ITEM_LEN,
+    MIN_ITEM_LEN, TRACK_DELAY_MAX,
 };
 
 const RATE: u32 = 48_000;
@@ -895,6 +895,84 @@ fn track_settings_are_clamped() {
         gain_db: f32::NAN,
     };
     assert!(matches!(project.applied(&nan), Err(ActionError::Invalid(_))));
+}
+
+#[test]
+fn a_track_delay_moves_the_sound_and_leaves_the_items_where_they_are() {
+    let (mut project, track, item) = one_minute();
+    assert!(project.track(track).unwrap().delay.is_zero());
+    let late = Action::SetTrackDelay {
+        track,
+        delay: Time::from_millis(42),
+    };
+    assert_eq!((late.code(), late.label()), ("track-delay", "Задержка дорожки"));
+    assert_eq!(
+        apply(&mut project, late),
+        mixpilot_editor_core::Outcome::default()
+    );
+    let t = project.track(track).unwrap();
+    assert_eq!(t.delay, Time::from_millis(42));
+    assert_eq!(t.sounds_at(secs(1.0)), secs(1.042));
+    assert_eq!(
+        project.item(item).unwrap().pos,
+        Time::ZERO,
+        "элемент не сдвинулся"
+    );
+    // лента той же длины, а звук кончается позже: готовый файл не обрежет конец
+    assert_eq!(project.end(), secs(60.0));
+    assert_eq!(project.sound_end(), secs(60.042));
+    assert_eq!(project.validate(), Ok(()));
+
+    // раньше: дорожка замолкает до конца ленты, но лента и файл прежней длины
+    apply(
+        &mut project,
+        Action::SetTrackDelay {
+            track,
+            delay: Time::from_millis_f64(-42.05),
+        },
+    );
+    let t = project.track(track).unwrap();
+    assert_eq!(t.sounds_at(secs(1.0)), secs(0.957_95));
+    assert_eq!((project.end(), project.sound_end()), (secs(60.0), secs(60.0)));
+    assert_eq!(project.validate(), Ok(()));
+
+    // больше секунды не сдвинуть ни в одну сторону
+    for (asked, kept) in [
+        (secs(5.0), TRACK_DELAY_MAX),
+        (secs(-5.0), -TRACK_DELAY_MAX),
+        (Time::MAX, TRACK_DELAY_MAX),
+    ] {
+        apply(&mut project, Action::SetTrackDelay { track, delay: asked });
+        assert_eq!(project.track(track).unwrap().delay, kept);
+        assert_eq!(project.validate(), Ok(()));
+    }
+    // пустая дорожка с задержкой звука не добавляет
+    let mut empty = Project::new(RATE);
+    let bare = apply(
+        &mut empty,
+        Action::AddTrack {
+            name: String::new(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    apply(
+        &mut empty,
+        Action::SetTrackDelay {
+            track: bare,
+            delay: secs(1.0),
+        },
+    );
+    assert_eq!(empty.sound_end(), Time::ZERO);
+    let gone = Action::SetTrackDelay {
+        track: TrackId(77),
+        delay: Time::ZERO,
+    };
+    assert_eq!(
+        project.applied(&gone).unwrap_err(),
+        ActionError::NoTrack(TrackId(77))
+    );
 }
 
 #[test]
@@ -2021,6 +2099,13 @@ fn a_new_track_can_sound_like_the_one_it_replaces() {
             solo: true,
         },
     );
+    apply(
+        &mut project,
+        Action::SetTrackDelay {
+            track: long,
+            delay: Time::from_millis(-30),
+        },
+    );
     let effect = apply(
         &mut project,
         Action::AddEffect {
@@ -2054,6 +2139,10 @@ fn a_new_track_can_sound_like_the_one_it_replaces() {
         panic!("дорожек не две: {outcome:?}");
     };
     assert_eq!((song.gain_db, removed.gain_db), (4.0, 4.0));
+    assert_eq!(
+        (song.delay, removed.delay),
+        (Time::from_millis(-30), Time::from_millis(-30))
+    );
     assert_eq!(
         (song.mute, song.solo, removed.mute, removed.solo),
         (false, false, true, false)

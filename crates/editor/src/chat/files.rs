@@ -13,7 +13,7 @@ use id3::{Tag, TagLike, Version};
 use mixpilot_assistant::names;
 use mixpilot_assistant::plan::Plan;
 use mixpilot_editor_audio::{Mixer, SourceBank};
-use mixpilot_editor_core::{Project, TrackId};
+use mixpilot_editor_core::{Project, Time, TrackId};
 use mixpilot_mchat::files as disk;
 use mp3lame_encoder::{Bitrate, Builder, Encoder, FlushGap, InterleavedPcm, Quality};
 use serde::{Deserialize, Serialize};
@@ -185,12 +185,15 @@ impl Job {
                 continue;
             }
             let alone = alone(&project, spot.track);
+            // номер звучит раньше или позже, чем стоит на ленте, на задержку своей дорожки
+            let first = spot.from.to_frames_ceil(RATE) + track.delay.to_frames_round(RATE);
+            let last = alone.sound_end() + track.delay.min(Time::ZERO);
             pieces.push(Piece {
                 number: number.id,
                 place: at + 1,
                 track: spot.track,
-                first: spot.from.to_frames_ceil(RATE),
-                last: alone.sound_end().to_frames_ceil(RATE),
+                first: first.max(0),
+                last: last.to_frames_ceil(RATE),
                 ready,
                 title: title.clone(),
                 artist: artist.clone(),

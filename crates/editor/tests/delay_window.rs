@@ -7,10 +7,11 @@ use common::mic::Mic;
 use common::room::carry;
 use common::window::{add_recording, click, down, key, type_text, up, window_playing, Window, CTRL};
 use common::{cardless, plugged, scratch, Card, RATE};
+use egui::accesskit::Toggled;
 use egui::{pos2, Key, Modifiers, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::app::EditorApp;
-use mixpilot_editor::editor::InputState;
+use mixpilot_editor::editor::{InputState, Reminder};
 use mixpilot_editor::prefs;
 use mixpilot_editor_audio::{clock, InputError};
 use std::path::PathBuf;
@@ -195,14 +196,181 @@ fn trouble_is_said_in_the_window() {
     assert!(!enabled(&silent, "Измерить"));
 }
 
+const REMINDER: &str = "Задержка записи не настроена";
+const QUIET: &str = "Больше не напоминать";
+const LATER: &str = "Настроить её всегда можно в меню «Транспорт».";
+
+/// Музыка, дорожка, готовая к записи, и нажатый Ctrl+R: программа напоминает о задержке.
+fn reminded(harness: &mut Window, music: &str) {
+    add_recording(harness, music, 2.0);
+    let track = harness.state_mut().editor.add_track(true).unwrap();
+    harness.state_mut().editor.arm(track);
+    until(harness, "вход открывается", opened);
+    ask(harness);
+}
+
+/// Включить запись и увидеть напоминание вместо неё.
+fn ask(harness: &mut Window) {
+    key(harness, CTRL, Key::R);
+    let editor = &harness.state().editor;
+    assert_eq!(editor.delay_reminder(), Some(Reminder::Before));
+    assert!(!editor.recording());
+    assert!(harness.query_by_label(REMINDER).is_some());
+}
+
+#[test]
+fn the_reminder_is_put_off_or_leads_to_the_measurement() {
+    let (mut harness, _mic, _card, _) = studio("delay-window-reminder");
+    reminded(&mut harness, "delay-window-reminder-music");
+    assert!(shown(&harness, "Новая запись может лечь чуть позже музыки."));
+    assert!(shown(&harness, "После «Позже» запись начнётся сразу."));
+    assert!(
+        !shown(&harness, LATER),
+        "пока о напоминании не просили, это лишнее"
+    );
+    // под ним ничего не происходит
+    key(&mut harness, Modifiers::NONE, Key::Space);
+    key(&mut harness, CTRL, Key::R);
+    let editor = &harness.state().editor;
+    assert!(!editor.playing() && !editor.recording() && editor.record_waits());
+
+    click(&mut harness, "Позже");
+    assert!(harness.query_by_label(REMINDER).is_none());
+    assert!(
+        harness.state().editor.recording(),
+        "запись, которую включили, началась"
+    );
+    key(&mut harness, CTRL, Key::R);
+    assert!(!harness.state().editor.recording());
+
+    // Escape — то же, что «Позже»
+    ask(&mut harness);
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    assert!(harness.state().editor.recording());
+    key(&mut harness, CTRL, Key::R);
+
+    // и щелчок мимо
+    ask(&mut harness);
+    down(&mut harness, pos2(20.0, 740.0), Modifiers::NONE);
+    up(&mut harness, pos2(20.0, 740.0));
+    harness.run_steps(2);
+    assert!(harness.query_by_label(REMINDER).is_none());
+    assert!(harness.state().editor.recording());
+    key(&mut harness, CTRL, Key::R);
+
+    ask(&mut harness);
+    click(&mut harness, "Измерить");
+    assert!(harness.query_by_label(REMINDER).is_none());
+    let editor = &harness.state().editor;
+    assert!(editor.delay_open() && !editor.recording() && !editor.record_waits());
+    assert!(shown(&harness, "ещё не измеряли"));
+}
+
+#[test]
+fn the_reminder_is_asked_not_to_come_back() {
+    let (mut harness, _mic, _card, dir) = studio("delay-window-quiet");
+    let file = dir.join("input.json");
+    harness.state_mut().remember_input(Some(file.clone()));
+    reminded(&mut harness, "delay-window-quiet-music");
+    let before = harness.get_by_label(QUIET).rect();
+    assert_eq!(
+        harness.get_by_label(QUIET).accesskit_node().toggled(),
+        Some(Toggled::False)
+    );
+
+    // галочка: где задержку найти потом, видно сразу, и окошко от этого не двигается
+    click(&mut harness, QUIET);
+    assert_eq!(
+        harness.get_by_label(QUIET).accesskit_node().toggled(),
+        Some(Toggled::True)
+    );
+    assert!(shown(&harness, LATER));
+    assert_eq!(harness.get_by_label(QUIET).rect(), before);
+    assert!(harness.get_by_label(LATER).rect().top() >= before.bottom());
+    // передумали
+    click(&mut harness, QUIET);
+    assert!(!shown(&harness, LATER));
+    assert!(prefs::load_input(&file).remind);
+    click(&mut harness, QUIET);
+    click(&mut harness, "Позже");
+    assert!(harness.state().editor.recording());
+    key(&mut harness, CTRL, Key::R);
+    assert!(!harness.state().editor.recording());
+    assert!(!prefs::load_input(&file).remind);
+
+    // больше оно не появляется
+    key(&mut harness, CTRL, Key::R);
+    assert!(harness.state().editor.recording());
+    assert!(harness.query_by_label(REMINDER).is_none());
+    key(&mut harness, CTRL, Key::R);
+
+    // и в следующий раз тоже, пока его не вернут в окне «Задержка записи»
+    let (mut next, _mic, _card, _) = studio("delay-window-quiet-next");
+    next.state_mut().remember_input(Some(file.clone()));
+    assert!(!next.state().editor.reminds_of_delay());
+    open_from_the_menu(&mut next, "Задержка записи…");
+    let again = "Напоминать перед записью, пока задержка не измерена";
+    assert_eq!(
+        next.get_by_label(again).accesskit_node().toggled(),
+        Some(Toggled::False)
+    );
+    click(&mut next, again);
+    click(&mut next, "Закрыть");
+    assert!(prefs::load_input(&file).remind);
+    reminded(&mut next, "delay-window-quiet-next-music");
+}
+
+#[test]
+fn a_recording_on_the_go_is_followed_by_the_reminder() {
+    let (mut harness, mic, mut card, _) = studio("delay-window-joined");
+    add_recording(&mut harness, "delay-window-joined-music", 2.0);
+    let track = harness.state_mut().editor.add_track(true).unwrap();
+    harness.state_mut().editor.arm(track);
+    until(&mut harness, "вход открывается", opened);
+    key(&mut harness, Modifiers::NONE, Key::Space);
+    let begin = clock::now();
+    card.play_heard_at(harness.state().editor.player(), 4_800, begin);
+    key(&mut harness, CTRL, Key::R);
+    assert!(harness.state().editor.recording());
+    assert!(
+        harness.query_by_label(REMINDER).is_none(),
+        "запись ничего не прерывает"
+    );
+    card.play_heard_at(harness.state().editor.player(), 9_600, begin);
+    mic.say(&vec![0.25; 9_600], begin);
+    key(&mut harness, CTRL, Key::R);
+    assert_eq!(harness.state().editor.delay_reminder(), Some(Reminder::After));
+    harness.run_steps(2);
+    assert!(shown(&harness, "Эта запись могла лечь чуть позже музыки."));
+    assert!(!shown(&harness, "После «Позже» запись начнётся сразу."));
+    click(&mut harness, "Позже");
+    let editor = &harness.state().editor;
+    assert!(!editor.recording() && !editor.playing() && editor.delay_reminder().is_none());
+}
+
 #[test]
 fn the_window_fits_the_smallest_screen() {
     let (player, _, _) = plugged(SPEAKERS);
     let mut harness = window_playing(player, Vec2::new(820.0, 420.0), 1.0);
     harness.state_mut().editor.use_inputs(Mic::new(RATE, 2), None);
-    open_from_the_menu(&mut harness, "Задержка записи…");
-    for name in ["Закрыть", "Задержка записи"] {
+    let fits = |harness: &Window, name: &str| {
         let rect = harness.get_all_by_label(name).last().unwrap().rect();
         assert!(rect.top() >= 0.0 && rect.bottom() <= 420.0, "{name}: {rect:?}");
+    };
+    open_from_the_menu(&mut harness, "Задержка записи…");
+    for name in ["Закрыть", "Задержка записи"] {
+        fits(&harness, name);
+    }
+    click(&mut harness, "Закрыть");
+    harness.state_mut().editor.remind_of_delay(true);
+    let dir = scratch("delay-window-small");
+    harness
+        .state_mut()
+        .editor
+        .use_inputs(Mic::new(RATE, 2), Some(dir));
+    reminded(&mut harness, "delay-window-small-music");
+    click(&mut harness, QUIET);
+    for name in [REMINDER, "Измерить", "Позже", QUIET, LATER] {
+        fits(&harness, name);
     }
 }

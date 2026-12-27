@@ -395,6 +395,47 @@ fn files_that_are_not_projects_are_refused_with_a_reason() {
 }
 
 #[test]
+fn a_project_with_a_track_delay_is_written_as_format_four() {
+    let dir = Path::new("/проекты");
+    let version = |project: &Project| {
+        let text = file::to_text(project, dir);
+        assert_eq!(&file::from_text(&text, dir).unwrap(), project, "{text}");
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix("\"version\": "))
+            .expect("в файле есть номер формата")
+            .trim_end_matches(',')
+            .parse::<u32>()
+            .unwrap()
+    };
+    let project = sample_project(Path::new("/записи/проповедь.wav"));
+    assert_eq!(version(&project), 1);
+    let track = project.tracks[0].id;
+    let delayed = |project: &Project, ms: f64| {
+        let action = Action::SetTrackDelay {
+            track,
+            delay: Time::from_millis_f64(ms),
+        };
+        project.applied(&action).unwrap().0
+    };
+    // без номера прежняя версия открыла бы проект и молча сыграла дорожку не на месте
+    let late = delayed(&project, -42.05);
+    assert_eq!(version(&late), 4);
+    let text = file::to_text(&late, dir);
+    assert!(text.contains("\"delay\": -29670480,"), "{text}");
+    // задержки не стало: файл опять такой, какой читает и прежняя версия
+    assert_eq!(
+        file::to_text(&delayed(&late, 0.0), dir),
+        file::to_text(&project, dir)
+    );
+    assert!(!file::to_text(&project, dir).contains("delay"));
+
+    // набранное руками мимо пределов
+    let broken = text.replacen("\"delay\": -29670480,", "\"delay\": 7056000000,", 1);
+    let why = file::from_text(&broken, dir).unwrap_err().to_string();
+    assert!(why.contains("задержка больше секунды"), "{why}");
+}
+
+#[test]
 fn defaults_fill_in_fields_a_hand_written_file_leaves_out() {
     let text = r#"{
       "format": "mixpilot-project", "version": 1, "ticksPerSecond": 705600000,

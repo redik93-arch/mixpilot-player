@@ -2424,7 +2424,8 @@ fn recording_from_an_input() {
     shoot(&mut harness, "76-запись-вход-отключён.png");
 }
 
-/// Окно «Задержка записи»: до измерения, пока звучат щелчки, после него и когда их не слышно.
+/// Напоминание о задержке записи и её окно: до измерения, пока звучат щелчки, после него и когда их
+/// не слышно.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
 fn the_recording_delay_window() {
@@ -2453,7 +2454,12 @@ fn the_recording_delay_window() {
             shoot(&mut harness, &name("меню"));
             key(&mut harness, Modifiers::NONE, Key::Escape);
         }
-        harness.state_mut().editor.open_delay();
+        // запись включили, а задержку ещё не измеряли: программа о ней напоминает
+        key(&mut harness, CTRL, Key::R);
+        shoot(&mut harness, &name("напоминание"));
+        click(&mut harness, "Больше не напоминать");
+        shoot(&mut harness, &name("напоминание-галочка"));
+        click(&mut harness, "Измерить");
         mic.say(&singing(0.2, 0.6), clock::now());
         harness.run_steps(3);
         shoot(&mut harness, &name("до"));
@@ -2471,6 +2477,61 @@ fn the_recording_delay_window() {
         carry(&mut speakers, &mic, 42.05, 0.0);
         until(&mut harness, |editor| !editor.measuring_delay());
         shoot(&mut harness, &name("не-слышно"));
+    }
+}
+
+/// Задержка дорожек: часы в их панелях, окошко с числом и ряд в микшере.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_delay_of_a_track() {
+    for (size, scale, small) in [
+        (Vec2::new(1280.0, 760.0), 1.0, false),
+        (Vec2::new(853.0, 533.0), 1.5, true),
+    ] {
+        let name = |what: &str| match small {
+            true => format!("задержка-дорожки-{what}-853x533-150.png"),
+            false => format!("задержка-дорожки-{what}.png"),
+        };
+        let (player, _, _) = plugged("Out 1-2 (MOTU M Series)");
+        let mut harness = window_playing(player, size, scale);
+        let dir = scratch("render-track-delay");
+        let files = ["минус.wav", "вокал.wav", "зал.wav"].map(|name| dir.join(name));
+        for file in &files {
+            tone(file, 44_100, 2, 9.0);
+        }
+        let editor = &mut harness.state_mut().editor;
+        for (file, ms) in files.iter().zip([0.0, -42.05, 250.0]) {
+            editor.unselect_track();
+            assert_eq!(editor.import_files(std::slice::from_ref(file)), 1);
+            let track = editor.project().tracks.last().unwrap().id;
+            editor.apply(Action::SetTrackDelay {
+                track,
+                delay: Time::from_millis_f64(ms),
+            });
+        }
+        let voice = editor.project().tracks[1].id;
+        editor.select_track(voice);
+        until(&mut harness, |editor| {
+            let sources = &editor.project().sources;
+            sources.iter().all(|source| {
+                matches!(
+                    editor.wave_of(source.id),
+                    Some(mixpilot_editor::media::Wave::Ready(_))
+                )
+            })
+        });
+        shoot(&mut harness, &name("панели"));
+        click(&mut harness, "Задержка дорожки 2");
+        shoot(&mut harness, &name("окошко"));
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+        if !small {
+            click(&mut harness, "Дорожка");
+            shoot(&mut harness, &name("меню"));
+            key(&mut harness, Modifiers::NONE, Key::Escape);
+        }
+        harness.state_mut().editor.set_mixer_open(true);
+        harness.run_steps(3);
+        shoot(&mut harness, &name("микшер"));
     }
 }
 

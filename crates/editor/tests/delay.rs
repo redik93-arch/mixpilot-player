@@ -7,7 +7,7 @@ use common::mic::Mic;
 use common::room::carry;
 use common::{cardless, happened, plugged, scratch, secs, tone, wait, Card, Fault, RATE};
 use mixpilot_editor::editor::{
-    Correction, DelayState, DelayTrouble, Editor, Happened, InputState, NoticeKind, Route,
+    Correction, DelayState, DelayTrouble, Editor, Happened, InputState, Reminder, Route,
 };
 use mixpilot_editor_audio::{Access, WavFile};
 use mixpilot_editor_core::{Time, TrackId};
@@ -41,7 +41,8 @@ struct Studio {
     _turn: MutexGuard<'static, ()>,
 }
 
-/// Редактор, который играет в колонки и пишет с микрофона ноутбука.
+/// Редактор, который играет в колонки и пишет с микрофона ноутбука. О задержке, которую ещё не
+/// измеряли, он не напоминает.
 fn studio(name: &str) -> Studio {
     let turn = QUEUE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = scratch(name);
@@ -50,6 +51,7 @@ fn studio(name: &str) -> Studio {
     let mic = Mic::new(RATE, 2);
     editor.use_inputs(mic.clone(), Some(dir.join("Музыка")));
     editor.input_retry = Duration::from_millis(5);
+    editor.remind_of_delay(false);
     Studio {
         editor,
         card,
@@ -126,18 +128,9 @@ fn a_measured_delay_puts_the_recording_right_under_the_music() {
     studio.editor.arm(voice);
     wait(&mut studio.editor, "вход открывается", opened);
 
-    // пока задержку не измерили, запись отстаёт, и программа подсказывает, что делать
+    // пока задержку не измерили, запись отстаёт
     let place = studio.record_a_click(voice, 500, 42);
     assert_eq!(place, secs(0.542));
-    let notice = studio.editor.notice().unwrap();
-    assert_eq!(notice.kind, NoticeKind::Info);
-    assert!(
-        notice
-            .text
-            .contains("Если запись отстаёт от музыки, измерьте задержку"),
-        "{}",
-        notice.text
-    );
     let shift = |editor: &mut Editor| {
         happened(editor).into_iter().find_map(|what| match what {
             Happened::Recorded { shift, .. } => Some(shift),
@@ -161,9 +154,149 @@ fn a_measured_delay_puts_the_recording_right_under_the_music() {
     let kept = studio.editor.delay_correction().unwrap();
     assert!((kept - 42.0).abs() < 0.02, "{kept}");
     assert_eq!(shift(&mut studio.editor), Some(kept));
-    // о том, что задержку можно измерить, больше не говорим
-    let text = &studio.editor.notice().unwrap().text;
-    assert!(!text.contains("измерьте задержку"), "{text}");
+}
+
+/// Редактор с музыкой и дорожкой, готовой к записи, который о задержке напоминает.
+fn reminding(name: &str) -> (Studio, TrackId) {
+    let mut studio = studio(name);
+    studio.editor.remind_of_delay(true);
+    let music = studio.dir.join("музыка.wav");
+    tone(&music, RATE, 2, 2.0);
+    assert_eq!(studio.editor.import_files(&[music]), 1);
+    let voice = studio.track("Вокал");
+    studio.editor.arm(voice);
+    wait(&mut studio.editor, "вход открывается", opened);
+    (studio, voice)
+}
+
+/// Записать `ms` миллисекунд музыки, которая уже идёт, и закончить.
+fn finish(studio: &mut Studio, ms: u64) {
+    let editor = &mut studio.editor;
+    assert!(editor.recording());
+    let frames = (u64::from(RATE) * ms / 1000) as usize;
+    studio.card.play_heard_at(editor.player(), frames, HEARD);
+    studio.mic.say(&vec![0.25; frames * 2], HEARD);
+    editor.toggle_record();
+    assert!(!editor.recording());
+}
+
+#[test]
+fn a_recording_waits_for_the_answer_about_the_delay() {
+    let (mut studio, voice) = reminding("delay-reminder");
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::Before));
+    let editor = &studio.editor;
+    assert!(!editor.recording() && !editor.playing() && editor.record_waits());
+    studio.editor.tick();
+    assert!(!studio.editor.recording(), "без ответа запись не начинается");
+
+    // «Позже»: запись, которую включили, начинается
+    studio.editor.delay_later();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    finish(&mut studio, 300);
+    assert_eq!(
+        studio.editor.delay_reminder(),
+        None,
+        "второй раз об этом же не напоминаем"
+    );
+    assert_eq!(studio.editor.project().track(voice).unwrap().items.len(), 1);
+
+    // в следующий раз напоминание появляется снова, а повторный Ctrl+R отменяет запись вместе с ним
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::Before));
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    let editor = &studio.editor;
+    assert!(!editor.recording() && !editor.record_waits());
+    assert_eq!(editor.notice().unwrap().text, "Запись отменена");
+    studio.editor.delay_later();
+    assert!(!studio.editor.recording(), "отменённая запись уже не начнётся");
+
+    // больше не напоминать
+    studio.editor.remind_of_delay(false);
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    finish(&mut studio, 300);
+}
+
+#[test]
+fn a_measured_delay_is_not_reminded_of() {
+    let (mut studio, _) = reminding("delay-reminder-measured");
+    studio.editor.toggle_record();
+    studio.editor.delay_now();
+    let editor = &studio.editor;
+    assert!(editor.delay_open() && editor.delay_reminder().is_none());
+    assert!(
+        !editor.recording() && !editor.record_waits(),
+        "запись включат заново"
+    );
+    assert!(matches!(studio.measure(42.0, 0.5), DelayState::Done(_)));
+    studio.editor.close_delay();
+
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    finish(&mut studio, 300);
+    assert_eq!(studio.editor.delay_reminder(), None);
+
+    // другой вход: его ещё не измеряли
+    let card = studio.editor.input_devices()[1].clone();
+    studio
+        .editor
+        .choose_input(Some(mixpilot_editor::editor::InputChoice {
+            id: card.id,
+            name: card.name,
+        }));
+    wait(&mut studio.editor, "другой вход открывается", opened);
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::Before));
+}
+
+#[test]
+fn a_recording_joined_to_the_music_is_reminded_of_afterwards() {
+    let (mut studio, voice) = reminding("delay-reminder-joined");
+    studio.editor.toggle_play();
+    studio.card.play_heard_at(studio.editor.player(), 4_800, HEARD);
+    studio.editor.toggle_record();
+    assert!(
+        studio.editor.recording(),
+        "под музыку, которая играет, ждать нельзя"
+    );
+    assert_eq!(studio.editor.delay_reminder(), None);
+    finish(&mut studio, 300);
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::After));
+    assert_eq!(studio.editor.project().track(voice).unwrap().items.len(), 1);
+    // ответ эту запись не меняет и новую не начинает
+    studio.editor.delay_later();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    assert!(!studio.editor.recording() && !studio.editor.record_waits());
+}
+
+#[test]
+fn a_reminder_goes_away_with_the_recording_it_holds() {
+    let (mut studio, _) = reminding("delay-reminder-gone");
+    // вход пропал, пока человек читает
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::Before));
+    studio.mic.unplug();
+    studio.editor.tick();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    assert!(!studio.editor.record_waits());
+    wait(&mut studio.editor, "вход снова открывается", opened);
+    assert!(!studio.editor.recording(), "сама запись не начинается");
+
+    // вход, который закрыт: сначала он открывается, потом появляется напоминание
+    let voice = studio.editor.project().tracks[1].id;
+    studio.editor.disarm(voice);
+    assert_eq!(studio.editor.input_state(), InputState::Closed);
+    studio.editor.select_track(voice);
+    studio.editor.toggle_record();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    wait(&mut studio.editor, "вход открывается", opened);
+    assert_eq!(studio.editor.delay_reminder(), Some(Reminder::Before));
+    // открыли другой проект
+    studio.editor.new_project();
+    assert_eq!(studio.editor.delay_reminder(), None);
+    assert!(!studio.editor.recording() && !studio.editor.record_waits());
 }
 
 #[test]

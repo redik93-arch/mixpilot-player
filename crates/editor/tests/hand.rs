@@ -242,6 +242,7 @@ fn whatever_lies_under_the_held_wheel_stays_as_it_was() {
         "Ручка панорамы дорожки 1",
         "Имя дорожки 1",
         "Запись на дорожку 1",
+        "Задержка дорожки 1",
         "Полоса огибающей дорожки 1",
         "Ползунок громкости мастера",
         "Громкость мастера",
@@ -268,6 +269,7 @@ fn whatever_lies_under_the_held_wheel_stays_as_it_was() {
         "Панель дорожки 2",
         "Линейка времени",
         "Запись на дорожку 1",
+        "Задержка дорожки 1",
     ] {
         let at = rect(&harness, label).center();
         let shown = view(&harness);

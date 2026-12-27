@@ -59,15 +59,28 @@ pub fn input_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 }
 
 /// Что помнится о записи со входа.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InputPrefs {
     /// Вход, который выбрали. `None` — тот, который выбран в системе.
     pub choice: Option<InputChoice>,
     /// Измеренные задержки записи.
     pub delays: Vec<Correction>,
+    /// Напоминать перед записью, что задержку ещё не измеряли.
+    pub remind: bool,
 }
 
-/// Вход, который выбрали в прошлый раз, и задержки, которые измерили.
+impl Default for InputPrefs {
+    fn default() -> InputPrefs {
+        InputPrefs {
+            choice: None,
+            delays: Vec::new(),
+            remind: true,
+        }
+    }
+}
+
+/// Вход, который выбрали в прошлый раз, задержки, которые измерили, и просили ли о них не
+/// напоминать.
 pub fn load_input(file: &Path) -> InputPrefs {
     let saved = read(file).unwrap_or_default();
     let text = |from: &Value, key: &str| Some(from.get(key)?.as_str()?.to_string());
@@ -93,10 +106,14 @@ pub fn load_input(file: &Path) -> InputPrefs {
     InputPrefs {
         choice: choice(),
         delays: delays.into_iter().flatten().filter_map(correction).collect(),
+        remind: saved
+            .get("delayReminder")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     }
 }
 
-/// Запомнить выбранный вход и измеренные задержки.
+/// Запомнить выбранный вход, измеренные задержки и просьбу о них не напоминать.
 pub fn save_input(file: &Path, input: &InputPrefs) -> std::io::Result<()> {
     let mut saved = match &input.choice {
         Some(choice) => json!({ "id": choice.id, "name": choice.name }),
@@ -113,6 +130,9 @@ pub fn save_input(file: &Path, input: &InputPrefs) -> std::io::Result<()> {
             })
         };
         saved["delays"] = input.delays.iter().map(delay).collect();
+    }
+    if !input.remind {
+        saved["delayReminder"] = json!(false);
     }
     write(file, &saved)
 }
@@ -246,7 +266,7 @@ mod tests {
                 id: "{0.0.1.00000000}.{a1}".into(),
                 name: "Линейный вход (Звуковая карта)".into(),
             }),
-            delays: Vec::new(),
+            ..InputPrefs::default()
         };
         save_input(&file, &input).unwrap();
         assert_eq!(load_input(&file), input);
@@ -263,10 +283,20 @@ mod tests {
         input = InputPrefs {
             choice: None,
             delays: vec![measured("Колонки", 41.95), measured("Наушники", -2.5)],
+            remind: true,
         };
         save_input(&file, &input).unwrap();
         assert_eq!(load_input(&file), input);
-        fs::write(&file, r#"{"id": 5, "name": "Вход", "delays": 7}"#).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("delayReminder"));
+        // просили больше не напоминать
+        input.remind = false;
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        fs::write(
+            &file,
+            r#"{"id": 5, "name": "Вход", "delays": 7, "delayReminder": "нет"}"#,
+        )
+        .unwrap();
         assert_eq!(load_input(&file), InputPrefs::default());
         fs::remove_dir_all(&dir).unwrap();
     }
