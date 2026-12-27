@@ -134,6 +134,14 @@ fn apply(project: &mut Project, action: Action) -> Outcome {
     outcome
 }
 
+/// Фейд, какой нарезка кладёт сама: в файле он стоит на границе кадра проекта.
+fn fast(len: f64) -> Fade {
+    Fade {
+        len: secs(len).snap_to_frames(RATE),
+        shape: FadeShape::Fast,
+    }
+}
+
 /// Где элемент лежит и откуда взят, в секундах с точностью до сотой.
 fn place(item: &Item) -> [f64; 3] {
     [item.pos, item.len, item.offset].map(|time| (time.as_secs_f64() * 100.0).round() / 100.0)
@@ -154,12 +162,11 @@ fn every_number_gets_its_track_and_the_rest_is_kept_muted() {
     };
     // номер лежит там же, где звучал, и взят с того же места записи
     assert_eq!((item.pos, item.name.as_str()), (item.offset, "Первый снег"));
-    assert!((item.pos.as_secs_f64() - 27.55).abs() < 0.2, "{:?}", place(item));
-    let fast = |len| Fade {
-        len: secs(len),
-        shape: FadeShape::Fast,
-    };
-    assert_eq!((item.fade_in, item.fade_out), (fast(1.3), fast(2.0)));
+    assert!((item.pos.as_secs_f64() - 27.0).abs() < 0.2, "{:?}", place(item));
+    // фейды — из плана: секунда до первого звука, а после последнего до молитвы меньше трёх
+    let left = plan.numbers[0].fade_out;
+    assert!((2.0..2.9).contains(&left), "{left}");
+    assert_eq!((item.fade_in, item.fade_out), (fast(1.0), fast(left)));
     assert_eq!(
         work.track(laid.track(3)).items[0].name,
         "Слово",
@@ -176,29 +183,77 @@ fn every_number_gets_its_track_and_the_rest_is_kept_muted() {
 }
 
 #[test]
-fn a_short_number_gets_short_fades() {
+fn fades_of_a_short_number_do_not_touch_its_sound() {
     let mut work = Work::new(
         &[Service::new()
             .quiet(10.0)
-            .speech(4.0, 0, "Короткое слово, друзья.")
+            .speech(1.6, 0, "Короткое слово.")
             .quiet(10.0)],
         false,
     );
-    let line = line_at(&work.map, 12.0);
+    let line = line_at(&work.map, 11.0);
     let plan = work.plan(
         json!([{"kind": "Ведущий", "from_line": line, "to_line": line,
-                "first_words": "короткое", "last_words": "друзья"}]),
+                "first_words": "короткое", "last_words": "слово"}]),
         json!([]),
     );
     let laid = work.cut(&plan, None);
     let item = &work.track(laid.track(1)).items[0];
-    let share = |fade: Fade| fade.len.as_secs_f64() / item.len.as_secs_f64();
-    let shares = [share(item.fade_in), share(item.fade_out)];
-    assert!(
-        shares.iter().all(|share| (share - 0.25).abs() < 0.001),
-        "{shares:?} {:?}",
-        place(item)
+    assert_eq!((item.fade_in, item.fade_out), (fast(1.0), fast(2.0)));
+    let sound = (item.pos + item.fade_in.len, item.end() - item.fade_out.len);
+    assert!(sound.0 <= secs(10.0) && sound.1 >= secs(11.6), "{sound:?}");
+}
+
+#[test]
+fn a_project_cut_before_gets_the_new_fades_where_it_is_cut_again() {
+    let mut work = Work::new(&[service()], false);
+    // в плане, который сохранили раньше, фейдов нет: тогда они были одни у всех номеров, а тишины
+    // перед первым звуком оставалось полсекунды
+    let mut old = work.usual();
+    for number in &mut old.numbers {
+        number.pieces[0].from += 0.5;
+    }
+    let mut old = serde_json::to_value(old).unwrap();
+    for number in old["numbers"].as_array_mut().unwrap() {
+        let number = number.as_object_mut().unwrap();
+        number.remove("fade_in").expect("фейд в плане");
+        number.remove("fade_out").expect("фейд в плане");
+    }
+    let plan: Plan = serde_json::from_value(old).expect("прежний план читается");
+    let laid = work.cut(&plan, None);
+    let track = laid.track(3);
+    let fades = |work: &Work| {
+        let item = &work.track(track).items[0];
+        (item.fade_in, item.fade_out)
+    };
+    assert_eq!(fades(&work), (fast(1.3), fast(2.0)));
+    let line = line_at(&work.map, 152.0);
+    let (plan, laid) = work.edit(
+        &plan,
+        &laid,
+        json!([{"do": "set", "number": 3, "from_line": line, "first_words": "Сегодня поговорим"}]),
     );
+    assert_eq!(fades(&work), (fast(1.0), fast(2.0)));
+    // а фейд, который человек поставил руками, правка словами не меняет
+    let own = Fade {
+        len: secs(0.4),
+        shape: FadeShape::Smooth,
+    };
+    let item = work.track(track).items[0].id;
+    apply(
+        &mut work.project,
+        Action::SetFadeIn {
+            item,
+            len: own.len,
+            shape: own.shape,
+        },
+    );
+    work.edit(
+        &plan,
+        &laid,
+        json!([{"do": "set", "number": 3, "from_line": line, "first_words": "поговорим о доброте"}]),
+    );
+    assert_eq!(fades(&work), (own, fast(2.0)));
 }
 
 #[test]
@@ -220,12 +275,12 @@ fn a_number_split_between_two_files_is_one_number() {
         };
         assert!(first.source != second.source);
         assert_eq!((first.end(), second.pos), (secs(40.0), secs(40.0)));
-        assert_eq!((second.offset, first.fade_in.len), (Time::ZERO, secs(1.3)));
+        assert_eq!((second.offset, first.fade_in), (Time::ZERO, fast(1.0)));
         assert_eq!(
             (first.fade_out.len, second.fade_in.len),
             (secs(joint), secs(joint))
         );
-        assert_eq!(second.fade_out.len, secs(2.0));
+        assert_eq!(second.fade_out, fast(3.0));
         // и обратно в план он читается одним куском
         assert_eq!(work.tape.follow(&work.project, &plan, &laid), plan);
     }
@@ -306,14 +361,19 @@ fn an_edit_in_words_touches_only_its_numbers() {
     let [first, second] = work.track(laid.track(1)).items.as_slice() else {
         panic!("в склеенном номере два куска");
     };
-    // молитва между ними вырезана, куски сошлись с перекрёстным фейдом
+    // молитва между ними вырезана, куски сошлись с перекрёстным фейдом: между звуками секунда
     assert_eq!(first.end() - second.pos, secs(0.1));
+    let silence = (second.offset - first.source_end()).as_secs_f64();
+    assert!(
+        (silence - (95.0 - 0.5 - 68.3 - 0.5)).abs() < 0.3,
+        "вырезано {silence} с"
+    );
     assert_eq!((first.fade_out, second.fade_in), (second.fade_in, first.fade_out));
     assert_eq!(
         (first.fade_out.len, first.fade_out.shape),
         (secs(0.1), FadeShape::EqualPower)
     );
-    assert_eq!((first.fade_in.len, second.fade_out.len), (secs(1.3), secs(2.0)));
+    assert_eq!((first.fade_in, second.fade_out), (fast(1.0), fast(3.0)));
     assert_eq!(
         (first.name.as_str(), second.name.as_str()),
         ("Две песни", "Две песни")

@@ -62,6 +62,11 @@ impl Service {
         self.add(seconds, Heard::Quiet, ROOM, "")
     }
 
+    /// Все молчат, но зал шумит громче обычного.
+    pub fn hum(self, seconds: f64) -> Service {
+        self.add(seconds, Heard::Quiet, -42.0, "")
+    }
+
     /// Говорит человек с голосом `voice`.
     pub fn speech(self, seconds: f64, voice: usize, text: &str) -> Service {
         self.add(seconds, Heard::Speech(voice), -28.0, text)

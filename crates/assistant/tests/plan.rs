@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{line_at, service, tenth};
+use common::{line_at, service, tenth, Service};
 use mixpilot_assistant::map::Map;
-use mixpilot_assistant::plan::{Made, Plan};
+use mixpilot_assistant::plan::{Made, Number, Plan};
 use serde_json::{json, Value};
 
 /// План маленького служения: ведущий, песня, хор, проповедь. Молитва и объявление убраны.
@@ -46,7 +46,12 @@ fn labels(plan: &Plan) -> Vec<String> {
 }
 
 fn near(got: f64, wanted: f64) {
-    assert!((got - wanted).abs() <= 0.6, "{got:.2} вместо {wanted:.2}");
+    assert!((got - wanted).abs() <= 0.4, "{got:.2} вместо {wanted:.2}");
+}
+
+/// Первый и последний звук номера: между ними фейды громкость не трогают.
+fn sound(number: &Number) -> (f64, f64) {
+    (number.from() + number.fade_in, number.to() - number.fade_out)
 }
 
 #[test]
@@ -63,13 +68,18 @@ fn a_plan_is_made_of_lines_and_words() {
         ]
     );
     assert_eq!(plan.album, "Служение 1 января");
-    for (number, (from, to)) in
-        plan.numbers
-            .iter()
-            .zip([(5.0, 25.0), (27.6, 68.3), (94.6, 145.3), (149.8, 210.3)])
-    {
+    // вокруг звука — тишина под фейды: до чужого слова или пока фейд не кончился
+    let edges = [
+        ((4.0, 27.3), (5.0, 25.3)),
+        ((27.0, 70.8), (28.0, 68.3)),
+        ((94.0, 148.3), (95.0, 145.3)),
+        ((149.0, 211.8), (150.0, 210.3)),
+    ];
+    for (number, ((from, to), (first, last))) in plan.numbers.iter().zip(edges) {
         near(number.from(), from);
         near(number.to(), to);
+        near(sound(number).0, first);
+        near(sound(number).1, last);
     }
     assert_eq!(plan.numbers[3].performer, "Проповедник");
     let ids: Vec<u32> = plan.numbers.iter().map(|number| number.id).collect();
@@ -78,7 +88,7 @@ fn a_plan_is_made_of_lines_and_words() {
     let told = plan.tell(&map);
     let line = told.lines().nth(3).expect("четыре номера");
     assert!(
-        line.starts_with("4. Слово | О доброте | 02:30–03:30 | 01:0"),
+        line.starts_with("4. Слово | О доброте | 02:29–03:32 | 01:0"),
         "{line}"
     );
     let (from, to) = (line_at(&map, 152.0), line_at(&map, 208.0));
@@ -89,7 +99,7 @@ fn a_plan_is_made_of_lines_and_words() {
     let rest = told.lines().last().expect("убранное");
     assert_eq!(
         rest,
-        "Убрано, кроме пауз: Молитва строки 8–9 (00:26); Объявление строка 19 (00:20)"
+        "Убрано, кроме пауз: Молитва строки 8–9 (00:23); Объявление строка 19 (00:18)"
     );
 }
 
@@ -99,19 +109,25 @@ fn what_is_left_out_is_named() {
     let plan = planned(&map);
     let rest = plan.rest(&map);
     let named: Vec<&str> = rest.iter().map(|rest| rest.what.as_str()).collect();
-    assert_eq!(named, ["Пауза", "Пауза", "Молитва", "Пауза", "Объявление"]);
-    // вместе номера и убранное закрывают всю запись без дыр
+    assert_eq!(named, ["Пауза", "Молитва", "Пауза", "Объявление"]);
+    // вместе номера и убранное закрывают всю запись без дыр: заходят друг на друга только соседние
+    // номера, и только в тишине между ними
     let mut spans: Vec<(f64, f64)> = rest.iter().map(|rest| (rest.span.from, rest.span.to)).collect();
     spans.extend(plan.numbers.iter().map(|number| (number.from(), number.to())));
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     assert_eq!((spans[0].0, tenth(spans[spans.len() - 1].1)), (0.0, 230.0));
-    for pair in spans.windows(2) {
-        assert!((pair[1].0 - pair[0].1).abs() < 0.06, "{pair:?}");
-    }
+    let over: Vec<f64> = spans
+        .windows(2)
+        .map(|pair| tenth(pair[0].1 - pair[1].0))
+        .collect();
+    let (host, song) = (&plan.numbers[0], &plan.numbers[1]);
+    let shared = tenth(host.to() - song.from());
+    assert_eq!(over, [0.0, shared, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert!(shared > 0.0 && host.to() < sound(song).0 && song.from() > sound(host).1);
     let words = plan.rest_in_words(&map);
     assert!(words.starts_with("молитва (00:2"), "{words}");
     assert!(
-        words.contains("объявление (00:2") && words.contains("пауза × 3 (00:1"),
+        words.contains("объявление (00:1") && words.contains("пауза × 2 (00:0"),
         "{words}"
     );
 }
@@ -167,16 +183,50 @@ fn numbers_that_run_into_each_other_are_separated() {
     let [first, second] = made.plan.numbers.as_slice() else {
         panic!("номеров не два: {:?}", made.plan);
     };
-    assert!(
-        (first.to() - second.from() - 0.5).abs() < 0.01,
-        "{first:?} {second:?}"
-    );
+    // хор начинается задолго до последних слов: в первом номере его нет
+    near(first.to(), sound(second).0);
     assert_eq!(made.remarks.len(), 1, "{:?}", made.remarks);
     assert!(
         made.remarks[0].starts_with("номера 1 и 2 пересекались"),
         "{:?}",
         made.remarks
     );
+}
+
+#[test]
+fn words_over_the_beginning_of_the_next_song_are_heard_to_the_end() {
+    // вступление началось за полторы секунды до последнего слова ведущего
+    let mut service = Service::new()
+        .quiet(5.0)
+        .speech(10.0, 0, "Теперь для нас споёт хор, послушаем внимательно.")
+        .quiet(0.2)
+        .music(12.0)
+        .singing(30.0, "")
+        .quiet(5.0)
+        .hearing();
+    for word in service.words.iter_mut().skip(5) {
+        word.from += 1.5;
+        word.to += 1.5;
+    }
+    let map = common::map_of(&service);
+    let line = |seconds| line_at(&map, seconds);
+    let said = json!({"numbers": [
+        {"kind": "Ведущий", "from_line": line(6.0), "to_line": line(13.0),
+         "first_words": "Теперь для нас", "last_words": "послушаем внимательно"},
+        {"kind": "Хор", "from_line": line(22.0), "to_line": line(50.0)},
+    ]});
+    let made = Plan::propose(&map, &said).expect("план принят");
+    let [host, choir] = made.plan.numbers.as_slice() else {
+        panic!("номеров не два: {:?}", made.plan);
+    };
+    // ведущий договорил, и музыка под ним плавно ушла
+    let spoken = service.words[6].to;
+    assert!(host.to() > spoken && host.to() < spoken + 1.5, "{host:?}");
+    near(sound(host).1, spoken);
+    // а песня идёт с того же места: она уже играет, поэтому входит плавно
+    near(choir.from(), spoken);
+    assert!(choir.from() >= spoken && choir.fade_in == 1.0, "{choir:?}");
+    assert!(made.remarks.is_empty(), "{:?}", made.remarks);
 }
 
 #[test]
@@ -226,6 +276,74 @@ fn a_number_is_renamed_and_its_edges_are_moved() {
     );
     // прежний план цел: он нужен отмене
     assert_eq!(plan.numbers[2].kind, "Хор");
+}
+
+#[test]
+fn a_moved_edge_leaves_the_sound_where_it_was() {
+    let map = service().map();
+    let plan = planned(&map);
+    let moved = |changes: Value| edit(&map, &plan, json!([changes])).plan.numbers[2].clone();
+    let old = &plan.numbers[2];
+    // раньше на две секунды: фейд всё та же секунда, но начинается раньше
+    let earlier = moved(json!({"do": "set", "number": 3, "start_shift": -2}));
+    assert_eq!((earlier.fade_in, earlier.fade_out), (old.fade_in, old.fade_out));
+    // позже на полсекунды: тишины перед первым звуком осталось меньше, фейд короче
+    let later = moved(json!({"do": "set", "number": 3, "start_shift": 0.5}));
+    assert_eq!(tenth(sound(&later).0 - sound(old).0), 0.0);
+    assert_eq!(tenth(later.fade_in), 0.5);
+    // а если край ушёл в сам звук, фейд совсем короткий
+    let inside = moved(json!({"do": "set", "number": 3, "start_shift": 5, "end_shift": -4}));
+    assert_eq!((tenth(inside.fade_in), tenth(inside.fade_out)), (0.3, 0.3));
+}
+
+#[test]
+fn amen_is_in_the_number_unless_the_person_asked_to_leave_it_out() {
+    let poem = "Тихо падает на землю первый белый снег";
+    let map = Service::new()
+        .quiet(5.0)
+        .speech(10.0, 0, poem)
+        .quiet(1.5)
+        .speech(0.7, 1, "Аминь.")
+        .quiet(5.0)
+        .speech(10.0, 1, "Продолжим наше служение, друзья.")
+        .quiet(5.0)
+        .map();
+    let line = |seconds| line_at(&map, seconds);
+    let said = json!({"kind": "Стих", "from_line": line(7.0), "to_line": line(12.0),
+        "first_words": "Тихо падает", "last_words": "первый белый снег"});
+    let made = Plan::propose(&map, &json!({"numbers": [said.clone()]})).expect("план принят");
+    near(sound(&made.plan.numbers[0]).1, 17.4);
+    // ИИ узнаёт об этом сразу и человека не спрашивает
+    assert!(
+        made.remarks.len() == 1 && made.remarks[0].contains("«аминь»"),
+        "{:?}",
+        made.remarks
+    );
+    // человек попросил его убрать: хватает одного слова, где кончается номер, известно и так
+    let without = json!([{"do": "set", "number": 1, "no_amen": true}]);
+    let cut = edit(&map, &made.plan, without.clone());
+    let number = &cut.plan.numbers[0];
+    near(sound(number).1, 15.3);
+    assert!(
+        number.to() < 16.5,
+        "«аминь» не звучит и в плавном уходе: {number:?}"
+    );
+    assert_eq!(number.from(), made.plan.numbers[0].from());
+    assert_eq!(cut.changes, ["Номер 1: конец 00:16"]);
+    assert!(cut.remarks.is_empty(), "{:?}", cut.remarks);
+    // второй раз убирать нечего
+    assert_eq!(
+        cut.plan
+            .edit(&map, &json!({ "changes": without }))
+            .expect_err("«аминь» уже нет"),
+        "правка 1: номер 1 кончается не на «аминь»"
+    );
+    // и сразу в плане можно попросить без него
+    let mut said = said;
+    said["no_amen"] = true.into();
+    let plan = Plan::propose(&map, &json!({ "numbers": [said] }));
+    let plan = plan.expect("план принят").plan;
+    assert_eq!(plan.numbers[0].to(), number.to());
 }
 
 #[test]
@@ -293,7 +411,12 @@ fn a_number_is_split_where_the_words_begin() {
     );
     let (left, right) = (&made.plan.numbers[3], &made.plan.numbers[4]);
     assert_eq!((left.id, right.id), (4, 5));
-    assert_eq!(left.to(), right.from());
+    // звук делится на первом слове второй половины, а тишину перед ним получают обе
+    near(left.to(), sound(right).0);
+    assert!(
+        right.from() < left.to() && right.fade_in == left.fade_out,
+        "{left:?} {right:?}"
+    );
     assert_eq!(
         (left.from(), right.to()),
         (plan.numbers[3].from(), plan.numbers[3].to())
@@ -318,11 +441,15 @@ fn a_split_leaves_out_what_was_left_out_and_never_makes_scraps() {
     let prayer = json!({"do": "split", "number": 2, "at_line": line_at(&map, 75.0), "kind": "Хор",
         "first_words": "Давайте помолимся"});
     let apart = edit(&map, &joined, json!([prayer])).plan;
-    let pieces = |plan: &Plan| -> Vec<_> { plan.numbers.iter().map(|n| n.pieces.clone()).collect() };
-    assert_eq!(pieces(&apart), pieces(&plan));
+    let [_, song, choir, _] = apart.numbers.as_slice() else {
+        panic!("номеров снова четыре: {:?}", labels(&apart));
+    };
+    near(sound(song).1, 68.3);
+    near(sound(choir).0, 95.0);
+    assert!(song.to() < 71.0 && choir.from() > 91.0, "{song:?} {choir:?}");
 
     // от ведущего осталось меньше четырёх секунд: делить нечего
-    let few = json!([{"do": "set", "number": 1, "start_shift": 16.0, "end_shift": -1.0}]);
+    let few = json!([{"do": "set", "number": 1, "start_shift": 16.5, "end_shift": -3.0}]);
     let few = edit(&map, &plan, few).plan;
     let host = &few.numbers[0];
     let line = line_at(&map, 22.0);
@@ -400,7 +527,7 @@ fn an_edit_with_mistakes_changes_nothing_and_says_why() {
         "правка 1: для номера 2 не названо ничего нового"
     );
     assert_eq!(
-        refused(json!([{"do": "set", "number": 1, "start_shift": 19.5}])),
+        refused(json!([{"do": "set", "number": 1, "start_shift": 21.5}])),
         "правка 1: номер 1 стал бы короче 2 с"
     );
     let all: Vec<Value> = (1..=4).map(|n| json!({"do": "remove", "number": n})).collect();
