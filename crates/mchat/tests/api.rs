@@ -45,11 +45,11 @@ async fn a_silent_connection_is_opened_again() {
     assert!(started.elapsed() < CONNECT * 4, "{:?}", started.elapsed());
 }
 
-/// Очередь соединений полна, и новые просьбы открыть его остаются без ответа — как в сети, которая их
-/// теряет. На Windows система в таком случае сама отказывает.
+/// Сайт на `host`, у которого очередь соединений полна: новые просьбы открыть его остаются без ответа,
+/// как в сети, которая их теряет. Место освобождается через `after`. Возвращает, сколько ждали ответа. На
+/// Windows система в таком случае сама отказывает.
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn the_next_connection_gets_through() {
+async fn through_a_full_queue(host: &str, connect: Duration, after: Duration) -> Duration {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -57,8 +57,7 @@ async fn the_next_connection_gets_through() {
     let address = listener.local_addr().unwrap();
     let _first = tokio::net::TcpStream::connect(address).await.unwrap();
     let site = async {
-        tokio::time::sleep(CONNECT + CONNECT / 2).await;
-        // место в очереди освободилось: следующая попытка пройдёт
+        tokio::time::sleep(after).await;
         let _first = listener.accept().await.unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut asked = [0; 4096];
@@ -69,13 +68,36 @@ async fn the_next_connection_gets_through() {
             .unwrap();
         String::from_utf8_lossy(&asked[..got]).into_owned()
     };
-    let api = api(&format!("http://{address}"));
-    let both = async { tokio::join!(api.send(Request::get("me")), site) };
-    let (reply, asked) = tokio::time::timeout(CONNECT * 20, both)
+    let url = format!("http://{host}:{}", address.port());
+    let api = Api::new(client_with(connect), Some(url), "install-1", "0.4.0");
+    let started = Instant::now();
+    let asked = async {
+        let reply = api.send(Request::get("me")).await;
+        (reply, started.elapsed())
+    };
+    let both = async { tokio::join!(asked, site) };
+    let ((reply, took), asked) = tokio::time::timeout(connect * 20, both)
         .await
         .expect("второй попытки не было");
     assert!(reply.ok(), "{}", reply.error);
     assert!(asked.starts_with("GET /api/mixpilot/v1/me "), "{asked}");
+    took
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_next_connection_gets_through() {
+    through_a_full_queue("127.0.0.1", CONNECT, CONNECT + CONNECT / 2).await;
+}
+
+/// Сайт по имени: молчащее соединение меняется новым, не дожидаясь конца всего ожидания.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_connection_gives_way_to_the_next_one() {
+    // раньше секунды система сама просьбу не повторяет
+    let connect = Duration::from_millis(900);
+    let took = through_a_full_queue("localhost", connect, connect / 3).await;
+    assert!(took < connect, "{took:?}");
 }
 
 #[tokio::test]
