@@ -1312,15 +1312,16 @@ impl Timeline {
             editor.zoom_fit();
         }
         // Escape снимает галочки с дорожек, а потом выделение времени, если клавиша не нужна ничему
-        // другому: жесту, полю ввода или меню, которое она закрывает. Смотрим, что было, до того,
-        // как Escape это закроет
+        // другому: жесту, полю ввода, меню или окошку поверх ленты, которое она закрывает. Смотрим,
+        // что было, до того, как Escape это закроет
         let escape_is_free = self.span.is_none()
             && self.grab.is_none()
             && self.point_drag.is_none()
             && self.wheel_gain.is_none()
             && self.naming.is_none()
             && !self.popup_was_open
-            && !ui.ctx().text_edit_focused();
+            && !ui.ctx().text_edit_focused()
+            && ui.memory(|memory| memory.is_above_modal_layer(ui.layer_id()));
         self.follow(editor);
         self.hand_gesture(ui, editor, &places);
         let lanes = Rect::from_min_max(pos2(ruler.left(), body.top()), body.max);

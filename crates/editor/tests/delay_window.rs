@@ -377,10 +377,12 @@ fn the_reminder_is_put_off_or_leads_to_the_measurement() {
     key(&mut harness, CTRL, Key::R);
     assert!(!harness.state().editor.recording());
 
-    // Escape — то же, что «Позже»
+    // Escape — то же, что «Позже», и дальше окошка он не идёт: галочка на дорожке остаётся
+    harness.state_mut().editor.toggle_tick(track);
     ask(&mut harness);
     key(&mut harness, Modifiers::NONE, Key::Escape);
-    assert!(harness.state().editor.recording());
+    let editor = &harness.state().editor;
+    assert!(editor.recording() && editor.ticked(track));
     key(&mut harness, CTRL, Key::R);
 
     // и щелчок мимо
