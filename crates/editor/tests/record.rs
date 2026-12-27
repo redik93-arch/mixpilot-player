@@ -4,7 +4,7 @@
 mod common;
 
 use common::mic::{device, Mic};
-use common::{editor, plugged, scratch, secs, steady_tone, tone, wait, Card, RATE};
+use common::{editor, happened, plugged, scratch, secs, steady_tone, tone, wait, Card, RATE};
 use mixpilot_editor::editor::{Editor, Happened, InputChannels, InputChoice, InputState, NoticeKind, Saved};
 use mixpilot_editor::media::Build;
 use mixpilot_editor_audio::{Access, InputError, WavFile};
@@ -220,7 +220,7 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
         "{text}"
     );
     assert_eq!(
-        editor.take_happened(),
+        happened(&mut editor),
         [Happened::Recorded {
             seconds: 1.0,
             tracks: 1,
@@ -557,7 +557,7 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
         shift: 0.0,
     };
     let broken = Happened::RecordFailed("Вход отключился".into());
-    assert_eq!(editor.take_happened(), [done, broken]);
+    assert_eq!(happened(&mut editor), [done, broken]);
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     // пока входа нет, программа пробует снова и больше об этом не говорит
     editor.notify(NoticeKind::Info, "");
@@ -567,7 +567,7 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     });
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     assert_eq!(said(&editor), (NoticeKind::Info, String::new()));
-    assert_eq!(editor.take_happened(), []);
+    assert_eq!(happened(&mut editor), []);
     mic.refuse(None);
     wait(&mut editor, "вход вернулся", opened);
     assert_eq!(said(&editor).1, "Вход «Микрофон ноутбука» снова работает");
@@ -586,7 +586,7 @@ fn an_input_that_does_not_open_says_why_and_creates_nothing() {
         (NoticeKind::Error, "Вход занят другой программой".into())
     );
     assert_eq!(
-        editor.take_happened(),
+        happened(&mut editor),
         [Happened::RecordFailed("вход занят другой программой".into())]
     );
     assert!(!editor.recording() && editor.project().tracks.is_empty());

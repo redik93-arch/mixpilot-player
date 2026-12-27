@@ -5,7 +5,7 @@ mod common;
 
 use common::mic::Mic;
 use common::room::carry;
-use common::{cardless, plugged, scratch, secs, tone, wait, Card, Fault, RATE};
+use common::{cardless, happened, plugged, scratch, secs, tone, wait, Card, Fault, RATE};
 use mixpilot_editor::editor::{
     Correction, DelayState, DelayTrouble, Editor, Happened, InputState, NoticeKind, Route,
 };
@@ -139,8 +139,7 @@ fn a_measured_delay_puts_the_recording_right_under_the_music() {
         notice.text
     );
     let shift = |editor: &mut Editor| {
-        let happened = editor.take_happened();
-        happened.into_iter().find_map(|what| match what {
+        happened(editor).into_iter().find_map(|what| match what {
             Happened::Recorded { shift, .. } => Some(shift),
             _ => None,
         })
@@ -153,7 +152,7 @@ fn a_measured_delay_puts_the_recording_right_under_the_music() {
         panic!("{:?}", studio.editor.delay_state());
     };
     assert!((ms - 42.0).abs() < 0.02, "{ms}");
-    assert_eq!(studio.editor.take_happened(), [Happened::DelayMeasured(ms)]);
+    assert_eq!(happened(&mut studio.editor), [Happened::DelayMeasured(ms)]);
     studio.editor.close_delay();
     assert!(opened(&studio.editor), "вход по-прежнему ждёт дорожка");
 
@@ -286,7 +285,7 @@ fn silence_and_a_missing_card_are_told_apart() {
     studio.open();
     // колонка выключена: в записи только шум комнаты
     assert_eq!(studio.measure(0.0, 0.0), DelayState::Failed(DelayTrouble::Quiet));
-    assert_eq!(studio.editor.take_happened(), [Happened::DelayFailed("quiet")]);
+    assert_eq!(happened(&mut studio.editor), [Happened::DelayFailed("quiet")]);
     assert_eq!(studio.editor.delay_correction(), None);
     // включили и измерили ещё раз
     assert!(matches!(studio.measure(10.0, 1.0), DelayState::Done(_)));
@@ -356,7 +355,7 @@ fn closing_the_window_drops_the_measurement_and_the_input() {
     wait(&mut studio.editor, "вход закрывается", |_| {
         mic.open_now() == 0
     });
-    assert_eq!(studio.editor.take_happened(), []);
+    assert_eq!(happened(&mut studio.editor), []);
 
     // пока идёт запись, окна не открыть
     studio.editor.toggle_record();

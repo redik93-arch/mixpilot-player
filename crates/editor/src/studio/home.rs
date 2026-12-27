@@ -62,6 +62,8 @@ pub(super) struct View<'a> {
     /// Раздел «Обучение» человеку закрыт.
     pub closed: bool,
     pub sending: &'a Sending,
+    /// Что журнал знает о чате с ИИ, если он человеку открыт.
+    pub chat: Option<&'a str>,
     pub queue: &'a Queue,
     pub update: &'a Update,
     /// Что не вышло в прошлый раз: урок не начался, проект не открылся.
@@ -112,7 +114,7 @@ pub(super) fn show(ui: &mut Ui, view: &View, acts: &mut Vec<Act>) {
                     ui.add_space(10.0);
                 }
                 windows::updated_notice(ui, view.update, acts);
-                windows::journal_notice(ui, view.sending, acts);
+                windows::journal_notice(ui, view.sending, view.chat, acts);
                 columns(ui, LESSONS_SHARE, |ui, side| {
                     if side == 0 {
                         lessons(ui, view, acts);

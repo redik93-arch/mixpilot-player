@@ -6,6 +6,7 @@
 
 use super::{file_name, rate_text, seconds_text, Editor, Happened};
 use crate::incoming::{self, Incoming};
+use crate::media::{seconds_in, Batch};
 use crate::unpack::Unpacker;
 use mixpilot_editor_audio::Unopened;
 use mixpilot_editor_core::{format_clock, Action, SourceId, Time, TrackId};
@@ -46,6 +47,8 @@ pub(super) struct Importer {
     /// Запись проекта не распаковалась. Об этом скажем, когда кончат остальные.
     lost: bool,
     unpacker: Unpacker,
+    /// Сколько распаковали с тех пор, как распаковывать было нечего.
+    batch: Batch,
 }
 
 impl Importer {
@@ -58,8 +61,9 @@ impl Importer {
         self.unpacker.set_wake(wake);
     }
 
-    /// Распаковать запись проекта.
+    /// Распаковать запись: ту, что есть в проекте, или ту, что в него кладут.
     pub fn request(&mut self, path: &str) {
+        self.batch.begin();
         self.unpacker.request(path);
     }
 
@@ -70,6 +74,7 @@ impl Importer {
         self.heard.clear();
         self.stale = false;
         self.lost = false;
+        self.batch = Batch::default();
     }
 }
 
@@ -124,7 +129,7 @@ impl Editor {
         for path in paths {
             let path = path.to_string_lossy();
             if let Err(Unopened::Packed(_)) = self.library.open(&path) {
-                self.importer.unpacker.request(&path);
+                self.importer.request(&path);
                 packed.push(path.into_owned());
             }
         }
@@ -177,6 +182,10 @@ impl Editor {
             let used = self.in_project(&path);
             let opened = match result {
                 Ok(ready) => {
+                    // копия, которую сделали раньше, времени не заняла
+                    if ready.channels.is_some() {
+                        self.importer.batch.done(seconds_in(&ready.file));
+                    }
                     let heard = Heard {
                         channels: ready.channels,
                         damaged: ready.damaged,
@@ -186,15 +195,20 @@ impl Editor {
                 }
                 Err(why) => {
                     self.importer.lost |= used;
-                    self.tell(Happened::ImportFailed {
-                        extension: extension(&path),
-                        why: why.clone(),
-                    });
+                    // о записи, которую кладут на ленту, скажет `place`
+                    if used {
+                        self.tell(not_opened(&path, &why));
+                    }
                     Err(Unopened::Broken(why))
                 }
             };
             self.library.put(&path, opened);
             self.importer.stale |= used;
+        }
+        if self.importer.unpacker.progress().is_none() {
+            if let Some(done) = self.importer.batch.end() {
+                self.tell(Happened::Unpacked(done));
+            }
         }
         // жест мышью доводят до конца: проект возьмёт записи сразу после него
         if self.drag.is_some() || self.previewing() {
@@ -310,7 +324,11 @@ impl Editor {
                         ));
                     }
                 }
-                Err(why) => failed.push(format!("{}: {}", file_name(path), why.why())),
+                Err(why) => {
+                    let why = why.why().to_string();
+                    self.tell(not_opened(&text, &why));
+                    failed.push(format!("{}: {why}", file_name(path)));
+                }
             }
         }
         let mut in_order = files.clone();
@@ -414,8 +432,11 @@ impl Editor {
     }
 }
 
-/// Расширение файла для журнала: по нему видно, какие записи не открываются.
-fn extension(path: &str) -> String {
+/// Запись не открылась. По расширению файла в журнале видно, какие записи не открываются.
+fn not_opened(path: &str, why: &str) -> Happened {
     let extension = Path::new(path).extension().unwrap_or_default();
-    extension.to_string_lossy().to_lowercase()
+    Happened::ImportFailed {
+        extension: extension.to_string_lossy().to_lowercase(),
+        why: why.to_string(),
+    }
 }

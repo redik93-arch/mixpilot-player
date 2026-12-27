@@ -1,6 +1,7 @@
 //! Окна поверх экранов Studio: обновление, «Сообщить о проблеме», журнал работы, «убрать человека».
 
 use super::shell::{Act, Window};
+use mixpilot_mchat::cloud::Cloud;
 use mixpilot_mchat::issue::{Attached, Part as Attachment, Report, Sent};
 use mixpilot_mchat::text;
 use mixpilot_mchat::update::{Phase, Update};
@@ -14,12 +15,22 @@ use egui::{
 use std::path::PathBuf;
 
 /// Что в журнале есть.
-const WHAT: &str = "запуск и сбои программы, начало и конец уроков, запись и экспорт, звуковая карта, \
+const WHAT: &str =
+    "запуск, скорость и сбои программы, начало и конец уроков, запись и экспорт, звуковая карта, \
                     обновления и загрузка записей";
 /// Чего в журнале нет.
 const NOT: &str =
     "Имён, оценок, названий проектов и файлов, звука, имени компьютера и его пользователя в журнале \
                    нет: пути к папкам заменены метками. После входа в нём есть номер вашего аккаунта MChat.";
+/// Что в нём есть о чате с ИИ у того, кому он открыт.
+const CHAT: &str =
+    "О чате с ИИ записывается вид просьбы (послушать, нарезать, сдвинуть край), сколько он работал и что вы \
+     поправили после нарезки. Самих слов, ваших и с записи, в журнале нет.";
+/// То же у того, чьи просьбы сайт разрешил записывать.
+const CHAT_WORDS: &str =
+    "Исключение — чат с ИИ: ваши просьбы записываются дословно, вместе с именами в них. Видит их только \
+     владелец MixPilot. Ещё записывается, сколько чат работал и что вы поправили после нарезки. Слов с записи в \
+     журнале нет.";
 
 // ---------------------------------------------------------------- человек
 
@@ -73,8 +84,23 @@ pub(super) fn trouble(ui: &mut Ui, trouble: &str, acts: &mut Vec<Act>) {
 
 // ---------------------------------------------------------------- журнал
 
+/// Что журнал знает о разговоре с ИИ. `None` — чат человеку не открыт.
+pub(super) fn about_chat(cloud: &Cloud) -> Option<&'static str> {
+    let words = || if cloud.words_kept() { CHAT_WORDS } else { CHAT };
+    cloud.chat_open().then(words)
+}
+
+/// Чего в журнале нет и что в нём есть о чате.
+fn privacy(ui: &mut Ui, chat: Option<&str>) {
+    small(ui, NOT);
+    if let Some(chat) = chat {
+        ui.add_space(2.0);
+        small(ui, chat);
+    }
+}
+
 /// Предупреждение об отправке журнала: пока его не закрыли и только когда журнал уходит.
-pub(super) fn journal_notice(ui: &mut Ui, sending: &Sending, acts: &mut Vec<Act>) {
+pub(super) fn journal_notice(ui: &mut Ui, sending: &Sending, chat: Option<&str>, acts: &mut Vec<Act>) {
     if !sending.enabled || !sending.on || sending.notice_seen {
         return;
     }
@@ -87,7 +113,7 @@ pub(super) fn journal_notice(ui: &mut Ui, sending: &Sending, acts: &mut Vec<Act>
             ))
             .wrap(),
         );
-        small(ui, NOT);
+        privacy(ui, chat);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.add(primary("Понятно")).clicked() {
@@ -119,7 +145,7 @@ fn journal_state(sending: &Sending) -> String {
     }
 }
 
-pub(super) fn journal(ctx: &Context, sending: &Sending, acts: &mut Vec<Act>) {
+pub(super) fn journal(ctx: &Context, sending: &Sending, chat: Option<&str>, acts: &mut Vec<Act>) {
     let closed = dialog(
         ctx,
         "studio-journal",
@@ -135,7 +161,7 @@ pub(super) fn journal(ctx: &Context, sending: &Sending, acts: &mut Vec<Act>) {
                     .wrap(),
                 );
                 ui.add_space(4.0);
-                small(ui, NOT);
+                privacy(ui, chat);
                 ui.add_space(8.0);
                 let mut on = sending.on;
                 let switch = theme::checkbox(ui, &mut on, "Отправлять журнал в MChat");

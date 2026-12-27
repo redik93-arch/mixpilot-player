@@ -7,7 +7,7 @@ pub mod room;
 pub mod site;
 pub mod window;
 
-use mixpilot_editor::editor::Editor;
+use mixpilot_editor::editor::{Editor, Happened};
 use mixpilot_editor::probe;
 use mixpilot_editor_audio::playback::AudioCallback;
 use mixpilot_editor_audio::{clock, Output, Player, SampleFormat, WavWriter};
@@ -48,6 +48,12 @@ pub fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     std::path::absolute(&dir).unwrap()
+}
+
+/// Пробная запись в одном из форматов: одна и та же секунда звука, см. `crates/ffmpeg/tests/fixtures`.
+pub fn fixture(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffmpeg/tests/fixtures");
+    std::path::absolute(folder.join(name)).unwrap()
 }
 
 pub fn secs(s: f64) -> Time {
@@ -288,6 +294,13 @@ pub fn cardless(why: &str) -> Player {
 /// Плеер для тестов окна, где звук никто не слушает: карта просто не приходит за звуком.
 pub fn deaf_player() -> Player {
     Player::new(RATE).0
+}
+
+/// Что случилось в редакторе. Волны записей рисуются сами по себе, и готовы они могут быть когда угодно.
+pub fn happened(editor: &mut Editor) -> Vec<Happened> {
+    let mut happened = editor.take_happened();
+    happened.retain(|what| !matches!(what, Happened::Drawn(_)));
+    happened
 }
 
 /// Вызывать `tick`, как это делает экран, пока условие не выполнится.

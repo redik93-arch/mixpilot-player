@@ -7,6 +7,7 @@ mod delay;
 mod import;
 mod record;
 
+pub use crate::media::Prepared;
 pub use delay::{Correction, DelayState, DelayTrouble, Route, DELAY_RANGE};
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
@@ -108,17 +109,37 @@ pub struct ExportEnded {
 /// Что вышло или не вышло с файлами. Программа вокруг редактора пишет об этом в журнал работы.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Happened {
+    /// Проект открыт: за сколько, какой он величины и скольких записей не хватает.
+    Opened {
+        took: Duration,
+        seconds: f64,
+        tracks: usize,
+        items: usize,
+        missing: usize,
+    },
     OpenFailed(String),
     SaveFailed(String),
-    /// Запись не распаковалась: какое расширение у её файла и почему.
+    AutosaveFailed(String),
+    /// Действие не выполнилось: какое и почему.
+    ActionFailed {
+        code: &'static str,
+        why: String,
+    },
+    /// Запись не открылась: какое расширение у её файла и почему.
     ImportFailed {
         extension: String,
         why: String,
     },
-    /// Готовый файл записан: сколько в нём секунд и какой он частоты.
+    /// Сжатые записи распакованы.
+    Unpacked(Prepared),
+    /// Волны записей нарисованы.
+    Drawn(Prepared),
+    CollectFailed(String),
+    /// Готовый файл записан и измерен: сколько в нём секунд, какой он частоты и за сколько сделан.
     Exported {
         seconds: f64,
         rate: u32,
+        took: Duration,
     },
     ExportFailed(String),
     /// Запись со входа легла на дорожки: сколько в ней секунд, сколько дорожек и на сколько
@@ -143,6 +164,7 @@ struct Written {
     report: RenderReport,
     /// `Ok(None)` — измерение прервали.
     measure: Result<Option<Measure>, String>,
+    took: Duration,
 }
 
 type ExportResult = Result<Option<Written>, String>;
@@ -702,6 +724,9 @@ impl Editor {
     pub fn tick(&mut self) {
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.media.poll();
+        if let Some(done) = self.media.drawn() {
+            self.tell(Happened::Drawn(done));
+        }
         self.watch_output();
         self.recorder_tick(Instant::now());
         self.delay_tick();
@@ -735,6 +760,7 @@ impl Editor {
             .autosave
             .tick(now, project, file, self.session.is_dirty(), key)
         {
+            self.tell(Happened::AutosaveFailed(why.clone()));
             self.warn(format!(
                 "Автосохранение не записалось: {why}. Сохраните проект сами"
             ));
@@ -766,6 +792,7 @@ impl Editor {
     /// Открыть проект из копии. Правок из неё нет в файле проекта, поэтому проект открывается
     /// несохранённым. Возвращает `false`, если копия не прочиталась.
     pub fn restore(&mut self, leftover: &Leftover) -> bool {
+        let since = Instant::now();
         let project = match file::load(&leftover.copy) {
             Ok(project) => project,
             Err(e) => {
@@ -778,14 +805,15 @@ impl Editor {
         self.replace_session(Session::restored(project, leftover.project.clone()));
         self.autosave.adopt(leftover);
         self.fit_pending = true;
-        self.report_opened(match &leftover.project {
+        let done = match &leftover.project {
             Some(_) => format!(
                 "Открыто автосохранение от {when}: сохраните проект, чтобы правки остались в его файле"
             ),
             None => {
                 format!("Восстановлен проект из автосохранения от {when}: сохраните его, чтобы он остался")
             }
-        });
+        };
+        self.report_opened(done, since);
         true
     }
 
@@ -972,12 +1000,13 @@ impl Editor {
 
     /// Открыть проект из файла. Возвращает `false`, если не получилось (причина в сообщении).
     pub fn open_project(&mut self, path: &Path) -> bool {
+        let since = Instant::now();
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         match file::load(&path) {
             Ok(project) => {
                 self.replace_session(Session::opened(project, path.clone()));
                 self.fit_pending = true;
-                self.report_opened(format!("Открыт проект «{}»", self.project_name()));
+                self.report_opened(format!("Открыт проект «{}»", self.project_name()), since);
                 true
             }
             Err(e) => {
@@ -988,8 +1017,17 @@ impl Editor {
         }
     }
 
-    /// Сказать, что проект открыт, или предупредить о записях, которые не открылись.
-    fn report_opened(&mut self, done: String) {
+    /// Сказать, что проект открыт, или предупредить о записях, которые не открылись. `since` — когда его
+    /// начали открывать.
+    fn report_opened(&mut self, done: String, since: Instant) {
+        let project = self.project();
+        self.tell(Happened::Opened {
+            took: since.elapsed(),
+            seconds: project.end().as_secs_f64(),
+            tracks: project.tracks.len(),
+            items: project.tracks.iter().map(|track| track.items.len()).sum(),
+            missing: self.missing.len(),
+        });
         if self.missing.is_empty() {
             self.info(done);
         } else {
@@ -1096,6 +1134,7 @@ impl Editor {
                 true
             }
             Err(e) => {
+                self.tell(Happened::CollectFailed(e.to_string()));
                 self.error(format!("Копирование не началось: {e}"));
                 false
             }
@@ -1143,7 +1182,10 @@ impl Editor {
             Ok(None) => {
                 return self.info("Копирование остановлено: проект берёт записи с прежних мест");
             }
-            Err(e) => return self.error(format!("Записи не скопировались. {e}")),
+            Err(e) => {
+                self.tell(Happened::CollectFailed(e.why.clone()));
+                return self.error(format!("Записи не скопировались. {e}"));
+            }
         };
         missing.extend(lost);
         if placed.is_empty() {
@@ -1174,7 +1216,10 @@ impl Editor {
         match self.session.apply(Action::CollectMedia { paths }) {
             Ok(_) => self.sync(),
             Err(ActionError::Nothing(_)) => {}
-            Err(e) => return self.error(format!("Проект не взял копии записей: {e}")),
+            Err(e) => {
+                self.tell(Happened::CollectFailed(e.to_string()));
+                return self.error(format!("Проект не взял копии записей: {e}"));
+            }
         }
         if self.save() != Saved::Done {
             // почему не сохранилось, уже сказано
@@ -1238,6 +1283,7 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name("mixpilot-editor-export".into())
             .spawn(move || {
+                let since = Instant::now();
                 let rendered = render_to_file(&project, &bank, &spec, &thread_written, &thread_cancel)
                     .map_err(|e| e.to_string());
                 // записи проекта больше не нужны: дальше читается только готовый файл
@@ -1246,6 +1292,7 @@ impl Editor {
                     written.map(|report| Written {
                         report,
                         measure: measure_written(&spec.path, &thread_measured, &thread_cancel),
+                        took: since.elapsed(),
                     })
                 });
                 let _ = sender.send(result);
@@ -1338,7 +1385,11 @@ impl Editor {
     /// Экспорт кончился: сказать чем и запомнить готовый файл.
     fn finish_export(&mut self, path: PathBuf, rate: u32, result: ExportResult) {
         let name = file_name(&path);
-        let Written { report, measure } = match result {
+        let Written {
+            report,
+            measure,
+            took,
+        } = match result {
             Ok(Some(written)) => written,
             Ok(None) => {
                 self.end_export(path, ExportEnd::Cancelled);
@@ -1354,6 +1405,7 @@ impl Editor {
         self.tell(Happened::Exported {
             seconds: length.as_secs_f64(),
             rate,
+            took,
         });
         let clock = format_clock(length);
         let peak = db_text(20.0 * report.peak.max(1e-10).log10());
@@ -1419,6 +1471,7 @@ impl Editor {
             self.end_preview();
             return None;
         }
+        let code = action.code();
         match self.session.apply(action) {
             Ok(outcome) => {
                 self.sync();
@@ -1427,7 +1480,7 @@ impl Editor {
             Err(e) => {
                 // незаконченный жест не записался: на экране и в звуке снова записанное состояние
                 self.end_preview();
-                self.report(e);
+                self.report(code, e);
                 None
             }
         }
@@ -1439,6 +1492,7 @@ impl Editor {
             self.end_preview();
             return None;
         }
+        let code = actions.first().map_or("", Action::code);
         match self.session.apply_all(actions) {
             Ok(outcomes) => {
                 self.sync();
@@ -1446,17 +1500,22 @@ impl Editor {
             }
             Err(e) => {
                 self.end_preview();
-                self.report(e);
+                self.report(code, e);
                 None
             }
         }
     }
 
-    fn report(&mut self, error: ActionError) {
+    /// Действие с кодом `code` не выполнилось.
+    fn report(&mut self, code: &'static str, error: ActionError) {
         match error {
             // «ничего не изменилось» — не ошибка: команда просто не нашла, что делать
             ActionError::Nothing(why) => self.info(capitalize(why)),
-            other => self.error(capitalize(&other.to_string())),
+            other => {
+                let why = other.to_string();
+                self.error(capitalize(&why));
+                self.tell(Happened::ActionFailed { code, why });
+            }
         }
     }
 

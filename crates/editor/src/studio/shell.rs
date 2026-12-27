@@ -15,10 +15,11 @@ use crate::app::{open_in_system, EditorApp};
 use crate::ask::{self, Reply, Transport};
 use crate::autosave::Leftover;
 use crate::chat::Chat;
-use crate::editor::{Happened, NoticeKind};
+use crate::editor::{Happened, NoticeKind, Prepared};
 use crate::lesson::{Clock, LessonRun, LessonSetup, Queued, Stage};
 use crate::outer::{Delivery, Leave, Outer, Tone, Wish};
 use crate::theme;
+use mixpilot_editor_core::JournalEvent;
 use mixpilot_editor_lesson::data::{self, Sender};
 use mixpilot_editor_lesson::report::completed;
 use mixpilot_editor_lesson::session::Regime;
@@ -27,6 +28,7 @@ use mixpilot_mchat::ask::Answer;
 use mixpilot_mchat::cloud::Cloud;
 use mixpilot_mchat::courses::Credited;
 use mixpilot_mchat::issue::Sent;
+use mixpilot_mchat::journal::seconds;
 use mixpilot_mchat::outbox::Status;
 use mixpilot_mchat::update::{self, Phase};
 use mixpilot_mchat::{files, media, system};
@@ -43,6 +45,8 @@ use std::time::{Duration, Instant};
 const TITLE: &str = "MixPilot Studio";
 /// Как часто смотреть в папку очереди, что стало с итогом урока или с обращением.
 const LOOK_EVERY: Duration = Duration::from_millis(300);
+/// Окно, которое не отвечает дольше, для человека замерло.
+const SLOW: Duration = Duration::from_secs(1);
 
 /// Что нажали на экранах и в окнах Studio.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,6 +184,10 @@ pub struct StudioApp {
     file: Option<PathBuf>,
     /// Звуковая карта и её частота, о которых уже знает журнал.
     audio: Option<(bool, u32)>,
+    /// Когда программу запустили, пока окна ещё не видно.
+    started: Option<Instant>,
+    /// Работа окна дольше этого попадает в журнал.
+    pub slow: Duration,
     about: String,
     opener: Box<dyn FnMut(&Path)>,
     installer: Installer,
@@ -198,6 +206,11 @@ fn credit(credited: Credited) -> String {
 /// Миллисекунды для журнала: десятых хватает.
 fn tenths(ms: f64) -> f64 {
     (ms * 10.0).round() / 10.0
+}
+
+/// Записи, которые подготовлены для ленты, — для журнала.
+fn prepared(done: &Prepared) -> Value {
+    json!({ "files": done.files, "seconds": done.seconds.round(), "took": seconds(done.took) })
 }
 
 fn delivery(text: impl Into<String>, tone: Tone) -> Delivery {
@@ -262,6 +275,8 @@ impl StudioApp {
             updating,
             file: None,
             audio: None,
+            started: None,
+            slow: SLOW,
             opener: Box::new(open_in_system),
             installer: Box::new(update::launch),
         }
@@ -270,6 +285,11 @@ impl StudioApp {
     /// С чем программу запустили: откроется, как только человек войдёт.
     pub fn first(&mut self, ask: Ask) {
         self.waiting = ask;
+    }
+
+    /// Когда программу запустили: в журнале будет, за сколько открылось окно.
+    pub fn set_started(&mut self, at: Instant) {
+        self.started = Some(at);
     }
 
     /// Просьбы следующих запусков программы.
@@ -296,6 +316,34 @@ impl StudioApp {
     }
 
     // ---- каждый кадр ----
+
+    /// Сделать часть кадра. Окно на ней замерло — записать, насколько и от чего.
+    fn timed(&mut self, part: impl FnOnce(&mut StudioApp)) {
+        let editor = &self.app.editor;
+        let (epoch, known) = (editor.epoch(), editor.session().journal().len());
+        let (since, waited) = (Instant::now(), self.app.waited());
+        part(self);
+        // пока открыто окно выбора файла, ждут человека, а не программу
+        let took = since.elapsed().saturating_sub(self.app.waited() - waited);
+        if took < self.slow {
+            return;
+        }
+        let editor = &self.app.editor;
+        let done = editor.session().journal().get(known..).unwrap_or_default();
+        let doing = match done.last().map(|entry| &entry.event) {
+            _ if editor.epoch() != epoch => "open",
+            Some(JournalEvent::Do { code, .. } | JournalEvent::Note { code }) => code,
+            Some(JournalEvent::Undo { .. }) => "undo",
+            Some(JournalEvent::Redo { .. }) => "redo",
+            None => match self.screen {
+                Screen::SignIn => "sign_in",
+                Screen::Home => "home",
+                Screen::Editor => "editor",
+            },
+        };
+        let event = json!({ "took": seconds(took), "doing": doing });
+        self.cloud.journal().event("app.slow", event);
+    }
 
     /// Работа, которой не нужен экран. Идёт и тогда, когда окно свёрнуто.
     pub fn background(&mut self, ctx: &Context) {
@@ -345,6 +393,10 @@ impl StudioApp {
         if self.screen == Screen::Home {
             self.run_errand(&ctx);
         }
+        if let Some(started) = self.started.take() {
+            let event = json!({ "took": seconds(started.elapsed()) });
+            self.cloud.journal().event("app.shown", event);
+        }
     }
 
     fn sign_in_screen(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
@@ -391,6 +443,7 @@ impl StudioApp {
             courses: courses.as_deref(),
             closed: self.cloud.section_closed(),
             sending: &self.cloud.sending(),
+            chat: windows::about_chat(&self.cloud),
             queue: &self.cloud.queue(),
             update: &self.cloud.update(),
             trouble: self.trouble.as_deref(),
@@ -405,7 +458,10 @@ impl StudioApp {
         match self.window.clone() {
             None => {}
             Some(Window::Forget { user, name }) => windows::forget(ctx, &user, &name, acts),
-            Some(Window::Journal) => windows::journal(ctx, &self.cloud.sending(), acts),
+            Some(Window::Journal) => {
+                let chat = windows::about_chat(&self.cloud);
+                windows::journal(ctx, &self.cloud.sending(), chat, acts);
+            }
             Some(Window::Update) => windows::update(ctx, &self.cloud.update(), acts),
             Some(Window::Report) => {
                 let sent = self.issue_state(ctx);
@@ -924,38 +980,54 @@ impl StudioApp {
     /// Проекты и готовые файлы: что вышло, а что нет, и какой проект открыт.
     fn watch_files(&mut self) {
         let journal = self.cloud.journal();
+        let lesson = self.going.is_some();
         for what in self.app.editor.take_happened() {
-            match what {
-                Happened::OpenFailed(why) => journal.event("project.open_failed", json!({ "message": why })),
-                Happened::SaveFailed(why) => journal.event("project.save_failed", json!({ "message": why })),
+            let (code, data) = match what {
+                Happened::Opened {
+                    took,
+                    seconds: length,
+                    tracks,
+                    items,
+                    missing,
+                } => (
+                    "project.opened",
+                    json!({ "took": seconds(took), "seconds": length.round(), "tracks": tracks, "items": items,
+                            "missing": missing, "lesson": lesson }),
+                ),
+                Happened::OpenFailed(why) => ("project.open_failed", json!({ "message": why })),
+                Happened::SaveFailed(why) => ("project.save_failed", json!({ "message": why })),
+                Happened::AutosaveFailed(why) => ("project.autosave_failed", json!({ "message": why })),
+                Happened::ActionFailed { code, why } => {
+                    ("action.failed", json!({ "action": code, "message": why }))
+                }
                 Happened::ImportFailed { extension, why } => {
-                    journal.event("import.failed", json!({ "message": why, "type": extension }))
+                    ("import.failed", json!({ "message": why, "type": extension }))
                 }
-                Happened::Exported { seconds, rate } => {
-                    let lesson = self.going.is_some();
-                    let seconds = seconds.round();
-                    journal.event(
-                        "export.done",
-                        json!({ "seconds": seconds, "rate": rate, "lesson": lesson }),
-                    );
-                }
-                Happened::ExportFailed(why) => journal.event("export.failed", json!({ "message": why })),
+                Happened::Unpacked(done) => ("source.unpacked", prepared(&done)),
+                Happened::Drawn(done) => ("source.drawn", prepared(&done)),
+                Happened::CollectFailed(why) => ("collect.failed", json!({ "message": why })),
+                Happened::Exported {
+                    seconds: length,
+                    rate,
+                    took,
+                } => (
+                    "export.done",
+                    json!({ "seconds": length.round(), "rate": rate, "took": seconds(took), "lesson": lesson }),
+                ),
+                Happened::ExportFailed(why) => ("export.failed", json!({ "message": why })),
                 Happened::Recorded {
-                    seconds,
+                    seconds: length,
                     tracks,
                     shift,
-                } => {
-                    let lesson = self.going.is_some();
-                    let seconds = seconds.round();
-                    journal.event(
-                        "record.done",
-                        json!({ "seconds": seconds, "tracks": tracks, "shift": tenths(shift), "lesson": lesson }),
-                    );
-                }
-                Happened::RecordFailed(why) => journal.event("record.failed", json!({ "message": why })),
-                Happened::DelayMeasured(ms) => journal.event("record.delay", json!({ "ms": tenths(ms) })),
-                Happened::DelayFailed(why) => journal.event("record.delay", json!({ "why": why })),
-            }
+                } => (
+                    "record.done",
+                    json!({ "seconds": length.round(), "tracks": tracks, "shift": tenths(shift), "lesson": lesson }),
+                ),
+                Happened::RecordFailed(why) => ("record.failed", json!({ "message": why })),
+                Happened::DelayMeasured(ms) => ("record.delay", json!({ "ms": tenths(ms) })),
+                Happened::DelayFailed(why) => ("record.delay", json!({ "why": why })),
+            };
+            journal.event(code, data);
         }
         if self.screen != Screen::Editor {
             return;
@@ -1221,11 +1293,11 @@ impl StudioApp {
 
 impl eframe::App for StudioApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.background(ctx);
+        self.timed(|studio| studio.background(ctx));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.show(ui);
+        self.timed(|studio| studio.show(ui));
     }
 
     fn on_exit(&mut self) {

@@ -46,11 +46,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const TITLE: &str = "MixPilot Studio";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Сколько может идти проверка сборки целиком. Обычно она занимает пару секунд.
-const SMOKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+const SMOKE_LIMIT: Duration = Duration::from_secs(180);
 /// Журнал работы: в него пишет и обработчик внутренних ошибок. Есть только у Studio с её папкой
 /// данных.
 static JOURNAL: OnceLock<Arc<Journal>> = OnceLock::new();
@@ -75,6 +76,7 @@ MixPilot Studio — монтаж записей и уроки по нему
 const LESSON_KEYS: [&str; 5] = ["--lesson", "--regime", "--data", "--students", "--student"];
 
 fn main() -> ExitCode {
+    let started = Instant::now();
     if std::env::args_os().nth(1).is_some_and(|key| key == unpack::KEY) {
         return unpack::child(std::env::args_os().skip(2));
     }
@@ -165,7 +167,7 @@ fn main() -> ExitCode {
         );
         Ok(())
     } else {
-        run_studio(paths, go)
+        run_studio(paths, go, started)
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -258,7 +260,7 @@ fn editor(cc: &eframe::CreationContext<'_>) -> EditorApp {
 }
 
 /// Studio: вход, начальный экран, уроки и свои проекты.
-fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>) -> Result<(), String> {
+fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>, started: Instant) -> Result<(), String> {
     let settings = Settings::read(&env, program_dir().as_deref(), VERSION)?;
     let full = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
     let ask = Ask {
@@ -298,6 +300,7 @@ fn run_studio(paths: Vec<PathBuf>, lesson: Option<String>) -> Result<(), String>
         Box::new(move |cc| {
             let _ = window.set(cc.egui_ctx.clone());
             let mut app = StudioApp::new(editor(cc), link, settings, leaving);
+            app.set_started(started);
             app.first(ask);
             app.listen(asks);
             Ok(Box::new(app))

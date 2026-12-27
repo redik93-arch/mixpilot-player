@@ -6,7 +6,7 @@ use crate::chat::pane::{self as chat_pane, ChatPane, Pressed};
 use crate::chat::{Act, Chat};
 use crate::commands::Command;
 use crate::delay::DelayWindow;
-use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
+use crate::dialogs::{Dialogs, Folders, Waited, PROJECT_EXTENSION};
 use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
@@ -128,7 +128,7 @@ enum Choice {
 pub struct EditorApp {
     pub editor: Editor,
     timeline: Timeline,
-    dialogs: Box<dyn Dialogs>,
+    dialogs: Waited,
     /// В каких папках сейчас открываются окна выбора файла.
     dialog_folders: Folders,
     question: Option<Pending>,
@@ -222,7 +222,7 @@ impl EditorApp {
         EditorApp {
             editor,
             timeline: Timeline::default(),
-            dialogs,
+            dialogs: Waited::new(dialogs),
             dialog_folders: Folders::default(),
             question: None,
             recovery: None,
@@ -317,6 +317,11 @@ impl EditorApp {
             );
         }
         Ok(self.dialogs.open_project())
+    }
+
+    /// Сколько человека ждали в окнах выбора файла за всё время.
+    pub fn waited(&self) -> Duration {
+        self.dialogs.time()
     }
 
     /// Закрыть окно без вопросов: их уже задали.

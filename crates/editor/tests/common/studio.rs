@@ -82,6 +82,8 @@ pub struct Knows {
     pub revoked: BTreeSet<&'static str>,
     /// Кому закрыт раздел «Обучение».
     pub closed: BTreeSet<&'static str>,
+    /// Открыт ли чат с ИИ и записывать ли, что в нём пишут. `None` — сайт про чат не знает.
+    pub chat: Option<(bool, bool)>,
     /// Какие уроки сданы в курсе.
     pub passed: BTreeSet<String>,
     /// Какая версия выложена. `None` — та же, что стоит.
@@ -155,6 +157,8 @@ fn answer(asked: &Asked, knows: &mut Knows) -> Answer {
                 Answer::json(
                     200,
                     json!({
+                        "agent": knows.chat.map(|(open, _)| open),
+                        "agentWords": knows.chat.map(|(_, words)| words),
                         "user": person.user(),
                         "courses": [{
                             "id": "c1", "title": "Звук с нуля", "url": "https://mchat.test/courses/c1",

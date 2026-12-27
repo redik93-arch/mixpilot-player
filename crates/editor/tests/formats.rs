@@ -4,7 +4,7 @@
 mod common;
 
 use common::window::{click, window};
-use common::{editor, scratch, secs, tone, wait, RATE};
+use common::{editor, fixture, scratch, secs, tone, wait, RATE};
 use egui_kittest::kittest::Queryable;
 use mixpilot_editor::editor::{Editor, Happened, NoticeKind, Saved, DEFAULT_RATE};
 use mixpilot_editor::media::Wave;
@@ -16,11 +16,6 @@ use std::path::{Path, PathBuf};
 
 /// Частота пробных записей.
 const SOURCE: u32 = 44_100;
-
-fn fixture(name: &str) -> PathBuf {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffmpeg/tests/fixtures");
-    std::path::absolute(folder.join(name)).unwrap()
-}
 
 /// Пробная запись под своим именем в папке теста.
 fn put(dir: &Path, fixture_name: &str, name: &str) -> PathBuf {
@@ -250,13 +245,17 @@ fn what_does_not_open_is_told_and_the_rest_lands() {
     let happened = editor.take_happened();
     let mut told: Vec<&str> = happened
         .iter()
-        .map(|what| match what {
-            Happened::ImportFailed { extension, .. } => extension.as_str(),
+        .filter_map(|what| match what {
+            Happened::ImportFailed { extension, why } => {
+                assert!(!why.is_empty() && !why.contains("битая"), "{why}");
+                Some(extension.as_str())
+            }
+            Happened::Unpacked(_) | Happened::Drawn(_) => None,
             other => panic!("{other:?}"),
         })
         .collect();
     told.sort_unstable();
-    assert_eq!(told, ["m4a", "mp4"], "в журнал идут расширение и причина");
+    assert_eq!(told, ["m4a", "mp3", "mp4"], "в журнал идут расширение и причина");
 
     // файл поправили: он открывается без перезапуска
     fs::copy(fixture("tone.m4a"), &broken).unwrap();
