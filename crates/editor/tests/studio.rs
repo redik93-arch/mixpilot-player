@@ -348,6 +348,17 @@ fn leaving_a_running_lesson_asks_first() {
 }
 
 #[test]
+fn the_editor_says_who_has_signed_in() {
+    let world = World::new("who");
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    click(harness, "Новый проект");
+    click(harness, "Справка");
+    assert!(shown(harness, "Вход через MChat: Анна Петрова"));
+    assert!(shown(harness, "MixPilot Studio 0.2.0"));
+}
+
+#[test]
 fn an_own_project_is_kept_in_the_recents() {
     let world = World::new("recents");
     let file = world.dir.join("Интервью.mixproj");

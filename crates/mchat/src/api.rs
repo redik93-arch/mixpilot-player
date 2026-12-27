@@ -25,6 +25,12 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// …и если на него нет ответа столько, соединение мёртвое.
 const PING_WAIT: Duration = Duration::from_secs(20);
+/// Сколько ждать, пока соединение откроется, вместе с шифрованием. Обычно хватает долей секунды, а
+/// система сдаётся только через 21 секунду.
+const CONNECT: Duration = Duration::from_secs(5);
+/// Сколько раз открывать соединение. Бывает, что одно так и молчит, а следующее открывается сразу: в
+/// замере 27.12.2026 с одного компьютера молчали 7 из 25. Все попытки вместе — короче [`TIMEOUT`].
+const KNOCKS: u32 = 5;
 /// Сколько ждать ответа на обычный запрос.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Обычный ответ читается до этого размера.
@@ -32,9 +38,15 @@ const REPLY_MAX: usize = 64 * 1024;
 /// Дольше этого по просьбе сайта не ждём.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
 
-/// Клиент HTTP программы. Перенаправления: адресам API — нет (перенаправление значит, что адрес
-/// сайта указан неверно), файлам обновления и записям — как в браузере.
+/// Клиент HTTP программы. Запросы отправляет [`deliver`]: клиент сам соединение второй раз не
+/// открывает. Перенаправления: адресам API — нет (перенаправление значит, что адрес сайта указан
+/// неверно), файлам обновления и записям — как в браузере.
 pub fn client() -> reqwest::Client {
+    client_with(CONNECT)
+}
+
+/// Тот же клиент, который ждёт соединения `connect`.
+pub fn client_with(connect: Duration) -> reqwest::Client {
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt
             .previous()
@@ -50,12 +62,26 @@ pub fn client() -> reqwest::Client {
     });
     reqwest::Client::builder()
         .redirect(redirects)
+        .connect_timeout(connect)
         .pool_idle_timeout(POOL_IDLE)
         .http2_keep_alive_interval(PING_EVERY)
         .http2_keep_alive_timeout(PING_WAIT)
         .http2_keep_alive_while_idle(false)
         .build()
         .unwrap_or_default()
+}
+
+/// Отправить запрос, а соединение, которое молчит, открыть заново. По нему запрос ещё не ушёл, поэтому
+/// повторить можно любой. Нет сети или сайт сам отказал в соединении — это ответ сразу.
+pub async fn deliver(request: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+    for _ in 1..KNOCKS {
+        let Some(once) = request.try_clone() else { break };
+        match once.send().await {
+            Err(why) if why.is_connect() && why.is_timeout() => {}
+            done => return done,
+        }
+    }
+    request.send().await
 }
 
 /// Чем кончился запрос.
@@ -256,7 +282,7 @@ impl Api {
             Err(reply) => return *reply,
         };
         let work = async {
-            let answer = builder.send().await?;
+            let answer = deliver(builder).await?;
             Ok::<_, reqwest::Error>(whole(answer, max).await)
         };
         match tokio::time::timeout(timeout, work).await {
@@ -271,7 +297,7 @@ impl Api {
     pub async fn open(&self, request: Request) -> Result<reqwest::Response, Box<Reply>> {
         let (max, timeout) = (request.reply_max, request.timeout);
         let builder = self.prepare(request)?;
-        let answer = match tokio::time::timeout(timeout, builder.send()).await {
+        let answer = match tokio::time::timeout(timeout, deliver(builder)).await {
             Err(_) => return Err(Box::new(late(timeout))),
             Ok(Err(why)) => return Err(Box::new(lost(&why))),
             Ok(Ok(answer)) => answer,

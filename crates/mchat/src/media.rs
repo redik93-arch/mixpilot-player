@@ -372,13 +372,8 @@ impl MediaSync {
             .join("media.json")
             .map_err(|_| "неверный адрес хранилища".to_string())?;
         let work = async {
-            let mut answer = self
-                .client
-                .get(list)
-                .header("Cache-Control", "no-cache")
-                .send()
-                .await
-                .map_err(|e| api::net_error(&e))?;
+            let request = self.client.get(list).header("Cache-Control", "no-cache");
+            let mut answer = api::deliver(request).await.map_err(|e| api::net_error(&e))?;
             if !answer.status().is_success() {
                 return Err(format!("HTTP {}", answer.status().as_u16()));
             }

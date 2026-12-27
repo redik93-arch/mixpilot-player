@@ -1,11 +1,11 @@
 //! Записи, которые приходят на ленту: папки раскрываются, а длинная запись, разбитая рекордером на
 //! несколько файлов, узнаётся и ложится подряд на одну дорожку.
 //!
-//! Рекордер начинает новый файл сам, когда прежний дорос до предела (2 или 4 ГБ), или когда запись
+//! Рекордер начинает новый файл сам, когда прежний дорос до предела (1, 2 или 4 ГБ), или когда запись
 //! остановили и включили снова. Имена таких файлов отличаются только номером. У мультитрека имена
 //! тоже с номерами, но все файлы одной длины: они ложатся рядом, каждый на свою дорожку.
 
-use mixpilot_editor_core::Time;
+use mixpilot_editor_core::{Source, Time};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 const LONG: f64 = 600.0;
 /// Длины, которые отличаются меньше, чем на столько секунд, — одинаковые.
 const SAME: f64 = 1.0;
+/// Пределы, на которых рекордеры начинают новый файл, байт.
+const LIMITS: [u64; 2] = [1 << 31, 1 << 32];
+/// Сколько файл может не дойти до предела, доля от него.
+const SHORT_OF: f64 = 0.005;
 
 /// Файл записи: что нужно знать, чтобы решить, куда он ляжет.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,12 +26,31 @@ pub struct Incoming {
     pub rate: u32,
     pub channels: u16,
     pub frames: u64,
+    /// Размер файла, байт. Ноль — неизвестен.
+    pub size: u64,
 }
 
 impl Incoming {
+    /// Запись, которая уже лежит в проекте.
+    pub fn laid(source: &Source) -> Incoming {
+        let path = PathBuf::from(&source.path);
+        Incoming {
+            size: size(&path),
+            path,
+            rate: source.sample_rate,
+            channels: source.channels,
+            frames: source.frames,
+        }
+    }
+
     pub fn length(&self) -> Time {
         Time::from_frames(self.frames as i64, self.rate)
     }
+}
+
+/// Размер файла, байт. Ноль — файла нет.
+pub fn size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |file| file.len())
 }
 
 /// Вместо папок — записи WAV, которые лежат прямо в них, по порядку имён. Второе — имена папок, в
@@ -69,7 +92,7 @@ fn is_recording(path: &Path) -> bool {
 }
 
 /// Одна запись, которую рекордер разбил на файлы: их формат одинаков, имена отличаются только
-/// номером, а длины разные.
+/// номером, а длины разные. Длины могут и совпасть, если все файлы доросли до предела рекордера.
 pub fn is_one_recording(files: &[Incoming]) -> bool {
     let [first, rest @ ..] = files else {
         return false;
@@ -86,7 +109,26 @@ pub fn is_one_recording(files: &[Incoming]) -> bool {
     let lengths = files.iter().map(|file| file.length().as_secs_f64());
     let longest = lengths.clone().fold(0.0, f64::max);
     let shortest = lengths.fold(f64::INFINITY, f64::min);
-    alike && longest >= LONG && longest - shortest > SAME
+    let full = || files.iter().all(|file| is_full(file.size));
+    alike && longest >= LONG && (longest - shortest > SAME || full())
+}
+
+/// Продолжают ли `files` запись, начало которой уже лежит на ленте файлами `laid`: имена новых идут
+/// следом. Те и другие — по порядку.
+pub fn goes_on(laid: &[Incoming], files: &[Incoming]) -> bool {
+    let (Some(last), Some(first)) = (laid.last(), files.first()) else {
+        return false;
+    };
+    let all: Vec<Incoming> = laid.iter().chain(files).cloned().collect();
+    by_name(&last.path, &first.path).is_lt() && is_one_recording(&all)
+}
+
+/// Дорос ли файл до предела рекордера: тогда запись продолжается в следующем.
+fn is_full(size: u64) -> bool {
+    LIMITS.iter().any(|&limit| {
+        let short = limit as f64 - size as f64;
+        (0.0..=SHORT_OF * limit as f64).contains(&short)
+    })
 }
 
 /// Порядок имён, как его видит человек: «запись 2» раньше, чем «запись 10».
@@ -144,6 +186,7 @@ mod tests {
                 rate: 48_000,
                 channels: 2,
                 frames: (minutes * 60.0 * 48_000.0) as u64,
+                size: (minutes * 60.0 * 48_000.0) as u64 * 6,
             })
             .collect()
     }
@@ -156,6 +199,11 @@ mod tests {
             ["260517_101500", "260517_113015", "260517_124530"],
             ["00000001", "00000002", "00000003"],
             ["Служение", "Служение (2)", "Служение (3)"],
+            [
+                "00016 - 04-Jan-26-Recording-at-10-50-01",
+                "00017 - 04-Jan-26-Recording-at-10-50-02",
+                "00018 - 04-Jan-26-Recording-at-10-50-03",
+            ],
         ] {
             let split = files(&[(names[0], 62.1), (names[1], 62.1), (names[2], 17.0)]);
             assert!(is_one_recording(&split), "{names:?}");
@@ -175,6 +223,36 @@ mod tests {
         let mut other = files(&[("ZOOM0001", 62.0), ("ZOOM0002", 17.0)]);
         other[1].rate = 44_100;
         assert!(!is_one_recording(&other), "разные частоты");
+    }
+
+    #[test]
+    fn full_pieces_are_told_from_tracks_by_their_size() {
+        // оба файла доросли до 2 ГБ, а третий ещё не принесли
+        let mut two = files(&[("Recording-at-10-50-01", 62.13), ("Recording-at-10-50-02", 62.13)]);
+        assert!(!is_one_recording(&two), "мультитрек: длины равны");
+        for full in [2_147_328_044, 1 << 31, (1 << 32) - 1] {
+            two.iter_mut().for_each(|file| file.size = full);
+            assert!(is_one_recording(&two), "{full}");
+        }
+        for less in [0, 2_100_000_000, (1 << 31) + 1, 5_000_000_000] {
+            two[1].size = less;
+            assert!(!is_one_recording(&two), "{less}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_recording_goes_after_its_beginning() {
+        let all = files(&[("ZOOM0001", 62.1), ("ZOOM0002", 62.1), ("ZOOM0003", 17.0)]);
+        assert!(goes_on(&all[..2], &all[2..]));
+        assert!(goes_on(&all[..1], &all[1..]));
+        assert!(!goes_on(&all[2..], &all[..2]), "начало после продолжения");
+        assert!(
+            !goes_on(&all[..1], &all[1..2]),
+            "два файла одной длины — может быть, мультитрек"
+        );
+        assert!(!goes_on(&[], &all) && !goes_on(&all, &[]));
+        let other = files(&[("Хор", 17.0)]);
+        assert!(!goes_on(&all[..1], &other), "другая запись");
     }
 
     #[test]

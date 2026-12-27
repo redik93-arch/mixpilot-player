@@ -160,6 +160,62 @@ fn a_folder_of_recorder_files_is_one_long_recording() {
 }
 
 #[test]
+fn the_rest_of_a_recording_lands_right_after_its_beginning() {
+    let dir = scratch("import-rest");
+    let file = |name: &str| dir.join(format!("{name}.wav"));
+    // рекордер начал второй файл, когда запись остановили и включили снова
+    let names = ["at-10-50-01", "at-10-50-02", "at-10-50-03"];
+    for (name, seconds) in names.iter().zip([605.0, 615.0, 30.0]) {
+        tone(&file(name), 8000, 1, seconds);
+    }
+    let (mut editor, _card) = editor();
+    editor.import_files(&[file(names[0])]);
+    let begun = editor.project().tracks[0].id;
+    // курсор стоит посреди записи, а ложится она всё равно за концом
+    editor.set_cursor(secs(100.0));
+    assert_eq!(editor.import_files(&[file(names[1])]), 1);
+    let laid = |editor: &Editor, track: usize| -> Vec<(String, f64)> {
+        let items = &editor.project().tracks[track].items;
+        items
+            .iter()
+            .map(|item| (item.name.clone(), item.pos.as_secs_f64()))
+            .collect()
+    };
+    assert_eq!(editor.project().tracks.len(), 1);
+    assert_eq!(
+        laid(&editor, 0),
+        [(names[0].into(), 0.0), (names[1].into(), 605.0)]
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Продолжение записи легло сразу за её началом. На ленте теперь 20:20.000".into()
+        )
+    );
+    editor.undo();
+    assert_eq!(laid(&editor, 0).len(), 1, "один шаг истории");
+
+    // два последних файла разом — тоже продолжение
+    assert_eq!(editor.import_files(&[file(names[2]), file(names[1])]), 2);
+    assert_eq!(
+        laid(&editor, 0)[1..],
+        [(names[1].into(), 605.0), (names[2].into(), 1220.0)]
+    );
+    editor.undo();
+
+    // выбрана другая дорожка: туда и ложится, к курсору
+    let other = editor.add_track(true).unwrap();
+    editor.select_track(other);
+    editor.import_files(&[file(names[1])]);
+    assert_eq!(laid(&editor, 1), [(names[1].into(), 100.0)]);
+    editor.undo();
+    editor.select_track(begun);
+    editor.import_files(&[file(names[1])]);
+    assert_eq!(laid(&editor, 0).len(), 2, "выбрана дорожка с началом");
+}
+
+#[test]
 fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
     let dir = scratch("import-bad");
     let bad = dir.join("письмо.wav");

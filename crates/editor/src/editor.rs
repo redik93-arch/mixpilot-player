@@ -1027,9 +1027,35 @@ impl Editor {
         }
     }
 
+    /// Дорожка, на которой уже лежит начало записи `files`, и место сразу за ним. Выбрана другая дорожка —
+    /// значит, человек сам показал, куда класть.
+    fn beginning_of(&self, files: &[Incoming]) -> Option<(TrackId, Time)> {
+        let project = self.project();
+        let chosen = self.selected_track();
+        let mut tracks = project.tracks.iter();
+        tracks.find_map(|track| {
+            let last = track.items.last()?;
+            let source = project.source(last.source)?;
+            // конец начала на месте: его не подрезали
+            let whole = last.source_end().to_frames_round(source.sample_rate) >= source.frames as i64;
+            if !whole || chosen.is_some_and(|chosen| chosen != track.id) {
+                return None;
+            }
+            let mut laid: Vec<Incoming> = track
+                .items
+                .iter()
+                .filter_map(|item| project.source(item.source))
+                .map(Incoming::laid)
+                .collect();
+            // запись, разрезанная на месте, — всё та же запись
+            laid.dedup();
+            incoming::goes_on(&laid, files).then(|| (track.id, track.end()))
+        })
+    }
+
     /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Папка — это записи,
-    /// которые в ней лежат, а запись, разбитая рекордером на файлы, ложится подряд на одну дорожку.
-    /// Возвращает, сколько записей легло.
+    /// которые в ней лежат, а запись, разбитая рекордером на файлы, ложится подряд на одну дорожку:
+    /// и вся разом, и по частям, когда её начало уже на ленте. Возвращает, сколько записей легло.
     pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
         if self.held_by_recording() {
             return 0;
@@ -1053,6 +1079,7 @@ impl Editor {
                 Ok(file) => {
                     let info = file.info();
                     files.push(Incoming {
+                        size: incoming::size(&absolute),
                         path: absolute,
                         rate: info.sample_rate,
                         channels: info.channels,
@@ -1066,12 +1093,18 @@ impl Editor {
                 }
             }
         }
-        let in_a_row = incoming::is_one_recording(&files);
+        let mut in_order = files.clone();
+        in_order.sort_by(|a, b| incoming::by_name(&a.path, &b.path));
+        let beginning = self.beginning_of(&in_order);
+        let in_a_row = beginning.is_some() || incoming::is_one_recording(&files);
         if in_a_row {
-            files.sort_by(|a, b| incoming::by_name(&a.path, &b.path));
+            files = in_order;
         }
         let mut actions = Vec::new();
         let mut pos = self.cursor;
+        if let Some((track, end)) = beginning {
+            (target, pos) = (Some(track), end);
+        }
         for file in &files {
             let action = Action::ImportFile {
                 path: file.path.to_string_lossy().into_owned(),
@@ -1124,6 +1157,10 @@ impl Editor {
             }
         }
         let done = match (&first, imported) {
+            (Some(_), n) if n > 0 && beginning.is_some() => {
+                let length = format_clock(self.project().end());
+                format!("Продолжение записи легло сразу за её началом. На ленте теперь {length}")
+            }
             (Some((_, text)), 1) => match &onto {
                 Some(name) => format!("Импортировано на дорожку «{name}»: {text}"),
                 None => format!("Импортировано: {text}"),

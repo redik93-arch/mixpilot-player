@@ -1718,7 +1718,11 @@ impl EditorApp {
         }
         if let Some(outer) = &self.outer {
             ui.separator();
-            ui.label(RichText::new(&outer.about).small().color(theme::text_dim()));
+            let mut small = |text: &str| ui.label(RichText::new(text).small().color(theme::text_dim()));
+            if let Some(person) = &outer.person {
+                small(&format!("Вход через MChat: {person}"));
+            }
+            small(&outer.about);
         }
     }
 
