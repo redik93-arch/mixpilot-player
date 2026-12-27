@@ -63,7 +63,7 @@ async fn every_refusal_has_its_words() {
     }
     // сайт есть, но не отвечает; имени нет вовсе — нет интернета
     site.set_down(true);
-    assert_eq!(asked(url(), token()).await, failed(ask::SAYS_NO_ANSWER));
+    assert_eq!(asked(url(), token()).await, failed(ask::SAYS_NO_SITE));
     let nowhere = Some("http://mchat.invalid".to_string());
     assert_eq!(asked(nowhere, token()).await, failed(ask::SAYS_OFFLINE));
 }

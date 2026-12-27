@@ -16,6 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const REPLY_MAX: usize = 256 * 1024;
 
 pub const SAYS_OFFLINE: &str = "Нет интернета. Подключитесь к интернету и спросите ещё раз.";
+pub const SAYS_NO_SITE: &str = "Нет связи с сайтом MChat. Проверьте интернет и спросите ещё раз.";
 pub const SAYS_NO_ANSWER: &str = "Нет ответа от сервера ИИ. Спросите ещё раз чуть позже.";
 pub const SAYS_SIGN_IN: &str = "Чтобы спрашивать ИИ, войдите через MChat.";
 pub const SAYS_CLOSED: &str = "Раздел «Обучение» в MChat вам недоступен, поэтому спросить ИИ нельзя.";
@@ -59,6 +60,8 @@ pub async fn ask(api: &Api, token: Option<String>, question: &Value, log: &Log) 
     log.say(&format!("вопрос ИИ: ответа нет за {took} — {}", reply.error));
     Answer::Failed(match (reply.kind, reply.status) {
         _ if reply.no_network => SAYS_OFFLINE.into(),
+        // до сайта не достучались, или он принял вопрос и замолчал
+        (ReplyKind::Offline, None) => SAYS_NO_SITE.into(),
         (ReplyKind::Auth, _) => SAYS_SIGN_IN.into(),
         (_, Some(429)) => {
             let wait = reply.retry_after.unwrap_or(Duration::from_secs(60));

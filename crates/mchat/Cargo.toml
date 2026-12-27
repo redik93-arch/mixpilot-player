@@ -32,6 +32,10 @@ getrandom = "0.4"
 bzip2 = "0.6"
 tar = { version = "0.4", default-features = false }
 
+[dev-dependencies]
+# Сайт, который не открывает соединения.
+tokio = { version = "1", features = ["net"] }
+
 [target.'cfg(unix)'.dependencies]
 # Место на диске, а на Mac и имя компьютера, память, версия системы.
 libc = "0.2"

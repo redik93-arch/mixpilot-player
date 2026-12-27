@@ -759,6 +759,7 @@ impl StudioApp {
             delivery: self.delivery(ctx),
             covered: self.window.is_some(),
             about: self.about.clone(),
+            person: self.person.as_ref().map(|person| person.display_name.clone()),
         }
     }
 

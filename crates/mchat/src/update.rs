@@ -342,13 +342,11 @@ impl Updater {
 
     async fn ask(&self, address: &reqwest::Url) -> Result<Latest, String> {
         let work = async {
-            let mut answer = self
+            let request = self
                 .client
                 .get(address.clone())
-                .header("Cache-Control", "no-cache")
-                .send()
-                .await
-                .map_err(|e| api::net_error(&e))?;
+                .header("Cache-Control", "no-cache");
+            let mut answer = api::deliver(request).await.map_err(|e| api::net_error(&e))?;
             if !answer.status().is_success() {
                 return Err(format!("HTTP {}", answer.status().as_u16()));
             }
@@ -438,7 +436,8 @@ impl Updater {
             return Ok(setup);
         }
         let stalled = |_| "сайт перестал отвечать — попробуйте ещё раз".to_string();
-        let mut answer = tokio::time::timeout(STALL, self.client.get(latest.url.clone()).send())
+        let request = self.client.get(latest.url.clone());
+        let mut answer = tokio::time::timeout(STALL, api::deliver(request))
             .await
             .map_err(stalled)?
             .map_err(|e| format!("не удалось скачать установщик: {}", api::net_error(&e)))?;
