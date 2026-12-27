@@ -81,8 +81,11 @@ impl Work {
 
     /// Работа, какой её запомнили в прошлый раз. Нарезка настоящая, только если её дорожки есть в
     /// проекте: его могли закрыть, не сохранив.
-    pub fn restored(tape: Tape, map: Map, mut offers: Vec<Plan>, cut: Option<Cut>, editor: &Editor) -> Work {
-        let mut cuts = Vec::new();
+    pub fn restored(tape: Tape, map: Map, offers: Vec<Plan>, cut: Option<Cut>, editor: &Editor) -> Work {
+        let mut work = Work {
+            offers,
+            ..Work::new(tape, map)
+        };
         if let Some(cut) = cut {
             let project = editor.project();
             let numbers = cut
@@ -95,21 +98,54 @@ impl Work {
                 .removed
                 .is_some_and(|track| project.track(track).is_some())
                 && 2 * numbers.count() > cut.laid.numbers.len()
-                && !tape.still_there(project);
+                && !work.tape.still_there(project);
             if there {
                 let serial = editor.session().serial();
-                cuts.push(Cut { serial, ..cut });
+                work.cuts.push(Cut { serial, ..cut });
             } else {
-                offers.truncate(cut.offers);
-                offers.push(cut.plan);
+                work.offer_again(&cut);
             }
         }
-        Work {
-            tape,
-            map: Arc::new(map),
-            offers,
-            cuts,
+        work
+    }
+
+    /// Работа над той же записью, которая теперь лежит на ленте иначе: `tape` — где она, `map` — её карта,
+    /// `by` — на сколько она сдвинута. План остаётся предложением: нарезать его надо заново.
+    pub fn moved(&self, editor: &Editor, tape: Tape, map: Map, by: Time) -> Work {
+        let mut work = Work {
+            offers: self.offers.clone(),
+            ..Work::new(tape, map)
+        };
+        if let Some(cut) = self.cut(editor) {
+            work.offer_again(cut);
         }
+        if by != Time::ZERO {
+            let by = by.as_secs_f64();
+            work.offers = work.offers.into_iter().map(|plan| plan.shifted(by)).collect();
+        }
+        work
+    }
+
+    /// Нарезки `cut` на ленте нет: её план снова предложение, если нового ещё не было.
+    fn offer_again(&mut self, cut: &Cut) {
+        if self.offers.len() <= cut.offers && self.offers.last() != Some(&cut.plan) {
+            self.offers.push(cut.plan.clone());
+        }
+    }
+
+    /// Лежит ли запись на ленте: целая, какой её слушали, или нарезанная.
+    pub fn is_here(&self, editor: &Editor) -> bool {
+        self.is_cut(editor) || self.tape.still_there(editor.project())
+    }
+
+    /// Лежат ли на ленте номера нарезки: их дорожки человек мог и удалить.
+    pub fn is_cut(&self, editor: &Editor) -> bool {
+        self.on_tape(editor).is_some()
+    }
+
+    /// Резали ли эту запись, хотя бы и отменили потом.
+    pub fn was_cut(&self) -> bool {
+        !self.cuts.is_empty()
     }
 
     pub fn offers(&self) -> &[Plan] {
@@ -138,14 +174,22 @@ impl Work {
 
     /// План, каким его видит человек. `None` — его ещё не предлагали.
     pub fn now(&self, editor: &Editor) -> Option<Now> {
-        if let Some((cut, plan)) = self.on_tape(editor) {
-            if self.offers.len() <= cut.offers {
-                let laid = Some(cut.laid.clone());
-                return Some(Now { plan, laid });
-            }
-        }
-        let plan = self.offers.last()?.clone();
-        Some(Now { plan, laid: None })
+        let last = self.cut(editor).filter(|cut| self.offers.len() <= cut.offers);
+        let Some(last) = last else {
+            let plan = self.offers.last()?.clone();
+            return Some(Now { plan, laid: None });
+        };
+        Some(match self.on_tape(editor) {
+            Some((cut, plan)) => Now {
+                plan,
+                laid: Some(cut.laid.clone()),
+            },
+            // дорожки номеров удалили, а план остался
+            None => Now {
+                plan: last.plan.clone(),
+                laid: None,
+            },
+        })
     }
 
     /// ИИ предложил план заново.

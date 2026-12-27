@@ -249,6 +249,17 @@ impl Plan {
         }
     }
 
+    /// Тот же план для записи, которая лежит на ленте на `by` секунд позже.
+    pub fn shifted(mut self, by: f64) -> Plan {
+        let shift = |span: &mut Span| *span = Span::new(span.from + by, span.to + by);
+        for number in &mut self.numbers {
+            number.pieces.iter_mut().for_each(shift);
+            number.spoken_to = number.spoken_to.map(|at| at + by);
+        }
+        self.notes.iter_mut().for_each(|note| shift(&mut note.span));
+        self
+    }
+
     /// План составлен заново: номера, которые звучат там же, где номера прежнего плана, получают их
     /// `id`. Так дорожка и готовый файл номера остаются его, хотя весь список назван снова.
     pub fn keep_ids(&mut self, before: &Plan) {

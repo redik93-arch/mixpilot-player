@@ -124,6 +124,42 @@ impl Tape {
         now.is_some_and(|now| bare(&now) == bare(self))
     }
 
+    /// Та же ли запись лежит на `other`, и на сколько она там сдвинута. `same` отвечает, одна ли запись в
+    /// двух файлах проекта.
+    ///
+    /// Громкость, каналы, фейды и разрезы на месте не в счёт: слова и время в записи от них не меняются.
+    pub fn shift_to(&self, other: &Tape, same: impl Fn(SourceId, SourceId) -> bool) -> Option<Time> {
+        let (ours, theirs) = (self.whole(), other.whole());
+        let shift = theirs.first()?.pos - ours.first()?.pos;
+        let alike = |(a, b): (&Piece, &Piece)| {
+            b.pos - a.pos == shift && (a.offset, a.len) == (b.offset, b.len) && same(a.source, b.source)
+        };
+        (ours.len() == theirs.len() && ours.iter().zip(&theirs).all(alike)).then_some(shift)
+    }
+
+    /// Куски, в которых разрезанное на месте снова целое.
+    fn whole(&self) -> Vec<Piece> {
+        let mut whole: Vec<Piece> = Vec::new();
+        for piece in &self.pieces {
+            match whole.last_mut() {
+                Some(last)
+                    if last.source == piece.source
+                        && last.end() == piece.pos
+                        && last.offset + last.len == piece.offset =>
+                {
+                    last.len += piece.len;
+                }
+                _ => whole.push(piece.clone()),
+            }
+        }
+        whole
+    }
+
+    /// Сколько в ленте звука, с.
+    pub fn seconds(&self) -> f64 {
+        self.pieces.iter().map(|piece| piece.len.as_secs_f64()).sum()
+    }
+
     /// Записи, из которых лента состоит, по порядку и без повторов.
     pub fn sources(&self) -> Vec<SourceId> {
         let mut sources = Vec::new();

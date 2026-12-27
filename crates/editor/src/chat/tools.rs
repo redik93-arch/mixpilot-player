@@ -26,6 +26,7 @@ use std::time::Instant;
 const UNNAMED: f64 = 15.0;
 /// Дорожка почти такой же длины, как послушанная, — скорее всего, та же запись с другого микрофона.
 const AS_LONG: f64 = 0.8;
+const NO_RECORDING: &str = "на ленте нет ни одной записи: её надо положить на дорожку";
 
 /// Не вышло: ИИ читает почему и поправляется.
 fn refused(why: impl AsRef<str>) -> Reply {
@@ -71,7 +72,8 @@ impl Chat {
     fn listen(&mut self, editor: &Editor, call: &Call) -> Option<Reply> {
         let project = editor.project();
         let place = call.input.get("track").and_then(whole);
-        let cut = self.work.as_ref().and_then(|work| work.cut(editor));
+        let work = self.work.as_ref().filter(|work| work.is_cut(editor));
+        let cut = work.and_then(|work| work.cut(editor));
         let track = match place {
             Some(place) => match place.checked_sub(1).and_then(|n| project.tracks.get(n)) {
                 Some(track) => track.id,
@@ -84,11 +86,7 @@ impl Chat {
             None if cut.is_some() => return self.lines_of_work(editor),
             None => match self.recording(project) {
                 Some(track) => track,
-                None => {
-                    return Some(refused(
-                        "на ленте нет ни одной записи: её надо положить на дорожку",
-                    ))
-                }
+                None => return Some(refused(NO_RECORDING)),
             },
         };
         let laid = |cut: &work::Cut| {
@@ -191,8 +189,7 @@ impl Chat {
             return refused("пока запись слушали, она на дорожке сменилась: послушай ещё раз");
         };
         if self.work.as_ref().is_none_or(|work| work.tape != tape) {
-            let map = self.map_of(&tape);
-            self.work = Some(Work::new(tape, map));
+            self.take_up(editor, tape);
         }
         let Some(work) = &self.work else {
             return refused("карта записи не составилась");
@@ -229,11 +226,11 @@ impl Chat {
         );
         if let Some(work) = &self.work {
             let project = editor.project();
-            let own = length(project, work.tape.track);
+            let own = work.tape.seconds();
             let like = |id: TrackId| id != work.tape.track && length(project, id) > AS_LONG * own;
             let places: Vec<String> = (1..)
                 .zip(&project.tracks)
-                .filter(|(_, track)| own > 0.0 && track.name != REMOVED && like(track.id))
+                .filter(|(_, track)| track.name != REMOVED && like(track.id))
                 .map(|(place, track)| format!("{place} «{}»", track.name))
                 .collect();
             if !places.is_empty() {
@@ -325,8 +322,15 @@ impl Chat {
     /// Нарезать по плану: по просьбе ИИ или по кнопке «Да, делай».
     pub(super) fn cut(&mut self, editor: &mut Editor) -> Result<String, String> {
         let since = Instant::now();
+        let nothing = self.recording(editor.project()).is_none();
         let work = self.work.as_mut().ok_or(work::NO_PLAN)?;
-        work.apply(editor)?;
+        work.apply(editor).map_err(|why| {
+            if nothing && why == work::MOVED {
+                NO_RECORDING.into()
+            } else {
+                why
+            }
+        })?;
         let count = work.cut(editor).map_or(0, |cut| cut.plan.numbers.len());
         let back = Some(Back::Tape(editor.session().serial()));
         self.note_cut(editor, since);

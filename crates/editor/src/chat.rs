@@ -6,7 +6,8 @@
 //! * разговор уходит ИИ, и слова приходят по мере того, как он их пишет;
 //! * просьбы ИИ исполняются по одной ([`tools`]), их результаты уходят ему следующим шагом;
 //! * долгое (ответ ИИ, прослушивание, готовые файлы) идёт в своих потоках, готовое забирает
-//!   [`Chat::tick`].
+//!   [`Chat::tick`];
+//! * запись, которую человек переложил на ленте, чат находит сам ([`find`]).
 //!
 //! Звук с компьютера не уходит: ИИ получает слова, которые услышала программа, их время, громкость,
 //! план и имена дорожек.
@@ -14,6 +15,7 @@
 mod corrections;
 mod diary;
 pub mod files;
+mod find;
 pub mod hearing;
 mod keep;
 pub mod pane;
@@ -268,6 +270,10 @@ pub struct Chat {
     entries: Vec<Entry>,
     talk: Talk,
     work: Option<Work>,
+    /// Прежние работы, нарезку которых ещё можно вернуть отменой.
+    earlier: Vec<Work>,
+    /// В каком состоянии проекта чат уже искал свою запись.
+    followed: Option<u64>,
     doing: Doing,
     /// Просьбы ИИ, до которых ещё не дошло.
     calls: VecDeque<Call>,
@@ -301,6 +307,8 @@ impl Chat {
             entries: Vec::new(),
             talk: Talk::default(),
             work: None,
+            earlier: Vec::new(),
+            followed: None,
             doing: Doing::Nothing,
             calls: VecDeque::new(),
             steps: 0,
@@ -606,6 +614,7 @@ impl Chat {
         if editor.epoch() != self.epoch {
             self.open(editor);
         }
+        self.follow_recording(editor);
         match &mut self.doing {
             Doing::Nothing => {}
             Doing::Asking(asking) => {

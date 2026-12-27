@@ -569,3 +569,39 @@ fn a_tape_knows_its_recordings_and_leaves_muted_pieces_out() {
     assert!(Tape::of(&work.project, empty, |_, _| true).is_none());
     assert!(Tape::of(&work.project, TrackId(999), |_, _| true).is_none());
 }
+
+#[test]
+fn a_tape_is_found_where_it_was_moved() {
+    let work = Work::new(&[Service::new().quiet(20.0), Service::new().quiet(10.0)], true);
+    let same = |a: SourceId, b: SourceId| a == b;
+    assert_eq!(work.tape.shift_to(&work.tape, same), Some(Time::ZERO));
+
+    // положили позже, сделали тише и разрезали на месте
+    let mut later = work.tape.clone();
+    for piece in &mut later.pieces {
+        piece.pos += secs(4.25);
+        piece.gain_db = -6.0;
+    }
+    let mut half = later.pieces[0].clone();
+    later.pieces[0].len = secs(8.0);
+    half.pos += secs(8.0);
+    half.offset += secs(8.0);
+    half.len -= secs(8.0);
+    later.pieces.insert(1, half);
+    assert_eq!(work.tape.shift_to(&later, same), Some(secs(4.25)));
+    assert_eq!(later.shift_to(&work.tape, same), Some(-secs(4.25)));
+    assert_eq!(later.seconds(), 30.0);
+
+    // кусок сдвинут отдельно, подрезан, пропал или взят из другой записи
+    let changed = |change: &dyn Fn(&mut Tape)| {
+        let mut tape = work.tape.clone();
+        change(&mut tape);
+        work.tape.shift_to(&tape, same)
+    };
+    assert_eq!(changed(&|tape| tape.pieces[1].pos += secs(1.0)), None);
+    assert_eq!(changed(&|tape| tape.pieces[1].len -= secs(1.0)), None);
+    assert_eq!(changed(&|tape| tape.pieces[0].offset += secs(1.0)), None);
+    assert_eq!(changed(&|tape| tape.pieces.truncate(1)), None);
+    assert_eq!(changed(&|tape| tape.pieces.clear()), None);
+    assert_eq!(changed(&|tape| tape.pieces[1].source = SourceId(999)), None);
+}

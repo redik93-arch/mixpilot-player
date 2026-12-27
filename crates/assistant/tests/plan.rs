@@ -553,6 +553,34 @@ fn a_plan_is_kept_in_a_file() {
 }
 
 #[test]
+fn a_plan_moves_together_with_the_recording() {
+    let map = service().map();
+    let plan = planned(&map);
+    let later = plan.clone().shifted(12.5);
+    let edges = |plan: &Plan| -> Vec<(f64, f64)> {
+        let spans = plan
+            .numbers
+            .iter()
+            .flat_map(|number| number.pieces.iter().copied());
+        let spans = spans.chain(plan.notes.iter().map(|note| note.span));
+        spans.map(|span| (span.from, span.to)).collect()
+    };
+    let (before, after) = (edges(&plan), edges(&later));
+    assert_eq!(before.len(), after.len());
+    for ((from, to), (new_from, new_to)) in before.into_iter().zip(after) {
+        near(new_from, from + 12.5);
+        near(new_to, to + 12.5);
+    }
+    // остальное прежнее, и обратно план приходит тем же
+    assert_eq!(labels(&later), labels(&plan));
+    assert_eq!(
+        later.numbers[3].spoken_to,
+        plan.numbers[3].spoken_to.map(|at| at + 12.5)
+    );
+    assert_eq!(edges(&later.shifted(-12.5)), edges(&plan));
+}
+
+#[test]
 fn a_plan_named_anew_keeps_the_same_numbers() {
     let map = service().map();
     let before = planned(&map);

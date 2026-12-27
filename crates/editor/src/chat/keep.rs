@@ -129,6 +129,8 @@ impl Chat {
         self.entries.clear();
         self.talk = Talk::default();
         self.work = None;
+        self.earlier.clear();
+        self.followed = None;
         self.known.clear();
         self.made = Made::default();
         self.cover = None;
