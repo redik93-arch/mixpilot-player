@@ -27,6 +27,8 @@ const NOT_A_KNOCK: f64 = 0.5;
 const AMEN_WAITS: f64 = 4.0;
 /// По стольким словам узнаётся место, где номер кончается без «аминь».
 const LAST_WORDS: usize = 4;
+/// Этими словами слух отвечает на звук без слов.
+const MADE_UP: [&str; 3] = ["угу", "да", "okay"];
 
 /// Обычная громкость номера — та, которую превышает 40 % его времени.
 const BODY_PERCENT: f64 = 60.0;
@@ -106,11 +108,7 @@ pub struct Edges {
 pub fn find(map: &Map, rough: &Rough) -> Edges {
     let sound = Sound {
         map,
-        words: map
-            .words()
-            .iter()
-            .filter(|word| !plain(&word.text).is_empty())
-            .collect(),
+        words: said_words(map.words()),
         levels: smooth(map.levels()),
     };
     if sound.levels.len() < 20 {
@@ -194,7 +192,7 @@ struct End {
 
 struct Sound<'a> {
     map: &'a Map,
-    /// Слова расшифровки. Тире в ней стоит отдельно, но словом не считается.
+    /// Слова, которые правда сказали: [`said_words`].
     words: Vec<&'a Word>,
     levels: Vec<f32>,
 }
@@ -445,6 +443,25 @@ impl Sound<'_> {
         let (alike, n) = best?;
         (alike > ALIKE).then(|| n..(n + wanted.len()).clamp(n + 1, words.len()))
     }
+}
+
+/// Слова расшифровки, которые правда сказали. Тире в ней стоит отдельно, но словом не считается, а
+/// на стук, музыку и хлопки слух отвечает словом из [`MADE_UP`]: одним, без длины и среди тишины.
+fn said_words(words: &[Word]) -> Vec<&Word> {
+    let words: Vec<&Word> = words
+        .iter()
+        .filter(|word| !plain(&word.text).is_empty())
+        .collect();
+    let made_up = |n: usize| {
+        let word = words[n];
+        let after_rest = n == 0 || word.from - words[n - 1].to >= REST;
+        let before_rest = words.get(n + 1).is_none_or(|next| next.from - word.to >= REST);
+        MADE_UP.contains(&plain(&word.text).as_str()) && word.to <= word.from && after_rest && before_rest
+    };
+    (0..words.len())
+        .filter(|n| !made_up(*n))
+        .map(|n| words[n])
+        .collect()
 }
 
 /// Последние из этих звуков — аккорд, по которому певцы настраиваются: короткий и тише самой песни.

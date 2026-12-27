@@ -4,6 +4,7 @@ mod common;
 
 use common::{service, Service};
 use mixpilot_assistant::edges::{find, Edges, Rough, FADE_IN, MUSIC_OUT, SPEECH_OUT};
+use mixpilot_assistant::hearing::Word;
 use mixpilot_assistant::map::Map;
 
 fn rough(from: f64, to: f64, first: &str, last: &str) -> Rough {
@@ -249,6 +250,32 @@ fn a_dash_in_the_transcript_is_not_a_word() {
     let found = edges(&common::map_of(&talk), 10.0, 20.0, "", "верное решение любить");
     assert!(found.found);
     near(sound(&found).1, 20.3, 0.3);
+}
+
+#[test]
+fn a_word_heard_in_a_knock_is_not_a_word() {
+    // за полсекунды до речи и через секунду после неё стукнули, и слух ответил «Угу.»
+    let heard = |lasts: f64| {
+        let mut talk = Service::new()
+            .quiet(10.0)
+            .speech(10.0, 0, "Сегодня поговорим о доброте, друзья.")
+            .quiet(10.0)
+            .hearing();
+        let said = |from: f64| Word {
+            from,
+            to: from + lasts,
+            text: "Угу.".into(),
+        };
+        talk.words.insert(0, said(9.3));
+        talk.words.push(said(21.2));
+        of_talk(&common::map_of(&talk))
+    };
+    let found = heard(0.0);
+    near(found.fade_in, FADE_IN, 0.001);
+    near(found.fade_out, SPEECH_OUT, 0.001);
+    // у сказанного на самом деле длина есть, и такое слово чужое
+    let found = heard(0.2);
+    assert!(found.fade_in < 0.5 && found.fade_out < 1.0, "{found:?}");
 }
 
 #[test]
