@@ -83,6 +83,18 @@ pub(crate) fn owner(route: &Route) -> String {
     }
 }
 
+/// Чья задержка не настроена. Когда у этой карты уже настроен другой вход или выход, речь только о
+/// паре: сказать про всю карту «ещё не измеряли» было бы неправдой.
+fn missing(editor: &Editor, route: &Route) -> String {
+    let whose = owner(route);
+    let mut known = editor.delay_corrections().iter();
+    if known.any(|applied| owner(&applied.route) == whose) {
+        PAIR.into()
+    } else {
+        whose
+    }
+}
+
 /// Два самых громких канала входа: в какой включён микрофон, человек ещё мог не выбрать.
 fn loudest(levels: &[Channel]) -> [Channel; 2] {
     let mut levels = levels.to_vec();
@@ -129,7 +141,8 @@ fn remind(ctx: &egui::Context, editor: &mut Editor, when: Reminder) {
         ui.set_width(REMINDER);
         ui.heading("Задержка записи не настроена");
         ui.add_space(6.0);
-        let whose = editor.reminded_route().map_or(PAIR.into(), owner);
+        let route = editor.reminded_route();
+        let whose = route.map_or(PAIR.into(), |route| missing(editor, route));
         let (late, then) = match when {
             Reminder::Armed | Reminder::Before => (
                 "записанное может лечь чуть позже музыки",
@@ -401,23 +414,27 @@ fn result_rows(ui: &mut Ui, editor: &mut Editor) {
             editor.clear_delay();
         }
     });
-    let whose = route.as_ref().map_or(PAIR.into(), owner);
-    let (text, color) = match (draft, known) {
-        _ if route.is_none() => (String::new(), theme::text_dim()),
-        (Some(_), Some(known)) => (
+    let (text, color) = match (&route, draft, known) {
+        (None, ..) => (String::new(), theme::text_dim()),
+        (Some(_), Some(_), Some(known)) => (
             format!("Ещё не применена: пока действует прежняя, {}.", ms_text(known)),
             theme::warning(),
         ),
-        (Some(_), None) => (
+        (Some(_), Some(_), None) => (
             "Ещё не применена: нажмите «Применить задержку».".into(),
             theme::warning(),
         ),
-        (None, Some(_)) => (
-            format!("Задержка сохранена в программе и действует по умолчанию для {whose} во всех проектах."),
-            theme::ok(),
-        ),
-        (None, None) => (
-            format!("Для {whose} задержку ещё не измеряли."),
+        (Some(route), None, Some(_)) => {
+            let whose = owner(route);
+            (
+                format!(
+                    "Задержка сохранена в программе и действует по умолчанию для {whose} во всех проектах."
+                ),
+                theme::ok(),
+            )
+        }
+        (Some(route), None, None) => (
+            format!("Для {} задержку ещё не измеряли.", missing(editor, route)),
             theme::text_dim(),
         ),
     };

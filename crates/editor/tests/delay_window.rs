@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::mic::Mic;
+use common::mic::{device, Mic};
 use common::room::carry;
 use common::window::{add_recording, click, down, key, type_text, up, window_playing, Window, CTRL};
 use common::{cardless, plugged, scratch, Card, RATE};
@@ -11,7 +11,7 @@ use egui::accesskit::Toggled;
 use egui::{pos2, Key, Modifiers, Vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::app::EditorApp;
-use mixpilot_editor::editor::{InputState, Reminder};
+use mixpilot_editor::editor::{Correction, InputChoice, InputState, Reminder, Route};
 use mixpilot_editor::prefs;
 use mixpilot_editor_audio::{clock, InputError};
 use std::path::PathBuf;
@@ -25,8 +25,12 @@ const APPLIED: &str = "✓ Применена";
 
 /// Окно, которое играет в колонки и пишет с микрофона ноутбука.
 fn studio(name: &str) -> (Window, Arc<Mic>, Card, PathBuf) {
+    studio_on(SPEAKERS, name)
+}
+
+fn studio_on(output: &str, name: &str) -> (Window, Arc<Mic>, Card, PathBuf) {
     let dir = scratch(name);
-    let (player, card, _) = plugged(SPEAKERS);
+    let (player, card, _) = plugged(output);
     let mut harness = window_playing(player, Vec2::new(1280.0, 760.0), 1.0);
     let mic = Mic::new(RATE, 2);
     let editor = &mut harness.state_mut().editor;
@@ -344,6 +348,57 @@ fn the_red_button_of_a_track_brings_the_reminder() {
     click(&mut harness, "Закрыть");
     assert!(opened(harness.state()), "вход по-прежнему ждёт дорожка");
     assert!(harness.query_by_label(REMINDER).is_none());
+}
+
+#[test]
+fn another_input_of_a_measured_card_is_not_called_the_whole_card() {
+    const OUT: &str = "Out 1-2 (MOTU M Series)";
+    const MEASURED: &str = "In 1-2 (MOTU M Series)";
+    const OTHER: &str = "In 3-4 (MOTU M Series)";
+    let (mut harness, mic, _card, _) = studio_on(OUT, "delay-window-card");
+    mic.plug_in(vec![
+        device("first", MEASURED, 2, true),
+        device("second", OTHER, 2, false),
+    ]);
+    add_recording(&mut harness, "delay-window-card-music", 2.0);
+    let editor = &mut harness.state_mut().editor;
+    editor.add_track(true).unwrap();
+    editor.set_delay_corrections(vec![Correction {
+        route: Route {
+            output: OUT.into(),
+            output_rate: RATE,
+            input: MEASURED.into(),
+            input_rate: RATE,
+        },
+        ms: 42.3,
+    }]);
+    harness.run_steps(2);
+    // со входом, для которого задержка применена, ни о чём не спрашивают
+    click(&mut harness, "Запись на дорожку 2");
+    until(&mut harness, "вход открывается", opened);
+    assert_eq!(harness.state().editor.delay_reminder(), None);
+    disarm(&mut harness);
+
+    let editor = &mut harness.state_mut().editor;
+    editor.choose_input(Some(InputChoice {
+        id: "second".into(),
+        name: OTHER.into(),
+    }));
+    arm(&mut harness);
+    let pair = "Для этих выхода и входа задержку ещё не измеряли";
+    assert!(shown(&harness, pair) && !shown(&harness, "Для MOTU"));
+    click(&mut harness, "Измерить");
+    assert!(shown(&harness, pair) && !shown(&harness, "Для MOTU"));
+    click(&mut harness, "Закрыть");
+    disarm(&mut harness);
+
+    // а пока у карты не измеряли ничего, названа она сама
+    harness.state_mut().editor.set_delay_corrections(Vec::new());
+    arm(&mut harness);
+    assert!(shown(
+        &harness,
+        "Для MOTU\u{a0}M\u{a0}Series задержку ещё не измеряли"
+    ));
 }
 
 #[test]
