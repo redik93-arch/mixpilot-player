@@ -294,4 +294,16 @@ fn a_loud_number_is_named() {
     talks.act(&mut editor, Act::Files);
     let step = talks.shown().last().unwrap().clone();
     assert!(step.contains("Номер 2 громче полной шкалы на "), "{step}");
+    assert!(step.ends_with("убавьте его дорожку"), "{step}");
+
+    // подняли мастер: громкими стали все, и называется он, а не каждый номер отдельно
+    assert!(editor.apply(Action::SetMasterGain { gain_db: 24.0 }).is_some());
+    talks.act(&mut editor, Act::Files);
+    let step = talks.shown().last().unwrap().clone();
+    assert!(step.contains("сильнее всех номер 2: на "), "{step}");
+    assert!(
+        step.contains("мастер поднят на 24,0 дБ, а он входит в файлы"),
+        "{step}"
+    );
+    assert_eq!(step.matches("полной шкалы").count(), 1, "{step}");
 }

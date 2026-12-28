@@ -35,6 +35,8 @@ const AT_ONCE: usize = 4;
 /// Сторона обложки, точек: больше проигрыватели не показывают, а файл растёт.
 const COVER_SIDE: u32 = 1000;
 const COVER_QUALITY: u8 = 88;
+/// Больше стольких громких номеров не перечисляем, говорим, сколько их.
+const LOUD_NAMED: usize = 6;
 
 /// Что уже сделано.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -70,8 +72,8 @@ pub struct End {
     pub kept: usize,
     /// Сколько записано звука, с.
     pub seconds: f64,
-    /// Номера, которые громче полной шкалы, словами.
-    pub loud: Vec<String>,
+    /// Какие номера громче полной шкалы и что с этим делать, словами.
+    pub loud: Option<String>,
     pub failed: Option<String>,
 }
 
@@ -357,6 +359,7 @@ fn work(job: &Job, cover: Option<&[u8]>, stop: &AtomicBool, tell: &(dyn Fn(News)
 fn finish(job: &Job, results: Vec<(usize, Result<f32, String>)>) -> End {
     let mut end = End::default();
     let mut files = job.before.files.clone();
+    let mut loud = Vec::new();
     for (at, result) in results {
         let piece = &job.pieces[at];
         match result {
@@ -367,11 +370,7 @@ fn finish(job: &Job, results: Vec<(usize, Result<f32, String>)>) -> End {
                 end.written += 1;
                 end.seconds += (piece.last - piece.first).max(0) as f64 / f64::from(RATE);
                 if peak > 1.0 {
-                    end.loud.push(format!(
-                        "Номер {} громче полной шкалы на {} дБ, местами может хрипеть: убавьте его дорожку",
-                        piece.place,
-                        db_text(20.0 * peak.log10()).trim_start_matches('+')
-                    ));
+                    loud.push((piece.place, 20.0 * peak.log10()));
                 }
             }
             Err(why) => end.failed = end.failed.or(Some(why)),
@@ -387,12 +386,48 @@ fn finish(job: &Job, results: Vec<(usize, Result<f32, String>)>) -> End {
     {
         let _ = std::fs::remove_file(job.folder.join(&old.name));
     }
+    end.loud = too_loud(&loud, end.written, job.project.master.gain_db);
     end.kept = files.len().saturating_sub(end.written);
     end.made = Some(Made {
         folder: Some(job.folder.clone()),
         files,
     });
     end
+}
+
+/// Что сказать о номерах громче полной шкалы. `loud` — номер и на сколько он громче, дБ; `written` —
+/// сколько файлов записано; `master` — громкость мастера: он звучит во всех файлах, и если его
+/// подняли, дело скорее в нём, а не в дорожках.
+fn too_loud(loud: &[(usize, f32)], written: usize, master: f32) -> Option<String> {
+    let (loudest, above) = loud.iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let db = |db: f32| db_text(db).trim_start_matches('+').to_string();
+    let above = db(*above);
+    let (what, whose) = if let [(only, _)] = loud {
+        let what = format!("Номер {only} громче полной шкалы на {above} дБ. Местами он может хрипеть");
+        (what, "его дорожку")
+    } else {
+        let which = if loud.len() > LOUD_NAMED {
+            format!("{} {} из {written}", loud.len(), numbers_word(loud.len()))
+        } else {
+            let numbers: Vec<String> = loud.iter().map(|(place, _)| place.to_string()).collect();
+            let (last, others) = numbers.split_last()?;
+            format!("номера {} и {last}", others.join(", "))
+        };
+        let what = format!(
+            "Громче полной шкалы {which}, сильнее всех номер {loudest}: на {above} дБ. Местами они могут \
+             хрипеть"
+        );
+        (what, "их дорожки")
+    };
+    Some(if master > 0.0 {
+        format!(
+            "{what}: мастер поднят на {} дБ, а он входит в файлы. Верните его на 0 дБ, тихие номера \
+             поднимите через «Элемент» → «Нормализовать»",
+            db(master)
+        )
+    } else {
+        format!("{what}: убавьте {whose}")
+    })
 }
 
 /// Сделать один файл. Возвращает пик звука до сжатия; `None` — остановили.
@@ -527,7 +562,7 @@ pub fn in_words(end: &End) -> String {
         let word = numbers_word(end.kept);
         text += &format!(". Ещё {} {word} не изменились, их файлы прежние", end.kept);
     }
-    for loud in &end.loud {
+    if let Some(loud) = &end.loud {
         text += &format!(". {loud}");
     }
     text
@@ -544,6 +579,30 @@ mod tests {
         assert_eq!(
             [year("Служение 17 мая"), year("Псалом 1500"), year("20260517")],
             [None; 3]
+        );
+    }
+
+    #[test]
+    fn loud_numbers_are_told_once() {
+        let told = |loud: &[(usize, f32)], master| too_loud(loud, 23, master).unwrap_or_default();
+        assert_eq!(told(&[], 12.0), "");
+        assert_eq!(
+            told(&[(2, 3.21)], 0.0),
+            "Номер 2 громче полной шкалы на 3,2 дБ. Местами он может хрипеть: убавьте его дорожку"
+        );
+        let five = [(5, 1.0), (10, 2.5), (13, 0.4), (20, 0.1), (21, 4.1)];
+        assert_eq!(
+            told(&five, -3.0),
+            "Громче полной шкалы номера 5, 10, 13, 20 и 21, сильнее всех номер 21: на 4,1 дБ. Местами они \
+             могут хрипеть: убавьте их дорожки"
+        );
+        // мастер подняли, и громкими стали почти все: дело в нём
+        let many: Vec<(usize, f32)> = (1..=21).map(|place| (place, place as f32 * 0.6)).collect();
+        assert_eq!(
+            told(&many, 20.6),
+            "Громче полной шкалы 21 номер из 23, сильнее всех номер 21: на 12,6 дБ. Местами они могут \
+             хрипеть: мастер поднят на 20,6 дБ, а он входит в файлы. Верните его на 0 дБ, тихие номера \
+             поднимите через «Элемент» → «Нормализовать»"
         );
     }
 }
