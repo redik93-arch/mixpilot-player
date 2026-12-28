@@ -5,12 +5,12 @@
 mod common;
 
 use common::window::{
-    click, double_click, down, drag, key, live_window, move_to, press, right_click, settle, up,
-    window_with_recording, Window,
+    click, double_click, down, drag, key, live_window, move_to, press, right_click, send, settle, up,
+    window_with_recording, Window, CTRL,
 };
 use common::{editor, scratch, secs, tone, RATE};
 use egui::accesskit::Toggled;
-use egui::{vec2, Key, Modifiers, Pos2, Rect};
+use egui::{vec2, Event, Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::commands::Command;
 use mixpilot_editor_core::{Action, EnvPoint, Time, TrackId};
@@ -299,6 +299,23 @@ fn a_dragged_point_stays_between_its_neighbours_and_escape_drops_the_drag() {
     drag(&mut harness, first, first + vec2(0.0, 300.0), Modifiers::NONE);
     assert_eq!(points(&harness)[0].gain_db, -24.0);
     assert_eq!(points(&harness)[0].pos, secs(0.5));
+    assert_eq!(steps(&harness), before + 2);
+
+    // мышь забрало другое окно: точка остаётся там, куда её довели
+    let last = spot(&harness, secs(1.5), 0.0);
+    down(&mut harness, last, Modifiers::NONE);
+    move_to(&mut harness, last + vec2(-20.0, 10.0));
+    let led = harness.state().editor.shown().tracks[0].volume_envelope.clone();
+    send(&mut harness, Event::PointerGone);
+    harness.run_steps(2);
+    send(&mut harness, Event::WindowFocused(false));
+    assert_eq!(points(&harness), led);
+    assert_eq!(steps(&harness), before + 3);
+    send(&mut harness, Event::WindowFocused(true));
+    move_to(&mut harness, last + vec2(-60.0, 20.0));
+    assert_eq!(harness.state().editor.shown().tracks[0].volume_envelope, led);
+    up(&mut harness, last);
+    key(&mut harness, CTRL, Key::Z);
     assert_eq!(steps(&harness), before + 2);
 
     // Escape бросает жест: точка там, где стояла, шага отмены нет

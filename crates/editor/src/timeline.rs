@@ -29,10 +29,10 @@ use egui::containers::menu::SubMenuButton;
 use egui::scroll_area::ScrollSource;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, LayerId,
-    Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
-    Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    Vec2, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, Event, FontId,
+    InputState, Key, LayerId, Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup,
+    PopupCloseBehavior, Pos2, Rangef, Rect, Response, RichText, Role, ScrollArea, Sense, SetOpenCommand,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use egui::{ColorImage, Galley, TextureHandle, TextureId, TextureOptions};
 use height::{ItemPlace, Strips};
@@ -310,6 +310,8 @@ struct PointDrag {
     from: EnvPoint,
     /// Точка экрана, где нажали.
     origin: Pos2,
+    /// Где указатель видели в последний раз.
+    last: Pos2,
     /// Где полоса огибающей стояла на экране, когда её рисовали в последний раз: по её высоте
     /// считается громкость под указателем.
     lane: Rect,
@@ -345,6 +347,8 @@ struct Grab {
     at: Time,
     /// Точка экрана, где нажали.
     origin: Pos2,
+    /// Где указатель видели в последний раз.
+    last: Pos2,
     /// Где полоса, на которой нажали (лента дорожки или линейка), стояла на экране, когда её
     /// рисовали в последний раз: от её левого края считается время под указателем.
     lane: Rect,
@@ -639,6 +643,13 @@ enum Mark {
 
 /// Сколько места под дорожками остаётся кнопке новой дорожки, даже когда дорожки заняли всё окно.
 const NEW_TRACK_STRIP: f32 = 44.0;
+
+/// Окно в этом кадре ушло на задний план: снимок экрана, Alt+Tab. Мышь у него забрали, и
+/// отпущенной кнопки оно может уже не увидеть.
+fn window_left(input: &InputState) -> bool {
+    let left = |event: &Event| matches!(event, Event::WindowFocused(false));
+    input.events.iter().any(left)
+}
 
 /// Панорама словами: «центр», «30% Л», «100% П». Значение в процентах: −100 — только левая
 /// колонка, 100 — только правая.
@@ -1371,7 +1382,7 @@ impl Timeline {
             if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
                 self.gesture(ui, editor, false);
             } else {
-                // кнопку отпустили там, где лента этого не увидела (окно потеряло мышь): жест брошен
+                // кнопку отпустили в кадре, где ленту не рисовали: жест брошен
                 self.grab = None;
                 editor.cancel_drag();
             }
@@ -2085,6 +2096,7 @@ impl Timeline {
                     what: Grabbed::Marker(marker.id),
                     at: time_under(rect, &view, pos),
                     origin: pos,
+                    last: pos,
                     lane: rect,
                     state: GrabState::Pressed,
                 });
@@ -3277,6 +3289,7 @@ impl Timeline {
                     index: point,
                     from,
                     origin: pos,
+                    last: pos,
                     lane: rect,
                     moved: false,
                     cancelled: false,
@@ -3435,7 +3448,7 @@ impl Timeline {
         let (pointer, down, escape) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
-                i.pointer.primary_down(),
+                i.pointer.primary_down() && !window_left(i),
                 i.key_pressed(Key::Escape),
             )
         });
@@ -3451,7 +3464,9 @@ impl Timeline {
             editor.end_preview();
             return;
         }
-        let pointer = pointer.unwrap_or(drag.origin);
+        // над чужим окном указателя не видно: точка ждёт его там, куда её довели
+        let pointer = pointer.unwrap_or(drag.last);
+        drag.last = pointer;
         let delta = pointer - drag.origin;
         if !drag.moved && delta.length() > DRAG_START_PX {
             drag.moved = true;
@@ -3854,6 +3869,7 @@ impl Timeline {
                         },
                         at: time_under(rect, &view, pos),
                         origin: pos,
+                        last: pos,
                         lane: rect,
                         state: GrabState::Pressed,
                     });
@@ -4231,19 +4247,22 @@ impl Timeline {
         let Some(grab) = self.grab.as_mut() else {
             return;
         };
-        let (pointer, down, released, free, escape) = ui.input(|i| {
+        let (pointer, down, released, free, escape, left) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
                 i.modifiers.alt,
                 i.key_pressed(Key::Escape),
+                window_left(i),
             )
         });
         // в кадр нажатия могло попасть и отпускание прежнего нажатия (двойной щелчок, пока окно
         // было занято): если кнопка к концу кадра нажата, это нажатие ещё не отпускали
         let released = released && !(fresh && down);
-        let pointer = pointer.unwrap_or(grab.origin);
+        // над чужим окном указателя не видно: элемент ждёт его там, куда его довели
+        let pointer = pointer.unwrap_or(grab.last);
+        grab.last = pointer;
         let lane = grab.lane;
         if grab.state == GrabState::Pressed && (pointer - grab.origin).length() > DRAG_START_PX {
             let begun = match grab.what {
@@ -4299,6 +4318,10 @@ impl Timeline {
                 (GrabState::Dragging, _) => editor.end_drag(),
                 (GrabState::Cancelled, _) => {}
             }
+            self.grab = None;
+        } else if left {
+            // правка записывается там, где она сейчас: дальше вести её нечему
+            editor.end_drag();
             self.grab = None;
         }
     }

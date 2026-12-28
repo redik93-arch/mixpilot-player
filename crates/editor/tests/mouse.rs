@@ -6,10 +6,10 @@
 mod common;
 
 use common::window::{
-    button, click, down, drag, key, move_to, press, settle, up, window_with_recording, Window, CTRL,
+    button, click, down, drag, key, move_to, press, send, settle, up, window_with_recording, Window, CTRL,
 };
 use common::{scratch, secs, tone, RATE};
-use egui::{CursorIcon, Key, Modifiers, Pos2, Rect};
+use egui::{CursorIcon, Event, Key, Modifiers, Pos2, Rect};
 use egui_kittest::kittest::Queryable;
 use mixpilot_editor::drag::{Grip, Held};
 use mixpilot_editor_core::{Item, ItemId, Time};
@@ -438,6 +438,50 @@ fn fade_handles_are_taken_in_the_title_strip() {
     key(&mut harness, Modifiers::NONE, Key::Escape);
     up(&mut harness, grab + egui::vec2(40.0, 0.0));
     assert_eq!(recorded(&harness, id).pos, Time::ZERO);
+}
+
+/// Край тянут, а мышь забирает другое окно: снимок экрана по Win+Shift+S или окно, на которое ушли по
+/// Alt+Tab. Как отпустили кнопку, Studio уже не видит, но правка остаётся там, куда её довели.
+#[test]
+fn an_edge_stays_where_it_was_when_another_window_takes_the_mouse() {
+    let (mut harness, _) = window_with_recording("mouse-away", 2.0, vec![]);
+    let id = only_item(&harness).id;
+    let y = lane(&harness, 1).center().y;
+    let before = steps(&harness);
+    let grab = Pos2::new(x_of(&harness, secs(2.0)) - 2.0, y);
+    down(&mut harness, grab, Modifiers::ALT);
+    move_to(&mut harness, grab - egui::vec2(100.0, 0.0));
+    let end = shown(&harness, id).end();
+    assert_near(end, secs(2.0) - px(&harness, 100.0));
+
+    // указателя над окном больше нет: край к прежнему месту не возвращается
+    send(&mut harness, Event::PointerGone);
+    harness.run_steps(2);
+    assert_eq!(shown(&harness, id).end(), end);
+    send(&mut harness, Event::WindowFocused(false));
+    assert!(harness.state().editor.drag().is_none());
+    assert_eq!(recorded(&harness, id).end(), end);
+    assert_eq!(steps(&harness), before + 1);
+    assert!(notice(&harness).starts_with("Конец: "), "{}", notice(&harness));
+
+    // вернулись: край за указателем больше не едет, щелчок его не двигает
+    send(&mut harness, Event::WindowFocused(true));
+    let elsewhere = grab - egui::vec2(300.0, 0.0);
+    move_to(&mut harness, elsewhere);
+    assert_eq!(shown(&harness, id).end(), end);
+    press(&mut harness, elsewhere, Modifiers::NONE);
+    assert_eq!(recorded(&harness, id).end(), end);
+    // и следующая протяжка работает как обычно
+    let grab = Pos2::new(x_of(&harness, end) - 2.0, y);
+    drag(&mut harness, grab, grab + egui::vec2(40.0, 0.0), Modifiers::ALT);
+    assert_near(recorded(&harness, id).end(), end + px(&harness, 40.0));
+
+    // нажали, но не повели, и окно ушло: ничего не изменилось
+    let (cursor, before) = (harness.state().editor.cursor(), steps(&harness));
+    down(&mut harness, elsewhere - egui::vec2(50.0, 0.0), Modifiers::NONE);
+    send(&mut harness, Event::WindowFocused(false));
+    let editor = &harness.state().editor;
+    assert_eq!((editor.cursor(), steps(&harness)), (cursor, before));
 }
 
 #[test]

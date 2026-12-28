@@ -1,9 +1,9 @@
 //! Рабочее поле под рукой: зажатым колёсиком мыши его двигают в любую сторону, как лист на столе.
 //! Момент и дорожка, на которых колёсико нажали, остаются под указателем.
 
-use super::{Places, Timeline};
+use super::{window_left, Places, Timeline};
 use crate::editor::Editor;
-use egui::{Event, Id, PointerButton, Popup, Pos2, Rect, Ui};
+use egui::{Id, PointerButton, Popup, Pos2, Rect, Ui};
 
 /// Что было под указателем, когда нажали колёсико.
 #[derive(Clone, Copy, Debug)]
@@ -48,10 +48,7 @@ impl Timeline {
                 mouse.button_pressed(PointerButton::Middle),
                 mouse.button_down(PointerButton::Middle),
                 mouse.primary_down() || mouse.secondary_down(),
-                // окно, из которого ушли по Alt+Tab, отпущенной кнопки может и не увидеть
-                i.events
-                    .iter()
-                    .any(|event| matches!(event, Event::WindowFocused(false))),
+                window_left(i),
                 mouse.press_origin(),
                 mouse.interact_pos(),
             )
