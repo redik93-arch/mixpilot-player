@@ -15,6 +15,7 @@ use crate::journal::Journal;
 use crate::log::Log;
 use crate::{api, files, lock, text, Wake};
 use serde_json::{json, Value};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,12 +58,36 @@ pub enum Phase {
     Installing,
 }
 
+/// Сборка программы, которая работает.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Build {
+    /// Номер её выпуска.
+    pub version: String,
+    /// Проба перед выпуском: у неё уже его номер, но сам выпуск новее.
+    pub trial: bool,
+}
+
+impl Build {
+    /// Выпуск `version` новее этой сборки.
+    pub fn is_older_than(&self, version: &str) -> bool {
+        let order = compare(&self.version, version);
+        order.is_lt() || (self.trial && order.is_eq())
+    }
+}
+
+impl fmt::Display for Build {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let trial = if self.trial { " (проба)" } else { "" };
+        write!(f, "{}{trial}", self.version)
+    }
+}
+
 /// Что показывает экран.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Update {
     /// Адрес обновлений есть в настройках.
     pub enabled: bool,
-    pub current: String,
+    pub current: Build,
     /// Последняя версия на сайте. Пусто — ещё не узнали.
     pub latest: String,
     /// Она новее нашей.
@@ -186,7 +211,7 @@ impl Updater {
     pub fn new(
         client: reqwest::Client,
         address: Option<&str>,
-        current: &str,
+        current: Build,
         dir: PathBuf,
         log: Arc<Log>,
         journal: Arc<Journal>,
@@ -210,7 +235,7 @@ impl Updater {
             state: Mutex::new(State {
                 view: Update {
                     enabled: address.is_some(),
-                    current: current.to_string(),
+                    current,
                     ..Update::default()
                 },
                 latest: None,
@@ -239,7 +264,7 @@ impl Updater {
         };
         let mut state = lock(&self.state);
         let current = state.view.current.clone();
-        if compare(&current, &wanted).is_lt() {
+        if current.is_older_than(&wanted) {
             self.failed(
                 &wanted,
                 &format!("установщик отработал, а версия осталась {current}"),
@@ -307,7 +332,7 @@ impl Updater {
             state.view.checked_at = Some(files::now_ms());
             match found {
                 Ok(latest) => {
-                    let newer = compare(&latest.version, &state.view.current).is_gt();
+                    let newer = state.view.current.is_older_than(&latest.version);
                     self.log.say(&format!(
                         "обновления: у нас {}, на сайте {}{}",
                         state.view.current,
@@ -493,7 +518,7 @@ impl Updater {
         self.log.say(&format!("обновление: запускаю {}", setup.display()));
         // не записалась — следующий запуск только не скажет, что программа обновилась
         let started = self.dir.join(STARTED);
-        let from = lock(&self.state).view.current.clone();
+        let from = lock(&self.state).view.current.version.clone();
         let _ = files::write_json(&started, &json!({ "version": version, "from": from }));
         match launch(&setup, &self.dir.join(INSTALL_LOG)) {
             Ok(()) => {
@@ -638,6 +663,24 @@ mod tests {
         for bad in ["", "скоро", "beta", "0.2/../x", &"1".repeat(50)] {
             assert!(!is_version(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_trial_is_older_than_the_release_it_was_built_for() {
+        let build = |trial| Build {
+            version: "0.4.0".into(),
+            trial,
+        };
+        for (version, than_release, than_trial) in [
+            ("0.3.9", false, false),
+            ("0.4.0", false, true),
+            ("0.4.1", true, true),
+        ] {
+            assert_eq!(build(false).is_older_than(version), than_release, "{version}");
+            assert_eq!(build(true).is_older_than(version), than_trial, "{version}");
+        }
+        assert_eq!(build(false).to_string(), "0.4.0");
+        assert_eq!(build(true).to_string(), "0.4.0 (проба)");
     }
 
     #[test]

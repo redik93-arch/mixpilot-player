@@ -16,7 +16,7 @@ use crate::media::{Media, MediaSync};
 use crate::outbox::{Item, Outbox, Outcome, Queue, Status};
 use crate::scrub::{Folder, Keep, Scrubber};
 use crate::signin::{Link, SignIn, Verify};
-use crate::update::{self, Update, Updater};
+use crate::update::{self, Build, Update, Updater};
 use crate::upload::{Sending, Upload};
 use crate::{agent, files, install, lock, media, outbox, signin, system, Event, Wake};
 use serde_json::{json, Map, Value};
@@ -75,7 +75,7 @@ impl Default for Timing {
 pub struct Config {
     /// Папка данных программы.
     pub data: PathBuf,
-    pub version: String,
+    pub build: Build,
     /// Адрес MChat. `None` — без него.
     pub site: Option<String>,
     /// Адрес `latest.json`.
@@ -173,14 +173,15 @@ impl Cloud {
             folders.push(Folder::new(&home, "<дом>", Keep::Extension));
         }
         let scrubber = Scrubber::new(&folders, user.as_deref(), Some(&computer));
-        let journal = Arc::new(Journal::open(logs.join("events"), &config.version, scrubber));
+        let version = &config.build.version;
+        let journal = Arc::new(Journal::open(logs.join("events"), version, scrubber));
 
         let client = api::client();
         let api = Arc::new(Api::new(
             client.clone(),
             config.site.clone(),
             &install_id,
-            &config.version,
+            version,
         ));
         let mut store = Store::open(&config.data, log.clone());
         store.begin();
@@ -217,7 +218,7 @@ impl Cloud {
         let updater = Updater::new(
             client.clone(),
             config.updates.as_deref(),
-            &config.version,
+            config.build.clone(),
             updates.clone(),
             log.clone(),
             journal.clone(),
@@ -248,7 +249,7 @@ impl Cloud {
             &logs,
             &updates,
             &install_id,
-            &config.version,
+            version,
             &os,
         );
         let inner = Arc::new(Inner {

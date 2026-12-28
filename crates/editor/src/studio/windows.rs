@@ -320,7 +320,7 @@ fn last_version(ui: &mut Ui, update: &Update, acts: &mut Vec<Act>) {
     if ui.add_enabled(!checking, Button::new(word)).clicked() {
         acts.push(Act::CheckUpdates);
     }
-    if update.latest == update.current && !update.notes.is_empty() {
+    if update.latest == update.current.version && !update.notes.is_empty() {
         notes(ui, &update.notes);
     }
 }

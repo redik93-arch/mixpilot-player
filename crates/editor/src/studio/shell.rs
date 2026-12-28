@@ -247,7 +247,7 @@ impl StudioApp {
         let trouble = Some(cloud.update().error).filter(|why| !why.is_empty());
         StudioApp {
             recent: Recent::open(&settings.data),
-            about: format!("MixPilot Studio {}", settings.version),
+            about: format!("MixPilot Studio {}", settings.build),
             cloud,
             settings,
             app,
@@ -770,7 +770,7 @@ impl StudioApp {
                 user_id: person.user_id.clone(),
                 identity: if person.fresh { "fresh" } else { "remembered" },
                 install_id,
-                app_version: self.settings.version.clone(),
+                app_version: self.settings.build.version.clone(),
             }),
             teacher_pin: self.settings.teacher_pin.clone(),
             mock: false,

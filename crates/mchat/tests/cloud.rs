@@ -8,7 +8,7 @@ use mixpilot_mchat::courses::{CatalogLesson, Credited};
 use mixpilot_mchat::issue::{Report, Sent};
 use mixpilot_mchat::outbox::Status;
 use mixpilot_mchat::signin::Link;
-use mixpilot_mchat::update::Phase;
+use mixpilot_mchat::update::{Build, Phase};
 use mixpilot_mchat::{agent, ask, files, media, outbox, signin};
 use serde_json::{json, Map, Value};
 use site::{clean, scratch, wait_for, Answer, Asked, Site};
@@ -85,7 +85,10 @@ fn config(data: &Path, site: &str) -> Config {
     let quick = Duration::from_millis(50);
     Config {
         data: data.to_path_buf(),
-        version: "0.2.0".into(),
+        build: Build {
+            version: "0.2.0".into(),
+            trial: false,
+        },
         site: Some(site.into()),
         updates: Some(format!("{site}/downloads/latest.json")),
         storage: Some(format!("{site}/media/")),
