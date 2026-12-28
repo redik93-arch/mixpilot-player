@@ -3,8 +3,15 @@
 //! Экран только показывает это состояние и вызывает команды. Поэтому всё, что редактор умеет,
 //! проверяется тестами без единой нарисованной точки.
 
+mod delay;
+mod height;
+mod import;
 mod record;
+mod ticks;
 
+pub use crate::media::Prepared;
+pub use delay::{Correction, DelayState, DelayTrouble, Reminder, Route, DELAY_RANGE};
+pub use height::{Heights, TRACK_HEIGHT, TRACK_HEIGHT_LEAST, TRACK_HEIGHT_MOST};
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
 use crate::autosave::{self, Autosave, Leftover};
@@ -12,11 +19,12 @@ use crate::collect::{self, Collected, Collecting, Placed};
 use crate::drag::{length_text, Drag};
 use crate::media::{Media, Spectrum, Wave};
 use crate::meters::Meters;
-use crate::view::TimeView;
+use crate::view::{TimeView, MAX_PX_PER_SEC, MIN_PX_PER_SEC};
 use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
-    RenderReport, RenderSpec, SampleFormat, SourceBank, WavFile,
+    RenderReport, RenderSpec, SampleFormat, SourceBank, Unopened, WavFile,
 };
+use mixpilot_editor_core::file::Look;
 use mixpilot_editor_core::{
     file, format_clock, parse_clock, Action, ActionError, ChainOf, EffectId, EffectKind, EffectType, Item,
     ItemGain, ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB,
@@ -105,20 +113,52 @@ pub struct ExportEnded {
 /// Что вышло или не вышло с файлами. Программа вокруг редактора пишет об этом в журнал работы.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Happened {
+    /// Проект открыт: за сколько, какой он величины и скольких записей не хватает.
+    Opened {
+        took: Duration,
+        seconds: f64,
+        tracks: usize,
+        items: usize,
+        missing: usize,
+    },
     OpenFailed(String),
     SaveFailed(String),
-    /// Готовый файл записан: сколько в нём секунд и какой он частоты.
+    AutosaveFailed(String),
+    /// Действие не выполнилось: какое и почему.
+    ActionFailed {
+        code: &'static str,
+        why: String,
+    },
+    /// Запись не открылась: какое расширение у её файла и почему.
+    ImportFailed {
+        extension: String,
+        why: String,
+    },
+    /// Сжатые записи распакованы.
+    Unpacked(Prepared),
+    /// Волны записей нарисованы.
+    Drawn(Prepared),
+    CollectFailed(String),
+    /// Готовый файл записан и измерен: сколько в нём секунд, какой он частоты и за сколько сделан.
     Exported {
         seconds: f64,
         rate: u32,
+        took: Duration,
     },
     ExportFailed(String),
-    /// Запись со входа легла на дорожки: сколько в ней секунд и сколько дорожек.
+    /// Запись со входа легла на дорожки: сколько в ней секунд, сколько дорожек и на сколько
+    /// миллисекунд раньше её поставила задержка, которую применили.
     Recorded {
         seconds: f64,
         tracks: usize,
+        shift: f64,
     },
     RecordFailed(String),
+    /// Задержку записи измерили: на сколько миллисекунд запись приходила позже. Применили ли это
+    /// число, видно по следующей записи.
+    DelayMeasured(f64),
+    /// Измерить её не вышло: причина одним словом.
+    DelayFailed(&'static str),
 }
 
 /// Больше стольких событий не держим: редактор сам по себе их никому не отдаёт.
@@ -129,6 +169,7 @@ struct Written {
     report: RenderReport,
     /// `Ok(None)` — измерение прервали.
     measure: Result<Option<Measure>, String>,
+    took: Duration,
 }
 
 type ExportResult = Result<Option<Written>, String>;
@@ -262,6 +303,12 @@ pub struct Editor {
     pub lane_width: f64,
     /// Показать проект целиком, как только экран сообщит ширину ленты.
     pub fit_pending: bool,
+    /// Дорожка, до которой лента пролистается на следующем кадре.
+    pub(crate) reveal_track: Option<TrackId>,
+    /// Высота дорожек на ленте.
+    pub(crate) heights: Heights,
+    /// Свои высоты дорожек, какими они записаны в файл проекта.
+    look_saved: Look,
     notice: Option<Notice>,
     export: Option<Export>,
     exported: Option<Exported>,
@@ -275,6 +322,8 @@ pub struct Editor {
     collect: Option<Collect>,
     /// Выбранная дорожка: импорт кладёт запись на неё, новая дорожка встаёт под ней.
     selected_track: Option<TrackId>,
+    /// Дорожки с галочками: их удаляют все сразу.
+    ticks: ticks::Ticks,
     /// Дорожки, под которыми видна полоса огибающей громкости.
     envelopes: BTreeSet<TrackId>,
     /// Чьё окно эффектов открыто: дорожки или мастера.
@@ -296,8 +345,12 @@ pub struct Editor {
     autosave: Autosave,
     /// Запись со входа: какие дорожки к ней готовы, что со входом и что пишется сейчас.
     recorder: record::Recorder,
+    /// Окно «Задержка записи» и поправки, которые в нём измерили.
+    delay: delay::Tuning,
     /// Как часто пробовать открыть вход снова, пока он не работает, а дорожка его ждёт.
     pub input_retry: Duration,
+    /// Импорт сжатых записей. Стоит последним: папку с копиями он убирает, когда их уже никто не читает.
+    importer: import::Importer,
 }
 
 fn file_name(path: &Path) -> String {
@@ -368,6 +421,9 @@ impl Editor {
             view: TimeView::default(),
             lane_width: 1000.0,
             fit_pending: false,
+            reveal_track: None,
+            heights: Heights::default(),
+            look_saved: Look::default(),
             notice: None,
             export: None,
             exported: None,
@@ -377,6 +433,7 @@ impl Editor {
             happened: Vec::new(),
             collect: None,
             selected_track: None,
+            ticks: ticks::Ticks::default(),
             envelopes: BTreeSet::new(),
             effects_of: None,
             chosen_effect: None,
@@ -388,7 +445,9 @@ impl Editor {
             started: Instant::now(),
             autosave: Autosave::off(),
             recorder: record::Recorder::default(),
+            delay: delay::Tuning::default(),
             input_retry: Duration::from_secs(2),
+            importer: import::Importer::default(),
         };
         editor.show_drawn_envelopes();
         if let Some(problem) = editor.player.output_problem() {
@@ -574,6 +633,11 @@ impl Editor {
         );
     }
 
+    /// Открытые записи проекта: по ним работа в своём потоке собирает готовые файлы.
+    pub fn bank(&self) -> &SourceBank {
+        &self.bank
+    }
+
     /// Почему запись не открылась.
     pub fn missing(&self, source: SourceId) -> Option<&str> {
         self.missing
@@ -616,11 +680,13 @@ impl Editor {
             || self.export.is_some()
             || self.collect.is_some()
             || self.recorder.active()
+            || self.importer.active()
     }
 
     /// Чем будить экран, когда фоновая работа закончилась.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
-        self.media.set_wake(wake);
+        self.media.set_wake(wake.clone());
+        self.importer.set_wake(wake);
     }
 
     // ---- сообщения ----
@@ -667,13 +733,18 @@ impl Editor {
 
     // ---- каждый кадр ----
 
-    /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны, замечает конец
-    /// проекта и конец экспорта, следит за входом и записью с него.
+    /// Вызывается экраном перед каждой отрисовкой: забирает готовые волны и распакованные записи,
+    /// замечает конец проекта и конец экспорта, следит за входом и записью с него.
     pub fn tick(&mut self) {
         self.session.now_ms = self.started.elapsed().as_millis() as u64;
         self.media.poll();
+        if let Some(done) = self.media.drawn() {
+            self.tell(Happened::Drawn(done));
+        }
         self.watch_output();
         self.recorder_tick(Instant::now());
+        self.delay_tick();
+        self.importer_tick();
         self.sync_loop();
         let state = self.player.state();
         if let Some(learning) = &mut self.learning {
@@ -699,10 +770,12 @@ impl Editor {
     pub fn autosave_tick(&mut self, now: Instant) {
         let key = (self.epoch, self.session.serial());
         let (project, file) = (self.session.project(), self.session.file());
+        let look = || self.heights.look(project);
         if let Some(why) = self
             .autosave
-            .tick(now, project, file, self.session.is_dirty(), key)
+            .tick(now, project, look, file, self.session.is_dirty(), key)
         {
+            self.tell(Happened::AutosaveFailed(why.clone()));
             self.warn(format!(
                 "Автосохранение не записалось: {why}. Сохраните проект сами"
             ));
@@ -734,8 +807,9 @@ impl Editor {
     /// Открыть проект из копии. Правок из неё нет в файле проекта, поэтому проект открывается
     /// несохранённым. Возвращает `false`, если копия не прочиталась.
     pub fn restore(&mut self, leftover: &Leftover) -> bool {
-        let project = match file::load(&leftover.copy) {
-            Ok(project) => project,
+        let since = Instant::now();
+        let (project, look) = match file::load_with(&leftover.copy) {
+            Ok(read) => read,
             Err(e) => {
                 self.tell(Happened::OpenFailed(e.why()));
                 self.error(format!("Автосохранение не открылось. {e}"));
@@ -743,17 +817,18 @@ impl Editor {
             }
         };
         let when = leftover.when();
-        self.replace_session(Session::restored(project, leftover.project.clone()));
+        self.replace_session(Session::restored(project, leftover.project.clone()), look);
         self.autosave.adopt(leftover);
         self.fit_pending = true;
-        self.report_opened(match &leftover.project {
+        let done = match &leftover.project {
             Some(_) => format!(
                 "Открыто автосохранение от {when}: сохраните проект, чтобы правки остались в его файле"
             ),
             None => {
                 format!("Восстановлен проект из автосохранения от {when}: сохраните его, чтобы он остался")
             }
-        });
+        };
+        self.report_opened(done, since);
         true
     }
 
@@ -835,7 +910,15 @@ impl Editor {
         // проект переменился: жест, начатый над прежним, продолжать не с чего
         self.drag = None;
         let project = self.session.snapshot();
-        let (bank, missing) = self.library.bank(&project);
+        let (bank, unopened) = self.library.bank(&project);
+        self.missing.clear();
+        for (id, why) in unopened {
+            match (why, project.source(id)) {
+                // звук станет слышен, когда запись распакуется
+                (Unopened::Packed(_), Some(source)) => self.importer.request(&source.path),
+                (why, _) => self.missing.push((id, why.why().to_string())),
+            }
+        }
         for source in &project.sources {
             if let Some(file) = bank.get(source.id) {
                 self.media.request(&source.path, file);
@@ -845,7 +928,6 @@ impl Editor {
             }
         }
         self.bank = bank;
-        self.missing = missing;
         self.play_shown();
         self.selection.retain(|id| project.find_item(*id).is_some());
         // дорожки не стало (отмена, удаление): её номер может достаться новой дорожке, а та
@@ -856,6 +938,7 @@ impl Editor {
         {
             self.selected_track = None;
         }
+        self.ticks.retain(|track| project.track(track).is_some());
         self.envelopes.retain(|track| project.track(*track).is_some());
         self.retain_armed();
         // дорожки или эффекта не стало (отмена, удаление): окно эффектов показывает то, что есть
@@ -889,12 +972,12 @@ impl Editor {
 
     /// Новый пустой проект. Несохранённое в прежнем пропадает: спросить об этом — дело экрана.
     pub fn new_project(&mut self) {
-        self.replace_session(Session::new(Project::new(DEFAULT_RATE)));
+        self.replace_session(Session::new(Project::new(DEFAULT_RATE)), Look::default());
         self.view = TimeView::default();
         self.info("Новый проект");
     }
 
-    fn replace_session(&mut self, session: Session) {
+    fn replace_session(&mut self, session: Session, look: Look) {
         self.forget_recording();
         // прежний проект либо сохранён, либо его правки решили не сохранять: копия не нужна
         self.autosave.discard();
@@ -913,6 +996,9 @@ impl Editor {
         self.played_from = Time::ZERO;
         self.selection.clear();
         self.selected_track = None;
+        self.ticks.clear();
+        self.heights.take_look(look);
+        self.look_saved = self.heights.look(self.session.project());
         self.show_drawn_envelopes();
         // окно эффектов прежнего проекта закрывается, а шум, который запоминали, забывается
         self.effects_of = None;
@@ -922,7 +1008,9 @@ impl Editor {
         self.meters.clear();
         // записи прежнего проекта отпускаем: их можно перезаписать или удалить, а если проект
         // откроют снова, файлы прочитаются с диска заново. Отпускаем сразу, а не «скоро»: экспорт
-        // уже остановлен, потоки волн останавливает `clear`, а поток сведения дожидаемся в конце
+        // уже остановлен, потоки распаковки и волн останавливает `clear`, а поток сведения дожидаемся
+        // в конце
+        self.importer.clear();
         self.library = Library::default();
         self.media.clear();
         self.sync();
@@ -931,12 +1019,13 @@ impl Editor {
 
     /// Открыть проект из файла. Возвращает `false`, если не получилось (причина в сообщении).
     pub fn open_project(&mut self, path: &Path) -> bool {
+        let since = Instant::now();
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        match file::load(&path) {
-            Ok(project) => {
-                self.replace_session(Session::opened(project, path.clone()));
+        match file::load_with(&path) {
+            Ok((project, look)) => {
+                self.replace_session(Session::opened(project, path.clone()), look);
                 self.fit_pending = true;
-                self.report_opened(format!("Открыт проект «{}»", self.project_name()));
+                self.report_opened(format!("Открыт проект «{}»", self.project_name()), since);
                 true
             }
             Err(e) => {
@@ -947,22 +1036,35 @@ impl Editor {
         }
     }
 
-    /// Сказать, что проект открыт, или предупредить о записях, которые не открылись.
-    fn report_opened(&mut self, done: String) {
+    /// Сказать, что проект открыт, или предупредить о записях, которые не открылись. `since` — когда его
+    /// начали открывать.
+    fn report_opened(&mut self, done: String, since: Instant) {
+        let project = self.project();
+        self.tell(Happened::Opened {
+            took: since.elapsed(),
+            seconds: project.end().as_secs_f64(),
+            tracks: project.tracks.len(),
+            items: project.tracks.iter().map(|track| track.items.len()).sum(),
+            missing: self.missing.len(),
+        });
         if self.missing.is_empty() {
             self.info(done);
         } else {
-            let names: Vec<String> = self
-                .missing
-                .iter()
-                .filter_map(|(id, _)| self.project().source(*id))
-                .map(|source| file_name(Path::new(&source.path)))
-                .collect();
-            self.warn(format!(
-                "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
-                names.join(", ")
-            ));
+            self.warn_of_missing();
         }
+    }
+
+    fn warn_of_missing(&mut self) {
+        let names: Vec<String> = self
+            .missing
+            .iter()
+            .filter_map(|(id, _)| self.project().source(*id))
+            .map(|source| file_name(Path::new(&source.path)))
+            .collect();
+        self.warn(format!(
+            "Не открылись записи: {}. Эти элементы молчат, пока файлы не вернутся на место.",
+            names.join(", ")
+        ));
     }
 
     /// Сохранить проект в его файл.
@@ -985,8 +1087,10 @@ impl Editor {
         if path.extension().is_none() {
             path.set_extension(file::EXTENSION);
         }
-        match file::save(&path, self.session.project()) {
+        let look = self.heights.look(self.session.project());
+        match file::save_with(&path, self.session.project(), &look) {
             Ok(()) => {
+                self.look_saved = look;
                 let moved = self.session.file() != Some(path.as_path());
                 self.autosave.saved(&path);
                 self.session.mark_saved(path.clone());
@@ -1004,105 +1108,6 @@ impl Editor {
                 false
             }
         }
-    }
-
-    /// Положить записи на ленту: каждую на новую дорожку, началом к курсору. Возвращает,
-    /// сколько записей легло.
-    pub fn import_files(&mut self, paths: &[PathBuf]) -> usize {
-        if self.held_by_recording() {
-            return 0;
-        }
-        let pristine = self.project().sources.is_empty();
-        let pos = self.cursor;
-        // первая запись ложится на выбранную дорожку, остальные — каждая на свою новую
-        let target = self.selected_track();
-        let onto = target
-            .and_then(|track| self.project().track(track))
-            .map(|track| track.name.clone());
-        let mut actions = Vec::new();
-        let mut failed = Vec::new();
-        let mut first: Option<(u32, String)> = None;
-        for path in paths {
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            let text = absolute.to_string_lossy().into_owned();
-            match self.library.open(&text) {
-                Ok(file) => {
-                    let info = file.info();
-                    if first.is_none() {
-                        let channels = match info.channels {
-                            1 => "моно".to_string(),
-                            2 => "стерео".to_string(),
-                            n => format!("{n} каналов"),
-                        };
-                        let length = Time::from_frames(info.frames as i64, info.sample_rate);
-                        first = Some((
-                            info.sample_rate,
-                            format!(
-                                "{} ({}, {channels}, {})",
-                                file_name(&absolute),
-                                rate_text(info.sample_rate),
-                                format_clock(length)
-                            ),
-                        ));
-                    }
-                    actions.push(Action::ImportFile {
-                        path: text,
-                        sample_rate: info.sample_rate,
-                        channels: info.channels,
-                        frames: info.frames,
-                        track: if actions.is_empty() { target } else { None },
-                        pos,
-                    });
-                }
-                Err(why) => {
-                    // неудачу не запоминаем: файл могут поправить и попробовать ещё раз
-                    self.library.forget(&text);
-                    failed.push(format!("{}: {why}", file_name(&absolute)));
-                }
-            }
-        }
-        let count = actions.len();
-        if let Some((rate, _)) = &first {
-            // первая запись задаёт частоту проекта: тогда её сэмплы идут в готовый файл как есть
-            if pristine && *rate != self.project().sample_rate {
-                actions.push(Action::SetSampleRate { rate: *rate });
-            }
-        }
-        let mut imported = 0;
-        if count > 0 {
-            match self.session.apply_all(actions) {
-                Ok(outcomes) => {
-                    imported = count;
-                    self.sync();
-                    self.selection = outcomes.iter().flat_map(|o| o.items.iter().copied()).collect();
-                    if pristine {
-                        self.fit_pending = true;
-                    }
-                }
-                Err(e) => failed.push(e.to_string()),
-            }
-        }
-        let done = match (&first, imported) {
-            (Some((_, text)), 1) => match &onto {
-                Some(name) => format!("Импортировано на дорожку «{name}»: {text}"),
-                None => format!("Импортировано: {text}"),
-            },
-            (_, n) if n > 1 => format!("Импортировано записей: {n}"),
-            _ => String::new(),
-        };
-        if failed.is_empty() {
-            if !done.is_empty() {
-                self.info(done);
-            }
-        } else {
-            let prefix = if done.is_empty() {
-                String::new()
-            } else {
-                format!("{done}. ")
-            };
-            self.error(format!("{prefix}Не открылось: {}", failed.join("; ")));
-        }
-        imported
     }
 
     // ---- записи в папке проекта ----
@@ -1126,7 +1131,7 @@ impl Editor {
             if collect::inside(&folder, &path) {
                 continue;
             }
-            if self.bank.get(source.id).is_some() {
+            if self.missing(source.id).is_none() {
                 sources.push((source.id, path));
             } else {
                 missing.push(file_name(&path));
@@ -1150,6 +1155,7 @@ impl Editor {
                 true
             }
             Err(e) => {
+                self.tell(Happened::CollectFailed(e.to_string()));
                 self.error(format!("Копирование не началось: {e}"));
                 false
             }
@@ -1197,7 +1203,10 @@ impl Editor {
             Ok(None) => {
                 return self.info("Копирование остановлено: проект берёт записи с прежних мест");
             }
-            Err(e) => return self.error(format!("Записи не скопировались. {e}")),
+            Err(e) => {
+                self.tell(Happened::CollectFailed(e.why.clone()));
+                return self.error(format!("Записи не скопировались. {e}"));
+            }
         };
         missing.extend(lost);
         if placed.is_empty() {
@@ -1224,10 +1233,14 @@ impl Editor {
             .into_iter()
             .map(|(id, place)| (id, place.path().to_string_lossy().into_owned()))
             .collect();
+        self.keep_unpacked(&paths);
         match self.session.apply(Action::CollectMedia { paths }) {
             Ok(_) => self.sync(),
             Err(ActionError::Nothing(_)) => {}
-            Err(e) => return self.error(format!("Проект не взял копии записей: {e}")),
+            Err(e) => {
+                self.tell(Happened::CollectFailed(e.to_string()));
+                return self.error(format!("Проект не взял копии записей: {e}"));
+            }
         }
         if self.save() != Saved::Done {
             // почему не сохранилось, уже сказано
@@ -1263,6 +1276,10 @@ impl Editor {
             self.warn("Экспортировать нечего: на ленте нет ни одной записи");
             return false;
         }
+        if self.opening() {
+            self.warn("Записи проекта ещё распаковываются: подождите и повторите экспорт");
+            return false;
+        }
         // запись, из которой собран проект, перезаписать нельзя: она нужна, чтобы его собрать
         let target = path.to_string_lossy();
         if project.sources.iter().any(|s| same_file(&s.path, &target)) {
@@ -1287,6 +1304,7 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name("mixpilot-editor-export".into())
             .spawn(move || {
+                let since = Instant::now();
                 let rendered = render_to_file(&project, &bank, &spec, &thread_written, &thread_cancel)
                     .map_err(|e| e.to_string());
                 // записи проекта больше не нужны: дальше читается только готовый файл
@@ -1295,6 +1313,7 @@ impl Editor {
                     written.map(|report| Written {
                         report,
                         measure: measure_written(&spec.path, &thread_measured, &thread_cancel),
+                        took: since.elapsed(),
                     })
                 });
                 let _ = sender.send(result);
@@ -1387,7 +1406,11 @@ impl Editor {
     /// Экспорт кончился: сказать чем и запомнить готовый файл.
     fn finish_export(&mut self, path: PathBuf, rate: u32, result: ExportResult) {
         let name = file_name(&path);
-        let Written { report, measure } = match result {
+        let Written {
+            report,
+            measure,
+            took,
+        } = match result {
             Ok(Some(written)) => written,
             Ok(None) => {
                 self.end_export(path, ExportEnd::Cancelled);
@@ -1403,6 +1426,7 @@ impl Editor {
         self.tell(Happened::Exported {
             seconds: length.as_secs_f64(),
             rate,
+            took,
         });
         let clock = format_clock(length);
         let peak = db_text(20.0 * report.peak.max(1e-10).log10());
@@ -1468,6 +1492,7 @@ impl Editor {
             self.end_preview();
             return None;
         }
+        let code = action.code();
         match self.session.apply(action) {
             Ok(outcome) => {
                 self.sync();
@@ -1476,7 +1501,7 @@ impl Editor {
             Err(e) => {
                 // незаконченный жест не записался: на экране и в звуке снова записанное состояние
                 self.end_preview();
-                self.report(e);
+                self.report(code, e);
                 None
             }
         }
@@ -1488,6 +1513,7 @@ impl Editor {
             self.end_preview();
             return None;
         }
+        let code = actions.first().map_or("", Action::code);
         match self.session.apply_all(actions) {
             Ok(outcomes) => {
                 self.sync();
@@ -1495,17 +1521,22 @@ impl Editor {
             }
             Err(e) => {
                 self.end_preview();
-                self.report(e);
+                self.report(code, e);
                 None
             }
         }
     }
 
-    fn report(&mut self, error: ActionError) {
+    /// Действие с кодом `code` не выполнилось.
+    fn report(&mut self, code: &'static str, error: ActionError) {
         match error {
             // «ничего не изменилось» — не ошибка: команда просто не нашла, что делать
             ActionError::Nothing(why) => self.info(capitalize(why)),
-            other => self.error(capitalize(&other.to_string())),
+            other => {
+                let why = other.to_string();
+                self.error(capitalize(&why));
+                self.tell(Happened::ActionFailed { code, why });
+            }
         }
     }
 
@@ -1687,7 +1718,7 @@ impl Editor {
         } else {
             "куски внутри выделены"
         };
-        self.selection = inside;
+        self.choose_items(inside);
         self.info(format!(
             "Разрезано по краям выделения {}–{}, {pieces}",
             format_clock(from),
@@ -1962,8 +1993,13 @@ impl Editor {
         ));
     }
 
-    /// Удалить выделенные элементы. С `ripple` всё, что правее на той же дорожке, подтягивается.
+    /// Удалить выделенное: дорожки с галочками, а без них элементы. С `ripple` удаляются только
+    /// элементы, и всё, что правее на той же дорожке, подтягивается.
     pub fn delete(&mut self, ripple: bool) {
+        if self.any_ticked() && !ripple {
+            self.remove_ticked_tracks();
+            return;
+        }
         if self.selection.is_empty() {
             self.info("Ничего не выделено: щёлкните по элементу, который нужно удалить");
             return;
@@ -2113,7 +2149,7 @@ impl Editor {
     /// под ней.
     pub fn select_track(&mut self, track: TrackId) {
         if self.project().track(track).is_some() {
-            self.selected_track = Some(track);
+            self.choose_track(track);
         }
     }
 
@@ -2135,7 +2171,7 @@ impl Editor {
                 index,
             })?
             .track?;
-        self.selected_track = Some(track);
+        self.choose_track(track);
         let name = self
             .project()
             .track(track)
@@ -2295,7 +2331,7 @@ impl Editor {
             self.session.note("fx-window");
         }
         if let Some(track) = of.track() {
-            self.selected_track = Some(track);
+            self.choose_track(track);
         }
     }
 
@@ -2582,7 +2618,9 @@ impl Editor {
     }
 
     /// Щелчок по элементу: выделить его одного, а с `add` — добавить к выделению или убрать.
+    /// Галочки с дорожек снимаются: дальше речь об элементах.
     pub fn click_item(&mut self, item: ItemId, add: bool) {
+        self.untick();
         if add {
             if !self.selection.remove(&item) {
                 self.selection.insert(item);
@@ -2593,17 +2631,10 @@ impl Editor {
         }
     }
 
-    pub fn clear_selection(&mut self) {
-        self.selection.clear();
-    }
-
-    pub fn select_all(&mut self) {
-        self.selection = self
-            .project()
-            .tracks
-            .iter()
-            .flat_map(|track| track.items.iter().map(|item| item.id))
-            .collect();
+    /// Выделить элементы, которые только что появились или остались после команды.
+    fn choose_items(&mut self, items: BTreeSet<ItemId>) {
+        self.selection = items;
+        self.ticks.clear();
     }
 
     // ---- звук ----
@@ -2674,6 +2705,23 @@ impl Editor {
             self.lane_width / 2.0
         };
         self.view.zoom_around(anchor, factor);
+    }
+
+    /// Показать отрезок ленты во всю ширину окна, секунды.
+    pub fn show_time(&mut self, from: f64, to: f64) {
+        let from = from.max(0.0);
+        self.view.px_per_sec =
+            (self.lane_width / (to - from).max(0.01)).clamp(MIN_PX_PER_SEC, MAX_PX_PER_SEC);
+        self.view.left = from;
+        self.fit_pending = false;
+    }
+
+    /// Выбрать дорожку и пролистать ленту до неё.
+    pub fn show_track(&mut self, track: TrackId) {
+        if self.project().track(track).is_some() {
+            self.select_track(track);
+            self.reveal_track = Some(track);
+        }
     }
 
     /// Показать проект целиком.

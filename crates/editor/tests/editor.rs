@@ -98,6 +98,124 @@ fn later_recordings_go_to_the_cursor_and_keep_the_project_rate() {
 }
 
 #[test]
+fn a_folder_of_recorder_files_is_one_long_recording() {
+    let dir = scratch("import-folder");
+    let card = dir.join("Карта рекордера");
+    fs::create_dir_all(card.join("Другое")).unwrap();
+    // рекордер режет запись на равные файлы, последний короче; на флешке рядом лежит чужое
+    tone(&card.join("ZOOM0002.WAV"), 8000, 1, 605.0);
+    tone(&card.join("ZOOM0010.WAV"), 8000, 1, 30.0);
+    tone(&card.join("ZOOM0001.WAV"), 8000, 1, 605.0);
+    fs::write(card.join("._ZOOM0001.WAV"), "macOS").unwrap();
+    fs::write(card.join("заметки.txt"), "17 мая").unwrap();
+    let (mut editor, _card) = editor();
+    editor.set_cursor(secs(2.0));
+
+    assert_eq!(editor.import_files(std::slice::from_ref(&card)), 3);
+
+    let project = editor.project();
+    assert_eq!(project.tracks.len(), 1, "все файлы на одной дорожке");
+    let laid: Vec<(&str, f64)> = project.tracks[0]
+        .items
+        .iter()
+        .map(|item| (item.name.as_str(), item.pos.as_secs_f64()))
+        .collect();
+    assert_eq!(
+        laid,
+        [("ZOOM0001", 2.0), ("ZOOM0002", 607.0), ("ZOOM0010", 1212.0)]
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Запись из 3 файлов легла подряд на одну дорожку: 20:40.000".into()
+        )
+    );
+    editor.undo();
+    assert!(editor.project().is_empty(), "один шаг истории");
+
+    // выбранная дорожка принимает их все
+    let track = editor.add_track(true).unwrap();
+    editor.select_track(track);
+    assert_eq!(
+        editor.import_files(&[card.join("ZOOM0010.WAV"), card.join("ZOOM0001.WAV")]),
+        2
+    );
+    let project = editor.project();
+    assert_eq!(project.tracks.len(), 1);
+    assert_eq!(
+        project.tracks[0].items[1].name, "ZOOM0010",
+        "порядок — по номеру в имени"
+    );
+
+    // в папке без записей брать нечего
+    assert_eq!(editor.import_files(&[card.join("Другое")]), 0);
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Error,
+            "Не открылось: в папке «Другое» нет записей".into()
+        )
+    );
+}
+
+#[test]
+fn the_rest_of_a_recording_lands_right_after_its_beginning() {
+    let dir = scratch("import-rest");
+    let file = |name: &str| dir.join(format!("{name}.wav"));
+    // рекордер начал второй файл, когда запись остановили и включили снова
+    let names = ["at-10-50-01", "at-10-50-02", "at-10-50-03"];
+    for (name, seconds) in names.iter().zip([605.0, 615.0, 30.0]) {
+        tone(&file(name), 8000, 1, seconds);
+    }
+    let (mut editor, _card) = editor();
+    editor.import_files(&[file(names[0])]);
+    let begun = editor.project().tracks[0].id;
+    // курсор стоит посреди записи, а ложится она всё равно за концом
+    editor.set_cursor(secs(100.0));
+    assert_eq!(editor.import_files(&[file(names[1])]), 1);
+    let laid = |editor: &Editor, track: usize| -> Vec<(String, f64)> {
+        let items = &editor.project().tracks[track].items;
+        items
+            .iter()
+            .map(|item| (item.name.clone(), item.pos.as_secs_f64()))
+            .collect()
+    };
+    assert_eq!(editor.project().tracks.len(), 1);
+    assert_eq!(
+        laid(&editor, 0),
+        [(names[0].into(), 0.0), (names[1].into(), 605.0)]
+    );
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Info,
+            "Продолжение записи легло сразу за её началом. На ленте теперь 20:20.000".into()
+        )
+    );
+    editor.undo();
+    assert_eq!(laid(&editor, 0).len(), 1, "один шаг истории");
+
+    // два последних файла разом — тоже продолжение
+    assert_eq!(editor.import_files(&[file(names[2]), file(names[1])]), 2);
+    assert_eq!(
+        laid(&editor, 0)[1..],
+        [(names[1].into(), 605.0), (names[2].into(), 1220.0)]
+    );
+    editor.undo();
+
+    // выбрана другая дорожка: туда и ложится, к курсору
+    let other = editor.add_track(true).unwrap();
+    editor.select_track(other);
+    editor.import_files(&[file(names[1])]);
+    assert_eq!(laid(&editor, 1), [(names[1].into(), 100.0)]);
+    editor.undo();
+    editor.select_track(begun);
+    editor.import_files(&[file(names[1])]);
+    assert_eq!(laid(&editor, 0).len(), 2, "выбрана дорожка с началом");
+}
+
+#[test]
 fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
     let dir = scratch("import-bad");
     let bad = dir.join("письмо.wav");
@@ -106,15 +224,26 @@ fn a_file_that_is_not_a_recording_is_reported_and_changes_nothing() {
     tone(&good, RATE, 2, 0.5);
     let (mut editor, _card) = editor();
 
+    // внутри не WAV: вдруг это другой звук под чужим именем — разбирается распаковка
     assert_eq!(editor.import_files(std::slice::from_ref(&bad)), 0);
-    let (kind, text) = notice_of(&editor);
-    assert_eq!(kind, NoticeKind::Error);
-    assert!(text.starts_with("Не открылось: письмо.wav: "), "{text}");
+    wait(&mut editor, "ответ распаковки", |editor| {
+        !editor.importing()
+    });
+    assert_eq!(
+        notice_of(&editor),
+        (
+            NoticeKind::Error,
+            "Не открылось: письмо.wav: это не звук и не видео, или файл испорчен".into()
+        )
+    );
     assert!(editor.project().is_empty());
     assert!(!editor.session().is_dirty() && !editor.session().can_undo());
 
     // плохой файл не мешает хорошему рядом, и о плохом всё равно сказано
-    assert_eq!(editor.import_files(&[bad.clone(), good]), 1);
+    editor.import_files(&[bad.clone(), good]);
+    wait(&mut editor, "импорт обоих", |editor| {
+        !editor.importing()
+    });
     let (kind, text) = notice_of(&editor);
     assert_eq!(kind, NoticeKind::Error);
     assert!(text.starts_with("Импортировано: звук.wav"), "{text}");
@@ -726,7 +855,9 @@ fn delete_removes_the_selection_with_or_without_closing_the_gap() {
     assert_eq!(editor.project().end(), secs(2.0));
     assert_eq!(notice_of(&editor).1, "Элемент удалён, правая часть подтянута");
 
-    editor.select_all();
+    let left: Vec<_> = editor.project().tracks[0].items.iter().map(|it| it.id).collect();
+    editor.click_item(left[0], false);
+    editor.click_item(left[1], true);
     assert_eq!(editor.selection().len(), 2);
     editor.delete(false);
     assert_eq!(editor.project().item_count(), 0);

@@ -58,6 +58,9 @@ pub struct Session {
     saved_serial: Option<u64>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// Состояния, которые выпали из слишком длинной истории: вернуться к ним уже нельзя, но нынешнее
+    /// пришло из них.
+    passed: Vec<u64>,
     journal: Vec<JournalEntry>,
     file: Option<PathBuf>,
     /// Время для журнала. Его выставляет программа; ядро на часы не смотрит, чтобы одни и те же
@@ -81,6 +84,7 @@ impl Session {
             saved_serial: Some(0),
             undo: Vec::new(),
             redo: Vec::new(),
+            passed: Vec::new(),
             journal: Vec::new(),
             file: None,
             now_ms: 0,
@@ -119,6 +123,13 @@ impl Session {
         self.serial
     }
 
+    /// Проект сейчас в состоянии `serial` или пришёл из него: сделанное тогда не отменено.
+    pub fn came_through(&self, serial: u64) -> bool {
+        self.serial == serial
+            || self.undo.iter().any(|step| step.serial == serial)
+            || self.passed.contains(&serial)
+    }
+
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
     }
@@ -150,14 +161,21 @@ impl Session {
     }
 
     /// Несколько действий одним шагом: выполняются либо все, либо ни одно, а «Отменить»
-    /// возвращает проект к состоянию до первого из них. Шаг называется по первому действию.
+    /// возвращает проект к состоянию до первого из них. Шаг называется по первому действию, а
+    /// удаление нескольких дорожек — «Удалить дорожки».
     /// В журнал каждое действие идёт своей записью; если одно не выполнилось, записано только оно
     /// со своей ошибкой.
     pub fn apply_all(&mut self, actions: Vec<Action>) -> Result<Vec<Outcome>, ActionError> {
         let Some(first) = actions.first() else {
             return Ok(Vec::new());
         };
-        let (code, label) = (first.code(), first.label_in(&self.project));
+        let removal = |action: &Action| matches!(action, Action::RemoveTrack { .. });
+        let label = if actions.len() > 1 && actions.iter().all(removal) {
+            "Удалить дорожки"
+        } else {
+            first.label_in(&self.project)
+        };
+        let code = first.code();
         let mut project = (*self.project).clone();
         let mut outcomes = Vec::with_capacity(actions.len());
         for action in &actions {
@@ -197,7 +215,7 @@ impl Session {
             label,
         });
         if self.undo.len() > UNDO_DEPTH {
-            self.undo.remove(0);
+            self.passed.push(self.undo.remove(0).serial);
         }
         self.redo.clear();
         self.serial = self.next_serial;

@@ -494,7 +494,9 @@ fn a_band_is_dragged_by_its_handle_on_the_graph() {
     assert_eq!((moved.freq, moved.gain_db), (shown.freq, shown.gain_db));
     assert_eq!(harness.state().editor.session().serial(), steps + 1);
 
-    // Escape посреди протяжки бросает её
+    // Escape посреди протяжки бросает её, а выделение времени на ленте не снимает
+    let time = (secs(0.2), secs(0.6));
+    harness.state_mut().editor.select_time(time.0, time.1);
     let handle = Pos2::new(graph_x(graph, moved.freq), graph_y(graph, moved.gain_db));
     down(&mut harness, handle, Modifiers::NONE);
     move_to(&mut harness, handle + vec2(30.0, -20.0));
@@ -510,6 +512,7 @@ fn a_band_is_dragged_by_its_handle_on_the_graph() {
     );
     move_to(&mut harness, handle + vec2(60.0, -30.0));
     up(&mut harness, handle + vec2(60.0, -30.0));
+    assert_eq!(harness.state().editor.time_selection(), Some(time));
     assert_eq!(bands(&harness)[0], moved);
     assert_eq!(harness.state().editor.session().serial(), steps + 1);
     assert_eq!(harness.state().editor.shown(), harness.state().editor.project());

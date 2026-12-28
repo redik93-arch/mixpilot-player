@@ -5,6 +5,7 @@
 
 use mixpilot_editor_core::SourceId;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -42,8 +43,32 @@ pub struct Collected {
     pub missing: Vec<String>,
 }
 
-/// Чем кончился сбор: `None` — сбор остановили, ошибка — словами.
-pub type Outcome = Result<Option<Collected>, String>;
+/// Почему сбор не удался.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failed {
+    /// Файл записи, на которой он остановился.
+    file: Option<String>,
+    pub why: String,
+}
+
+impl fmt::Display for Failed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.file {
+            Some(file) => write!(f, "{file}: {}", self.why),
+            None => f.write_str(&self.why),
+        }
+    }
+}
+
+/// Чем кончился сбор: `None` — сбор остановили.
+pub type Outcome = Result<Option<Collected>, Failed>;
+
+fn torn() -> Failed {
+    Failed {
+        file: None,
+        why: "поток копирования оборвался".into(),
+    }
+}
 
 /// Запись лежит в папке `folder` или в одной из её подпапок.
 pub fn inside(folder: &Path, path: &Path) -> bool {
@@ -106,7 +131,7 @@ impl Collecting {
         let outcome = match self.outcome.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("поток копирования оборвался".into()),
+            Err(TryRecvError::Disconnected) => Err(torn()),
         };
         Some(outcome)
     }
@@ -121,9 +146,7 @@ impl Collecting {
     /// Дождаться конца потока и забрать итог.
     pub fn join(self) -> Outcome {
         let _ = self.worker.join();
-        self.outcome
-            .try_recv()
-            .unwrap_or_else(|_| Err("поток копирования оборвался".into()))
+        self.outcome.try_recv().unwrap_or_else(|_| Err(torn()))
     }
 }
 
@@ -131,16 +154,20 @@ impl Collecting {
 fn collect(sources: &[(SourceId, PathBuf)], folder: &Path, done: &AtomicU64, cancel: &AtomicBool) -> Outcome {
     let mut collected = Collected::default();
     for (id, from) in sources {
-        let name = from
-            .file_name()
-            .ok_or_else(|| format!("{}: у пути нет имени файла", from.display()))?;
+        let name = from.file_name().ok_or_else(|| Failed {
+            file: Some(from.display().to_string()),
+            why: "у пути нет имени файла".into(),
+        })?;
         let shown = name.to_string_lossy().into_owned();
         // запись пропала с диска (вынули флешку, файл удалили): остальные собираются без неё
         if !from.is_file() {
             collected.missing.push(shown);
             continue;
         }
-        let fail = |e: io::Error| format!("{shown}: {e}");
+        let fail = |e: io::Error| Failed {
+            file: Some(shown.clone()),
+            why: e.to_string(),
+        };
         // то же имя занято другим файлом — следующее с номером: «запись (2).wav»
         let mut number = 1;
         let place = loop {
@@ -197,6 +224,11 @@ fn copy(from: &Path, to: &Path, done: &AtomicU64, cancel: &AtomicBool) -> io::Re
             }
             target.write_all(&buffer[..read])?;
             done.fetch_add(read as u64, Relaxed);
+        }
+        // время правки у копии прежнее: по нему и по содержимому узнаётся запись, которую уже
+        // распаковывали
+        if let Ok(changed) = source.metadata().and_then(|meta| meta.modified()) {
+            let _ = target.set_modified(changed);
         }
         // данные должны дойти до диска раньше, чем файл встанет под своим именем
         target.sync_all()?;
@@ -417,7 +449,7 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap_err();
-        assert!(error.starts_with("запись.wav: "), "{error}");
+        assert_eq!(error.to_string(), format!("запись.wav: {}", error.why));
         assert!(!dir.join("нет").exists());
     }
 

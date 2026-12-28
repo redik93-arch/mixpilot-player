@@ -1,8 +1,10 @@
 //! Журнал работы: что происходило с программой, короткими событиями из заранее известного списка.
 //!
 //! Файлы `logs\events\editor-<день>.jsonl`, одна строка — одно событие. По ним видно, всё ли у
-//! человека работает, и в них нет ничего о нём самом: имён, путей, содержимого проектов. Формат
-//! тот же, что у журнала MixPilot (`docs/journal.md`), источник — `editor`.
+//! человека работает и быстро ли, и в них нет ничего о нём самом: имён, путей, содержимого проектов.
+//! Одно исключение — поле [`WORDS`]: что человек попросил у ИИ-чата. Его пишут только о тех, у кого
+//! сайт это разрешил ([`crate::cloud::Cloud::words_kept`]). Формат тот же, что у журнала MixPilot
+//! (`docs/journal.md`), источник — `editor`.
 //!
 //! Журнал не мешает программе: папка недоступна — событие теряется, и только.
 
@@ -13,9 +15,14 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, TryLockError};
+use std::time::Duration;
 
 /// Кто пишет: так это поле называется в журнале MixPilot и в MChat.
 pub const SOURCE: &str = "editor";
+/// Поле со словами самого человека: названия и имена в них остаются.
+pub const WORDS: &str = "text";
+/// Больше стольких строк в списке события не бывает: номеров в служении меньше.
+const LIST_MOST: usize = 40;
 const EVENT_MAX: usize = 8 * 1024;
 const DAY_MAX: u64 = 2 * 1024 * 1024;
 const TOTAL_MAX: u64 = 20 * 1024 * 1024;
@@ -28,6 +35,8 @@ const REFILL_MS: f64 = 60_000.0;
 /// Все события программы и их важность. Чего здесь нет, записать нельзя.
 pub const EVENTS: &[(&str, &str)] = &[
     ("app.start", "info"),
+    ("app.shown", "info"),
+    ("app.slow", "warn"),
     ("app.exit", "info"),
     ("app.fatal", "fatal"),
     ("app.no_exit_record", "warn"),
@@ -36,12 +45,20 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("lesson.start", "info"),
     ("lesson.start_failed", "error"),
     ("lesson.end", "info"),
+    ("project.opened", "info"),
     ("project.open_failed", "error"),
     ("project.save_failed", "error"),
+    ("project.autosave_failed", "error"),
+    ("import.failed", "warn"),
+    ("source.unpacked", "info"),
+    ("source.drawn", "info"),
+    ("collect.failed", "error"),
+    ("action.failed", "warn"),
     ("export.done", "info"),
     ("export.failed", "error"),
     ("record.done", "info"),
     ("record.failed", "warn"),
+    ("record.delay", "info"),
     ("audio.device", "info"),
     ("audio.problem", "warn"),
     ("update.available", "info"),
@@ -57,6 +74,18 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("media.download_stopped", "info"),
     ("media.retry", "warn"),
     ("media.error", "error"),
+    ("ears.download_start", "info"),
+    ("ears.download_done", "info"),
+    ("ears.download_stopped", "info"),
+    ("ears.error", "error"),
+    ("chat.heard", "info"),
+    ("chat.hear_failed", "error"),
+    ("chat.asked", "info"),
+    ("chat.cut", "info"),
+    ("chat.corrected", "info"),
+    ("chat.files", "info"),
+    ("chat.files_failed", "error"),
+    ("chat.failed", "warn"),
     ("outbox.rejected", "error"),
     ("journal.suppressed", "warn"),
     ("journal.capped", "warn"),
@@ -64,6 +93,36 @@ pub const EVENTS: &[(&str, &str)] = &[
 
 /// Эти события пишутся и сверх дневного предела.
 const ALWAYS: [&str; 4] = ["app.start", "app.exit", "app.fatal", "journal.capped"];
+/// Эти бывают не чаще, чем человек о чём-то попросит, и важны все до одного: за потоком одинаковых
+/// их не считают.
+const EACH: [&str; 3] = ["chat.asked", "chat.cut", "chat.corrected"];
+
+/// Число для события: до сотых.
+pub fn hundredths(number: f64) -> f64 {
+    (number * 100.0).round() / 100.0
+}
+
+/// Сколько прошло, в секундах.
+pub fn seconds(time: Duration) -> f64 {
+    hundredths(time.as_secs_f64())
+}
+
+/// Журнал без слов человека: обращение с ним можно переслать кому угодно.
+pub fn without_words(journal: &[u8]) -> Vec<u8> {
+    let named = format!("\"{WORDS}\":");
+    let mut kept = Vec::with_capacity(journal.len());
+    for line in journal.split_inclusive(|byte| *byte == b'\n') {
+        if !String::from_utf8_lossy(line).contains(&named) {
+            kept.extend_from_slice(line);
+        } else if let Ok(mut event) = serde_json::from_slice::<Value>(line) {
+            if let Some(data) = event.get_mut("data").and_then(Value::as_object_mut) {
+                data.remove(WORDS);
+            }
+            kept.extend(format!("{event}\n").into_bytes());
+        }
+    }
+    kept
+}
 
 struct Bucket {
     tokens: f64,
@@ -287,6 +346,9 @@ impl Journal {
             debug_assert!(false, "события {code} нет в списке");
             return;
         }
+        if EACH.contains(&code) {
+            return self.append(state, code, data);
+        }
         let now = files::now_ms();
         let bucket = state.buckets.entry(code.to_string()).or_insert(Bucket {
             tokens: BURST,
@@ -378,23 +440,22 @@ impl Journal {
         }
     }
 
-    /// Данные события: строки без личного и не длиннее положенного, списки до 20, вложенность до 3.
+    /// Данные события: строки без личного и не длиннее положенного, списки до [`LIST_MOST`],
+    /// вложенность до 3.
     fn clean(&self, value: &Value, key: &str, depth: usize) -> Option<Value> {
         match value {
             Value::Null => None,
             Value::Bool(_) | Value::Number(_) => Some(value.clone()),
-            Value::String(text) => {
-                let max = match key {
-                    "stack" => 2000,
-                    "message" | "detail" => 600,
-                    _ => 240,
-                };
-                Some(Value::String(self.scrubber.clean(text, max)))
-            }
+            Value::String(text) => Some(Value::String(match key {
+                WORDS => self.scrubber.words(text, 2000),
+                "stack" => self.scrubber.clean(text, 2000),
+                "message" | "detail" => self.scrubber.clean(text, 600),
+                _ => self.scrubber.clean(text, 240),
+            })),
             Value::Array(_) | Value::Object(_) if depth >= 3 => None,
             Value::Array(list) => Some(Value::Array(
                 list.iter()
-                    .take(20)
+                    .take(LIST_MOST)
                     .filter_map(|item| self.clean(item, key, depth + 1))
                     .collect(),
             )),
@@ -458,12 +519,15 @@ mod tests {
             json!({
                 "message": format!("{} занят, Анна Петрова", dir.join("a.mixproj").display()),
                 "deep": { "a": { "b": { "c": 1 } } },
-                "list": (0..30).collect::<Vec<_>>(),
+                "list": (0..60).collect::<Vec<_>>(),
                 "long": "я".repeat(300),
             }),
         );
+        // свои слова человека: названия в кавычках остаются, имена с этого компьютера — нет
+        let said = "«Первый снег» — это номер 5, поёт Анна Петрова";
+        journal.event("chat.asked", json!({ "text": said, "why": said }));
         let list = events(&dir);
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 3);
         assert_eq!(list[0]["code"], "app.start");
         assert_eq!(list[0]["data"], json!({ "cpus": 8 }));
         assert_eq!(list[0].get("user"), None);
@@ -482,9 +546,28 @@ mod tests {
         assert!(message.starts_with("<данные>"), "{message}");
         assert!(message.ends_with("<ученик>"), "{message}");
         assert_eq!(second["data"]["deep"], json!({ "a": {} }));
-        assert_eq!(second["data"]["list"].as_array().unwrap().len(), 20);
+        assert_eq!(second["data"]["list"].as_array().unwrap().len(), LIST_MOST);
         assert_eq!(second["data"]["long"].as_str().unwrap().chars().count(), 240);
+        assert_eq!(
+            list[2]["data"],
+            json!({
+                "text": "«Первый снег» — это номер 5, поёт <ученик>",
+                "why": "«…» — это номер 5, поёт <ученик>",
+            })
+        );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn words_of_a_person_can_be_taken_out() {
+        let asked = r#"{"code":"chat.asked","data":{"steps":2,"text":"Нарежь, поёт Мария"}}"#;
+        let started = r#"{"code":"app.start","data":{"cpus":8}}"#;
+        // оборванная строка со словами не остаётся, без слов — остаётся как есть
+        let journal = format!("{started}\n{asked}\n{started}\n{{\"data\":{{\"text\":\"Мария\n{started}");
+        assert_eq!(
+            String::from_utf8(without_words(journal.as_bytes())).unwrap(),
+            format!("{started}\n{{\"code\":\"chat.asked\",\"data\":{{\"steps\":2}}}}\n{started}\n{started}")
+        );
     }
 
     #[test]
@@ -494,11 +577,20 @@ mod tests {
         for _ in 0..50 {
             journal.event("audio.problem", json!({ "code": "device_lost" }));
         }
+        // просьбы человека потоком не бывают, и пишутся все
+        for _ in 0..50 {
+            journal.event(
+                "chat.asked",
+                json!({ "took": seconds(Duration::from_millis(1234)) }),
+            );
+        }
         journal.close("window_closed");
         let list = events(&dir);
         let count = |code: &str| list.iter().filter(|event| event["code"] == code).count();
         assert_eq!(count("audio.problem"), 10);
         assert_eq!(count("journal.suppressed"), 1);
+        let asked = list.iter().filter(|event| event["data"]["took"] == 1.23);
+        assert_eq!(asked.count(), 50);
         let suppressed = list
             .iter()
             .find(|event| event["code"] == "journal.suppressed")

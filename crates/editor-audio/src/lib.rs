@@ -18,11 +18,13 @@
 //! - `output` — выход на звуковую карту;
 //! - `input` — вход звуковой карты: микрофон, инструмент, пульт;
 //! - `record` — запись со входа в файлы;
-//! - `clock` — общие часы входа и выхода: по ним запись ложится под музыку.
+//! - `clock` — общие часы входа и выхода: по ним запись ложится под музыку;
+//! - `delay` — задержка записи, о которой система не говорит: сигнал для её измерения и его поиск.
 //!
 //! Всё, кроме самих входа и выхода звуковой карты, работает и проверяется на любой системе.
 
 pub mod clock;
+pub mod delay;
 pub mod dynamics;
 pub mod fft;
 pub mod fx;
@@ -49,7 +51,7 @@ pub use fx::{
 pub use input::{Access, Input, InputCallback, InputDevice, InputError, InputTroubles, Inputs, SystemInputs};
 pub use measure::{measure_file, Measure, MeasureOptions, Meter, Ring};
 pub use mix::{
-    db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, METER_EFFECTS, METER_MASTER_EFFECTS,
+    db_to_gain, item_peak, Levels, Library, Mixer, SourceBank, Unopened, METER_EFFECTS, METER_MASTER_EFFECTS,
     METER_TRACKS,
 };
 pub use peaks::{MinMax, Peaks};

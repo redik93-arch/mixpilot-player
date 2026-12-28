@@ -2,10 +2,13 @@
 
 use crate::anchor;
 use crate::autosave::Leftover;
+use crate::chat::pane::{self as chat_pane, ChatPane, Pressed};
+use crate::chat::{Act, Chat};
 use crate::commands::Command;
-use crate::dialogs::{Dialogs, Folders, PROJECT_EXTENSION};
+use crate::delay::DelayWindow;
+use crate::dialogs::{Dialogs, Folders, Waited, PROJECT_EXTENSION};
 use crate::editor::{
-    db_text, rate_text, Editor, ExportStage, Exported, InputChoice, NoticeKind, Saved, CROSSFADE_MS,
+    db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS, TRACK_HEIGHT,
 };
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
@@ -13,7 +16,7 @@ use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
 use crate::mixer::{Mixer, MIXER_HEIGHT};
 use crate::outer::{Leave, Outer, Wish};
 use crate::pane::{Pane, PaneAction};
-use crate::prefs::{self, Prefs};
+use crate::prefs::{self, InputPrefs, Prefs};
 use crate::theme;
 use crate::timeline::{self, Timeline};
 use egui::{
@@ -87,6 +90,15 @@ pub fn open_in_system(path: &Path) {
     let _ = std::process::Command::new(program).arg(path).spawn();
 }
 
+/// Одна картинка, которую бросили в окно: обложка для готовых mp3.
+fn cover_in(dropped: &[PathBuf]) -> Option<PathBuf> {
+    let [file] = dropped else {
+        return None;
+    };
+    let kind = file.extension()?.to_string_lossy().to_lowercase();
+    matches!(kind.as_str(), "png" | "jpg" | "jpeg").then(|| file.clone())
+}
+
 enum Answer {
     Save,
     Discard,
@@ -118,7 +130,7 @@ enum Choice {
 pub struct EditorApp {
     pub editor: Editor,
     timeline: Timeline,
-    dialogs: Box<dyn Dialogs>,
+    dialogs: Waited,
     /// В каких папках сейчас открываются окна выбора файла.
     dialog_folders: Folders,
     question: Option<Pending>,
@@ -152,12 +164,19 @@ pub struct EditorApp {
     /// Где звук встал по кнопке «Пауза». Пока курсор там, кнопка горит, и второе нажатие
     /// продолжает с этого места.
     paused_at: Option<Time>,
-    /// Вид окна, который запомнен: масштаб окна и размер текста урока.
+    /// Вид окна, который запомнен: масштаб окна, размер текста урока и высота дорожек.
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
     prefs_file: Option<PathBuf>,
-    /// Вход для записи, который запомнен, и куда он записывается.
-    input: Option<InputChoice>,
+    /// Высота дорожек, какой она была в последнем кадре, и с какого времени она такая (egui, с).
+    height_since: (f32, f64),
+    /// Высота дорожек, которую человек выбрал до урока. Урок идёт на обычной: в нём показывают на
+    /// кнопки, которых на низкой дорожке нет.
+    height_before_lesson: Option<f32>,
+    /// Окно «Задержка записи».
+    delay: DelayWindow,
+    /// Вход для записи и её задержки, которые запомнены, и куда они записываются.
+    input: InputPrefs,
     input_file: Option<PathBuf>,
     /// Тема окна: светлая, тёмная или как в системе — одна на все окна MixPilot.
     look: theme::Look,
@@ -165,6 +184,11 @@ pub struct EditorApp {
     outer: Option<Outer>,
     /// Чего захотел человек от программы вокруг. Она забирает это после каждого кадра.
     wishes: Vec<Wish>,
+    /// Чат с ИИ справа от ленты. `None` — его здесь нет: редактор сам по себе или чат человеку не
+    /// открыт.
+    chat: Option<Chat>,
+    chat_pane: ChatPane,
+    chat_open: bool,
 }
 
 /// Окно «Параметры проекта» (Alt+Enter).
@@ -205,7 +229,7 @@ impl EditorApp {
         EditorApp {
             editor,
             timeline: Timeline::default(),
-            dialogs,
+            dialogs: Waited::new(dialogs),
             dialog_folders: Folders::default(),
             question: None,
             recovery: None,
@@ -225,12 +249,32 @@ impl EditorApp {
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
-            input: None,
+            height_since: (TRACK_HEIGHT, 0.0),
+            height_before_lesson: None,
+            delay: DelayWindow::default(),
+            input: InputPrefs::default(),
             input_file: None,
             look,
             outer: None,
             wishes: Vec::new(),
+            chat: None,
+            chat_pane: ChatPane::default(),
+            chat_open: Prefs::default().chat,
         }
+    }
+
+    /// Дать окну чат с ИИ или убрать его.
+    pub fn set_chat(&mut self, chat: Option<Chat>) {
+        self.chat = chat;
+    }
+
+    pub fn chat(&self) -> Option<&Chat> {
+        self.chat.as_ref()
+    }
+
+    /// Виден ли чат. Во время урока на его месте панель урока.
+    pub fn chat_shown(&self) -> bool {
+        self.chat.is_some() && self.chat_open && self.lesson.is_none()
     }
 
     /// Что показать о программе вокруг окна. Она зовёт это перед каждым кадром; без вызова редактор
@@ -254,8 +298,7 @@ impl EditorApp {
 
     /// Закрыть проект и урок: в окне снова пустой проект. О несохранённом к этому времени спросили.
     pub fn clear(&mut self) {
-        self.lesson = None;
-        self.pane.reset();
+        self.drop_lesson();
         self.settings = None;
         self.clock = None;
         self.results_open = false;
@@ -282,6 +325,11 @@ impl EditorApp {
             );
         }
         Ok(self.dialogs.open_project())
+    }
+
+    /// Сколько человека ждали в окнах выбора файла за всё время.
+    pub fn waited(&self) -> Duration {
+        self.dialogs.time()
     }
 
     /// Закрыть окно без вопросов: их уже задали.
@@ -312,7 +360,7 @@ impl EditorApp {
     }
 
     /// Помнить вид окна в файле `file`: прочитать его оттуда сейчас и записывать туда, когда
-    /// масштаб окна или размер текста урока поменяют.
+    /// масштаб окна, размер текста урока или высоту дорожек поменяют.
     pub fn remember_view(&mut self, file: Option<PathBuf>, ctx: &egui::Context) {
         if let Some(file) = &file {
             self.prefs = Prefs::load(file);
@@ -320,19 +368,43 @@ impl EditorApp {
         self.prefs_file = file;
         ctx.set_zoom_factor(self.prefs.zoom);
         self.pane.set_text_scale(self.prefs.lesson_text);
+        self.chat_open = self.prefs.chat;
+        match &mut self.height_before_lesson {
+            Some(height) => *height = self.prefs.track_height,
+            None => self.editor.heights.set_all(self.prefs.track_height),
+        }
     }
 
-    /// Вид окна сейчас: масштаб и размер текста урока.
+    /// Вид окна сейчас: масштаб, размер текста урока и высота дорожек.
     pub fn view_prefs(&self, ctx: &egui::Context) -> Prefs {
         Prefs {
             zoom: ctx.zoom_factor(),
             lesson_text: self.pane.text_scale(),
+            chat: self.chat_open,
+            track_height: self.common_height(),
         }
     }
 
-    /// Масштаб окна или размер текста урока поменяли: запомнить. Файл пишется только при перемене.
+    /// Высота дорожек, которую выбрал человек. Во время урока это та, что была до него.
+    fn common_height(&self) -> f32 {
+        self.height_before_lesson
+            .unwrap_or_else(|| self.editor.heights().all())
+    }
+
+    /// Масштаб окна, размер текста урока или высоту дорожек поменяли: запомнить. Файл пишется
+    /// только при перемене. Высоту меняют плавно, колесом или ползунком, и она записывается, когда
+    /// постояла.
     fn keep_view(&mut self, ctx: &egui::Context) {
-        let now = self.view_prefs(ctx);
+        let mut now = self.view_prefs(ctx);
+        let time = ctx.input(|i| i.time);
+        if now.track_height != self.height_since.0 {
+            self.height_since = (now.track_height, time);
+        }
+        let left = HEIGHT_REST - (time - self.height_since.1);
+        if now.track_height != self.prefs.track_height && left > 0.0 {
+            now.track_height = self.prefs.track_height;
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
         if now == self.prefs {
             return;
         }
@@ -345,21 +417,31 @@ impl EditorApp {
         }
     }
 
-    /// Помнить вход для записи в файле `file`: взять его оттуда сейчас и записывать туда, когда
-    /// выберут другой.
+    /// Помнить вход для записи, её задержки и то, напоминать ли о них, в файле `file`: взять
+    /// их оттуда сейчас и записывать туда, когда они переменятся.
     pub fn remember_input(&mut self, file: Option<PathBuf>) {
-        self.input = file.as_deref().and_then(prefs::load_input);
+        self.input = file.as_deref().map(prefs::load_input).unwrap_or_default();
         self.input_file = file;
-        self.editor.choose_input(self.input.clone());
+        self.editor.choose_input(self.input.choice.clone());
+        self.editor.set_delay_corrections(self.input.delays.clone());
+        self.editor.remind_of_delay(self.input.remind);
     }
 
     fn keep_input(&mut self) {
-        if self.editor.input_choice() == self.input.as_ref() {
+        let known = &self.input;
+        if self.editor.input_choice() == known.choice.as_ref()
+            && self.editor.delay_corrections() == known.delays
+            && self.editor.reminds_of_delay() == known.remind
+        {
             return;
         }
-        self.input = self.editor.input_choice().cloned();
+        self.input = InputPrefs {
+            choice: self.editor.input_choice().cloned(),
+            delays: self.editor.delay_corrections().to_vec(),
+            remind: self.editor.reminds_of_delay(),
+        };
         if let Some(file) = &self.input_file {
-            if let Err(why) = prefs::save_input(file, self.input.as_ref()) {
+            if let Err(why) = prefs::save_input(file, &self.input) {
                 self.editor.notify(
                     NoticeKind::Warning,
                     format!("Вход для записи не запомнился: {why}"),
@@ -368,10 +450,23 @@ impl EditorApp {
         }
     }
 
-    /// Провести в этом окне урок: справа появляется его панель.
+    /// Провести в этом окне урок: справа появляется его панель, а дорожки становятся обычной высоты.
     pub fn set_lesson(&mut self, run: LessonRun) {
         self.lesson = Some(run);
         self.pane.reset();
+        if self.height_before_lesson.is_none() {
+            self.height_before_lesson = Some(self.editor.heights().all());
+        }
+        self.editor.heights.set_all(TRACK_HEIGHT);
+    }
+
+    /// Урока в окне больше нет, и дорожки снова такой высоты, какая была до него.
+    fn drop_lesson(&mut self) {
+        self.lesson = None;
+        self.pane.reset();
+        if let Some(height) = self.height_before_lesson.take() {
+            self.editor.heights.set_all(height);
+        }
     }
 
     pub fn lesson(&self) -> Option<&LessonRun> {
@@ -451,6 +546,9 @@ impl EditorApp {
     /// экспорта. Вызывается перед каждым кадром, а пока окно свёрнуто — вместо него.
     pub fn background(&mut self, ctx: &egui::Context) {
         self.editor.tick();
+        if let Some(chat) = &mut self.chat {
+            chat.tick(&mut self.editor);
+        }
         mac::has_a_question(self.asks_before_closing());
         // правки ждут автосохранения: окно проснётся к сроку, даже если его никто не трогает
         if let Some(due) = self.editor.autosave().due() {
@@ -502,7 +600,10 @@ impl EditorApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        self.open_paths(&dropped, &ctx);
+        match cover_in(&dropped).filter(|_| self.chat_shown()) {
+            Some(cover) => self.chat_act(Act::Cover(Some(cover))),
+            None => self.open_paths(&dropped, &ctx),
+        }
 
         let closing = ctx.input(|i| i.viewport().close_requested()) && !self.closing;
         if closing && self.asks_before_closing() {
@@ -513,6 +614,8 @@ impl EditorApp {
             && self.recovery.is_none()
             && self.lesson_ask.is_none()
             && self.settings.is_none()
+            && !self.editor.delay_open()
+            && self.editor.delay_reminder().is_none()
             && !self.covered()
         {
             self.shortcuts(&ctx);
@@ -530,13 +633,25 @@ impl EditorApp {
                 .size_range(LESSON_MIN_WIDTH.min(width * 0.5)..=(width * 0.7).max(LESSON_MIN_WIDTH))
                 .show(ui, |ui| self.lesson_pane(ui));
         }
+        if self.chat_shown() {
+            let width = ctx.content_rect().width();
+            egui::Panel::right("chat")
+                .resizable(true)
+                .default_size(chat_pane::WIDTH.min(width * 0.5))
+                .size_range(
+                    chat_pane::WIDTH_LEAST.min(width * 0.5)..=(width * 0.6).max(chat_pane::WIDTH_LEAST),
+                )
+                .show(ui, |ui| self.chat_panel(ui));
+        }
         // микшер у нижнего края окна, транспорт над ним, сразу под дорожками: так они стоят и в
         // привычных звуковых редакторах
         if self.editor.mixer_open() {
+            // в низком окне микшер открывается ниже: дорожки над ним должны остаться видны
+            let height = MIXER_HEIGHT.min(ui.available_height() * 0.55);
             let mixer = egui::Panel::bottom("mixer")
                 .resizable(true)
-                .default_size(MIXER_HEIGHT)
-                .size_range(220.0..=640.0)
+                .default_size(height)
+                .size_range(240.0..=640.0)
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.mixer.show(ui, &mut self.editor));
             anchor::mark(&ctx, Anchor::Mixer, mixer.response.rect);
@@ -559,10 +674,13 @@ impl EditorApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 places = Some(timeline::places(ui.available_rect_before_wrap()));
+                self.timeline
+                    .listen_to(self.chat.as_ref().and_then(Chat::listened));
                 self.timeline.show(ui, &mut self.editor, solution);
             });
         if let Some(places) = places {
-            // панель инструментов — в углу над панелями дорожек, масштаб — у полосы прокрутки
+            // панель инструментов — в углу над панелями дорожек, высота дорожек — под ними, масштаб
+            // — у полосы прокрутки
             let mut corner = ui.new_child(
                 UiBuilder::new()
                     .id_salt("toolbar")
@@ -570,6 +688,13 @@ impl EditorApp {
                     .layout(Layout::left_to_right(Align::Min)),
             );
             self.toolbar(&mut corner);
+            let mut heights = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("heights")
+                    .max_rect(places.bar_corner)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.height_tools(&mut heights);
             let mut zoom = ui.new_child(
                 UiBuilder::new()
                     .id_salt("zoom")
@@ -592,6 +717,7 @@ impl EditorApp {
         self.ask_recovery(&ctx);
         self.ask_lesson(&ctx);
         self.project_settings(&ctx);
+        self.delay.show(&ctx, &mut self.editor);
         self.keep_view(&ctx);
         self.keep_input();
 
@@ -608,7 +734,9 @@ impl EditorApp {
     pub fn enabled(&self, command: Command) -> bool {
         let editor = &self.editor;
         match command {
-            Command::Save => editor.session().is_dirty() || editor.session().file().is_none(),
+            Command::Save => {
+                editor.session().is_dirty() || editor.session().file().is_none() || editor.look_unsaved()
+            }
             Command::Export => !editor.project().end().is_zero() && editor.export_progress().is_none(),
             Command::CollectMedia => {
                 !editor.project().sources.is_empty() && editor.collect_progress().is_none()
@@ -616,21 +744,29 @@ impl EditorApp {
             Command::Results => editor.last_export().is_some(),
             Command::Undo => editor.session().can_undo(),
             Command::Redo => editor.session().can_redo(),
-            Command::Delete | Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
+            Command::Delete => !editor.selection().is_empty() || editor.any_ticked(),
+            Command::RippleDelete | Command::MoveToCursor => !editor.selection().is_empty(),
             Command::DeleteTimeSelection | Command::Region | Command::SplitAtSelection => {
                 editor.time_selection().is_some()
             }
             Command::RenameItem => editor.selection().len() == 1,
             Command::Normalize => !editor.selection().is_empty(),
-            Command::RenameTrack | Command::RemoveTrack => editor.selected_track().is_some(),
+            Command::RenameTrack | Command::TrackDelay => editor.selected_track().is_some(),
+            Command::RemoveTrack => editor.selected_track().is_some() || editor.any_ticked(),
             Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
-            Command::Split | Command::SelectAll | Command::ZoomFit => editor.project().item_count() > 0,
+            Command::SelectAll => !editor.project().tracks.is_empty(),
+            Command::Split | Command::ZoomFit => editor.project().item_count() > 0,
+            Command::TracksTaller | Command::TracksLower | Command::TracksFit | Command::TracksNormal => {
+                !editor.project().tracks.is_empty()
+            }
             Command::StopReturn => editor.playing(),
+            Command::Chat => self.chat.is_some() && self.lesson.is_none(),
             _ => true,
         }
     }
 
-    /// Название пункта меню. У отмены в нём видно, что именно отменится.
+    /// Название пункта меню. У отмены в нём видно, что именно отменится, а у удаления — сколько
+    /// дорожек оно удалит.
     fn label(&self, command: Command) -> String {
         match command {
             Command::Undo => match self.editor.session().undo_label() {
@@ -641,6 +777,7 @@ impl EditorApp {
                 Some(what) => format!("Вернуть: {what}"),
                 None => "Вернуть".into(),
             },
+            Command::Delete | Command::RemoveTrack if self.editor.any_ticked() => self.editor.removal_label(),
             Command::Record if self.editor.recording() => "Закончить запись".into(),
             Command::VolumeEnvelope => match self.editor.envelope_target() {
                 Some(track) if self.editor.envelope_shown(track) => "Скрыть огибающую громкости".into(),
@@ -681,7 +818,7 @@ impl EditorApp {
                 if !paths.is_empty() {
                     self.editor.import_files(&paths);
                 } else {
-                    self.no_dialogs("Перетащите запись WAV в окно Studio.");
+                    self.no_dialogs("Перетащите запись в окно Studio.");
                 }
             }
             Command::Export => {
@@ -737,13 +874,20 @@ impl EditorApp {
                 ),
             },
             Command::RemoveTrack => {
-                if let Some(track) = self.editor.selected_track() {
+                if self.editor.any_ticked() {
+                    self.editor.remove_ticked_tracks();
+                } else if let Some(track) = self.editor.selected_track() {
                     self.editor.remove_track(track);
                 }
             }
             Command::VolumeEnvelope => self.editor.toggle_chosen_envelope(),
             Command::Effects => self.editor.toggle_chosen_effects(),
             Command::MasterEffects => self.editor.toggle_effects(ChainOf::Master),
+            Command::TrackDelay => {
+                if let Some(track) = self.editor.selected_track() {
+                    self.timeline.open_track_delay(&mut self.editor, track);
+                }
+            }
             Command::PlayStop => self.editor.toggle_play(),
             Command::StopReturn => self.editor.stop_and_return(),
             Command::Record => self.editor.toggle_record(),
@@ -754,7 +898,17 @@ impl EditorApp {
             Command::ZoomIn => self.editor.zoom(1.5),
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
+            Command::TracksTaller => self.timeline.scale_tracks(&mut self.editor, HEIGHT_STEP),
+            Command::TracksLower => self.timeline.scale_tracks(&mut self.editor, 1.0 / HEIGHT_STEP),
+            Command::TracksFit => self.timeline.fit_tracks(&mut self.editor),
+            Command::TracksNormal => self.timeline.normal_tracks(&mut self.editor),
             Command::Mixer => self.editor.set_mixer_open(!self.editor.mixer_open()),
+            Command::Chat => {
+                self.chat_open = !self.chat_open;
+                if self.chat_open {
+                    self.chat_pane.opened();
+                }
+            }
             Command::Results => self.results_open = !self.results_open,
         }
     }
@@ -771,7 +925,7 @@ impl EditorApp {
 
     fn save(&mut self) -> bool {
         match self.editor.save() {
-            Saved::Done => true,
+            Saved::Done => self.saved(true),
             Saved::Failed => false,
             Saved::NeedsPath => self.save_as(),
         }
@@ -780,12 +934,24 @@ impl EditorApp {
     fn save_as(&mut self) -> bool {
         let name = format!("{}.{PROJECT_EXTENSION}", self.editor.project_name());
         match self.dialogs.save_project(&name) {
-            Some(path) => self.editor.save_as(&path),
+            Some(path) => {
+                let done = self.editor.save_as(&path);
+                self.saved(done)
+            }
             None => {
                 self.no_dialogs("Запустите Studio с именем файла проекта, чтобы сохранять в него.");
                 false
             }
         }
+    }
+
+    /// Проект записан: разговор с ИИ ложится рядом с ним сразу же. Следующего кадра у этого проекта
+    /// может и не быть: его сохраняют, и когда закрывают.
+    fn saved(&mut self, done: bool) -> bool {
+        if let Some(chat) = self.chat.as_mut().filter(|_| done) {
+            chat.saved(&self.editor);
+        }
+        done
     }
 
     /// Расстаться с открытым проектом и уроком: закрыть окно или уйти на начальный экран. Идущий
@@ -892,6 +1058,26 @@ impl EditorApp {
         }
     }
 
+    fn chat_panel(&mut self, ui: &mut Ui) {
+        let Some(chat) = &self.chat else {
+            return;
+        };
+        for pressed in self.chat_pane.show(ui, chat, &self.editor) {
+            match pressed {
+                Pressed::Act(act) => self.chat_act(act),
+                Pressed::Folder(folder) => (self.opener)(&folder),
+                Pressed::Close => self.chat_open = false,
+            }
+        }
+    }
+
+    /// Выполнить то, что сделал человек в чате.
+    pub fn chat_act(&mut self, act: Act) {
+        if let Some(chat) = &mut self.chat {
+            chat.act(&mut self.editor, act);
+        }
+    }
+
     fn lesson_pane(&mut self, ui: &mut Ui) {
         let Some(lesson) = &self.lesson else {
             return;
@@ -960,10 +1146,7 @@ impl EditorApp {
             }
             // вокруг редактора есть начальный экран: урок закрывают вместе с его проектом
             PaneAction::Close if self.outer.is_some() => self.leave(Leave::Home, ctx),
-            PaneAction::Close => {
-                self.lesson = None;
-                self.pane.reset();
-            }
+            PaneAction::Close => self.drop_lesson(),
         }
     }
 
@@ -1411,8 +1594,10 @@ impl EditorApp {
         if let Some(keys) = command.shortcut_text() {
             button = button.shortcut_text(keys);
         }
-        if command == Command::Mixer {
-            button = button.selected(self.editor.mixer_open());
+        match command {
+            Command::Mixer => button = button.selected(self.editor.mixer_open()),
+            Command::Chat => button = button.selected(self.chat_open),
+            _ => {}
         }
         if ui.add_enabled(self.enabled(command), button).clicked() {
             ui.close();
@@ -1474,11 +1659,23 @@ impl EditorApp {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
+                for command in [
+                    Command::TracksTaller,
+                    Command::TracksLower,
+                    Command::TracksFit,
+                    Command::TracksNormal,
+                ] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
                 ui.menu_button("Масштаб окна", zoom_menu);
                 ui.menu_button("Оформление", |ui| self.theme_menu(ui));
                 self.spectrogram_switch(ui);
                 ui.separator();
                 self.menu_item(ui, Command::Mixer);
+                if self.chat.is_some() {
+                    self.menu_item(ui, Command::Chat);
+                }
                 self.menu_item(ui, Command::Results);
             });
             anchor::mark(ui.ctx(), Anchor::MenuView, menu.response.rect);
@@ -1508,6 +1705,7 @@ impl EditorApp {
                 ui.separator();
                 self.menu_item(ui, Command::VolumeEnvelope);
                 self.menu_item(ui, Command::Effects);
+                self.menu_item(ui, Command::TrackDelay);
                 ui.separator();
                 self.menu_item(ui, Command::MasterEffects);
                 ui.separator();
@@ -1542,7 +1740,12 @@ impl EditorApp {
                 if inputs.response.clicked() || inputs.response.hovered() && inputs.inner.is_none() {
                     self.editor.refresh_inputs();
                 }
+                timeline::delay_item(ui, &mut self.editor);
             });
+            if menu.response.clicked() {
+                // какой вход выбран в системе, знает она сама: по нему строка о задержке находит свою
+                self.editor.refresh_inputs();
+            }
             anchor::mark(ui.ctx(), Anchor::MenuTransport, menu.response.rect);
             if self.lesson.is_some() {
                 let menu = ui.menu_button("Урок", |ui| self.lesson_menu(ui));
@@ -1611,7 +1814,11 @@ impl EditorApp {
         }
         if let Some(outer) = &self.outer {
             ui.separator();
-            ui.label(RichText::new(&outer.about).small().color(theme::text_dim()));
+            let mut small = |text: &str| ui.label(RichText::new(text).small().color(theme::text_dim()));
+            if let Some(person) = &outer.person {
+                small(&format!("Вход через MChat: {person}"));
+            }
+            small(&outer.about);
         }
     }
 
@@ -1822,6 +2029,20 @@ impl EditorApp {
         }
     }
 
+    /// Чат с ИИ: кнопка у края строки транспорта, которая горит, пока он открыт.
+    fn chat_switch(&mut self, ui: &mut Ui) {
+        if !self.enabled(Command::Chat) {
+            return;
+        }
+        let button = Button::new("Чат")
+            .selected(self.chat_open)
+            .min_size(vec2(54.0, TRANSPORT_BUTTON.y));
+        let hint = "Чат с ИИ (Ctrl+L): скажите, что сделать с записью, например «нарежь служение»";
+        if ui.add(button).on_hover_text(os::keys(hint)).clicked() {
+            self.run(Command::Chat, &ui.ctx().clone());
+        }
+    }
+
     /// Открыть окно «Параметры проекта» (Alt+Enter). Что его открывали, видно в журнале занятия.
     fn open_project_settings(&mut self) {
         self.settings = Some(ProjectSettings {
@@ -2010,8 +2231,8 @@ impl EditorApp {
         }
     }
 
-    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись WAV,
-    /// кнопками «Импорт записи…» и «Открыть проект…» и подсказкой, что звук можно записать самому.
+    /// Пустой проект без дорожек: посреди ленты рамка с приглашением перетащить запись, кнопками
+    /// «Импорт записи…» и «Открыть проект…» и подсказкой, что звук можно записать самому.
     /// Пока над окном несут файл, рамка горит.
     fn empty_project(&mut self, ui: &mut Ui, place: Rect) {
         let zone = Rect::from_min_max(
@@ -2048,7 +2269,7 @@ impl EditorApp {
         );
         inner.add_space(((zone.height() - 32.0 - content) / 2.0).floor().max(0.0));
         inner.label(
-            RichText::new("Перетащите сюда запись WAV")
+            RichText::new("Перетащите сюда запись: WAV, MP3, M4A, FLAC…")
                 .size(17.0)
                 .color(theme::text_dim()),
         );
@@ -2064,8 +2285,8 @@ impl EditorApp {
                     theme::primary_button(RichText::new("Импорт записи…").size(16.0)).min_size(EMPTY_BUTTON),
                 )
                 .on_hover_text(match Command::Import.shortcut_text() {
-                    Some(keys) => format!("Выбрать запись WAV ({keys})"),
-                    None => "Выбрать запись WAV".to_string(),
+                    Some(keys) => format!("Выбрать файл со звуком ({keys})"),
+                    None => "Выбрать файл со звуком".to_string(),
                 });
             if import.clicked() {
                 command = Some(Command::Import);
@@ -2100,6 +2321,34 @@ impl EditorApp {
         }
     }
 
+    /// Высота дорожек под их панелями: ниже, ползунок, выше и все на экране.
+    fn height_tools(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect().shrink2(vec2(3.0, 0.0));
+        let button = |left: f32| {
+            Rect::from_min_size(pos2(left, area.center().y - ZOOM_BUTTON.y / 2.0), ZOOM_BUTTON).round()
+        };
+        let lower = button(area.left());
+        let fit = button(area.right() - ZOOM_BUTTON.x);
+        let taller = button(fit.left() - 2.0 - ZOOM_BUTTON.x);
+        self.tool(ui, lower, Command::TracksLower, "Дорожки ниже", Icon::TracksLower);
+        let slider = Rect::from_x_y_ranges(lower.right() + 4.0..=taller.left() - 4.0, lower.y_range());
+        self.timeline.height_slider(ui, &mut self.editor, slider);
+        self.tool(
+            ui,
+            taller,
+            Command::TracksTaller,
+            "Дорожки выше",
+            Icon::TracksTaller,
+        );
+        self.tool(
+            ui,
+            fit,
+            Command::TracksFit,
+            "Все дорожки на экране",
+            Icon::TracksFit,
+        );
+    }
+
     /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
     fn zoom_buttons(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
@@ -2125,7 +2374,12 @@ impl EditorApp {
         let playing = self.editor.playing();
         // рядом с панелью урока на ноутбуке строка узкая: кнопки и часы уже, а ход экспорта и
         // сообщение редактора уходят строкой ниже, чтобы ничего не заезжало на часы и кнопку микшера
-        let compact = ui.available_width() < FULL_TRANSPORT;
+        let chat = if self.enabled(Command::Chat) {
+            CHAT_BUTTON_ROOM
+        } else {
+            0.0
+        };
+        let compact = ui.available_width() < FULL_TRANSPORT + chat;
         let gap = if compact { 6.0 } else { 10.0 };
         let width = if compact {
             TRANSPORT_WIDTH_COMPACT
@@ -2207,12 +2461,13 @@ impl EditorApp {
             // выделение времени числами, если в строке на него хватает места: рядом с панелью
             // урока окно бывает узким, и тогда выделение видно только на линейке
             let room = ui.available_width();
-            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + NOTICE_ROOM {
+            if room >= SELECTION_WIDTH + MIXER_BUTTON_ROOM + chat + NOTICE_ROOM {
                 ui.add_space(10.0);
                 self.selection_fields(ui);
             }
             ui.add_space(gap);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.chat_switch(ui);
                 self.mixer_switch(ui);
                 if compact {
                     return;
@@ -2223,7 +2478,9 @@ impl EditorApp {
             });
         });
         if compact {
-            let busy = self.editor.export_progress().is_some() || self.editor.collect_progress().is_some();
+            let busy = self.editor.export_progress().is_some()
+                || self.editor.collect_progress().is_some()
+                || self.editor.unpack_progress().is_some();
             let notice = self.fresh_notice(ui);
             if busy || notice {
                 ui.horizontal(|ui| {
@@ -2239,7 +2496,7 @@ impl EditorApp {
         }
     }
 
-    /// Ход экспорта и копирования записей с кнопками «Отмена» (в строке справа налево).
+    /// Ход экспорта, копирования и распаковки записей с кнопками «Отмена» (в строке справа налево).
     fn progress(&mut self, ui: &mut Ui) {
         if let Some(progress) = self.editor.export_progress() {
             if ui.button("Отмена").clicked() {
@@ -2267,6 +2524,22 @@ impl EditorApp {
                 egui::ProgressBar::new(progress)
                     .desired_width(160.0)
                     .text(format!("Копирование: {:.0}%", progress * 100.0)),
+            );
+        }
+        if let Some(progress) = self.editor.unpack_progress() {
+            // записи открытого проекта распаковываются сами: отменять тут нечего
+            if self.editor.importing()
+                && ui
+                    .button("Отмена")
+                    .on_hover_text("Не класть на ленту записи, которые распаковываются")
+                    .clicked()
+            {
+                self.editor.cancel_import();
+            }
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(160.0)
+                    .text(format!("Распаковка: {:.0}%", progress * 100.0)),
             );
         }
     }
@@ -2422,6 +2695,10 @@ const GROUP_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 4.0;
 /// Кнопка масштаба у полосы прокрутки.
 const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
+/// Во сколько раз дорожки выше или ниже после одного нажатия клавиши или кнопки.
+const HEIGHT_STEP: f32 = 1.25;
+/// Сколько секунд высота дорожек стоит, прежде чем её запомнят.
+const HEIGHT_REST: f64 = 0.5;
 /// Рамка пустого проекта: высота не больше этой, кнопки в ней такого размера.
 const EMPTY_HEIGHT: f32 = 380.0;
 const EMPTY_BUTTON: egui::Vec2 = egui::Vec2::new(170.0, 40.0);
@@ -2438,6 +2715,8 @@ const SELECTION_WIDTH: f32 = 70.0 + 3.0 * (TIME_FIELD_WIDTH + 4.0);
 /// Место для кнопки микшера и для сообщения редактора: меньше этого выделение не показывается.
 const MIXER_BUTTON_ROOM: f32 = 90.0;
 const NOTICE_ROOM: f32 = 160.0;
+/// Место кнопки «Чат» у тех, кому он открыт.
+const CHAT_BUTTON_ROOM: f32 = 60.0;
 /// Сколько нужно строке транспорта целиком: семь кнопок, часы, микшер и место для сообщения.
 /// Уже — строка узкая: сообщение и ход экспорта уходят строкой ниже.
 const FULL_TRANSPORT: f32 =
@@ -2696,6 +2975,16 @@ impl Drop for EditorApp {
         }
         if let Some(lesson) = &mut self.lesson {
             lesson.finish(&mut self.editor, "окно закрыто");
+        }
+        // высоту дорожек поменяли перед самым закрытием, и запомнить её ещё не успели
+        let height = self.common_height();
+        if let Some(file) = self
+            .prefs_file
+            .as_ref()
+            .filter(|_| height != self.prefs.track_height)
+        {
+            self.prefs.track_height = height;
+            let _ = self.prefs.save(file);
         }
         // окно закрыли как обычно: о несохранённом уже спросили, копия больше не нужна
         self.editor.discard_copy();

@@ -8,13 +8,14 @@ use mixpilot_mchat::courses::{CatalogLesson, Credited};
 use mixpilot_mchat::issue::{Report, Sent};
 use mixpilot_mchat::outbox::Status;
 use mixpilot_mchat::signin::Link;
-use mixpilot_mchat::update::Phase;
-use mixpilot_mchat::{ask, files, media, outbox, signin};
+use mixpilot_mchat::update::{Build, Phase};
+use mixpilot_mchat::{agent, ask, files, media, outbox, signin};
 use serde_json::{json, Map, Value};
 use site::{clean, scratch, wait_for, Answer, Asked, Site};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const USER: &str = "7f0c5a52-9c1e-4e6b-8a53-2b7f7f0a1c22";
 const RESULT: &str = "1f0c5a52-9c1e-4e6b-8a53-2b7f7f0a1c33";
@@ -84,12 +85,16 @@ fn config(data: &Path, site: &str) -> Config {
     let quick = Duration::from_millis(50);
     Config {
         data: data.to_path_buf(),
-        version: "0.2.0".into(),
+        build: Build {
+            version: "0.2.0".into(),
+            trial: false,
+        },
         site: Some(site.into()),
         updates: Some(format!("{site}/downloads/latest.json")),
         storage: Some(format!("{site}/media/")),
         recordings: data.join("Материалы"),
         recordings_also: Vec::new(),
+        ears: Vec::new(),
         students: data.join("students"),
         folders: Vec::new(),
         send_journal: None,
@@ -107,6 +112,8 @@ fn config(data: &Path, site: &str) -> Config {
             media: media::Timing::default(),
             journal_first: Duration::from_millis(200),
             journal_every: Duration::from_millis(200),
+            journal_soon: quick,
+            journal_rest: quick,
             beat: Duration::from_millis(50),
             flush: Duration::from_secs(3),
         },
@@ -241,6 +248,137 @@ fn what_is_ready_leaves_at_the_exit() {
     cloud.close("window_closed");
     assert_eq!(site.asked(RESULT).len(), 1);
     assert!(data.join(format!("outbox/sent/{RESULT}.json")).exists());
+    clean(data);
+}
+
+#[test]
+fn what_the_person_goes_to_look_at_leaves_without_waiting_for_the_next_time() {
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let taken = batches.clone();
+    let site = Site::new(move |asked: &Asked| {
+        if asked.path.ends_with("/events") {
+            let body = asked.json();
+            let codes = body["events"].as_array().unwrap().iter();
+            let codes: Vec<String> = codes
+                .map(|event| event["code"].as_str().unwrap().into())
+                .collect();
+            taken.lock().unwrap().push((Instant::now(), codes));
+        }
+        mchat(asked)
+    });
+    let data = scratch("cloud-soon");
+    let rest = Duration::from_millis(700);
+    let mut config = config(&data, &site.url);
+    // очередного раза здесь не дождаться, а своих событий у программы нет
+    config.timing.journal_every = Duration::from_secs(600);
+    config.timing.journal_rest = rest;
+    config.updates = None;
+    let cloud = Cloud::start(config, Arc::new(|| {})).unwrap();
+    let sent = |count: usize| batches.lock().unwrap().len() >= count;
+    wait_for("журнал ушёл в первый раз", || sent(1));
+
+    // обычное событие ждёт очередного раза
+    let journal = cloud.journal();
+    journal.event("project.opened", json!({ "tracks": 14 }));
+    std::thread::sleep(rest);
+    assert!(!sent(2));
+
+    // правку человек сразу идёт смотреть: уходит она и всё, что записано рядом
+    journal.event("chat.corrected", json!({ "cut": "5bd90103", "touched": 1 }));
+    journal.event("chat.files", json!({ "files": 14 }));
+    cloud.journal_soon();
+    wait_for("правка ушла", || sent(2));
+
+    // просят часто, а уходит не чаще положенного
+    journal.event("chat.corrected", json!({ "cut": "5bd90103", "touched": 2 }));
+    cloud.journal_soon();
+    wait_for("вторая правка ушла", || sent(3));
+    let batches = batches.lock().unwrap();
+    assert_eq!(batches[1].1, ["project.opened", "chat.corrected", "chat.files"]);
+    assert_eq!(batches[2].1, ["chat.corrected"]);
+    let between = batches[2].0 - batches[1].0;
+    assert!(between >= rest, "{between:?}");
+    cloud.close("window_closed");
+    clean(data);
+}
+
+#[test]
+fn the_chat_is_open_to_those_whom_the_site_names() {
+    // открыт ли чат и можно ли записывать, что в нём пишут
+    let with_chat = |open: Option<bool>, words: Option<bool>| {
+        move |asked: &Asked| match (asked.path.ends_with("/me"), asked.path.ends_with("/agent")) {
+            (true, _) => {
+                let mut me: Value = serde_json::from_slice(&mchat(asked).body).unwrap();
+                for (key, said) in [("agent", open), ("agentWords", words)] {
+                    if let Some(said) = said {
+                        me[key] = json!(said);
+                    }
+                }
+                Answer::json(200, me)
+            }
+            (_, true) => Answer::stream(
+                Duration::from_millis(5),
+                &[
+                    json!({ "t": "text", "d": "Да" }),
+                    json!({ "t": "end", "stop": "done" }),
+                ],
+            ),
+            _ => mchat(asked),
+        }
+    };
+    let site = Site::new(with_chat(Some(true), Some(true)));
+    let data = scratch("cloud-chat");
+    let cloud = start(&data, &site.url);
+    let talk = cloud.agent();
+    let never = Arc::new(AtomicBool::new(false));
+    // не вошли: запрос никуда не уходит
+    assert!(!cloud.chat_open() && !cloud.words_kept());
+    assert_eq!(
+        talk(&json!({}), &never, &mut |_| ()),
+        Err(agent::SAYS_SIGN_IN.into())
+    );
+    sign_in(&cloud);
+    wait_for("чат открыт", || cloud.chat_open());
+    assert!(cloud.words_kept());
+
+    // разговор идёт в потоке того, кто спросил, от имени человека
+    let (mut heard, record) = (Vec::new(), json!({ "schema": "mixpilot.agent" }));
+    assert_eq!(talk(&record, &never, &mut |event| heard.push(event)), Ok(()));
+    assert_eq!((heard.len(), heard[0]["d"].as_str()), (2, Some("Да")));
+    assert_eq!(site.asked("/agent").len(), 1);
+    assert_eq!(site.asked("/agent")[0].token(), token());
+    cloud.close("window_closed");
+    assert_eq!(
+        talk(&record, &never, &mut |_| ()),
+        Err(agent::SAYS_NO_ANSWER.into()),
+        "программа закрыта"
+    );
+
+    // без интернета и со старым сайтом чат на месте, закрыли — его нет
+    site.set_down(true);
+    let cloud = start(&data, &site.url);
+    assert!(cloud.chat_open() && cloud.words_kept());
+    drop(cloud);
+    site.set_down(false);
+    // разрешение записывать слова действует, пока сайт его повторяет
+    for (said, words, seen) in [
+        (None, None, (true, true)),
+        (Some(true), None, (true, false)),
+        (Some(false), Some(true), (false, false)),
+    ] {
+        site.answer(with_chat(said, words));
+        let before = site.asked("me").len();
+        let cloud = start(&data, &site.url);
+        wait_for("сайт ответил о человеке", || {
+            site.asked("me").len() > before && cloud.courses().is_some()
+        });
+        assert_eq!(
+            (cloud.chat_open(), cloud.words_kept()),
+            seen,
+            "{said:?} {words:?}"
+        );
+        cloud.close("window_closed");
+    }
     clean(data);
 }
 

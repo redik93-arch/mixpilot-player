@@ -8,6 +8,53 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Записи, которые подготовили в фоне: сколько их, сколько в них секунд и сколько это заняло.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prepared {
+    pub files: usize,
+    pub seconds: f64,
+    pub took: Duration,
+}
+
+/// Фоновая работа над записями, от первой до последней.
+#[derive(Default)]
+pub struct Batch {
+    since: Option<Instant>,
+    files: usize,
+    seconds: f64,
+}
+
+impl Batch {
+    /// Работа есть: началась или продолжается.
+    pub fn begin(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+
+    /// Готова ещё одна запись такой длины.
+    pub fn done(&mut self, seconds: f64) {
+        self.files += 1;
+        self.seconds += seconds;
+    }
+
+    /// Работы больше нет. `None` — её и не было, или ни одна запись не удалась.
+    pub fn end(&mut self) -> Option<Prepared> {
+        let Batch {
+            since,
+            files,
+            seconds,
+        } = std::mem::take(self);
+        let took = since?.elapsed();
+        (files > 0).then_some(Prepared { files, seconds, took })
+    }
+}
+
+/// Сколько секунд в записи.
+pub fn seconds_in(file: &WavFile) -> f64 {
+    let info = file.info();
+    info.frames as f64 / f64::from(info.sample_rate.max(1))
+}
 
 /// Что известно о картинке записи: о её волне или спектрограмме.
 pub enum Build<T> {
@@ -41,6 +88,8 @@ struct Entry<T> {
     cancel: Arc<AtomicBool>,
     /// Поток, который строит картинку. Пока он жив, запись открыта.
     worker: Option<JoinHandle<()>>,
+    /// Длина записи.
+    seconds: f64,
 }
 
 type Done<T> = (String, Result<T, String>);
@@ -53,6 +102,7 @@ struct Builds<T> {
     /// Имя потоков: его видно в отладчике и в отчёте о падении.
     thread: &'static str,
     make: Maker<T>,
+    batch: Batch,
 }
 
 impl<T: Send + Sync + 'static> Builds<T> {
@@ -64,6 +114,7 @@ impl<T: Send + Sync + 'static> Builds<T> {
             receiver,
             thread,
             make,
+            batch: Batch::default(),
         }
     }
 
@@ -79,8 +130,10 @@ impl<T: Send + Sync + 'static> Builds<T> {
                 state: Build::Building(progress.clone()),
                 cancel: cancel.clone(),
                 worker: None,
+                seconds: seconds_in(file),
             },
         );
+        self.batch.begin();
         let (file, sender, wake, key, make) = (
             file.clone(),
             self.sender.clone(),
@@ -113,6 +166,7 @@ impl<T: Send + Sync + 'static> Builds<T> {
             state: Build::Ready(Arc::new(ready)),
             cancel: Arc::default(),
             worker: None,
+            seconds: 0.0,
         };
         self.entries.insert(path.to_string(), entry);
     }
@@ -123,7 +177,10 @@ impl<T: Send + Sync + 'static> Builds<T> {
             // запись могли закрыть, пока картинка строилась
             if let Some(entry) = self.entries.get_mut(&path) {
                 entry.state = match result {
-                    Ok(ready) => Build::Ready(Arc::new(ready)),
+                    Ok(ready) => {
+                        self.batch.done(entry.seconds);
+                        Build::Ready(Arc::new(ready))
+                    }
                     Err(why) => Build::Failed(why),
                 };
                 changed = true;
@@ -151,6 +208,7 @@ impl<T: Send + Sync + 'static> Builds<T> {
                 let _ = worker.join();
             }
         }
+        self.batch = Batch::default();
     }
 }
 
@@ -202,6 +260,11 @@ impl Media {
         // обе очереди разбираются, даже если в первой что-то было
         let waves = self.waves.poll();
         self.spectra.poll() || waves
+    }
+
+    /// Волны, которых ждали, нарисованы все. Говорит об этом один раз.
+    pub fn drawn(&mut self) -> Option<Prepared> {
+        (!self.waves.building()).then(|| self.waves.batch.end()).flatten()
     }
 
     pub fn wave(&self, path: &str) -> Option<&Wave> {

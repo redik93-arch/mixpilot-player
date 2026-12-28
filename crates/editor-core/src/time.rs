@@ -38,8 +38,18 @@ impl Time {
         Time(ms.saturating_mul(TICKS_PER_SECOND / 1000))
     }
 
+    /// Из миллисекунд с дробной частью, с округлением до ближайшего тика. Не число и бесконечность
+    /// дают ноль.
+    pub fn from_millis_f64(ms: f64) -> Time {
+        Time::from_secs_f64(ms / 1000.0)
+    }
+
     pub fn as_secs_f64(self) -> f64 {
         self.0 as f64 / TICKS_PER_SECOND as f64
+    }
+
+    pub fn as_millis_f64(self) -> f64 {
+        self.as_secs_f64() * 1000.0
     }
 
     /// Момент начала кадра с номером `frame` на частоте `rate`. Для ходовых частот точно.
@@ -253,6 +263,17 @@ mod tests {
             8_000, 11_025, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000,
         ] {
             assert_eq!(TICKS_PER_SECOND % rate, 0, "частота {rate}");
+        }
+    }
+
+    #[test]
+    fn milliseconds_with_a_fraction_go_there_and_back() {
+        assert_eq!(Time::from_millis_f64(42.0), Time::from_millis(42));
+        assert_eq!(Time::from_millis_f64(-0.5), Time(-352_800));
+        assert_eq!(Time::from_millis_f64(f64::NAN), Time::ZERO);
+        for ms in [0.0, 0.01, -42.05, 999.99, -1000.0] {
+            let back = Time::from_millis_f64(ms).as_millis_f64();
+            assert!((back - ms).abs() < 1e-6, "{ms}: {back}");
         }
     }
 

@@ -59,7 +59,10 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
     assert!(editor.begin_drag(a, Grip::End, secs(3.98)));
     assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Item(a, Grip::End)));
     assert!(!changed(&editor), "пока указатель на месте, менять нечего");
-    assert_eq!(editor.drag_readout().unwrap(), "Конец: 0:04.000, длина 4,00 с");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Конец: 0:04.000 (+0,00 с), длина 4,00 с"
+    );
 
     editor.drag_to(secs(2.98), 0, true);
     assert_eq!(
@@ -70,7 +73,10 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
     assert_eq!(recorded(&editor, a).len, secs(4.0), "в проекте пока прежний");
     assert_eq!(editor.session().serial(), steps);
     assert!(changed(&editor));
-    assert_eq!(editor.drag_readout().unwrap(), "Конец: 0:03.000, длина 3,00 с");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Конец: 0:03.000 (−1,00 с), длина 3,00 с"
+    );
 
     for at in [2.5, 1.0, 1.73] {
         editor.drag_to(secs(at), 0, true);
@@ -87,7 +93,7 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
     assert_eq!(editor.session().undo_label(), Some("Подрезать конец"));
     assert_eq!(
         notice_of(&editor),
-        (NoticeKind::Info, "Конец: 0:01.750, длина 1,75 с".into())
+        (NoticeKind::Info, "Конец: 0:01.750 (−2,25 с), длина 1,75 с".into())
     );
     editor.undo();
     assert_eq!(recorded(&editor, a).len, secs(4.0));
@@ -95,7 +101,10 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
     // левый край: вместе с началом сдвигается и место в записи, звук остаётся на своём месте
     assert!(editor.begin_drag(a, Grip::Start, Time::ZERO));
     editor.drag_to(secs(1.25), 0, true);
-    assert_eq!(editor.drag_readout().unwrap(), "Начало: 0:01.250, длина 2,75 с");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Начало: 0:01.250 (+1,25 с), длина 2,75 с"
+    );
     editor.end_drag();
     let item = recorded(&editor, a);
     assert_eq!(
@@ -119,7 +128,10 @@ fn an_edge_follows_the_pointer_and_one_step_is_recorded() {
     assert!(editor.begin_drag(a, Grip::End, secs(4.0)));
     editor.drag_to(secs(9.0), 0, true);
     assert!(!changed(&editor));
-    assert_eq!(editor.drag_readout().unwrap(), "Конец: 0:04.000, длина 4,00 с");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Конец: 0:04.000 (+0,00 с), длина 4,00 с"
+    );
     editor.end_drag();
     assert_eq!(editor.session().serial(), steps);
 }
@@ -371,10 +383,12 @@ fn fade_handles_set_the_fade_length() {
     editor.end_drag();
     assert_eq!(editor.session().undo_label(), Some("Фейд в конце"));
 
-    // у готового фейда ручка стоит там, где он кончается: оттуда её и берут
+    // у готового фейда ручка стоит там, где он кончается: оттуда её и берут, а подпись говорит, на
+    // сколько он стал короче
     assert!(editor.begin_drag(a, Grip::FadeIn, secs(1.0)));
     editor.drag_to(secs(0.4), 0, false);
     assert_eq!(shown(&editor, a).fade_in.len, secs(0.4));
+    assert_eq!(editor.drag_readout().unwrap(), "Фейд в начале: 0,40 с (−0,60 с)");
     // фейды не налезают друг на друга: нарастание упирается в начало затухания
     editor.drag_to(secs(9.0), 0, false);
     assert_eq!(shown(&editor, a).fade_in.len, secs(3.25));
@@ -418,7 +432,7 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     assert!(editor.begin_marker_drag(marker, secs(2.6)));
     assert_eq!(editor.drag().map(|d| d.held()), Some(Held::Marker(marker)));
     assert!(!changed(&editor), "пока указатель на месте, менять нечего");
-    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:02.500");
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:02.500 (+0,00 с)");
 
     editor.drag_to(secs(3.3), 0, true);
     assert_eq!(place(&editor), secs(3.2), "на экране маркер уже на новом месте");
@@ -426,7 +440,7 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     assert_eq!(editor.session().serial(), steps);
     assert!(changed(&editor));
     assert_eq!(snapped(&editor), None);
-    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:03.200");
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:03.200 (+0,70 с)");
     // между кадрами маркер не встаёт
     editor.drag_to(secs(3.300_007), 0, true);
     assert_eq!(place(&editor), secs(3.2));
@@ -454,7 +468,7 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     // левее начала проекта маркеру некуда
     editor.drag_to(secs(-3.0), 0, false);
     assert_eq!(place(&editor), Time::ZERO);
-    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:00.000");
+    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:00.000 (−2,50 с)");
 
     editor.drag_to(secs(3.6), 0, true);
     editor.end_drag();
@@ -467,7 +481,10 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
         "сколько бы маркер ни ездил, шаг один"
     );
     assert_eq!(editor.session().undo_label(), Some("Передвинуть маркер"));
-    assert_eq!(notice_of(&editor), (NoticeKind::Info, "Маркер: 0:03.500".into()));
+    assert_eq!(
+        notice_of(&editor),
+        (NoticeKind::Info, "Маркер: 0:03.500 (+1,00 с)".into())
+    );
     assert_eq!(editor.cursor(), secs(1.0), "курсор жест не двигает");
     editor.undo();
     assert_eq!(recorded_place(&editor), secs(2.5));
@@ -485,7 +502,10 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     let steps = editor.session().serial();
     assert!(editor.begin_marker_drag(marker, secs(2.5)));
     editor.drag_to(secs(3.0), 0, false);
-    assert_eq!(editor.drag_readout().unwrap(), "Маркер «начало»: 0:03.000");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Маркер «начало»: 0:03.000 (+0,50 с)"
+    );
     editor.cancel_drag();
     assert_eq!(place(&editor), secs(2.5));
     assert_eq!(notice_of(&editor).1, "Правка мышью отменена");
@@ -511,7 +531,10 @@ fn a_flag_carries_its_marker_and_sticks_like_an_edge() {
     let moved = editor.shown().marker(region).unwrap();
     assert_eq!((moved.pos, moved.end), (secs(6.0), Some(secs(7.0))));
     assert_eq!(snapped(&editor), Some(secs(6.0)));
-    assert_eq!(editor.drag_readout().unwrap(), "Регион «припев»: 0:06.000");
+    assert_eq!(
+        editor.drag_readout().unwrap(),
+        "Регион «припев»: 0:06.000 (−0,50 с)"
+    );
     editor.cancel_drag();
     // к концу региона маркер прилипает так же, как к его началу
     assert!(editor.begin_marker_drag(marker, secs(2.5)));

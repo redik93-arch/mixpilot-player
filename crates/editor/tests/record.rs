@@ -4,7 +4,7 @@
 mod common;
 
 use common::mic::{device, Mic};
-use common::{editor, plugged, scratch, secs, steady_tone, tone, wait, Card, RATE};
+use common::{editor, happened, plugged, scratch, secs, steady_tone, tone, wait, Card, RATE};
 use mixpilot_editor::editor::{Editor, Happened, InputChannels, InputChoice, InputState, NoticeKind, Saved};
 use mixpilot_editor::media::Build;
 use mixpilot_editor_audio::{Access, InputError, WavFile};
@@ -220,10 +220,11 @@ fn a_recording_lies_under_the_music_it_was_played_to() {
         "{text}"
     );
     assert_eq!(
-        editor.take_happened(),
+        happened(&mut editor),
         [Happened::Recorded {
             seconds: 1.0,
-            tracks: 1
+            tracks: 1,
+            shift: 0.0,
         }]
     );
 
@@ -359,7 +360,10 @@ fn cutting_waits_for_the_end_of_a_recording_and_mixing_goes_on() {
         );
     };
     refused("разрез", &mut |editor| editor.split());
-    refused("удаление", &mut |editor| editor.delete(false));
+    refused("удаление дорожек с галочками", &mut |editor| editor.delete(false));
+    refused("удаление элементов", &mut |editor| {
+        editor.delete(true)
+    });
     refused("отмена", &mut |editor| editor.undo());
     refused("возврат", &mut |editor| editor.redo());
     refused("курсор", &mut |editor| editor.set_cursor(secs(1.0)));
@@ -553,9 +557,10 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     let done = Happened::Recorded {
         seconds: 0.3,
         tracks: 1,
+        shift: 0.0,
     };
     let broken = Happened::RecordFailed("Вход отключился".into());
-    assert_eq!(editor.take_happened(), [done, broken]);
+    assert_eq!(happened(&mut editor), [done, broken]);
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     // пока входа нет, программа пробует снова и больше об этом не говорит
     editor.notify(NoticeKind::Info, "");
@@ -565,7 +570,7 @@ fn an_unplugged_input_ends_the_recording_and_what_was_recorded_stays() {
     });
     assert_eq!(editor.input_state(), InputState::Failed(InputError::Gone));
     assert_eq!(said(&editor), (NoticeKind::Info, String::new()));
-    assert_eq!(editor.take_happened(), []);
+    assert_eq!(happened(&mut editor), []);
     mic.refuse(None);
     wait(&mut editor, "вход вернулся", opened);
     assert_eq!(said(&editor).1, "Вход «Микрофон ноутбука» снова работает");
@@ -584,7 +589,7 @@ fn an_input_that_does_not_open_says_why_and_creates_nothing() {
         (NoticeKind::Error, "Вход занят другой программой".into())
     );
     assert_eq!(
-        editor.take_happened(),
+        happened(&mut editor),
         [Happened::RecordFailed("вход занят другой программой".into())]
     );
     assert!(!editor.recording() && editor.project().tracks.is_empty());
@@ -695,10 +700,48 @@ fn the_system_asks_about_the_microphone_first() {
 }
 
 #[test]
+fn a_recording_on_a_delayed_track_says_so() {
+    let (mut editor, mut card, mic, dir) = studio("record-delayed", RATE, 1);
+    tone(&dir.join("музыка.wav"), RATE, 2, 3.0);
+    editor.import_files(&[dir.join("музыка.wav")]);
+    let music = editor.project().tracks[0].id;
+    let voice = add(&mut editor, "Вокал");
+    let delay = |track, ms| Action::SetTrackDelay {
+        track,
+        delay: Time::from_millis_f64(ms),
+    };
+    editor.apply(delay(voice, -42.05));
+    arm(&mut editor, voice);
+    let take = |editor: &mut Editor, card: &mut Card| {
+        editor.set_cursor(Time::ZERO);
+        editor.toggle_record();
+        card.play_heard_at(editor.player(), 48_000, HEARD);
+        mic.say(&silence(RATE, 1, 1000, Some(100)), HEARD);
+    };
+    take(&mut editor, &mut card);
+    // задержку дорожек меняют и во время записи, как громкость
+    editor.apply(delay(music, 5.0));
+    assert_eq!(editor.project().tracks[0].delay, Time::from_millis(5));
+    assert!(editor.recording());
+    editor.toggle_record();
+    // лежит она там, где музыку слышали: сдвинут только звук
+    assert_eq!(items(&editor, voice).pop().unwrap().pos, Time::ZERO);
+    let (kind, text) = said(&editor);
+    let about = "У дорожки «Вокал» своя задержка −42,05 мс, и запись звучит с ней";
+    assert!(kind == NoticeKind::Info && text.ends_with(about), "{text}");
+
+    editor.apply(delay(voice, 0.0));
+    take(&mut editor, &mut card);
+    editor.toggle_record();
+    assert!(!said(&editor).1.contains("задержка"), "{}", said(&editor).1);
+}
+
+#[test]
 fn another_sound_card_does_not_end_the_recording() {
     let dir = scratch("record-card");
     let (player, mut first, fault) = plugged("Колонки");
     let mut editor = Editor::new(player);
+    editor.remind_of_delay(false);
     let mic = Mic::new(RATE, 1);
     editor.use_inputs(mic.clone(), Some(dir.join("Музыка")));
     let fresh = std::rc::Rc::new(std::cell::RefCell::new(None));

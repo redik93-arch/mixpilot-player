@@ -9,15 +9,19 @@ use common::mic::Mic;
 use common::window::{click, key, type_text, CTRL};
 use common::{tone, RATE};
 use egui::accesskit::{Role, Toggled};
-use egui::Key;
+use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
+use mixpilot_editor::editor::TRACK_HEIGHT;
 use mixpilot_editor::lesson::Stage;
 use mixpilot_editor::probe;
 use mixpilot_editor::studio::shell::Screen;
 use mixpilot_editor_audio::{clock, InputError};
+use mixpilot_editor_core::{Action, TrackId};
 use mixpilot_editor_lesson::ReferenceFiles;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use studio::{
     says, settle, shown, wait, words, Studio, World, ANNA, BORIS, FAR_ID, RECORDING, SETUP, VERSION,
 };
@@ -347,6 +351,49 @@ fn leaving_a_running_lesson_asks_first() {
     assert_eq!(harness.state().app.lesson().unwrap().regime().name(), "learn");
 }
 
+/// Урок показывает на кнопки панели дорожки, а на низкой дорожке их нет: в уроке дорожки обычной
+/// высоты, а после него снова такие, какие были.
+#[test]
+fn a_lesson_runs_on_tracks_of_the_normal_height() {
+    let world = World::new("heights");
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    let height = |harness: &Studio| harness.state().app.editor.heights().all();
+    click(harness, "Новый проект");
+    harness.state_mut().app.editor.add_track(true);
+    harness.run_steps(2);
+    for _ in 0..3 {
+        key(harness, CTRL, Key::ArrowDown);
+    }
+    let low = height(harness);
+    assert!(low < 60.0, "{low}");
+    click(harness, "На начальный экран");
+    click(harness, "Не сохранять");
+    assert_eq!(harness.state().screen(), Screen::Home);
+
+    unfold(harness, TOUR);
+    click(harness, "Начать урок");
+    settle(harness);
+    assert_eq!(height(harness), TRACK_HEIGHT);
+    // поменять её можно и в уроке, но только до его конца
+    key(harness, CTRL, Key::ArrowUp);
+    assert_eq!(height(harness), TRACK_HEIGHT * 1.25);
+    finish(harness);
+    click(harness, "Новый проект");
+    assert_eq!(height(harness), low);
+}
+
+#[test]
+fn the_editor_says_who_has_signed_in() {
+    let world = World::new("who");
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    click(harness, "Новый проект");
+    click(harness, "Справка");
+    assert!(shown(harness, "Вход через MChat: Анна Петрова"));
+    assert!(shown(harness, "MixPilot Studio 0.2.0"));
+}
+
 #[test]
 fn an_own_project_is_kept_in_the_recents() {
     let world = World::new("recents");
@@ -432,6 +479,93 @@ fn the_journal_knows_of_recordings_but_not_what_they_are_called() {
         assert!(journal.contains(line), "{line}: {journal}");
     }
     assert!(!journal.contains("Анны"), "{journal}");
+}
+
+#[test]
+fn the_journal_knows_what_was_slow_and_what_failed() {
+    let world = World::new("pace");
+    let (voice, letter) = (world.dir.join("голос.wav"), world.dir.join("письмо.wav"));
+    tone(&voice, RATE, 2, 1.0);
+    std::fs::write(&letter, "это не звук").unwrap();
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    let events = |code: &str| -> Vec<Value> {
+        let lines: Vec<Value> = world
+            .journal()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let own = lines.into_iter().filter(|event| event["code"] == code);
+        own.map(|event| event["data"].clone()).collect()
+    };
+    // когда программу запустили, никто не говорил
+    assert_eq!(events("app.shown"), [] as [Value; 0]);
+
+    let known = events("app.slow").len();
+    let studio = harness.state_mut();
+    studio.set_started(Instant::now() - Duration::from_secs(2));
+    studio.slow = Duration::ZERO;
+    harness.run_steps(1);
+    harness.state_mut().slow = Duration::from_secs(60);
+    harness.run_steps(2);
+    let shown = events("app.shown");
+    assert_eq!(shown.len(), 1);
+    assert!(
+        (2.0..20.0).contains(&shown[0]["took"].as_f64().unwrap()),
+        "{shown:?}"
+    );
+    let slow = events("app.slow").split_off(known);
+    assert!(slow
+        .iter()
+        .all(|event| event["doing"] == "home" && event["took"].is_f64()));
+    assert!(!slow.is_empty());
+
+    // своё дело, на котором окно замерло, названо
+    click(harness, "Новый проект");
+    let known = events("app.slow").len();
+    window.second_start(vec![voice, letter], None);
+    let harness = &mut window.harness;
+    wait(harness, "запись на ленте", |harness| {
+        let editor = &harness.state().app.editor;
+        !editor.project().is_empty() && !editor.busy()
+    });
+    harness.state_mut().slow = Duration::ZERO;
+    key(harness, CTRL, Key::Z);
+    harness.state_mut().slow = Duration::from_secs(60);
+    let slow = events("app.slow").split_off(known);
+    assert!(slow.iter().any(|event| event["doing"] == "undo"), "{slow:?}");
+    let failed = events("import.failed");
+    assert_eq!((failed.len(), &failed[0]["type"]), (1, &json!("wav")));
+    let drawn = events("source.drawn");
+    assert_eq!(
+        (&drawn[0]["files"], &drawn[0]["seconds"]),
+        (&json!(1), &json!(1.0))
+    );
+    assert!(drawn[0]["took"].is_f64());
+
+    let editor = &mut harness.state_mut().app.editor;
+    assert!(editor.apply(Action::RemoveTrack { track: TrackId(77) }).is_none());
+    editor.redo();
+    let file = world.dir.join("Служение.mixproj");
+    assert!(editor.save_as(&file) && editor.open_project(&file));
+    harness.run_steps(2);
+    assert_eq!(events("action.failed")[0]["action"], "remove-track");
+    let opened = events("project.opened").remove(0);
+    assert!(opened["took"].is_f64(), "{opened}");
+    assert_eq!(
+        (
+            &opened["seconds"],
+            &opened["tracks"],
+            &opened["items"],
+            &opened["missing"],
+            &opened["lesson"]
+        ),
+        (&json!(1.0), &json!(1), &json!(1), &json!(0), &json!(false))
+    );
+    let journal = world.journal();
+    for name in ["письмо", "голос", "Служение"] {
+        assert!(!journal.contains(name), "{name}: {journal}");
+    }
 }
 
 #[test]
@@ -812,6 +946,57 @@ fn the_journal_is_explained_and_can_be_switched_off() {
     });
     assert!(!says(harness, "Studio отправляет в MChat"));
     assert!(harness.state().cloud().sending().on);
+    drop(window);
+
+    // о чате с ИИ сказано тем, кому он открыт, и сказано, записываются ли сами слова
+    const COUNTED: &str = "Самих слов, ваших и с записи, в журнале нет";
+    const KEPT: &str = "ваши просьбы записываются дословно";
+    for (chat, counted, kept) in [
+        (None, false, false),
+        (Some((true, false)), true, false),
+        (Some((true, true)), false, true),
+        (Some((false, true)), false, false),
+    ] {
+        world.tell(|knows| knows.chat = chat);
+        let mut window = world.open(Vec::new());
+        let harness = &mut window.harness;
+        wait(harness, "сайт ответил о человеке", |harness| {
+            harness.state().cloud().courses().is_some()
+        });
+        menu(harness, "Справка", "Журнал работы…");
+        harness.get_by_label_contains("Имён, оценок, названий проектов и файлов");
+        assert_eq!(
+            (says(harness, COUNTED), says(harness, KEPT)),
+            (counted, kept),
+            "{chat:?}"
+        );
+    }
+}
+
+#[test]
+fn what_was_asked_of_the_chat_is_in_mchat_at_once() {
+    let world = World::new("journal-soon");
+    world.tell(|knows| knows.chat = Some((true, true)));
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    click(harness, "Новый проект");
+    wait(harness, "чат", |harness| {
+        shown(harness, "Напишите, что сделать")
+    });
+    harness.get_by_label("Напишите, что сделать").click();
+    harness.run_steps(2);
+    type_text(harness, "Нарежь служение");
+    key(harness, Modifiers::NONE, Key::Enter);
+    // ИИ за этим сайтом нет, просьба кончится неудачей; в журнале она есть всё равно
+    let told = || -> Vec<Value> {
+        let batches = world.site.asked("events").into_iter().map(|asked| asked.json());
+        let events = batches.flat_map(|batch| batch["events"].as_array().cloned().unwrap_or_default());
+        events.filter(|event| event["code"] == "chat.asked").collect()
+    };
+    wait(harness, "просьба дошла до сайта", |_| {
+        !told().is_empty()
+    });
+    assert_eq!(told()[0]["data"]["text"], "Нарежь служение");
 }
 
 #[test]

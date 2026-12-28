@@ -50,7 +50,13 @@ impl TimeView {
         }
         let anchor = self.secs_at(x);
         self.px_per_sec = (self.px_per_sec * factor).clamp(MIN_PX_PER_SEC, MAX_PX_PER_SEC);
-        self.left = (anchor - x / self.px_per_sec).max(0.0);
+        self.put(anchor, x);
+    }
+
+    /// Прокрутить так, чтобы момент `secs` встал под точку `x`. Левее начала проекта лента не
+    /// уходит.
+    pub fn put(&mut self, secs: f64, x: f64) {
+        self.left = (secs - x / self.px_per_sec).max(0.0);
     }
 
     /// Прокрутить на `dx` точек: положительное значение сдвигает окно вправо по времени.
@@ -189,6 +195,24 @@ mod tests {
         view.zoom_around(300.0, 0.25);
         assert_eq!(view.px_per_sec, 50.0);
         assert!((view.secs_at(300.0) - before).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_moment_is_put_under_the_pointer_unless_the_project_starts_there() {
+        let mut view = TimeView {
+            px_per_sec: 100.0,
+            left: 10.0,
+        };
+        view.put(12.0, 500.0);
+        assert_eq!(view.left, 7.0);
+        assert_eq!(view.secs_at(500.0), 12.0);
+        // указатель левее ленты, над панелями дорожек: счёт тот же
+        view.put(12.0, -100.0);
+        assert_eq!(view.left, 13.0);
+        // раньше начала проекта показывать нечего: лента упирается в него
+        view.put(2.0, 500.0);
+        assert_eq!(view.left, 0.0);
+        assert_eq!(view.px_per_sec, 100.0);
     }
 
     #[test]

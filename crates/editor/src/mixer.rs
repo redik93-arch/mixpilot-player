@@ -1,5 +1,6 @@
 //! Микшер (Ctrl+M): полоса внизу окна, в которой у каждой дорожки свой столбик, как на пульте.
-//! В столбике то же, что в панели дорожки на ленте: ручка панорамы, кнопки M, S и FX, громкость.
+//! В столбике то же, что в панели дорожки на ленте: ручка панорамы, задержка, кнопки M, S и FX,
+//! громкость.
 //! Здесь громкость ещё и фейдером, а рядом с ним индикатор уровня крупнее, с цифрой пика над ним.
 //! Слева, как в привычных звуковых редакторах, стоит столбик мастера: его кнопки M и FX, фейдер и
 //! индикатор всего звука проекта.
@@ -8,9 +9,10 @@ use crate::editor::{db_text, Editor};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
 use crate::timeline::{
-    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, parse_db, parse_pan,
-    solo_button, toggle_text, KnobDrag, GAIN_RANGE,
+    arm_button, effects_button, master_effects_button, mute_button, pan_knob, pan_text, panel_fill, parse_db,
+    parse_pan, pick_track, solo_button, toggle_text, KnobDrag, GAIN_RANGE,
 };
+use crate::track_delay::DelayField;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
     pos2, vec2, Align, Align2, Button, CursorIcon, DragValue, FontId, Key, Layout, Modifiers, Rangef, Rect,
@@ -23,7 +25,15 @@ pub const STRIP_WIDTH: f32 = 92.0;
 /// Ширина столбика мастера.
 pub const MASTER_STRIP_WIDTH: f32 = 112.0;
 /// Высота микшера, когда его открывают.
-pub const MIXER_HEIGHT: f32 = 290.0;
+pub const MIXER_HEIGHT: f32 = 316.0;
+/// Ряды столбика над фейдером: где по высоте начинаются панорама, задержка и кнопки, и где
+/// середина ряда с цифрой пика.
+const PAN: f32 = 8.0;
+const DELAY: f32 = 35.0;
+const BUTTONS: f32 = 62.0;
+const PEAKS: f32 = 97.0;
+/// Высота полей и кнопок.
+const ROW: f32 = 22.0;
 /// Верх хода фейдера, дБ. Громче фейдером не сделать, а числом можно.
 pub const FADER_TOP_DB: f32 = 12.0;
 /// Низ хода фейдера, дБ.
@@ -134,10 +144,10 @@ struct Parts {
 
 impl Parts {
     /// Столбик на месте `rect` с индикатором шириной `meter_width`. Сверху остаётся место под
-    /// панораму, кнопки и цифру пика.
+    /// панораму, задержку, кнопки и цифру пика.
     fn new(rect: Rect, meter_width: f32) -> Parts {
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
-        let top = rect.top() + 82.0;
+        let top = rect.top() + PEAKS + 11.0;
         let bottom = (rect.bottom() - 54.0).max(top + 40.0);
         let travel = Rangef::new(top + 6.0, bottom - 6.0);
         let center = left + 30.0;
@@ -164,6 +174,7 @@ pub struct Mixer {
     fader: Option<FaderDrag>,
     field: Option<(Field, f32)>,
     knob: Option<KnobDrag>,
+    delay: DelayField,
 }
 
 impl Mixer {
@@ -172,7 +183,8 @@ impl Mixer {
         let held = self.fader.take().is_some();
         let typed = self.field.take().is_some();
         let turned = self.knob.take().is_some();
-        if held || typed || turned {
+        let delayed = self.delay.abandon();
+        if held || typed || turned || delayed {
             editor.end_preview();
         }
     }
@@ -234,6 +246,7 @@ impl Mixer {
         let knob_gone = self
             .knob
             .is_some_and(|drag| Field::Pan(drag.track).recorded(project).is_none());
+        let delay_gone = self.delay.abandon_lost(project);
         if fader_gone {
             self.fader = None;
         }
@@ -243,13 +256,14 @@ impl Mixer {
         if knob_gone {
             self.knob = None;
         }
-        if fader_gone || field_gone || knob_gone {
+        if fader_gone || field_gone || knob_gone || delay_gone {
             editor.end_preview();
         }
     }
 
-    /// Столбик дорожки: панорама, кнопки M, S и FX, кнопка записи, цифра пика, фейдер с
-    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку.
+    /// Столбик дорожки: панорама, задержка, кнопки M, S и FX, кнопка записи, цифра пика, фейдер с
+    /// индикатором, громкость числом и имя. Щелчок по столбику выбирает дорожку, с Ctrl и Shift —
+    /// ставит галочки, как и щелчок по панели дорожки.
     fn track_strip(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let number = index + 1;
         let selected = editor.selected_track() == Some(track.id);
@@ -267,18 +281,10 @@ impl Mixer {
             )
         });
         if panel.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(
-            rect,
-            0.0,
-            if selected {
-                theme::panel_selected()
-            } else {
-                theme::track_panel()
-            },
-        );
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         let (left, right) = (rect.left() + 6.0, rect.right() - 6.0);
 
         // ручка панорамы и панорама числом
@@ -290,8 +296,8 @@ impl Mixer {
             UiBuilder::new()
                 .id_salt(("mixer-pan", track.id.0))
                 .max_rect(Rect::from_min_size(
-                    pos2(left, rect.top() + 8.0),
-                    vec2(right - left, 22.0),
+                    pos2(left, rect.top() + PAN),
+                    vec2(right - left, ROW),
                 ))
                 .layout(Layout::left_to_right(Align::Center)),
         );
@@ -305,8 +311,8 @@ impl Mixer {
             format!("Ручка панорамы дорожки {number} в микшере"),
         );
         let field = Rect::from_min_max(
-            pos2(left + 26.0, rect.top() + 8.0),
-            pos2(right, rect.top() + 30.0),
+            pos2(left + 26.0, rect.top() + PAN),
+            pos2(right, rect.top() + PAN + ROW),
         );
         self.field(
             ui,
@@ -316,8 +322,15 @@ impl Mixer {
             field,
             format!("Панорама дорожки {number} в микшере"),
         );
+        self.delay.show(
+            ui,
+            editor,
+            track,
+            Rect::from_min_size(pos2(left, rect.top() + DELAY), vec2(right - left, ROW)),
+            format!("Задержка дорожки {number} в микшере"),
+        );
 
-        let buttons = Rect::from_min_size(pos2(left, rect.top() + 36.0), vec2(right - left, 22.0));
+        let buttons = Rect::from_min_size(pos2(left, rect.top() + BUTTONS), vec2(right - left, ROW));
         let mut row = ui.new_child(
             UiBuilder::new()
                 .id_salt(("mixer-buttons", track.id.0))
@@ -354,14 +367,14 @@ impl Mixer {
             ui,
             editor,
             track.id,
-            pos2(parts.fader.center().x, rect.top() + 71.0),
+            pos2(parts.fader.center().x, rect.top() + PEAKS),
             format!("Запись на дорожку {number} в микшере"),
         );
         let channels = editor.track_level(track.id);
         peak_number(
             ui,
             editor,
-            Rect::from_center_size(pos2(parts.meter.center().x, rect.top() + 71.0), vec2(40.0, 14.0)),
+            Rect::from_center_size(pos2(parts.meter.center().x, rect.top() + PEAKS), vec2(40.0, 14.0)),
             &channels,
             PeakOf::Track(track.id),
             format!("Пик дорожки {number} в микшере"),
@@ -473,7 +486,7 @@ impl Mixer {
         let parts = Parts::new(rect, 20.0);
         let channels = editor.meters().master();
         for (k, (channel, side)) in channels.iter().zip(["Л", "П"]).enumerate() {
-            let y = rect.top() + 46.0 + 17.0 * k as f32;
+            let y = rect.top() + PEAKS - 17.0 * (1 - k) as f32;
             painter.text(
                 pos2(parts.meter.center().x - 24.0, y),
                 Align2::RIGHT_CENTER,

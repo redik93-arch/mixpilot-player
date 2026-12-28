@@ -203,6 +203,25 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |count| count.get())
 }
 
+/// Как называется процессор: «Apple M5», «Intel(R) Core(TM) i5-1235U». Пусто — система не сказала.
+pub fn processor() -> String {
+    #[cfg(windows)]
+    let name = registry_text(
+        r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+        "ProcessorNameString",
+    );
+    #[cfg(target_os = "macos")]
+    let name = kernel_text(c"machdep.cpu.brand_string");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let name = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| {
+        let line = text.lines().find(|line| line.starts_with("model name"))?;
+        Some(line.split_once(':')?.1.to_string())
+    });
+    // названия дополнены пробелами: «AMD Ryzen 9 7950X 16-Core Processor            »
+    let name = name.unwrap_or_default();
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Строка, которую знает ядро macOS: `kern.osproductversion`.
 #[cfg(target_os = "macos")]
 fn kernel_text(name: &std::ffi::CStr) -> Option<String> {
@@ -277,6 +296,7 @@ mod tests {
         assert!(!os_label().is_empty());
         assert!(memory_mb() > 0);
         assert!(cores() >= 1);
+        assert_eq!(processor().trim(), processor());
         assert!(home().is_some());
         let (release, name) = os_release();
         assert!(release.contains('.'), "{release}");

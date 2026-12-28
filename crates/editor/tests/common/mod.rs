@@ -2,10 +2,13 @@
 //! звуковой картой, роль которой играет сам тест.
 #![allow(dead_code)]
 
+pub mod field;
 pub mod mic;
+pub mod room;
+pub mod site;
 pub mod window;
 
-use mixpilot_editor::editor::Editor;
+use mixpilot_editor::editor::{Editor, Happened};
 use mixpilot_editor::probe;
 use mixpilot_editor_audio::playback::AudioCallback;
 use mixpilot_editor_audio::{clock, Output, Player, SampleFormat, WavWriter};
@@ -46,6 +49,12 @@ pub fn scratch(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     std::path::absolute(&dir).unwrap()
+}
+
+/// Пробная запись в одном из форматов: одна и та же секунда звука, см. `crates/ffmpeg/tests/fixtures`.
+pub fn fixture(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffmpeg/tests/fixtures");
+    std::path::absolute(folder.join(name)).unwrap()
 }
 
 pub fn secs(s: f64) -> Time {
@@ -209,6 +218,30 @@ impl Card {
     }
 }
 
+impl Card {
+    /// Забрать у карты звук, который программа только что пустила: `frames` кадров, первый слышен в
+    /// момент `heard_at`. Возвращает его левый канал. Плеера, который его играет, тест не видит.
+    pub fn listen(&mut self, frames: usize, heard_at: u64) -> Vec<f32> {
+        let mut heard = Vec::with_capacity(frames);
+        let mut block = vec![0.0f32; CARD_BLOCK * 2];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while heard.len() < frames {
+            // пустой блок: карта забирает команды плеера
+            self.callback.fill(&mut [], 2);
+            let ready = self.callback.queued().min(frames - heard.len()).min(CARD_BLOCK);
+            if ready == 0 {
+                assert!(Instant::now() < deadline, "звук не пришёл за 20 секунд");
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let at = heard_at + clock::frames_nanos(heard.len() as u64, RATE);
+            let got = self.callback.fill_heard_at(&mut block[..ready * 2], 2, at);
+            heard.extend(block[..got * 2].iter().step_by(2));
+        }
+        heard
+    }
+}
+
 /// Редактор с пустым проектом и карта, в которую он играет.
 pub fn editor() -> (Editor, Card) {
     let (player, callback) = Player::new(RATE);
@@ -262,6 +295,13 @@ pub fn cardless(why: &str) -> Player {
 /// Плеер для тестов окна, где звук никто не слушает: карта просто не приходит за звуком.
 pub fn deaf_player() -> Player {
     Player::new(RATE).0
+}
+
+/// Что случилось в редакторе. Волны записей рисуются сами по себе, и готовы они могут быть когда угодно.
+pub fn happened(editor: &mut Editor) -> Vec<Happened> {
+    let mut happened = editor.take_happened();
+    happened.retain(|what| !matches!(what, Happened::Drawn(_)));
+    happened
 }
 
 /// Вызывать `tick`, как это делает экран, пока условие не выполнится.

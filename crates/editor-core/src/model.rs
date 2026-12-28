@@ -65,6 +65,10 @@ impl ChainOf {
 /// Самый короткий элемент: короче подрезка и разрез не делают.
 pub const MIN_ITEM_LEN: Time = Time(crate::time::TICKS_PER_SECOND / 1000);
 
+/// Самая большая задержка дорожки: секунда, в обе стороны. Сдвиг больше секунды — это уже другое
+/// место на ленте, и туда переносят сами элементы.
+pub const TRACK_DELAY_MAX: Time = Time(crate::time::TICKS_PER_SECOND);
+
 /// Запись на диске, на которую ссылаются элементы.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,6 +341,10 @@ impl Item {
     }
 }
 
+fn no_delay(delay: &Time) -> bool {
+    delay.is_zero()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
@@ -351,6 +359,11 @@ pub struct Track {
     pub mute: bool,
     #[serde(default)]
     pub solo: bool,
+    /// Задержка дорожки: на сколько весь её звук звучит позже своего места на ленте, а со знаком
+    /// минус — раньше. Элементы и точки огибающей остаются там, где стоят. Без задержки в файл
+    /// ничего не пишется.
+    #[serde(default, skip_serializing_if = "no_delay")]
+    pub delay: Time,
     /// Огибающая громкости: точки по порядку времени. Без точек громкость дорожки задаёт
     /// только её ручка, и в файл огибающая не пишется.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -399,14 +412,21 @@ impl Track {
         effect::tail(&self.fx)
     }
 
-    /// Где дорожка замолкает: конец последнего элемента и хвост эффектов после него. У пустой
-    /// дорожки звука нет.
+    /// Где дорожка замолкает: конец последнего элемента, хвост эффектов после него и задержка, если
+    /// дорожка звучит позже. От задержки со знаком минус конец не сдвигается: место до него на ленте
+    /// остаётся, только дорожка замолкает раньше. У пустой дорожки звука нет.
     pub fn sound_end(&self) -> Time {
         if self.items.is_empty() {
             Time::ZERO
         } else {
-            self.end() + self.tail()
+            self.end() + self.tail() + self.delay.max(Time::ZERO)
         }
+    }
+
+    /// Где на самом деле звучит то, что стоит на ленте в момент `at`: там же или на задержку дорожки
+    /// позже (раньше, если она со знаком минус).
+    pub fn sounds_at(&self, at: Time) -> Time {
+        at + self.delay
     }
 }
 
@@ -598,6 +618,9 @@ impl Project {
         }
         for track in &self.tracks {
             claim(track.id.0, "дорожка")?;
+            if !(-TRACK_DELAY_MAX..=TRACK_DELAY_MAX).contains(&track.delay) {
+                return Err(format!("у дорожки «{}» задержка больше секунды", track.name));
+            }
             let points = &track.volume_envelope;
             let in_range = |point: &EnvPoint| {
                 point.pos >= Time::ZERO && (ENVELOPE_MIN_DB..=ENVELOPE_MAX_DB).contains(&point.gain_db)

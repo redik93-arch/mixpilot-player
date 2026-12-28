@@ -207,7 +207,8 @@ fn dragging_a_flag_moves_the_marker() {
     let editor = &harness.state().editor;
     assert_eq!(shown(&harness, marker).pos, secs(1.5));
     assert_eq!(editor.drag().unwrap().snapped(), Some(secs(1.5)));
-    assert_eq!(editor.drag_readout().unwrap(), "Маркер: 0:01.500");
+    let moved = "Маркер: 0:01.500 (+0,70 с)";
+    assert_eq!(editor.drag_readout().unwrap(), moved);
 
     up(&mut harness, near_cursor);
     let editor = &harness.state().editor;
@@ -215,7 +216,7 @@ fn dragging_a_flag_moves_the_marker() {
     assert_eq!(recorded(&harness, marker).pos, secs(1.5));
     assert_eq!(steps(&harness), before + 1);
     assert_eq!(editor.session().undo_label(), Some("Передвинуть маркер"));
-    assert_eq!(notice(&harness), "Маркер: 0:01.500");
+    assert_eq!(notice(&harness), moved);
 
     key(&mut harness, CTRL, Key::Z);
     assert_eq!(recorded(&harness, marker).pos, secs(0.8));

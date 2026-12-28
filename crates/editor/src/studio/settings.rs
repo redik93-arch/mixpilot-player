@@ -18,13 +18,15 @@
 //! `~/Library/Application Support/MixPilot Studio`.
 //!
 //! Рядом с установленной программой лежит `release.json` с версией выпуска: выпуск бывает и без
-//! новой сборки программы, когда поменялись только уроки.
+//! новой сборки программы, когда поменялись только уроки. В нём же, в `source`, код, из которого
+//! собран выпуск; у пробы его нет.
 
 use super::results::Earlier;
 use mixpilot_editor_lesson::data;
 use mixpilot_mchat::cloud;
 use mixpilot_mchat::scrub::{Folder, Keep};
-use mixpilot_mchat::{files, media, update};
+use mixpilot_mchat::update::{self, Build};
+use mixpilot_mchat::{files, media};
 use mixpilot_ui::os::Os;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -51,8 +53,8 @@ pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 pub struct Settings {
     /// Папка данных: кто входил, очередь, журнал, отчёты, записи.
     pub data: PathBuf,
-    /// Версия выпуска, а без установщика — версия сборки.
-    pub version: String,
+    /// Какой это выпуск или проба; без установщика — версия самой сборки.
+    pub build: Build,
     /// Адрес MChat. `None` — выключен в настройках.
     pub site: Option<String>,
     pub updates: Option<String>,
@@ -114,11 +116,14 @@ fn neighbour(os: Os, env: Env) -> Option<PathBuf> {
         .filter(|dir| dir.is_dir())
 }
 
-/// Версия выпуска, который стоит в папке `program`. `None` — её ставил не установщик.
-fn release(program: &Path) -> Option<String> {
+/// Выпуск или проба, которая стоит в папке `program`. `None` — её ставил не установщик.
+fn release(program: &Path) -> Option<Build> {
     let release = files::read_json(&program.join(RELEASE)).ok()??;
     let version = release.get("version")?.as_str()?.trim();
-    update::is_version(version).then(|| version.to_string())
+    update::is_version(version).then(|| Build {
+        version: version.to_string(),
+        trial: release.get("source").and_then(Value::as_str).is_none(),
+    })
 }
 
 /// `config.json` из папки `dir`. Файла нет — пустой.
@@ -214,7 +219,10 @@ impl Settings {
             site: address("mchatUrl", "MIXPILOT_STUDIO_MCHAT_URL", SITE)?,
             updates: address("updateUrl", "MIXPILOT_STUDIO_UPDATE_URL", UPDATES)?,
             storage: address("mediaUrl", "MIXPILOT_STUDIO_MEDIA_URL", STORAGE)?,
-            version: program.and_then(release).unwrap_or_else(|| version.to_string()),
+            build: program.and_then(release).unwrap_or_else(|| Build {
+                version: version.to_string(),
+                trial: false,
+            }),
             lessons,
             recordings,
             recordings_also,
@@ -250,12 +258,13 @@ impl Settings {
         }
         cloud::Config {
             data: self.data.clone(),
-            version: self.version.clone(),
+            build: self.build.clone(),
             site: self.site.clone(),
             updates: self.updates.clone(),
             storage: self.storage.clone(),
             recordings: self.recordings.clone(),
             recordings_also: self.recordings_also.clone(),
+            ears: mixpilot_mchat::ears::parts(),
             students: self.students.clone(),
             folders,
             send_journal: self.send_journal,
@@ -349,13 +358,16 @@ mod tests {
         let (dir, vars) = place("release");
         let program = dir.join("program");
         std::fs::create_dir_all(&program).unwrap();
-        assert_eq!(read(&vars, &program).unwrap().version, "0.2.0", "версия сборки");
-        let release = program.join("release.json");
-        std::fs::write(&release, "\u{feff}{ \"version\": \"0.2.3\" }").unwrap();
-        assert_eq!(read(&vars, &program).unwrap().version, "0.2.3");
+        let build = || read(&vars, &program).unwrap().build.to_string();
+        assert_eq!(build(), "0.2.0", "версия сборки");
+        let put = |release: &str| std::fs::write(program.join("release.json"), release).unwrap();
+        put("\u{feff}{ \"version\": \"0.2.3\", \"source\": \"2d18d14\" }");
+        assert_eq!(build(), "0.2.3");
+        put("{ \"version\": \"0.2.3\", \"program\": \"своя сборка\" }");
+        assert_eq!(build(), "0.2.3 (проба)", "код не назван");
         for broken in ["{", "{}", "{\"version\":\"скоро\"}"] {
-            std::fs::write(&release, broken).unwrap();
-            assert_eq!(read(&vars, &program).unwrap().version, "0.2.0", "{broken}");
+            put(broken);
+            assert_eq!(build(), "0.2.0", "{broken}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -12,13 +12,15 @@
 
 mod common;
 
+use common::field::stretch_tracks;
 use common::mic::{device, Mic};
+use common::room::carry;
 use common::window::{
-    click, down, key, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
-    window_with_card, Window, CTRL,
+    click, down, drag, key, lesson_window, lesson_window_in, move_to, right_click, settle, settle_lesson, up,
+    window_playing, window_with_card, Window, CTRL,
 };
 use common::{
-    deaf_player, harness_theme, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
+    deaf_player, harness_theme, plugged, scratch, secs, steady_tone, test_theme, tone, write_solution, RATE,
 };
 use egui::{Key, Modifiers, Pos2, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -26,7 +28,8 @@ use egui_kittest::Harness;
 use mixpilot_editor::app::EditorApp;
 use mixpilot_editor::autosave::Autosave;
 use mixpilot_editor::dialogs::Scripted;
-use mixpilot_editor::editor::{Editor, InputChannels, InputState};
+use mixpilot_editor::editor::{Editor, InputChannels, InputChoice, InputState};
+use mixpilot_editor::media::Spectrum;
 use mixpilot_editor::pane::PaneAction;
 use mixpilot_editor::probe;
 use mixpilot_editor::smoke::looks_right;
@@ -142,6 +145,77 @@ fn the_empty_window() {
     assert_eq!(image.size, [1280, 760]);
     // записи нет: нет ни элементов, ни волны
     assert!(looks_right(&image).is_err());
+}
+
+/// Распаковка, которая дошла до 42 % и стоит: на снимке виден её ход.
+#[cfg(unix)]
+fn stuck_unpacker(dir: &Path) -> mixpilot_editor::unpack::Unpacker {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join("распаковка.sh");
+    let script = "#!/bin/sh\necho '{\"t\":\"read\",\"share\":0.42}'\nexec sleep 100\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    mixpilot_editor::unpack::Unpacker::new(program, Some(dir.join("копии")))
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn a_recording_that_is_being_unpacked() {
+    use mixpilot_editor::media::Wave;
+    let dir = scratch("render-unpack");
+    let songs = ["голос ведущего.mp3", "Музыка.m4a", "Хор.flac"].map(|name| dir.join(name));
+    for song in &songs {
+        std::fs::write(song, song.to_string_lossy().as_bytes()).unwrap();
+    }
+    let music = dir.join("музыка.wav");
+    tone(&music, 44_100, 2, 9.0);
+    // проект со сжатой записью, которую ещё надо распаковать
+    let mut session = Session::new(mixpilot_editor_core::Project::new(RATE));
+    for (path, rate, channels) in [(&songs[0], 44_100, 1), (&music, 44_100, 2)] {
+        let import = Action::ImportFile {
+            path: path.to_string_lossy().into_owned(),
+            sample_rate: rate,
+            channels,
+            frames: u64::from(rate) * 9,
+            track: None,
+            pos: Time::ZERO,
+        };
+        session.apply(import).unwrap();
+    }
+    let project = dir.join(format!("Служение.{}", file::EXTENSION));
+    file::save(&project, session.project()).unwrap();
+
+    for (size, scale, name) in [
+        (Vec2::new(1280.0, 760.0), 1.0, "02-распаковка.png"),
+        (Vec2::new(1280.0, 649.0), 1.5, "02-распаковка-ноутбук.png"),
+        (Vec2::new(853.0, 533.0), 1.0, "02-распаковка-маленькое-окно.png"),
+    ] {
+        let mut harness = window_sized(size, scale);
+        let editor = &mut harness.state_mut().editor;
+        editor.set_unpacker(stuck_unpacker(&dir));
+        assert!(editor.open_project(&project));
+        editor.import_files(&songs[1..]);
+        for _ in 0..200 {
+            harness.run_steps(1);
+            let editor = &harness.state().editor;
+            let [voice, music] = [0, 1].map(|n| editor.project().sources[n].id);
+            let unpacking = editor.preparing(voice).is_some_and(|share| share > 0.4);
+            if unpacking && matches!(editor.wave_of(music), Some(Wave::Ready(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        harness.run_steps(2);
+        let image = shoot(&mut harness, name);
+        looks_right(&image).unwrap();
+        assert!(
+            harness.query_by_label_contains("Распаковка: ").is_some(),
+            "{name}"
+        );
+        click(&mut harness, "Отмена");
+        assert!(!harness.state().editor.importing());
+    }
 }
 
 #[test]
@@ -533,6 +607,57 @@ fn the_track_panels() {
         accent_pixels(&image, chosen)
     );
     assert_eq!(accent_pixels(&image, other), 0, "другая дорожка не выбрана");
+}
+
+/// Дорожки с галочками: подсвечены они, а выбранную видно по полоске с номером. Потом Ctrl+A при
+/// открытом микшере и меню «Дорожка», в котором видно, сколько дорожек удалится.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_ticked_tracks() {
+    let mut harness = window_sized(Vec2::new(1280.0, 800.0), 1.0);
+    busy_project(&mut harness, "render-ticks");
+    settle(&mut harness);
+    let editor = &mut harness.state_mut().editor;
+    for _ in 0..3 {
+        editor.add_track(true);
+    }
+    let tracks: Vec<_> = editor.project().tracks.iter().map(|track| track.id).collect();
+    editor.apply(Action::SetTrackDelay {
+        track: tracks[1],
+        delay: Time::from_millis(-42),
+    });
+    editor.select_track(tracks[0]);
+    harness.run_steps(2);
+    let tick = |harness: &Window, number: usize| {
+        let name = format!("Выделить дорожку {number}");
+        harness.get_by_label(&name).rect()
+    };
+    for number in [2, 4] {
+        let place = tick(&harness, number).center();
+        down(&mut harness, place, Modifiers::NONE);
+        up(&mut harness, place);
+    }
+    move_to(&mut harness, Pos2::new(700.0, 740.0));
+    let (chosen, ticked, other) = (tick(&harness, 1), tick(&harness, 2), tick(&harness, 3));
+    let image = shoot(&mut harness, "79-галочки.png");
+    looks_right(&image).unwrap();
+    // квадрат отмеченной дорожки залит цветом акцента, у остальных он пуст
+    let lit = |place: egui::Rect| accent_pixels(&image, place);
+    assert!(lit(ticked) > 90, "{}", lit(ticked));
+    assert_eq!(lit(other), 0);
+    assert!(lit(chosen) > 300, "полоска выбранной дорожки: {}", lit(chosen));
+    // подсвечена панель отмеченной дорожки, а не выбранной
+    let fill = |place: egui::Rect| image[(place.right() as usize + 3, place.top() as usize + 3)];
+    assert_eq!(fill(ticked), theme::panel_selected());
+    assert_eq!(
+        (fill(chosen), fill(other)),
+        (theme::track_panel(), theme::track_panel())
+    );
+
+    key(&mut harness, CTRL, Key::M);
+    key(&mut harness, CTRL, Key::A);
+    click(&mut harness, "Дорожка");
+    shoot(&mut harness, "80-выделено-всё.png");
 }
 
 /// Режим каналов: одна и та же запись, у которой звучит только левый канал, на двух дорожках.
@@ -1224,6 +1349,19 @@ fn accent_pixels(image: &egui::ColorImage, area: egui::Rect) -> usize {
     ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
         .filter(|(x, y)| accent(image.pixels[y * image.size[0] + x]))
         .count()
+}
+
+/// Сколько строк точек внутри `area` — от первой до последней — задеты такими точками.
+fn rows_with(image: &egui::ColorImage, area: egui::Rect, such: impl Fn(egui::Color32) -> bool) -> usize {
+    let (xs, ys) = (
+        area.left().ceil().max(0.0) as usize..(area.right().floor() as usize).min(image.size[0]),
+        area.top().ceil().max(0.0) as usize..(area.bottom().floor() as usize).min(image.size[1]),
+    );
+    let has = |y: &usize| xs.clone().any(|x| such(image.pixels[y * image.size[0] + x]));
+    match (ys.clone().find(has), ys.clone().rev().find(has)) {
+        (Some(first), Some(last)) => last - first + 1,
+        _ => 0,
+    }
 }
 
 /// Точка нарисована красным: кнопка заглушения горит, надпись предупреждает.
@@ -2352,6 +2490,144 @@ fn recording_from_an_input() {
     shoot(&mut harness, "76-запись-вход-отключён.png");
 }
 
+/// Напоминание о задержке записи и её окно: до измерения, пока звучат щелчки, когда число ждёт, пока
+/// его применят, когда применено и когда щелчков не слышно.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_recording_delay_window() {
+    for (size, scale, small) in [
+        (Vec2::new(1280.0, 760.0), 1.0, false),
+        (Vec2::new(853.0, 533.0), 1.5, true),
+    ] {
+        let name = |what: &str| match small {
+            true => format!("задержка-записи-{what}-853x533-150.png"),
+            false => format!("задержка-записи-{what}.png"),
+        };
+        let (player, mut speakers, _) = plugged("Out 1-2 (MOTU M Series)");
+        let mut harness = window_playing(player, size, scale);
+        harness.state_mut().editor.remind_of_delay(false);
+        let mic = ready_to_record(&mut harness, "render-delay");
+        mic.plug_in(vec![
+            device("laptop", "Микрофон (Realtek High Definition Audio)", 2, true),
+            device("motu", "In 1-2 (MOTU M Series)", 2, false),
+        ]);
+        harness.state_mut().editor.choose_input(Some(InputChoice {
+            id: "motu".into(),
+            name: "In 1-2 (MOTU M Series)".into(),
+        }));
+        until(&mut harness, open);
+        if !small {
+            click(&mut harness, "Транспорт");
+            shoot(&mut harness, &name("меню"));
+            key(&mut harness, Modifiers::NONE, Key::Escape);
+        }
+        // дорожку готовят к записи, а задержка не настроена: программа о ней напоминает
+        for track in ["Запись на дорожку 2", "Запись на дорожку 3"] {
+            click(&mut harness, track);
+        }
+        harness.state_mut().editor.remind_of_delay(true);
+        click(&mut harness, "Запись на дорожку 2");
+        until(&mut harness, open);
+        mic.say(&singing(0.42, 0.6), clock::now());
+        harness.run_steps(2);
+        shoot(&mut harness, &name("напоминание"));
+        click(&mut harness, "Больше не напоминать");
+        shoot(&mut harness, &name("напоминание-галочка"));
+        click(&mut harness, "Больше не напоминать");
+        click(&mut harness, "Позже");
+        // то же перед самой записью, если дорожку к ней не готовили
+        click(&mut harness, "Запись на дорожку 2");
+        key(&mut harness, CTRL, Key::R);
+        until(&mut harness, open);
+        shoot(&mut harness, &name("напоминание-перед-записью"));
+
+        click(&mut harness, "Измерить");
+        mic.say(&singing(0.2, 0.6), clock::now());
+        harness.run_steps(3);
+        shoot(&mut harness, &name("до"));
+        click(&mut harness, "Измерить");
+        carry(&mut speakers, &mic, 42.31, 0.6);
+        harness.run_steps(1);
+        // щелчки в этом тесте уже отзвучали: полоска полная
+        shoot(&mut harness, &name("слушаю"));
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("измерено"));
+        assert!(harness
+            .query_by_label_contains("записанное приходит на 42,3 мс позже музыки")
+            .is_some());
+        click(&mut harness, "Применить задержку");
+        shoot(&mut harness, &name("применено"));
+        click(&mut harness, "Измерить заново");
+        carry(&mut speakers, &mic, 42.31, 0.0);
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("не-слышно"));
+        click(&mut harness, "Измерить заново");
+        carry(&mut speakers, &mic, 20.0, 0.6);
+        until(&mut harness, |editor| !editor.measuring_delay());
+        shoot(&mut harness, &name("измерено-другое"));
+        click(&mut harness, "Закрыть, не применяя");
+        if !small {
+            click(&mut harness, "Транспорт");
+            shoot(&mut harness, &name("меню-применено"));
+        }
+    }
+}
+
+/// Задержка дорожек: часы в их панелях, окошко с числом и ряд в микшере.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_delay_of_a_track() {
+    for (size, scale, small) in [
+        (Vec2::new(1280.0, 760.0), 1.0, false),
+        (Vec2::new(853.0, 533.0), 1.5, true),
+    ] {
+        let name = |what: &str| match small {
+            true => format!("задержка-дорожки-{what}-853x533-150.png"),
+            false => format!("задержка-дорожки-{what}.png"),
+        };
+        let (player, _, _) = plugged("Out 1-2 (MOTU M Series)");
+        let mut harness = window_playing(player, size, scale);
+        let dir = scratch("render-track-delay");
+        let files = ["минус.wav", "вокал.wav", "зал.wav"].map(|name| dir.join(name));
+        for file in &files {
+            tone(file, 44_100, 2, 9.0);
+        }
+        let editor = &mut harness.state_mut().editor;
+        for (file, ms) in files.iter().zip([0.0, -42.05, 250.0]) {
+            editor.unselect_track();
+            assert_eq!(editor.import_files(std::slice::from_ref(file)), 1);
+            let track = editor.project().tracks.last().unwrap().id;
+            editor.apply(Action::SetTrackDelay {
+                track,
+                delay: Time::from_millis_f64(ms),
+            });
+        }
+        let voice = editor.project().tracks[1].id;
+        editor.select_track(voice);
+        until(&mut harness, |editor| {
+            let sources = &editor.project().sources;
+            sources.iter().all(|source| {
+                matches!(
+                    editor.wave_of(source.id),
+                    Some(mixpilot_editor::media::Wave::Ready(_))
+                )
+            })
+        });
+        shoot(&mut harness, &name("панели"));
+        click(&mut harness, "Задержка дорожки 2");
+        shoot(&mut harness, &name("окошко"));
+        key(&mut harness, Modifiers::NONE, Key::Escape);
+        if !small {
+            click(&mut harness, "Дорожка");
+            shoot(&mut harness, &name("меню"));
+            key(&mut harness, Modifiers::NONE, Key::Escape);
+        }
+        harness.state_mut().editor.set_mixer_open(true);
+        harness.run_steps(3);
+        shoot(&mut harness, &name("микшер"));
+    }
+}
+
 /// Самое тесное окно: ноутбук с масштабом 150 % и рядом панель урока.
 #[test]
 #[ignore = "нужна видеокарта или программная отрисовка"]
@@ -2377,4 +2653,154 @@ fn recording_beside_a_lesson_on_a_small_laptop() {
         editor.live_take(track).is_some_and(|take| take.len >= secs(1.8))
     });
     shoot(harness, "78-идёт-запись-853x533-150.png");
+}
+
+/// Дорожки разной высоты: чем ниже, тем меньше на панели, а волна остаётся видна. Две дорожки отмечены
+/// галочками, под первой открыта огибающая.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn tracks_of_every_height() {
+    let mut harness = window(1.0);
+    busy_project(&mut harness, "render-heights");
+    let editor = &mut harness.state_mut().editor;
+    for _ in 0..4 {
+        editor.add_track(true);
+    }
+    let tracks: Vec<_> = editor.project().tracks.iter().map(|track| track.id).collect();
+    editor.toggle_tick(tracks[2]);
+    editor.toggle_tick(tracks[4]);
+    settle(&mut harness);
+    for (number, height) in [(81, 30.0), (82, 38.0), (83, 50.0), (84, 70.0), (85, 240.0)] {
+        stretch_tracks(&mut harness, height);
+        settle(&mut harness);
+        let image = shoot(&mut harness, &format!("{number}-высота-{height}.png"));
+        looks_right(&image).unwrap();
+        // волну видно на любой: тон в записи вполсилы, и своё место она занимает наполовину
+        let lane = harness.get_by_label("Лента дорожки 1").rect();
+        let wave = rows_with(&image, lane, |pixel| pixel == theme::wave());
+        assert!(wave as f32 > lane.height() * 0.25, "{height}: {wave}");
+    }
+}
+
+/// Меню «Вид» с командами высоты и инструменты под панелями дорожек: крупно, видно и значки.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_height_tools() {
+    let mut harness = window(2.0);
+    busy_project(&mut harness, "render-height-tools");
+    settle(&mut harness);
+    click(&mut harness, "Вид");
+    shoot(&mut harness, "86-меню-вид.png");
+    key(&mut harness, Modifiers::NONE, Key::Escape);
+    let at = harness.get_by_label("Высота дорожек").rect().center();
+    move_to(&mut harness, at);
+    shoot(&mut harness, "87-высота-ползунок.png");
+}
+
+/// Работа на низких дорожках: две готовы к записи, у первой и у последней открыта огибающая, последняя
+/// сделана выше остальных за нижний край. Потом идёт запись, а потом видно спектрограммы.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn low_tracks_at_work() {
+    let (mut harness, mut card) = window_with_card(1.0);
+    let mic = ready_to_record(&mut harness, "render-low-tracks");
+    let voice = scratch("render-low-tracks-voice").join("проповедь.wav");
+    sermon(&voice, 9.0);
+    let editor = &mut harness.state_mut().editor;
+    editor.unselect_track();
+    assert_eq!(editor.import_files(&[voice]), 1);
+    let tracks: Vec<_> = editor.project().tracks.iter().map(|track| track.id).collect();
+    editor.toggle_envelope(tracks[0]);
+    editor.toggle_envelope(tracks[3]);
+    for (pos, gain_db) in [(2.0, 0.0), (3.0, -12.0), (5.0, -3.0)] {
+        editor.apply(Action::AddEnvelopePoint {
+            track: tracks[3],
+            pos: secs(pos),
+            gain_db,
+        });
+    }
+    editor.set_cursor(secs(1.0));
+    settle_input(&mut harness);
+    mic.say(&singing(0.42, 0.6), clock::now());
+    harness.run_steps(2);
+    stretch_tracks(&mut harness, 34.0);
+    let edge = harness.get_by_label("Нижний край дорожки 4").rect().center();
+    drag(&mut harness, edge, edge + Vec2::new(0.0, 90.0), Modifiers::NONE);
+    let lane = |harness: &Window, number: usize| {
+        let label = format!("Лента дорожки {number}");
+        harness.get_by_label(&label).rect()
+    };
+    assert_eq!(
+        [1, 2, 3, 4].map(|number| lane(&harness, number).height().round()),
+        [34.0, 34.0, 34.0, 124.0]
+    );
+    let image = shoot(&mut harness, "88-низкие-дорожки-готовы.png");
+    // край, который только что тянули, подсвечен во всю ширину панели
+    let panel = egui::Rect::from_x_y_ranges(2.0..=258.0, edge.y + 86.0..=edge.y + 92.0);
+    let lit = accent_pixels(&image, panel);
+    assert!(lit > 240, "{lit}");
+
+    // запись: на низких дорожках растёт волна
+    key(&mut harness, CTRL, Key::R);
+    until(&mut harness, |editor| editor.recording());
+    let heard = clock::now() + 20_000_000;
+    let frames = 5 * RATE as usize;
+    let played = card.play_heard_at(harness.state().editor.player(), frames, heard);
+    assert_eq!(played, frames);
+    for piece in 0..10u64 {
+        mic.say(&singing(0.7, 0.5), heard + piece * 500_000_000);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    until(&mut harness, |editor| {
+        editor
+            .live_take(tracks[1])
+            .is_some_and(|take| take.len >= secs(4.8))
+    });
+    let image = shoot(&mut harness, "89-низкие-дорожки-запись.png");
+    for number in [2, 3] {
+        let tall = rows_with(&image, lane(&harness, number), red);
+        assert!(tall >= 28, "дорожка {number}: {tall}");
+    }
+    key(&mut harness, Modifiers::NONE, Key::Space);
+    until(&mut harness, |editor| !editor.recording());
+    settle_input(&mut harness);
+
+    harness.state_mut().editor.set_spectrogram(true);
+    until(&mut harness, |editor| {
+        let mut sources = editor.project().sources.iter();
+        sources.all(|source| matches!(editor.spectrum_of(source.id), Some(Spectrum::Ready(_))))
+    });
+    shoot(&mut harness, "90-низкие-дорожки-спектрограмма.png");
+}
+
+/// Решение преподавателя на низкой дорожке: рамка его элемента видна вокруг элемента ученика, кривые
+/// фейдов и подпись — внутри.
+#[test]
+#[ignore = "нужна видеокарта или программная отрисовка"]
+fn the_teachers_solution_on_a_low_track() {
+    let dir = scratch("render-solution-low");
+    let lesson_dir = probe::write(&dir.join("lessons")).unwrap();
+    let solution = Session::new(write_solution(&lesson_dir, 0.6, 3.2));
+    file::save(&lesson_dir.join("reference.mixproj"), solution.project()).unwrap();
+    let size = Vec2::new(1500.0, 820.0);
+    let mut window = lesson_window_in(&dir, &lesson_dir, Some(Regime::Learn), None, size, 1.0);
+    let harness = &mut window.harness;
+    click(harness, "Начать урок");
+    settle(harness);
+    click(harness, "Проверить");
+    click(harness, "Проверить");
+    click(harness, "Показать решение");
+    stretch_tracks(harness, 34.0);
+    let image = shoot(harness, "91-решение-на-низкой-дорожке.png");
+    let at = Tape::of(harness);
+    assert_eq!(at.lane.height().round(), 34.0);
+    // верх и низ рамки: пунктир во всю длину элемента преподавателя; правее его конца на ленте пусто
+    let rows = |y: f32| egui::Rect::from_x_y_ranges(at.x(0.6) + 4.0..=at.x(3.2) - 4.0, y - 1.0..=y + 1.0);
+    let frame = [
+        solution_pixels(&image, rows(at.lane.top() + 0.5)),
+        solution_pixels(&image, rows(at.lane.bottom() - 1.5)),
+    ];
+    assert!(frame.iter().all(|drawn| *drawn > 150), "{frame:?}");
+    let right = Tape::cut(at.lane, at.x(3.2) + 4.0, at.lane.right());
+    assert_eq!(solution_pixels(&image, right), 0);
 }

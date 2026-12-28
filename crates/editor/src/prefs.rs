@@ -1,11 +1,11 @@
-//! Что редактор помнит между запусками: вид окна (масштаб и размер текста урока) и вход, с
-//! которого человек пишет звук.
+//! Что редактор помнит между запусками: вид окна (масштаб, размер текста урока и высота дорожек),
+//! вход, с которого человек пишет звук, и задержки записи.
 //!
 //! Это файлы `view.json` и `input.json` рядом с папкой автосохранений этого пользователя. Нет файла
 //! или он испорчен — всё как в первый раз, а файл перепишется при первой перемене.
 
 use crate::autosave;
-use crate::editor::InputChoice;
+use crate::editor::{Correction, InputChoice, Route, TRACK_HEIGHT, TRACK_HEIGHT_LEAST, TRACK_HEIGHT_MOST};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,10 @@ pub struct Prefs {
     pub zoom: f32,
     /// Размер текста урока.
     pub lesson_text: f32,
+    /// Открыт ли чат с ИИ: у кого он есть, тот видит его сразу, пока сам не уберёт.
+    pub chat: bool,
+    /// Высота дорожек на ленте, точек экрана: одна на все проекты.
+    pub track_height: f32,
 }
 
 impl Default for Prefs {
@@ -40,6 +44,8 @@ impl Default for Prefs {
         Prefs {
             zoom: 1.0,
             lesson_text: LESSON_TEXT_DEFAULT,
+            chat: true,
+            track_height: TRACK_HEIGHT,
         }
     }
 }
@@ -55,22 +61,82 @@ pub fn input_file(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(default_file(env)?.with_file_name(INPUT_FILE))
 }
 
-/// Вход, который выбрали в прошлый раз. `None` — тот, который выбран в системе.
-pub fn load_input(file: &Path) -> Option<InputChoice> {
-    let saved = read(file)?;
-    let text = |key: &str| Some(saved.get(key)?.as_str()?.to_string());
-    Some(InputChoice {
-        id: text("id")?,
-        name: text("name")?,
-    })
+/// Что помнится о записи со входа.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputPrefs {
+    /// Вход, который выбрали. `None` — тот, который выбран в системе.
+    pub choice: Option<InputChoice>,
+    /// Задержки записи, которые применили.
+    pub delays: Vec<Correction>,
+    /// Напоминать о задержке записи, пока она не настроена.
+    pub remind: bool,
 }
 
-/// Запомнить выбранный вход.
-pub fn save_input(file: &Path, choice: Option<&InputChoice>) -> std::io::Result<()> {
-    let saved = match choice {
+impl Default for InputPrefs {
+    fn default() -> InputPrefs {
+        InputPrefs {
+            choice: None,
+            delays: Vec::new(),
+            remind: true,
+        }
+    }
+}
+
+/// Вход, который выбрали в прошлый раз, задержки, которые применили, и просили ли о них не
+/// напоминать.
+pub fn load_input(file: &Path) -> InputPrefs {
+    let saved = read(file).unwrap_or_default();
+    let text = |from: &Value, key: &str| Some(from.get(key)?.as_str()?.to_string());
+    let rate = |from: &Value, key: &str| u32::try_from(from.get(key)?.as_u64()?).ok();
+    let choice = || {
+        Some(InputChoice {
+            id: text(&saved, "id")?,
+            name: text(&saved, "name")?,
+        })
+    };
+    let correction = |from: &Value| {
+        Some(Correction {
+            route: Route {
+                output: text(from, "output")?,
+                output_rate: rate(from, "outputRate")?,
+                input: text(from, "input")?,
+                input_rate: rate(from, "inputRate")?,
+            },
+            ms: from.get("ms")?.as_f64()?,
+        })
+    };
+    let delays = saved.get("delays").and_then(Value::as_array);
+    InputPrefs {
+        choice: choice(),
+        delays: delays.into_iter().flatten().filter_map(correction).collect(),
+        remind: saved
+            .get("delayReminder")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    }
+}
+
+/// Запомнить выбранный вход, задержки, которые применили, и просьбу о них не напоминать.
+pub fn save_input(file: &Path, input: &InputPrefs) -> std::io::Result<()> {
+    let mut saved = match &input.choice {
         Some(choice) => json!({ "id": choice.id, "name": choice.name }),
         None => json!({}),
     };
+    if !input.delays.is_empty() {
+        let delay = |Correction { route, ms }: &Correction| {
+            json!({
+                "output": route.output,
+                "outputRate": route.output_rate,
+                "input": route.input,
+                "inputRate": route.input_rate,
+                "ms": ms,
+            })
+        };
+        saved["delays"] = input.delays.iter().map(delay).collect();
+    }
+    if !input.remind {
+        saved["delayReminder"] = json!(false);
+    }
     write(file, &saved)
 }
 
@@ -127,6 +193,16 @@ impl Prefs {
                 LESSON_TEXT[LESSON_TEXT.len() - 1],
                 defaults.lesson_text,
             ),
+            chat: value
+                .get("chat")
+                .and_then(Value::as_bool)
+                .unwrap_or(defaults.chat),
+            track_height: number(
+                "trackHeight",
+                TRACK_HEIGHT_LEAST,
+                TRACK_HEIGHT_MOST,
+                defaults.track_height,
+            ),
         }
     }
 
@@ -137,6 +213,8 @@ impl Prefs {
             &json!({
                 "zoom": rounded(self.zoom),
                 "lessonText": rounded(self.lesson_text),
+                "chat": self.chat,
+                "trackHeight": rounded(self.track_height),
             }),
         )
     }
@@ -173,6 +251,8 @@ mod tests {
         let prefs = Prefs {
             zoom: 1.25,
             lesson_text: 1.75,
+            chat: false,
+            track_height: 61.5,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);
@@ -191,18 +271,66 @@ mod tests {
 
         let dir = scratch("input");
         let file = dir.join("input.json");
-        assert_eq!(load_input(&file), None);
-        let card = InputChoice {
-            id: "{0.0.1.00000000}.{a1}".into(),
-            name: "Линейный вход (Звуковая карта)".into(),
+        assert_eq!(load_input(&file), InputPrefs::default());
+        let mut input = InputPrefs {
+            choice: Some(InputChoice {
+                id: "{0.0.1.00000000}.{a1}".into(),
+                name: "Линейный вход (Звуковая карта)".into(),
+            }),
+            ..InputPrefs::default()
         };
-        save_input(&file, Some(&card)).unwrap();
-        assert_eq!(load_input(&file), Some(card));
-        // выбран снова тот, который выбран в системе
-        save_input(&file, None).unwrap();
-        assert_eq!(load_input(&file), None);
-        fs::write(&file, r#"{"id": 5, "name": "Вход"}"#).unwrap();
-        assert_eq!(load_input(&file), None);
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        // выбран снова тот, который выбран в системе, а задержки измерены
+        let measured = |output: &str, ms: f64| Correction {
+            route: Route {
+                output: output.into(),
+                output_rate: 48_000,
+                input: "Линейный вход (Звуковая карта)".into(),
+                input_rate: 44_100,
+            },
+            ms,
+        };
+        input = InputPrefs {
+            choice: None,
+            delays: vec![measured("Колонки", 41.95), measured("Наушники", -2.5)],
+            remind: true,
+        };
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        assert!(!fs::read_to_string(&file).unwrap().contains("delayReminder"));
+        // просили больше не напоминать
+        input.remind = false;
+        save_input(&file, &input).unwrap();
+        assert_eq!(load_input(&file), input);
+        fs::write(
+            &file,
+            r#"{"id": 5, "name": "Вход", "delays": 7, "delayReminder": "нет"}"#,
+        )
+        .unwrap();
+        assert_eq!(load_input(&file), InputPrefs::default());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn odd_delays_are_skipped() {
+        let dir = scratch("odd-delays");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("input.json");
+        fs::write(
+            &file,
+            r#"{"delays": [
+                {"output": "Колонки", "outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": 12},
+                {"output": "Колонки", "outputRate": -1, "input": "Вход", "inputRate": 48000, "ms": 12},
+                {"output": "Колонки", "outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": "12"},
+                {"outputRate": 48000, "input": "Вход", "inputRate": 48000, "ms": 12},
+                5
+            ]}"#,
+        )
+        .unwrap();
+        let input = load_input(&file);
+        assert_eq!(input.delays.len(), 1);
+        assert_eq!(input.delays[0].ms, 12.0);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -217,8 +345,8 @@ mod tests {
             (
                 r#"{"zoom": "два", "lessonText": 1.5}"#,
                 Prefs {
-                    zoom: 1.0,
                     lesson_text: 1.5,
+                    ..Prefs::default()
                 },
             ),
             (
@@ -226,13 +354,22 @@ mod tests {
                 Prefs {
                     zoom: ZOOM_MAX,
                     lesson_text: LESSON_TEXT[0],
+                    ..Prefs::default()
                 },
             ),
+            (
+                r#"{"trackHeight": 5, "chat": "да"}"#,
+                Prefs {
+                    track_height: TRACK_HEIGHT_LEAST,
+                    ..Prefs::default()
+                },
+            ),
+            (r#"{"trackHeight": "высоко"}"#, Prefs::default()),
             (
                 r#"{"zoom": 1.1}"#,
                 Prefs {
                     zoom: 1.1,
-                    lesson_text: LESSON_TEXT_DEFAULT,
+                    ..Prefs::default()
                 },
             ),
         ] {

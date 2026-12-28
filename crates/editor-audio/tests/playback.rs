@@ -4,7 +4,7 @@ mod common;
 
 use common::{bank, import, mix, noise, run, scratch, secs, write_wav};
 use mixpilot_editor_audio::playback::AudioCallback;
-use mixpilot_editor_audio::{Player, SampleFormat, SourceBank};
+use mixpilot_editor_audio::{clock, Player, SampleFormat, SourceBank};
 use mixpilot_editor_core::{Action, EffectKind, Project, Reverb, ReverbKind, Time};
 use std::path::Path;
 use std::sync::Arc;
@@ -396,6 +396,63 @@ fn an_edit_during_playback_does_not_interrupt_the_sound() {
     // а дальше идёт новое состояние, сэмпл в сэмпл
     assert!(heard[(switch + FADE) * 2..] == new[(switch + FADE) * 2..]);
     assert_eq!(player.state().underruns, 0);
+}
+
+#[test]
+fn a_track_delay_set_during_playback_moves_the_track_without_a_break() {
+    let dir = scratch("play-track-delay");
+    let before = Arc::new(sample_project(&dir));
+    let bank = bank(&before);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(before.clone(), bank.clone());
+    player.play(Time::ZERO);
+    let mut heard = pull(&player, &mut callback, 4800);
+    let mut after = (*before).clone();
+    let track = after.tracks[0].id;
+    let delay = Time::from_millis(-20);
+    run(&mut after, Action::SetTrackDelay { track, delay });
+    let after = Arc::new(after);
+    player.set_project(after.clone(), bank.clone());
+    heard.extend(pull(&player, &mut callback, 40_000));
+    let total = heard.len() / 2;
+
+    // место на ленте то же, ни один кадр не пропал и не повторился: меняется только то, что звучит
+    let old = faded_in(mix(&before, &bank, RATE, 0, total));
+    let new = mix(&after, &bank, RATE, 0, total);
+    assert!(old != new);
+    let switch = (0..total)
+        .find(|&n| heard[n * 2..n * 2 + 2] != old[n * 2..n * 2 + 2])
+        .expect("задержка должна стать слышна");
+    for k in 0..FADE {
+        let g = (k + 1) as f32 / FADE as f32;
+        for c in 0..2 {
+            let at = (switch + k) * 2 + c;
+            assert_eq!(heard[at], old[at] + (new[at] - old[at]) * g, "кадр перехода {k}");
+        }
+    }
+    assert!(heard[(switch + FADE) * 2..] == new[(switch + FADE) * 2..]);
+    assert_eq!(player.state().underruns, 0);
+}
+
+#[test]
+fn a_delayed_track_is_played_to_its_end() {
+    let dir = scratch("play-track-delay-end");
+    let mut project = short_project(&dir);
+    let track = project.tracks[0].id;
+    let delay = Time::from_millis(100);
+    run(&mut project, Action::SetTrackDelay { track, delay });
+    let project = Arc::new(project);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(project.clone(), bank.clone());
+    player.play(Time::ZERO);
+    // запись в 12 000 кадров звучит на 4 800 кадров позже, и конец её слышно
+    let heard = pull(&player, &mut callback, 16_800);
+    assert!(heard == faded_in(mix(&project, &bank, RATE, 0, 16_800)));
+    assert!(heard[2 * 16_799..].iter().any(|&s| s != 0.0));
+    let rest = drain(&player, &mut callback, 20);
+    assert!(rest.iter().all(|&s| s == 0.0));
+    assert!(player.state().at_end);
 }
 
 #[test]
@@ -923,6 +980,42 @@ fn a_start_for_a_recording_says_when_it_is_heard_and_goes_on_after_the_end() {
     player.play(Time::ZERO);
     pull(&player, &mut callback, CARD_BLOCK);
     assert_eq!(player.heard(&cue), None);
+}
+
+#[test]
+fn music_that_stumbles_at_the_start_is_heard_later() {
+    let dir = scratch("playback-stumble");
+    let project = short_project(&dir);
+    let bank = bank(&project);
+    let (player, mut callback) = Player::new(RATE);
+    player.set_project(Arc::new(project), bank);
+    let cue = player.play_through(Time::ZERO);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // очередь вмещает 150 мс, а карта просит сразу больше: остаток блока — тишина
+    let full = RATE as usize * 3 / 20 - 1024;
+    while callback.queued() <= full {
+        callback.fill(&mut [], 2);
+        assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut block = vec![0.0f32; 8000 * 2];
+    let got = callback.fill_heard_at(&mut block, 2, 5_000_000_000);
+    assert!(got > full && got < 8000, "{got}");
+    assert_eq!(player.heard(&cue), Some(5_000_000_000));
+    // дальше музыка идёт позже на всю эту тишину, и её начало для того, кто под неё играет, тоже
+    while callback.queued() < CARD_BLOCK {
+        assert!(Instant::now() < deadline, "звук не пришёл за 10 секунд");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let next = 5_000_000_000 + clock::frames_nanos(8000, RATE);
+    callback.fill_heard_at(&mut block[..CARD_BLOCK * 2], 2, next);
+    let late = clock::frames_nanos(8000 - got as u64, RATE);
+    let heard = player.heard(&cue).unwrap();
+    assert!(
+        heard.abs_diff(5_000_000_000 + late) <= 1,
+        "{heard}, позже на {late}"
+    );
+    assert_eq!(player.state().underruns, 1);
 }
 
 #[test]

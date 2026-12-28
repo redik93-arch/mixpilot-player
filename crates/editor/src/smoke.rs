@@ -3,8 +3,9 @@
 //! Настоящее окно само проходит короткий сценарий — импорт записи, спектрограмма на ленте, пуск
 //! с открытым микшером и индикаторами, разрез, эквалайзер дорожки и лимитер мастера во время
 //! звука, маркер с именем, экспорт с измерением готового файла, сохранение и повторное открытие
-//! проекта, пробный урок от первого экрана до отчёта — и закрывается. Так готовую сборку проверяют
-//! там, где за компьютером никого нет. Тот же сценарий идёт в тестах без окна.
+//! проекта, импорт сжатой записи, пробный урок от первого экрана до отчёта — и закрывается. Так
+//! готовую сборку проверяют там, где за компьютером никого нет. Тот же сценарий идёт в тестах без
+//! окна.
 
 use crate::app::EditorApp;
 use crate::editor::{db_text, NoticeKind};
@@ -43,6 +44,7 @@ enum Step {
     SpectrumShown,
     Play,
     Export,
+    Unpack,
     Lesson,
     LessonFile,
     Shot,
@@ -59,6 +61,7 @@ impl Step {
             Step::SpectrumShown => "спектрограмма на ленте",
             Step::Play => "воспроизведение",
             Step::Export => "экспорт и сохранение",
+            Step::Unpack => "импорт сжатой записи",
             Step::Lesson => "урок: первый экран и шаги",
             Step::LessonFile => "урок: готовый файл и отчёт",
             Step::Shot => "снимок окна",
@@ -369,6 +372,36 @@ impl Smoke {
                 if !same || editor.session().is_dirty() {
                     return Err("проект открылся не таким, каким был сохранён".into());
                 }
+                let mp3 = self.dir.join("сжатая запись.mp3");
+                std::fs::write(&mp3, probe::PACKED).map_err(|e| format!("запись пробного mp3: {e}"))?;
+                self.app.editor.import_files(&[mp3]);
+                if !self.app.editor.importing() {
+                    return Err(self.said());
+                }
+                Ok(Some(Step::Unpack))
+            }
+            Step::Unpack => {
+                let editor = &mut self.app.editor;
+                if editor.importing() {
+                    return Ok(None);
+                }
+                let laid = editor
+                    .project()
+                    .sources
+                    .last()
+                    .filter(|_| editor.project().item_count() == 3);
+                let Some(source) = laid else {
+                    return Err(self.said());
+                };
+                let info = editor.file_of(source.id).map(|file| file.info());
+                let info = info.ok_or("рабочая копия записи не открылась")?;
+                if (info.sample_rate, info.channels, info.frames) != (RATE, 1, u64::from(RATE)) {
+                    return Err(format!(
+                        "mp3 распакован не так: {} Гц, каналов {}, кадров {}",
+                        info.sample_rate, info.channels, info.frames
+                    ));
+                }
+                editor.undo();
                 Ok(Some(Step::Lesson))
             }
             Step::Lesson => {
@@ -571,7 +604,8 @@ impl Smoke {
             let mut lines = vec![
                 "Проверка пройдена: запись импортирована, спектрограмма построена и показана, звук \
                  шёл, индикаторы и микшер его показали, разрез, эквалайзер, лимитер мастера, маркер с \
-                 именем, экспорт, сохранение и открытие проекта сработали, пробный урок пройден до отчёта."
+                 именем, экспорт, сохранение и открытие проекта сработали, mp3 распакован и лёг на ленту, \
+                 пробный урок пройден до отчёта."
                     .to_string(),
             ];
             lines.append(&mut self.notes);

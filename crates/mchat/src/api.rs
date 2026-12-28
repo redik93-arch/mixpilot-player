@@ -10,9 +10,12 @@
 //! новый вход; сайт отверг запрос — повторять его незачем; сломалось на сайте — попробуем позже.
 
 use crate::text;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::RETRY_AFTER;
 use reqwest::Method;
 use serde_json::Value;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Всё, что программы MixPilot просят у MChat, живёт под этим адресом.
@@ -25,6 +28,14 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 const PING_EVERY: Duration = Duration::from_secs(15);
 /// …и если на него нет ответа столько, соединение мёртвое.
 const PING_WAIT: Duration = Duration::from_secs(20);
+/// Сколько ждать, пока соединение откроется, вместе с шифрованием. Обычно хватает долей секунды, а
+/// система сдаётся только через 21 секунду.
+const CONNECT: Duration = Duration::from_secs(5);
+/// Сколько раз ждать соединения по [`CONNECT`] и на сколько попыток делить каждое ожидание. Бывает, что
+/// соединение так и молчит, а следующее открывается сразу: 28.12.2026 с одного компьютера молчали 23 из
+/// 48, а остальные открывались за 0,15 с. Поэтому сначала попытки короткие, а к концу длинные — для сети,
+/// где ответа и правда ждут секунды. Все вместе — короче [`TIMEOUT`].
+const KNOCKS: [usize; 5] = [4, 4, 2, 2, 1];
 /// Сколько ждать ответа на обычный запрос.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// Обычный ответ читается до этого размера.
@@ -32,9 +43,15 @@ const REPLY_MAX: usize = 64 * 1024;
 /// Дольше этого по просьбе сайта не ждём.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(3600);
 
-/// Клиент HTTP программы. Перенаправления: адресам API — нет (перенаправление значит, что адрес
-/// сайта указан неверно), файлам обновления и записям — как в браузере.
+/// Клиент HTTP программы. Запросы отправляет [`deliver`]: клиент сам соединение второй раз не
+/// открывает. Перенаправления: адресам API — нет (перенаправление значит, что адрес сайта указан
+/// неверно), файлам обновления и записям — как в браузере.
 pub fn client() -> reqwest::Client {
+    client_with(CONNECT)
+}
+
+/// Тот же клиент, который ждёт соединения `connect`.
+pub fn client_with(connect: Duration) -> reqwest::Client {
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt
             .previous()
@@ -50,12 +67,49 @@ pub fn client() -> reqwest::Client {
     });
     reqwest::Client::builder()
         .redirect(redirects)
+        .dns_resolver(Arc::new(Tries))
+        .connect_timeout(connect)
         .pool_idle_timeout(POOL_IDLE)
         .http2_keep_alive_interval(PING_EVERY)
         .http2_keep_alive_timeout(PING_WAIT)
         .http2_keep_alive_while_idle(false)
         .build()
         .unwrap_or_default()
+}
+
+/// Отправить запрос, а соединение, которое молчит, открыть заново. По нему запрос ещё не ушёл, поэтому
+/// повторить можно любой. Нет сети или сайт сам отказал в соединении — это ответ сразу.
+pub async fn deliver(request: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+    let [knocks @ .., last] = KNOCKS;
+    for tries in knocks {
+        let Some(once) = request.try_clone() else { break };
+        match TRIES.scope(tries, once.send()).await {
+            Err(why) if why.is_connect() && why.is_timeout() => {}
+            done => return done,
+        }
+    }
+    TRIES.scope(last, request.send()).await
+}
+
+tokio::task_local! {
+    /// На сколько попыток делится это ожидание соединения.
+    static TRIES: usize;
+}
+
+/// Адреса сайта из DNS, каждый — столько раз, сколько дано попыток: соединение открывают по ним по
+/// очереди, и [`CONNECT`] делится между ними поровну.
+struct Tries;
+
+impl Resolve for Tries {
+    fn resolve(&self, name: Name) -> Resolving {
+        let tries = TRIES.try_with(|tries| *tries).unwrap_or(1);
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let found: Vec<SocketAddr> = found.collect();
+            let all: Vec<SocketAddr> = (0..tries).flat_map(|_| found.clone()).collect();
+            Ok(Box::new(all.into_iter()) as Addrs)
+        })
+    }
 }
 
 /// Чем кончился запрос.
@@ -250,14 +304,50 @@ impl Api {
     }
 
     pub async fn send(&self, request: Request) -> Reply {
+        let (max, timeout) = (request.reply_max, request.timeout);
+        let builder = match self.prepare(request) {
+            Ok(builder) => builder,
+            Err(reply) => return *reply,
+        };
+        let work = async {
+            let answer = deliver(builder).await?;
+            Ok::<_, reqwest::Error>(whole(answer, max).await)
+        };
+        match tokio::time::timeout(timeout, work).await {
+            Err(_) => late(timeout),
+            Ok(Err(why)) => lost(&why),
+            Ok(Ok(reply)) => reply,
+        }
+    }
+
+    /// Начать запрос, на который сайт отвечает потоком: тело читает тот, кто спросил. Срок запроса —
+    /// сколько ждать начала ответа. Отказ сайта и обрыв связи — [`Reply`], как у [`Api::send`].
+    pub async fn open(&self, request: Request) -> Result<reqwest::Response, Box<Reply>> {
+        let (max, timeout) = (request.reply_max, request.timeout);
+        let builder = self.prepare(request)?;
+        let answer = match tokio::time::timeout(timeout, deliver(builder)).await {
+            Err(_) => return Err(Box::new(late(timeout))),
+            Ok(Err(why)) => return Err(Box::new(lost(&why))),
+            Ok(Ok(answer)) => answer,
+        };
+        if answer.status().is_success() {
+            return Ok(answer);
+        }
+        match tokio::time::timeout(timeout, whole(answer, max)).await {
+            Err(_) => Err(Box::new(late(timeout))),
+            Ok(reply) => Err(Box::new(reply)),
+        }
+    }
+
+    /// Запрос с заголовками программы. Ошибка — слать его некуда.
+    fn prepare(&self, request: Request) -> Result<reqwest::RequestBuilder, Box<Reply>> {
         let Some(site) = &self.site else {
-            return Reply::failed(ReplyKind::Offline, "адрес MChat не задан в настройках");
+            let why = "адрес MChat не задан в настройках";
+            return Err(Box::new(Reply::failed(ReplyKind::Offline, why)));
         };
         if !is_api_path(&request.path) {
-            return Reply::failed(
-                ReplyKind::Reject,
-                format!("адрес {} не под {API_PREFIX}", request.path),
-            );
+            let why = format!("адрес {} не под {API_PREFIX}", request.path);
+            return Err(Box::new(Reply::failed(ReplyKind::Reject, why)));
         }
         let query = request
             .query
@@ -277,43 +367,40 @@ impl Api {
         if let Some(key) = &request.key {
             builder = builder.header("Idempotency-Key", key);
         }
-        builder = match request.body {
+        Ok(match request.body {
             Body::Empty => builder,
             Body::Json(body) => builder
                 .header("Content-Type", "application/json; charset=utf-8")
                 .body(body.to_string()),
             Body::Bytes(body, content_type) => builder.header("Content-Type", content_type).body(body),
-        };
-        let max = request.reply_max;
-        let work = async {
-            let answer = builder.send().await?;
-            let status = answer.status().as_u16();
-            let retry = answer
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(retry_after);
-            let body = read_up_to(answer, max).await;
-            Ok::<_, reqwest::Error>((status, retry, body))
-        };
-        match tokio::time::timeout(request.timeout, work).await {
-            Err(_) => Reply::failed(
-                ReplyKind::Offline,
-                format!(
-                    "MChat не ответил за {}",
-                    text::wait(request.timeout.as_millis() as i64)
-                ),
-            ),
-            Ok(Err(why)) => {
-                let trouble = net_trouble(&why);
-                let mut reply =
-                    Reply::failed(ReplyKind::Offline, format!("нет связи с MChat ({})", trouble.why));
-                reply.no_network = trouble.no_network;
-                reply
-            }
-            Ok(Ok((status, retry, body))) => read_reply(status, retry, &body),
-        }
+        })
     }
+}
+
+/// Ответа нет слишком долго.
+fn late(timeout: Duration) -> Reply {
+    let wait = text::wait(timeout.as_millis() as i64);
+    Reply::failed(ReplyKind::Offline, format!("MChat не ответил за {wait}"))
+}
+
+/// Запрос не дошёл или ответ оборвался.
+fn lost(why: &reqwest::Error) -> Reply {
+    let trouble = net_trouble(why);
+    let mut reply = Reply::failed(ReplyKind::Offline, format!("нет связи с MChat ({})", trouble.why));
+    reply.no_network = trouble.no_network;
+    reply
+}
+
+/// Дочитать ответ целиком и понять его.
+async fn whole(answer: reqwest::Response, max: usize) -> Reply {
+    let status = answer.status().as_u16();
+    let retry = answer
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(retry_after);
+    let body = read_up_to(answer, max).await;
+    read_reply(status, retry, &body)
 }
 
 /// Прочитать тело ответа, но не больше `max` байтов: остальное не нужно.

@@ -1,7 +1,10 @@
 //! Окна выбора файла: какой проект открыть, куда сохранить, какие записи взять.
 
+#[cfg(any(windows, target_os = "macos"))]
+use mixpilot_ffmpeg::kinds;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// Расширение файла проекта.
 pub use mixpilot_editor_core::file::EXTENSION as PROJECT_EXTENSION;
@@ -32,6 +35,60 @@ pub trait Dialogs {
     fn import_audio(&mut self) -> Vec<PathBuf>;
     /// Куда записать готовый файл.
     fn export_audio(&mut self, name: &str) -> Option<PathBuf>;
+}
+
+/// Окна выбора файла, о которых видно, сколько в них ждали человека: всё это время редактор стоит, но
+/// не потому, что он медленный.
+pub struct Waited {
+    dialogs: Box<dyn Dialogs>,
+    time: Duration,
+}
+
+impl Waited {
+    pub fn new(dialogs: Box<dyn Dialogs>) -> Waited {
+        Waited {
+            dialogs,
+            time: Duration::ZERO,
+        }
+    }
+
+    /// Сколько ждали за всё время.
+    pub fn time(&self) -> Duration {
+        self.time
+    }
+
+    fn wait<T>(&mut self, ask: impl FnOnce(&mut dyn Dialogs) -> T) -> T {
+        let since = Instant::now();
+        let answer = ask(self.dialogs.as_mut());
+        self.time += since.elapsed();
+        answer
+    }
+}
+
+impl Dialogs for Waited {
+    fn available(&self) -> bool {
+        self.dialogs.available()
+    }
+
+    fn set_folders(&mut self, folders: Folders) {
+        self.dialogs.set_folders(folders);
+    }
+
+    fn open_project(&mut self) -> Option<PathBuf> {
+        self.wait(|dialogs| dialogs.open_project())
+    }
+
+    fn save_project(&mut self, name: &str) -> Option<PathBuf> {
+        self.wait(|dialogs| dialogs.save_project(name))
+    }
+
+    fn import_audio(&mut self) -> Vec<PathBuf> {
+        self.wait(|dialogs| dialogs.import_audio())
+    }
+
+    fn export_audio(&mut self, name: &str) -> Option<PathBuf> {
+        self.wait(|dialogs| dialogs.export_audio(name))
+    }
 }
 
 /// Обычные окна Windows и macOS. На других системах их нет: файлы открываются перетаскиванием в
@@ -108,10 +165,15 @@ impl Dialogs for SystemDialogs {
     }
 
     fn import_audio(&mut self) -> Vec<PathBuf> {
-        self.dialog("Импорт записи", self.folders.audio.as_ref())
-            .add_filter("Записи WAV", &["wav", "wave"])
-            .pick_files()
-            .unwrap_or_default()
+        let kinds: Vec<&str> = kinds::SOUND.iter().chain(&kinds::VIDEO).copied().collect();
+        let dialog = self
+            .dialog("Импорт записи", self.folders.audio.as_ref())
+            .add_filter("Звук и видео", &kinds);
+        // Studio смотрит, что внутри файла, поэтому годится и файл с чужим расширением. На Mac второй
+        // строки не бывает: там все расширения складываются в один список
+        #[cfg(windows)]
+        let dialog = dialog.add_filter("Все файлы", &["*"]);
+        dialog.pick_files().unwrap_or_default()
     }
 
     fn export_audio(&mut self, name: &str) -> Option<PathBuf> {
@@ -190,5 +252,57 @@ impl Dialogs for Scripted {
 
     fn export_audio(&mut self, name: &str) -> Option<PathBuf> {
         self.ask(format!("export {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Человек, который каждый раз думает 20 мс.
+    struct Slow;
+
+    impl Slow {
+        fn think(&self) -> PathBuf {
+            std::thread::sleep(Duration::from_millis(20));
+            PathBuf::from("выбранное")
+        }
+    }
+
+    impl Dialogs for Slow {
+        fn open_project(&mut self) -> Option<PathBuf> {
+            Some(self.think())
+        }
+
+        fn save_project(&mut self, _name: &str) -> Option<PathBuf> {
+            Some(self.think())
+        }
+
+        fn import_audio(&mut self) -> Vec<PathBuf> {
+            vec![self.think()]
+        }
+
+        fn export_audio(&mut self, _name: &str) -> Option<PathBuf> {
+            Some(self.think())
+        }
+    }
+
+    #[test]
+    fn the_time_a_person_was_awaited_is_counted() {
+        let mut dialogs = Waited::new(Box::new(Slow));
+        assert!(dialogs.available());
+        assert_eq!(dialogs.time(), Duration::ZERO);
+        let mut least = Duration::ZERO;
+        let asked: [fn(&mut Waited) -> usize; 4] = [
+            |dialogs| dialogs.open_project().iter().count(),
+            |dialogs| dialogs.save_project("проект").iter().count(),
+            |dialogs| dialogs.import_audio().len(),
+            |dialogs| dialogs.export_audio("готово").iter().count(),
+        ];
+        for ask in asked {
+            least += Duration::from_millis(20);
+            assert_eq!(ask(&mut dialogs), 1);
+            assert!(dialogs.time() >= least, "{:?}", dialogs.time());
+        }
     }
 }

@@ -6,7 +6,7 @@ mod site;
 use mixpilot_mchat::journal::Journal;
 use mixpilot_mchat::log::Log;
 use mixpilot_mchat::scrub::Scrubber;
-use mixpilot_mchat::update::{Phase, Updater, INSTALL_LOG};
+use mixpilot_mchat::update::{Build, Phase, Updater, INSTALL_LOG};
 use mixpilot_mchat::{api, files};
 use serde_json::json;
 use site::{clean, scratch, Answer, Asked, Site};
@@ -41,6 +41,20 @@ struct Setup {
     journal: Arc<Journal>,
 }
 
+fn release(version: &str) -> Build {
+    Build {
+        version: version.into(),
+        trial: false,
+    }
+}
+
+fn trial(version: &str) -> Build {
+    Build {
+        trial: true,
+        ..release(version)
+    }
+}
+
 fn setup(site: &str, name: &str) -> Setup {
     let dir = scratch(name);
     let journal = Arc::new(Journal::open(
@@ -51,7 +65,7 @@ fn setup(site: &str, name: &str) -> Setup {
     let updater = Updater::new(
         api::client(),
         Some(&format!("{site}/downloads/mixpilot-studio/latest.json")),
-        "0.2.0",
+        release("0.2.0"),
         dir.join("update"),
         Arc::new(Log::nowhere()),
         journal.clone(),
@@ -136,7 +150,7 @@ async fn a_new_version_is_downloaded_checked_and_started() {
 
     // при следующем запуске скачанный установщик убирается, лог остаётся
     std::fs::write(&log, "лог").unwrap();
-    let again = setup_in(&site.url, &t, "0.3.0");
+    let again = setup_in(&site.url, &t, release("0.3.0"));
     assert!(!exe.exists());
     assert!(log.exists());
     // новая версия встала: об этом говорится один раз
@@ -146,7 +160,7 @@ async fn a_new_version_is_downloaded_checked_and_started() {
     again.forget_installed();
     assert!(!again.view().installed);
     assert_eq!(t.events().last().map(String::as_str), Some("update.installed"));
-    assert!(!setup_in(&site.url, &t, "0.3.0").view().installed);
+    assert!(!setup_in(&site.url, &t, release("0.3.0")).view().installed);
     clean(t.dir);
 }
 
@@ -158,7 +172,7 @@ async fn an_installer_that_changed_nothing_is_noticed_at_the_next_start() {
     t.updater.download().await;
     t.updater.install(|_, _| Ok(())).unwrap();
 
-    let again = setup_in(&site.url, &t, "0.2.0");
+    let again = setup_in(&site.url, &t, release("0.2.0"));
     let view = again.view();
     assert!(!view.installed);
     assert!(view.error.contains("0.3.0 не установилось"), "{view:?}");
@@ -170,21 +184,53 @@ async fn an_installer_that_changed_nothing_is_noticed_at_the_next_start() {
     let view = again.view();
     assert_eq!((view.phase, view.error.as_str()), (Phase::Ready, ""), "{view:?}");
     // об одной неудаче сказано один раз
-    assert_eq!(setup_in(&site.url, &t, "0.2.0").view().error, "");
+    assert_eq!(setup_in(&site.url, &t, release("0.2.0")).view().error, "");
     clean(t.dir);
 }
 
-/// Та же папка, новый запуск программы версии `version`.
-fn setup_in(site: &str, t: &Setup, version: &str) -> Arc<Updater> {
+/// Та же папка, новый запуск программы: теперь это `build`.
+fn setup_in(site: &str, t: &Setup, build: Build) -> Arc<Updater> {
     Updater::new(
         api::client(),
         Some(&format!("{site}/downloads/mixpilot-studio/latest.json")),
-        version,
+        build,
         t.dir.join("update"),
         Arc::new(Log::nowhere()),
         t.journal.clone(),
         Arc::new(|| {}),
     )
+}
+
+#[tokio::test]
+async fn a_trial_is_replaced_by_the_release_with_the_same_number() {
+    let site = Site::new(storage("0.4.0", files::sha256_of(SETUP)));
+    let t = setup(&site.url, "update-trial");
+    // выпуск со своим же номером не предлагает
+    let updater = setup_in(&site.url, &t, release("0.4.0"));
+    updater.check(false).await;
+    assert!(!updater.view().available);
+
+    let updater = setup_in(&site.url, &t, trial("0.4.0"));
+    updater.check(false).await;
+    assert!(updater.view().available);
+    updater.download().await;
+    updater.install(|_, _| Ok(())).unwrap();
+    // установщик ничего не поменял: это всё ещё проба
+    let again = setup_in(&site.url, &t, trial("0.4.0"));
+    let view = again.view();
+    assert!(!view.installed);
+    assert!(
+        view.error.contains("прежняя версия 0.4.0 (проба)"),
+        "{}",
+        view.error
+    );
+    again.check(false).await;
+    again.download().await;
+    again.install(|_, _| Ok(())).unwrap();
+    // теперь открылся сам выпуск
+    let view = setup_in(&site.url, &t, release("0.4.0")).view();
+    assert_eq!((view.installed, view.error.as_str()), (true, ""));
+    clean(t.dir);
 }
 
 #[tokio::test]

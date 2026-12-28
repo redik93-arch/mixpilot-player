@@ -1,8 +1,9 @@
 //! Правки проекта: что именно делает каждое действие и где оно останавливается.
 
 use mixpilot_editor_core::{
-    envelope_db, Action, ActionError, Channels, EnvPoint, Fade, FadeShape, ItemGain, ItemId, Project,
-    SourceId, Time, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, GAIN_MAX_DB, MIN_ITEM_LEN,
+    envelope_db, Action, ActionError, Channels, EffectType, EnvPoint, Fade, FadeShape, ItemGain, ItemId,
+    NewItem, NewTrack, Project, SourceId, Time, TrackId, ENVELOPE_MAX_DB, ENVELOPE_MIN_DB, GAIN_MAX_DB,
+    MIN_ITEM_LEN, TRACK_DELAY_MAX,
 };
 
 const RATE: u32 = 48_000;
@@ -894,6 +895,84 @@ fn track_settings_are_clamped() {
         gain_db: f32::NAN,
     };
     assert!(matches!(project.applied(&nan), Err(ActionError::Invalid(_))));
+}
+
+#[test]
+fn a_track_delay_moves_the_sound_and_leaves_the_items_where_they_are() {
+    let (mut project, track, item) = one_minute();
+    assert!(project.track(track).unwrap().delay.is_zero());
+    let late = Action::SetTrackDelay {
+        track,
+        delay: Time::from_millis(42),
+    };
+    assert_eq!((late.code(), late.label()), ("track-delay", "Задержка дорожки"));
+    assert_eq!(
+        apply(&mut project, late),
+        mixpilot_editor_core::Outcome::default()
+    );
+    let t = project.track(track).unwrap();
+    assert_eq!(t.delay, Time::from_millis(42));
+    assert_eq!(t.sounds_at(secs(1.0)), secs(1.042));
+    assert_eq!(
+        project.item(item).unwrap().pos,
+        Time::ZERO,
+        "элемент не сдвинулся"
+    );
+    // лента той же длины, а звук кончается позже: готовый файл не обрежет конец
+    assert_eq!(project.end(), secs(60.0));
+    assert_eq!(project.sound_end(), secs(60.042));
+    assert_eq!(project.validate(), Ok(()));
+
+    // раньше: дорожка замолкает до конца ленты, но лента и файл прежней длины
+    apply(
+        &mut project,
+        Action::SetTrackDelay {
+            track,
+            delay: Time::from_millis_f64(-42.05),
+        },
+    );
+    let t = project.track(track).unwrap();
+    assert_eq!(t.sounds_at(secs(1.0)), secs(0.957_95));
+    assert_eq!((project.end(), project.sound_end()), (secs(60.0), secs(60.0)));
+    assert_eq!(project.validate(), Ok(()));
+
+    // больше секунды не сдвинуть ни в одну сторону
+    for (asked, kept) in [
+        (secs(5.0), TRACK_DELAY_MAX),
+        (secs(-5.0), -TRACK_DELAY_MAX),
+        (Time::MAX, TRACK_DELAY_MAX),
+    ] {
+        apply(&mut project, Action::SetTrackDelay { track, delay: asked });
+        assert_eq!(project.track(track).unwrap().delay, kept);
+        assert_eq!(project.validate(), Ok(()));
+    }
+    // пустая дорожка с задержкой звука не добавляет
+    let mut empty = Project::new(RATE);
+    let bare = apply(
+        &mut empty,
+        Action::AddTrack {
+            name: String::new(),
+            index: None,
+        },
+    )
+    .track
+    .unwrap();
+    apply(
+        &mut empty,
+        Action::SetTrackDelay {
+            track: bare,
+            delay: secs(1.0),
+        },
+    );
+    assert_eq!(empty.sound_end(), Time::ZERO);
+    let gone = Action::SetTrackDelay {
+        track: TrackId(77),
+        delay: Time::ZERO,
+    };
+    assert_eq!(
+        project.applied(&gone).unwrap_err(),
+        ActionError::NoTrack(TrackId(77))
+    );
 }
 
 #[test]
@@ -1864,4 +1943,262 @@ fn a_very_short_recording_over_a_long_item_is_not_shortened_further() {
     let item = project.item(outcome.items[0]).unwrap();
     assert_eq!((item.pos, item.len), (secs(20.0), secs(0.004)));
     assert_eq!(project.validate(), Ok(()));
+}
+
+/// Кусок записи, который на ленте лежит там же, где в записи.
+fn piece(source: SourceId, name: &str, from: f64, to: f64) -> NewItem {
+    let fade = |len| Fade {
+        len: secs(len),
+        shape: FadeShape::Fast,
+    };
+    NewItem {
+        source,
+        name: name.into(),
+        pos: secs(from),
+        len: secs(to - from),
+        offset: secs(from),
+        gain_db: 0.0,
+        mute: false,
+        channels: Channels::Stereo,
+        fade_in: fade(1.0),
+        fade_out: fade(2.0),
+    }
+}
+
+fn new_track(name: &str, items: Vec<NewItem>) -> NewTrack {
+    NewTrack {
+        keep: None,
+        like: None,
+        name: name.into(),
+        mute: false,
+        items: Some(items),
+    }
+}
+
+fn names(project: &Project) -> Vec<&str> {
+    project.tracks.iter().map(|track| track.name.as_str()).collect()
+}
+
+#[test]
+fn a_long_recording_is_laid_out_on_tracks_in_one_step() {
+    let mut project = Project::new(RATE);
+    import(&mut project, "до", 5, None, Time::ZERO);
+    let (long, item) = import(&mut project, "служение", 60, None, Time::ZERO);
+    import(&mut project, "после", 5, None, Time::ZERO);
+    let source = project.item(item).unwrap().source;
+    let mut rest = new_track(
+        "Убрано",
+        vec![piece(source, "б", 40.0, 60.0), piece(source, "а", 0.0, 10.0)],
+    );
+    rest.mute = true;
+    let arrange = Action::Arrange {
+        remove: vec![long],
+        tracks: vec![
+            new_track("01 Хор", vec![piece(source, "Песня", 10.0, 25.0)]),
+            new_track(" 02 Слово ", vec![piece(source, "Проповедь", 25.0, 40.0)]),
+            rest,
+        ],
+    };
+    assert_eq!(
+        (arrange.code(), arrange.label()),
+        ("arrange", "Разложить по дорожкам")
+    );
+    let outcome = apply(&mut project, arrange);
+    // номера встали на место длинной записи, соседние дорожки не сдвинулись
+    assert_eq!(names(&project), ["до", "01 Хор", "02 Слово", "Убрано", "после"]);
+    assert_eq!(outcome.tracks.len(), 3);
+    assert_eq!((outcome.items.len(), project.end()), (4, secs(60.0)));
+    assert_eq!(layout(&project, outcome.tracks[1]), [(25.0, 15.0, 25.0)]);
+    assert_eq!(
+        layout(&project, outcome.tracks[2]),
+        [(0.0, 10.0, 0.0), (40.0, 20.0, 40.0)]
+    );
+    let muted: Vec<bool> = project.tracks.iter().map(|track| track.mute).collect();
+    assert_eq!(muted, [false, false, false, true, false]);
+    let song = &project.track(outcome.tracks[0]).unwrap().items[0];
+    assert_eq!(
+        (song.name.as_str(), song.fade_in.len, song.fade_out.len),
+        ("Песня", secs(1.0), secs(2.0))
+    );
+}
+
+#[test]
+fn a_kept_track_changes_its_items_and_keeps_its_sound() {
+    let (mut project, long, item) = one_minute();
+    let source = project.item(item).unwrap().source;
+    let laid = apply(
+        &mut project,
+        Action::Arrange {
+            remove: vec![long],
+            tracks: vec![
+                new_track("01 Хор", vec![piece(source, "а", 0.0, 20.0)]),
+                new_track("02 Хор", vec![piece(source, "б", 20.0, 40.0)]),
+                new_track("03 Слово", vec![piece(source, "в", 40.0, 60.0)]),
+            ],
+        },
+    );
+    let [first, second, third] = laid.tracks[..] else {
+        panic!("дорожек не три: {laid:?}");
+    };
+    apply(
+        &mut project,
+        Action::SetTrackGain {
+            track: first,
+            gain_db: -3.0,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetTrackMute {
+            track: third,
+            mute: true,
+        },
+    );
+    let old = project.track(third).unwrap().items.clone();
+    // первые два номера склеены, у третьего поменялся только порядковый номер
+    let keep = |track, name: &str, items| NewTrack {
+        keep: Some(track),
+        like: None,
+        name: name.into(),
+        mute: false,
+        items,
+    };
+    let outcome = apply(
+        &mut project,
+        Action::Arrange {
+            remove: vec![second],
+            tracks: vec![
+                keep(first, "01 Хор", Some(vec![piece(source, "а", 0.0, 40.0)])),
+                keep(third, "02 Слово", None),
+            ],
+        },
+    );
+    assert_eq!(outcome.tracks, [first, third]);
+    assert_eq!(names(&project), ["01 Хор", "02 Слово"]);
+    assert_eq!(layout(&project, first), [(0.0, 40.0, 0.0)]);
+    assert_eq!(project.track(first).unwrap().gain_db, -3.0);
+    assert!(project.track(third).unwrap().mute, "кнопку M нажал человек");
+    assert_eq!(project.track(third).unwrap().items, old);
+}
+
+#[test]
+fn a_new_track_can_sound_like_the_one_it_replaces() {
+    let (mut project, long, item) = one_minute();
+    let source = project.item(item).unwrap().source;
+    apply(
+        &mut project,
+        Action::SetTrackGain {
+            track: long,
+            gain_db: 4.0,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetTrackSolo {
+            track: long,
+            solo: true,
+        },
+    );
+    apply(
+        &mut project,
+        Action::SetTrackDelay {
+            track: long,
+            delay: Time::from_millis(-30),
+        },
+    );
+    let effect = apply(
+        &mut project,
+        Action::AddEffect {
+            chain: long.into(),
+            effect: EffectType::Equalizer.fresh(),
+            index: None,
+        },
+    );
+    let mut quiet = piece(source, "б", 30.0, 60.0);
+    quiet.mute = true;
+    let like = |name: &str, mute, piece| NewTrack {
+        like: Some(long),
+        mute,
+        ..new_track(name, vec![piece])
+    };
+    let outcome = apply(
+        &mut project,
+        Action::Arrange {
+            remove: vec![long],
+            tracks: vec![
+                like("01 Хор", false, piece(source, "а", 0.0, 30.0)),
+                like("Убрано", true, quiet),
+            ],
+        },
+    );
+    let [song, removed] = outcome.tracks[..]
+        .iter()
+        .map(|id| project.track(*id).unwrap())
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("дорожек не две: {outcome:?}");
+    };
+    assert_eq!((song.gain_db, removed.gain_db), (4.0, 4.0));
+    assert_eq!(
+        (song.delay, removed.delay),
+        (Time::from_millis(-30), Time::from_millis(-30))
+    );
+    assert_eq!(
+        (song.mute, song.solo, removed.mute, removed.solo),
+        (false, false, true, false)
+    );
+    assert_eq!((song.items[0].mute, removed.items[0].mute), (false, true));
+    // эффекты те же, но у каждой дорожки свои
+    let ids: Vec<_> = [song, removed].iter().map(|track| track.fx[0].id).collect();
+    assert!(
+        ids[0] != ids[1] && !ids.contains(&effect.effect.unwrap()),
+        "{ids:?}"
+    );
+    assert_eq!(project.validate(), Ok(()));
+}
+
+#[test]
+fn an_arrangement_that_does_not_fit_changes_nothing() {
+    let (project, track, item) = one_minute();
+    let source = project.item(item).unwrap().source;
+    let arrange = |remove: Vec<TrackId>, tracks| Action::Arrange { remove, tracks };
+    let one = |piece| vec![new_track("01", vec![piece])];
+    let kept = NewTrack {
+        keep: Some(track),
+        ..new_track("01", Vec::new())
+    };
+    for refused in [
+        arrange(vec![track], Vec::new()),
+        arrange(vec![track], one(piece(source, "за концом", 50.0, 61.0))),
+        arrange(vec![track], one(piece(source, "пустой", 5.0, 5.0))),
+        arrange(vec![track], one(piece(source, "до начала", -1.0, 5.0))),
+        arrange(vec![track], vec![kept.clone()]),
+        arrange(Vec::new(), vec![kept.clone(), kept]),
+    ] {
+        let error = project.applied(&refused).unwrap_err();
+        assert!(matches!(error, ActionError::Invalid(_)), "{refused:?}: {error}");
+    }
+    let nowhere = arrange(vec![TrackId(99)], one(piece(source, "а", 0.0, 5.0)));
+    assert_eq!(
+        project.applied(&nowhere).unwrap_err(),
+        ActionError::NoTrack(TrackId(99))
+    );
+    let unknown = arrange(vec![track], one(piece(SourceId(77), "а", 0.0, 5.0)));
+    assert_eq!(
+        project.applied(&unknown).unwrap_err(),
+        ActionError::NoSource(SourceId(77))
+    );
+}
+
+#[test]
+fn an_arrangement_goes_to_the_journal_and_back() {
+    let (project, track, item) = one_minute();
+    let source = project.item(item).unwrap().source;
+    let action = Action::Arrange {
+        remove: vec![track],
+        tracks: vec![new_track("01", vec![piece(source, "а", 0.0, 5.0)])],
+    };
+    let text = serde_json::to_string(&action).unwrap();
+    assert!(text.starts_with(r#"{"do":"arrange""#), "{text}");
+    assert_eq!(serde_json::from_str::<Action>(&text).unwrap(), action);
 }

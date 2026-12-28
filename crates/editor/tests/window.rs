@@ -131,7 +131,7 @@ fn import_asks_for_a_file_and_puts_it_on_the_tape() {
 #[test]
 fn an_empty_project_invites_a_recording() {
     let (mut harness, asked) = window(vec![]);
-    harness.get_by_label("Перетащите сюда запись WAV");
+    harness.get_by_label("Перетащите сюда запись: WAV, MP3, M4A, FLAC…");
     harness.get_by_label("или Файл → Новый проект, когда нужен чистый лист");
     // рамка — на ленте: правее панелей дорожек и ниже линейки
     let ruler = harness.get_by_label("Линейка времени").rect();
@@ -154,7 +154,9 @@ fn an_empty_project_invites_a_recording() {
     assert_eq!(*asked.borrow(), ["import"]);
     assert_eq!(items(&harness), 1);
     settle(&mut harness);
-    assert!(harness.query_by_label("Перетащите сюда запись WAV").is_none());
+    assert!(harness
+        .query_by_label("Перетащите сюда запись: WAV, MP3, M4A, FLAC…")
+        .is_none());
     assert!(harness
         .query_by_role_and_label(Role::Button, "Импорт записи…")
         .is_none());

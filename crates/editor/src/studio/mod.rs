@@ -8,6 +8,7 @@
 //! Без этого слоя редактор запускается по-прежнему: `mixpilot-editor --lesson <папка>` ведёт один
 //! урок по настройкам MixPilot.
 
+mod chat;
 pub mod course;
 mod home;
 pub mod recent;

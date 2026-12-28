@@ -1,7 +1,9 @@
 //! Запись на дорожку в окне: красная кнопка на дорожке, полоса входа под ней и волна, которая
 //! рисуется, пока звук пишется.
 
-use super::{screen_x, truncated, wave_band, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW, TITLE_HEIGHT};
+use super::height::{ItemPlace, Room};
+use super::{panel_fill, pick_track, screen_x, truncated, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW};
+use crate::delay;
 use crate::editor::{Editor, InputChannels, InputChoice, InputState};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::theme;
@@ -16,7 +18,7 @@ use mixpilot_ui::os;
 /// Высота полосы входа под дорожкой, которая готова к записи.
 pub(super) const INPUT_HEIGHT: f32 = 34.0;
 /// Где красная кнопка стоит в панели дорожки: на сколько её середина ниже верха.
-pub(super) const ARM_DOWN: f32 = 44.0;
+pub(super) const ARM_DOWN: f32 = 55.0;
 /// Место, на котором красную кнопку берёт указатель.
 const ARM: egui::Vec2 = vec2(20.0, 22.0);
 /// Выбор канала входа.
@@ -123,6 +125,33 @@ pub(crate) fn input_choices(ui: &mut Ui, editor: &mut Editor) {
     }
     if let Some(choice) = picked {
         editor.choose_input(choice);
+        ui.close();
+    }
+}
+
+/// Строка меню, которая открывает окно «Задержка записи». Когда для этих выхода и входа задержка
+/// применена, строка её называет.
+pub(crate) fn delay_item(ui: &mut Ui, editor: &mut Editor) {
+    let applied = editor.expected_correction();
+    let (text, hint) = match applied {
+        Some(applied) => (
+            format!("{}: {}…", delay::TITLE, delay::ms_text(applied.ms)),
+            format!(
+                "Применена для {} и действует во всех проектах. Измерьте заново, если сменили вход, выход \
+                 или размер буфера карты либо подключили другое аудиоустройство",
+                delay::owner(&applied.route)
+            ),
+        ),
+        None => (
+            format!("{}…", delay::TITLE),
+            "Записанное отстаёт от музыки? Измерьте задержку, и программа будет её учитывать".into(),
+        ),
+    };
+    let item = ui
+        .add_enabled(!editor.recording(), egui::Button::new(text))
+        .on_hover_text(hint);
+    if item.clicked() {
+        editor.open_delay();
         ui.close();
     }
 }
@@ -260,18 +289,14 @@ impl Timeline {
             WidgetInfo::labeled(Role::Group, true, format!("Полоса входа дорожки {}", index + 1))
         });
         if row.clicked() {
-            editor.select_track(track.id);
+            pick_track(ui, editor, track.id);
         }
         let painter = ui.painter_at(rect);
-        let panel = if selected {
-            theme::panel_selected()
-        } else {
-            theme::track_panel()
-        };
-        painter.rect_filled(rect, 0.0, panel);
+        painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         // полоска с номером тянется и вдоль входа: видно, чья это полоса
+        let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
         painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),
+            strip,
             0.0,
             if selected { theme::accent() } else { theme::strip() },
         );
@@ -280,6 +305,11 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::panel_edge()),
         );
+        if Room::of(editor.heights().of(track.id)) < Room::Middle {
+            // в панели низкой дорожки красной кнопке места нет: она стоит здесь
+            let name = format!("Запись на дорожку {}", index + 1);
+            arm_button(ui, editor, track.id, strip.center() - vec2(0.0, 0.5), name);
+        }
 
         let field = |left: f32, right: f32| {
             let center = pos2((left + right) / 2.0, rect.center().y - 0.5);
@@ -385,23 +415,22 @@ impl Timeline {
         if to < seen.min || from > seen.max {
             return;
         }
-        let rect = Rect::from_min_max(
-            pos2(from.max(seen.min), lane.top() + 5.0),
-            pos2(
-                to.min(seen.max).max(from.max(seen.min) + 1.0),
-                lane.bottom() - 6.0,
-            ),
-        );
+        let place = ItemPlace::on(lane.y_range());
+        let left = from.max(seen.min);
+        let rect = Rect::from_x_y_ranges(left..=to.min(seen.max).max(left + 1.0), place.frame);
         painter.rect_filled(rect, 4.0, theme::bad_fill());
-        let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
+        let title = Rect::from_x_y_ranges(rect.x_range(), place.title);
         let corners = CornerRadius {
             nw: 4,
             ne: 4,
             sw: 0,
             se: 0,
         };
-        painter.rect_filled(title, corners, theme::bad_edge());
-        if rect.width() > 20.0 {
+        // на низкой дорожке вся плашка отдана волне: о том, что идёт запись, говорит полоса входа
+        if !place.low {
+            painter.rect_filled(title, corners, theme::bad_edge());
+        }
+        if !place.low && rect.width() > 20.0 {
             painter.with_clip_rect(title.shrink2(vec2(4.0, 0.0))).text(
                 pos2(title.left().max(lane.left()) + 6.0, title.center().y),
                 Align2::LEFT_CENTER,
@@ -411,7 +440,7 @@ impl Timeline {
             );
         }
         if let Some(wave) = take.wave() {
-            let area = Rect::from_x_y_ranges(rect.x_range(), wave_band(lane)).intersect(lane);
+            let area = Rect::from_x_y_ranges(rect.x_range(), place.wave).intersect(lane);
             let step = 1.0 / painter.pixels_per_point();
             let rate = f64::from(take.rate);
             let origin = f64::from(lane.left()) + view.x_of(take.pos);
@@ -454,13 +483,29 @@ impl Timeline {
     }
 }
 
-/// Выбор входа. Он один на всю программу: у каждой готовой дорожки показан один и тот же.
-fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
-    let text = match (editor.input_state(), editor.input_choice()) {
+/// Название входа в поле, где его выбирают.
+fn input_name(editor: &Editor) -> String {
+    match (editor.input_state(), editor.input_choice()) {
         (InputState::Open { name, .. }, _) => name,
         (_, Some(choice)) => choice.name.clone(),
         (_, None) => "Выбранный в системе".into(),
-    };
+    }
+}
+
+/// Поле выбора входа в окне «Задержка записи». `name` — имя для экранного диктора и тестов.
+pub(crate) fn input_field(ui: &mut Ui, editor: &mut Editor, place: Rect, name: String, free: bool) {
+    let hint = "Вход, в который включён микрофон. Он один на всю программу";
+    let list = drop_down(ui, place, free, (name, input_name(editor), hint), |ui| {
+        input_choices(ui, editor)
+    });
+    if list.clicked() {
+        editor.refresh_inputs();
+    }
+}
+
+/// Выбор входа. Он один на всю программу: у каждой готовой дорожки показан один и тот же.
+fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
+    let text = input_name(editor);
     let free = !editor.recording();
     let hint = if free {
         "Вход для записи: микрофон или звуковая карта. Он один на всю программу, а каналы у каждой \
@@ -470,7 +515,9 @@ fn device_choice(ui: &mut Ui, editor: &mut Editor, index: usize, place: Rect) {
     };
     let name = format!("Вход записи дорожки {}", index + 1);
     let list = drop_down(ui, place, free, (name, text, hint), |ui| {
-        input_choices(ui, editor)
+        input_choices(ui, editor);
+        ui.separator();
+        delay_item(ui, editor);
     });
     if list.clicked() {
         // карту могли вставить, когда программа уже работала

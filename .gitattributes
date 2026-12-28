@@ -1,0 +1,6 @@
+# Чужие исходники лежат байт в байт, как в выпуске FFmpeg.
+crates/ffmpeg/vendor/** -text linguist-vendored
+crates/ffmpeg/config/libavcodec/** linguist-generated
+crates/ffmpeg/config/libavformat/** linguist-generated
+crates/ffmpeg/config/libavutil/** linguist-generated
+crates/ffmpeg/config/config_components.h linguist-generated

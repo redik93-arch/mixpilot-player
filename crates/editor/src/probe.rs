@@ -13,6 +13,8 @@ pub const ID: &str = "probe-trim-01";
 /// тогда проверяется и пересчёт частоты при воспроизведении.
 pub const RATE: u32 = 44_100;
 pub const SECONDS: u32 = 4;
+/// Сжатая запись: секунда тона, mp3 с той же частотой, моно.
+pub const PACKED: &[u8] = include_bytes!("../assets/probe.mp3");
 
 const LESSON: &str = r#"version: 2
 kind: editor

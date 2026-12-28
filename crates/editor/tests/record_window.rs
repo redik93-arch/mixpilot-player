@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::field::stretch_tracks;
 use common::mic::{device, Mic};
 use common::window::{add_recording, click, key, window_with_card, Window, CTRL};
 use common::{scratch, secs, Card, RATE};
@@ -351,6 +352,50 @@ fn the_mixer_and_the_menus_get_a_track_ready_too() {
 }
 
 /// Крестик окна во время записи: записанное ложится на дорожку, а окно спрашивает о проекте.
+/// На низкой дорожке красной кнопке нет места: готовят её из меню или микшера, а кнопка стоит в
+/// полосе входа.
+#[test]
+fn a_low_track_has_its_red_button_in_the_input_strip() {
+    let (mut harness, mut card, mic, _) = studio("record-window-low");
+    let track = add_track(&mut harness, "Вокал");
+    add_track(&mut harness, "Гитара");
+    harness.state_mut().editor.select_track(track);
+    stretch_tracks(&mut harness, 30.0);
+    let button = "Запись на дорожку 1";
+    assert!(harness.query_by_label(button).is_none());
+
+    click(&mut harness, "Дорожка");
+    click(&mut harness, "Готова к записи");
+    until(&mut harness, "вход открывается", opened);
+    let strip = harness.get_by_label("Полоса входа дорожки 1").rect();
+    let lane = harness.get_by_label("Лента дорожки 1").rect();
+    assert!(lit(&harness, button));
+    assert!(strip.contains_rect(harness.get_by_label(button).rect().shrink(1.0)));
+    assert!(strip.top() >= lane.bottom() && lane.height() == 30.0);
+
+    // пишут на неё как обычно
+    click(&mut harness, "Запись");
+    until(&mut harness, "запись идёт", |app| {
+        app.editor.recording()
+    });
+    let heard = clock::now() + 40 * MS;
+    let frames = RATE as usize / 2;
+    card.play_heard_at(harness.state().editor.player(), frames, heard);
+    mic.say(&sound(0.3, 500), heard);
+    harness.run_steps(2);
+    click(&mut harness, "Стоп");
+    until(&mut harness, "запись легла", |app| {
+        !app.editor.recording()
+    });
+    let items = &harness.state().editor.project().track(track).unwrap().items;
+    assert_eq!(items.len(), 1);
+
+    // той же кнопкой дорожку убирают из записи, и полоса входа закрывается вместе с ней
+    click(&mut harness, button);
+    assert_eq!(harness.state().editor.armed(track), None);
+    assert!(harness.query_by_label(button).is_none());
+}
+
 #[test]
 fn closing_the_window_keeps_the_recording() {
     let (mut harness, _card, mic, _) = studio("record-window-close");
@@ -385,7 +430,7 @@ fn the_chosen_input_is_remembered_for_the_next_start() {
     };
     harness.state_mut().editor.choose_input(Some(card.clone()));
     harness.run_steps(2);
-    assert_eq!(prefs::load_input(&file), Some(card.clone()));
+    assert_eq!(prefs::load_input(&file).choice, Some(card.clone()));
 
     let (mut again, _card, mic, _) = studio("record-window-prefs-again");
     again.state_mut().remember_input(Some(file.clone()));
@@ -397,7 +442,7 @@ fn the_chosen_input_is_remembered_for_the_next_start() {
     // снова тот, что выбран в системе: это тоже запоминается
     again.state_mut().editor.choose_input(None);
     again.run_steps(2);
-    assert_eq!(prefs::load_input(&file), None);
+    assert_eq!(prefs::load_input(&file).choice, None);
 }
 
 #[test]

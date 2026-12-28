@@ -17,13 +17,18 @@ pub mod anchor;
 pub mod app;
 pub mod ask;
 pub mod autosave;
+pub mod chat;
 pub mod collect;
 pub mod commands;
+pub mod content;
+pub mod delay;
 pub mod dialogs;
 pub mod drag;
 pub mod editor;
 pub mod effects;
+pub mod helper;
 pub mod icon;
+pub mod incoming;
 pub mod lesson;
 pub mod media;
 pub mod meters;
@@ -35,6 +40,8 @@ pub mod probe;
 pub mod smoke;
 pub mod studio;
 pub mod timeline;
+mod track_delay;
+pub mod unpack;
 pub mod view;
 
 // Вид окна, текст урока и значки общие с окном ученика: они живут в `mixpilot-ui`, а здесь

@@ -1,0 +1,23 @@
+[package]
+name = "mixpilot-listen"
+description = "Слух MixPilot Studio: отдельная программа слушает запись и пишет в файл слова со временем, речь это, пение или музыка, громкость и голоса"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mixpilot_listen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mixpilot-listen"
+path = "src/main.rs"
+
+[dependencies]
+mixpilot-assistant = { path = "../assistant" }
+mixpilot-editor-audio = { path = "../editor-audio" }
+serde_json = { workspace = true }
+# Распознавание речи и звуков на процессоре, без интернета (Apache-2.0). Готовые библиотеки для
+# Windows, Mac и Linux сборка скачивает с GitHub той же версии.
+sherpa-onnx = "=2.0.4"

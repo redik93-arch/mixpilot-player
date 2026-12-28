@@ -31,6 +31,11 @@ pub struct Profile {
     pub device_id: Option<String>,
     /// Папка человека в `students`: выбирается при первом входе и больше не меняется.
     pub folder: String,
+    /// Сайт открыл человеку чат с ИИ, который нарезает записи. Помнится, чтобы чат был на месте и без
+    /// интернета.
+    pub chat: bool,
+    /// Сайт разрешил записывать в журнал, что человек пишет в этом чате.
+    pub words: bool,
 }
 
 /// Человек в списке на экране входа.
@@ -183,6 +188,8 @@ fn parse(text: &str) -> Result<Data, String> {
                 .filter(|id| is_account_id(id))
                 .map(String::from),
             folder,
+            chat: item.get("chat") == Some(&Value::Bool(true)),
+            words: item.get("words") == Some(&Value::Bool(true)),
         });
     }
     let active = raw
@@ -237,6 +244,8 @@ impl Store {
                     "lastUsedAt": profile.last_used_at,
                     "deviceId": profile.device_id,
                     "folder": profile.folder,
+                    "chat": profile.chat,
+                    "words": profile.words,
                 })
             })
             .collect();
@@ -354,6 +363,8 @@ impl Store {
         let profile = Profile {
             user_id: user_id.clone(),
             username,
+            chat: old.as_ref().is_some_and(|old| old.chat),
+            words: old.as_ref().is_some_and(|old| old.words),
             linked_at: old
                 .as_ref()
                 .map_or_else(|| now.clone(), |old| old.linked_at.clone()),
@@ -405,6 +416,36 @@ impl Store {
             self.data.fresh = false;
             self.save_quietly();
         }
+    }
+
+    /// Открыт ли выбранному человеку чат с ИИ.
+    pub fn chat(&self) -> bool {
+        self.active().is_some_and(|profile| profile.chat)
+    }
+
+    /// Можно ли записать в журнал, что выбранный человек пишет в этом чате.
+    pub fn words(&self) -> bool {
+        self.active().is_some_and(|profile| profile.words)
+    }
+
+    fn active(&self) -> Option<&Profile> {
+        self.find(self.data.active.as_deref()?)
+    }
+
+    /// Сайт сказал, открыт ли человеку чат с ИИ и можно ли записывать, что он в нём пишет. `true` — это
+    /// новость.
+    pub fn set_chat(&mut self, user_id: &str, open: bool, words: bool) -> bool {
+        let profile = self
+            .data
+            .profiles
+            .iter_mut()
+            .find(|profile| profile.user_id == user_id);
+        let Some(profile) = profile.filter(|profile| (profile.chat, profile.words) != (open, words)) else {
+            return false;
+        };
+        (profile.chat, profile.words) = (open, words);
+        self.save_quietly();
+        true
     }
 
     /// MChat назвал человека по-новому: подписи меняются, папка прежняя.
@@ -587,6 +628,36 @@ mod tests {
             store.link(&json!({ "id": "u-2" }), None, "коротко"),
             Err(LinkError::Unclear)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Чат открыт человеку, а не компьютеру, и помнится до следующего слова сайта.
+    #[test]
+    fn the_chat_belongs_to_a_person() {
+        let dir = files::scratch("account-chat");
+        let mut store = open(&dir);
+        let anna = json!({ "id": "u-1", "displayName": "Анна" });
+        store.link(&anna, None, &token('a')).unwrap();
+        assert!(!store.chat());
+        assert!(store.set_chat("u-1", true, false));
+        assert!(!store.set_chat("u-1", true, false), "не новость");
+        assert!(!store.set_chat("u-9", true, true), "такого человека нет");
+        assert!(store.chat() && !store.words());
+        assert!(store.set_chat("u-1", true, true) && store.words());
+
+        let mut store = open(&dir);
+        store.begin();
+        assert!(store.chat() && store.words(), "новый запуск помнит");
+        store.link(&anna, None, &token('a')).unwrap();
+        assert!(store.chat() && store.words(), "новый вход того же человека тоже");
+        store
+            .link(&json!({ "id": "u-2", "displayName": "Пётр" }), None, &token('b'))
+            .unwrap();
+        assert!(!store.chat() && !store.words(), "у другого человека своё");
+        store.sign_out();
+        assert!(!store.chat() && !store.words());
+        assert!(store.select("u-1") && store.chat());
+        assert!(store.set_chat("u-1", false, false) && !store.chat() && !store.words());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
