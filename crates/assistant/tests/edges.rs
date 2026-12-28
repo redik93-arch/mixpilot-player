@@ -57,6 +57,20 @@ fn a_song_starts_with_its_first_sound_and_ends_when_it_fades() {
 }
 
 #[test]
+fn a_rustle_after_the_song_is_not_its_end() {
+    let song = |after: fn(Service) -> Service| {
+        let song = Service::new().quiet(10.0).singing(40.0, "").quiet(0.6);
+        let map = after(song).quiet(10.0).map();
+        sound(&edges(&map, 11.0, 49.0, "", "")).1
+    };
+    // песня отзвучала, и полторы секунды убирают ноты
+    near(song(|song| song.rustle(1.5)), 50.3, 0.3);
+    // а последний аккорд, даже тихий, — ещё она
+    near(song(|song| song.chord(1.5)), 52.3, 0.3);
+    near(song(|song| song.music(1.5)), 52.4, 0.3);
+}
+
+#[test]
 fn a_choir_starts_with_its_introduction() {
     let map = service().map();
     let (first, last) = sound(&edges(&map, 98.0, 144.0, "", ""));

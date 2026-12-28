@@ -67,6 +67,11 @@ impl Service {
         self.add(seconds, Heard::Quiet, -42.0, "")
     }
 
+    /// Чуть слышно убирают ноты: слух принимает это скорее за речь, но слов в ней нет.
+    pub fn rustle(self, seconds: f64) -> Service {
+        self.add(seconds, Heard::Speech(0), -42.0, "")
+    }
+
     /// Говорит человек с голосом `voice`.
     pub fn speech(self, seconds: f64, voice: usize, text: &str) -> Service {
         self.add(seconds, Heard::Speech(voice), -28.0, text)

@@ -58,6 +58,10 @@ const KNOCK: f64 = 0.4;
 const MUSIC_ENDS_BELOW: f32 = 27.0;
 /// То же у речи, дБ.
 const SPEECH_ENDS_BELOW: f32 = 24.0;
+/// Музыка затихла, когда до порога её конца осталось меньше, дБ…
+const FADED: f32 = 1.0;
+/// …а звук, который после этого громче порога лишь на столько, может быть уже не её: ноты, шаги, дБ.
+const FAINT: Range<f32> = 3.0..8.0;
 /// Самое тихое место перед первым словом ищется не дальше, с.
 const BEFORE_WORD: f64 = 0.6;
 /// Дольше одна буква слова не звучит, с.
@@ -323,6 +327,13 @@ impl Sound<'_> {
                 (most, place) = (sum, n + 1);
             }
         }
+        if let Some(quiet) = faded(&self.levels[start..place], threshold) {
+            let faint = Self::seconds(start + (quiet + place - start) / 2);
+            let (speech, music) = self.map.speech_and_music(faint);
+            if music <= speech {
+                place = start + quiet;
+            }
+        }
         End {
             at: Self::seconds(place),
             spoken: None,
@@ -475,6 +486,25 @@ fn is_chord(levels: &[f32], sounds: &[Range<usize>], body: f32) -> bool {
     let chord = &levels[first.start..last.end];
     let loudest = chord.iter().copied().fold(f32::MIN, f32::max);
     chord.len() as f64 * LEVEL_STEP < CHORD && loudest < body - CHORD_BELOW
+}
+
+/// Где в этом отрезке музыка затихла, если позже снова что-то еле слышно. Последний аккорд громче, а
+/// короткий стук не в счёт.
+fn faded(levels: &[f32], threshold: f32) -> Option<usize> {
+    let least = (NOT_A_KNOCK / LEVEL_STEP).round() as usize;
+    let mut quiet = None;
+    let mut later = f32::MIN;
+    for (n, level) in levels.iter().enumerate().rev() {
+        if later > threshold + FAINT.end {
+            break;
+        }
+        let faint = later > threshold + FAINT.start && levels.len() - n > least;
+        if faint && *level < threshold + FADED {
+            quiet = Some(n);
+        }
+        later = later.max(*level);
+    }
+    quiet
 }
 
 /// Звук короче стольких значений громкости — стук или шорох.
