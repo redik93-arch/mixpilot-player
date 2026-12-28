@@ -58,6 +58,8 @@ impl World for Site {
 
     fn note(&self, code: &str, data: Value) {
         self.cloud.journal().event(code, data);
+        // правку или просьбу человек сразу идёт смотреть в MChat
+        self.cloud.journal_soon();
     }
 
     fn keeps_words(&self) -> bool {

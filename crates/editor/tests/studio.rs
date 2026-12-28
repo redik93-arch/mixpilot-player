@@ -9,7 +9,7 @@ use common::mic::Mic;
 use common::window::{click, key, type_text, CTRL};
 use common::{tone, RATE};
 use egui::accesskit::{Role, Toggled};
-use egui::Key;
+use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use mixpilot_editor::lesson::Stage;
 use mixpilot_editor::probe;
@@ -938,6 +938,32 @@ fn the_journal_is_explained_and_can_be_switched_off() {
             "{chat:?}"
         );
     }
+}
+
+#[test]
+fn what_was_asked_of_the_chat_is_in_mchat_at_once() {
+    let world = World::new("journal-soon");
+    world.tell(|knows| knows.chat = Some((true, true)));
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    click(harness, "Новый проект");
+    wait(harness, "чат", |harness| {
+        shown(harness, "Напишите, что сделать")
+    });
+    harness.get_by_label("Напишите, что сделать").click();
+    harness.run_steps(2);
+    type_text(harness, "Нарежь служение");
+    key(harness, Modifiers::NONE, Key::Enter);
+    // ИИ за этим сайтом нет, просьба кончится неудачей; в журнале она есть всё равно
+    let told = || -> Vec<Value> {
+        let batches = world.site.asked("events").into_iter().map(|asked| asked.json());
+        let events = batches.flat_map(|batch| batch["events"].as_array().cloned().unwrap_or_default());
+        events.filter(|event| event["code"] == "chat.asked").collect()
+    };
+    wait(harness, "просьба дошла до сайта", |_| {
+        !told().is_empty()
+    });
+    assert_eq!(told()[0]["data"]["text"], "Нарежь служение");
 }
 
 #[test]

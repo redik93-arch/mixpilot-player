@@ -411,7 +411,10 @@ fn quick() -> Timing {
         },
         media: media::Timing::default(),
         journal_first: Duration::from_millis(200),
-        journal_every: Duration::from_millis(200),
+        // очередного раза ни один тест не дождётся
+        journal_every: Duration::from_secs(600),
+        journal_soon: quick,
+        journal_rest: quick,
         beat: quick,
         flush: Duration::from_secs(3),
     }

@@ -25,9 +25,10 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::Notify;
 
 /// Каталог не принят — попробовать ещё раз не раньше.
 const CATALOG_HOLD_MS: i64 = 600_000;
@@ -43,6 +44,10 @@ pub struct Timing {
     /// Первая отправка журнала: пусть программа сначала откроется.
     pub journal_first: Duration,
     pub journal_every: Duration,
+    /// Сколько просьба отправить журнал поскорее ждёт соседних событий.
+    pub journal_soon: Duration,
+    /// Сколько самое меньшее проходит между отправками: сайт берёт не больше 60 пачек за 10 минут.
+    pub journal_rest: Duration,
     /// Как часто журнал отмечает, что программа жива.
     pub beat: Duration,
     /// Сколько при выходе ждать, пока уйдёт последнее.
@@ -57,6 +62,8 @@ impl Default for Timing {
             media: media::Timing::default(),
             journal_first: Duration::from_secs(30),
             journal_every: Duration::from_secs(300),
+            journal_soon: Duration::from_secs(3),
+            journal_rest: Duration::from_secs(20),
             beat: Duration::from_secs(60),
             flush: Duration::from_secs(3),
         }
@@ -118,6 +125,8 @@ struct Inner {
     ears: Arc<EarsSync>,
     issues: Issues,
     heard: Mutex<Heard>,
+    /// Журнал просят отправить, не дожидаясь очередного раза.
+    soon: Notify,
     timing: Timing,
     closing: AtomicBool,
     wake: Wake,
@@ -256,6 +265,7 @@ impl Cloud {
             ears,
             issues,
             heard: Mutex::new(Heard::default()),
+            soon: Notify::new(),
             timing: config.timing,
             closing: AtomicBool::new(false),
             wake,
@@ -402,6 +412,12 @@ impl Cloud {
 
     pub fn log(&self) -> Arc<Log> {
         self.inner.log.clone()
+    }
+
+    /// Записано то, что человек сразу пойдёт смотреть в MChat: отправить журнал через несколько
+    /// секунд, а не в очередные пять минут.
+    pub fn journal_soon(&self) {
+        self.inner.soon.notify_one();
     }
 
     pub fn sending(&self) -> Sending {
@@ -818,7 +834,15 @@ impl Inner {
             if !self.outbox.paused() {
                 self.upload.pass().await;
             }
-            tokio::time::sleep(outbox::jitter(self.timing.journal_every)).await;
+            let sent = Instant::now();
+            let every = tokio::time::sleep(outbox::jitter(self.timing.journal_every));
+            tokio::select! {
+                () = every => {}
+                () = self.soon.notified() => {
+                    let rest = self.timing.journal_rest.saturating_sub(sent.elapsed());
+                    tokio::time::sleep(rest.max(self.timing.journal_soon)).await;
+                }
+            }
         }
     }
 
