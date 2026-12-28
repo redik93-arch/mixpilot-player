@@ -19,10 +19,13 @@ const LEAST_FADE: f64 = 0.05;
 const PLAYING: f64 = 1.0;
 /// До чужого слова остаётся столько, с.
 const BEFORE_FOREIGN: f64 = 0.15;
-/// Чужой звук без слов: после тишины рядом с номером он громче неё на столько, дБ, и не короче, с.
-/// Ровный шум зала чужим не считается, стук и кашель тоже.
+/// Чужой звук без слов громче тишины рядом с номером на столько, дБ, и не короче, с. Ровный шум
+/// зала чужим не считается…
 const LOUDER_AGAIN: f32 = 10.0;
 const NOT_A_KNOCK: f64 = 0.5;
+/// …а после номера чужой и короткий стук, если до него была тишина не короче, с: микрофон поставили
+/// на место, кто-то кашлянул.
+const HUSH: f64 = 0.3;
 /// «Аминь», которое сказали не позже этого после номера, с, — его часть.
 const AMEN_WAITS: f64 = 4.0;
 /// По стольким словам узнаётся место, где номер кончается без «аминь».
@@ -54,14 +57,14 @@ const CHORD_BELOW: f32 = 6.0;
 const REST: f64 = 0.5;
 /// Звук короче этого — стук или шорох, с.
 const KNOCK: f64 = 0.4;
-/// Конец музыки — где она стала тише обычной громкости на столько, дБ.
-const MUSIC_ENDS_BELOW: f32 = 27.0;
-/// То же у речи, дБ.
-const SPEECH_ENDS_BELOW: f32 = 24.0;
-/// Музыка затихла, когда до порога её конца осталось меньше, дБ…
-const FADED: f32 = 1.0;
-/// …а звук, который после этого громче порога лишь на столько, может быть уже не её: ноты, шаги, дБ.
-const FAINT: Range<f32> = 3.0..8.0;
+/// Конец номера — где он стал тише обычной громкости на столько, дБ.
+const ENDS_BELOW: f32 = 24.0;
+/// Звук громче порога конца не больше чем на столько, дБ, и короче, с, — отзвук музыки, а не она сама.
+const FAINT: f32 = 8.0;
+const ECHO: f64 = 0.6;
+/// После музыки шуршат нотами, ходят, берут микрофон. Тихий звук — уже не она, когда слух в ней хотя
+/// бы сомневается, а в громком он должен слышать речь увереннее музыки во столько раз.
+const CERTAIN: f32 = 2.0;
 /// Самое тихое место перед первым словом ищется не дальше, с.
 const BEFORE_WORD: f64 = 0.6;
 /// Дольше одна буква слова не звучит, с.
@@ -269,7 +272,7 @@ impl Sound<'_> {
         let before = self.at(from - 2.0)..self.at(near.max(from + 1.0));
         let noise = self.noise(before, 25.0).unwrap_or(-100.0);
         let sure = (body - SURE_BELOW_BODY).min((noise + SURE_ABOVE_NOISE).max(body - MUSIC_BELOW_BODY));
-        let sounds = louder(levels, sure, knock());
+        let sounds = louder(levels, sure, steps(KNOCK));
         let Some(longest) = (0..sounds.len()).max_by_key(|&n| (sounds[n].len(), usize::MAX - n)) else {
             return Start {
                 at: near,
@@ -313,47 +316,70 @@ impl Sound<'_> {
         let from = (near - 12.0).max(sung - 0.3);
         let to = (near + 5.0).min(spoken - BEFORE_FOREIGN);
         let next = self.words.partition_point(|word| word.from < spoken);
-        self.fades(from, to, body - MUSIC_ENDS_BELOW, next)
+        self.fades(body, from, to, next)
     }
 
-    /// Где в отрезке музыка кончилась: до этого места она громче порога, после — тише.
-    fn fades(&self, from: f64, to: f64, threshold: f32, next: usize) -> End {
+    /// Где в отрезке кончилась музыка.
+    fn fades(&self, body: f32, from: f64, to: f64, next: usize) -> End {
         let start = self.at(from);
         let end = self.at(to).max(start + 3).min(self.levels.len());
+        // до этого места её слышно, дальше нет: тихий последний аккорд — ещё она
+        let heard = body - MUSIC_BELOW_BODY;
         let (mut sum, mut most, mut place) = (0.0f32, 0.0f32, start);
         for n in start..end {
-            sum += (self.levels[n] - threshold).clamp(-12.0, 12.0);
+            sum += (self.levels[n] - heard).clamp(-12.0, 12.0);
             if sum > most {
                 (most, place) = (sum, n + 1);
             }
         }
-        if let Some(quiet) = faded(&self.levels[start..place], threshold) {
-            let faint = Self::seconds(start + (quiet + place - start) / 2);
-            let (speech, music) = self.map.speech_and_music(faint);
-            if music <= speech {
-                place = start + quiet;
-            }
+        let mut playing = place == end && end < self.levels.len();
+        // отзвук последней ноты — уже плавный уход, а то, что зашумело после неё, — чужое
+        let ended = body - ENDS_BELOW;
+        let faint = |sound: &Range<usize>| {
+            self.levels[sound.clone()]
+                .iter()
+                .all(|level| *level <= ended + FAINT)
+        };
+        let sounds: Vec<Range<usize>> = louder(&self.levels[start..place], ended, 1)
+            .into_iter()
+            .map(|sound| start + sound.start..start + sound.end)
+            .filter(|sound| sound.len() >= steps(ECHO) || !faint(sound))
+            .collect();
+        let is_music = |sound: &Range<usize>| {
+            let (speech, music) = self.speech_and_music(sound.clone());
+            music * if faint(sound) { 1.0 } else { CERTAIN } > speech
+        };
+        let last = sounds.iter().rposition(is_music);
+        if let Some(last) = last.or(sounds.len().checked_sub(1)) {
+            playing &= last + 1 == sounds.len();
+            place = sounds[last].end;
         }
         End {
             at: Self::seconds(place),
             spoken: None,
             fade: MUSIC_OUT,
-            playing: place == end && end < self.levels.len(),
+            playing,
             next,
         }
+    }
+
+    /// Насколько слух уверен, что в этом отрезке речь и что музыка, в сумме по отрезку.
+    fn speech_and_music(&self, part: Range<usize>) -> (f32, f32) {
+        let heard = part.map(|n| self.map.speech_and_music(Self::seconds(n)));
+        heard.fold((0.0, 0.0), |sum, now| (sum.0 + now.0, sum.1 + now.1))
     }
 
     /// Громкость, тише которой речи рядом с этим местом уже не слышно.
     fn hushed(&self, body: f32, around: Range<usize>) -> f32 {
         let noise = self.noise(around, 50.0).unwrap_or(-100.0);
-        (body - SPEECH_ENDS_BELOW).max((noise + ABOVE_NOISE).min(body - 12.0))
+        (body - ENDS_BELOW).max((noise + ABOVE_NOISE).min(body - 12.0))
     }
 
     /// Где зазвучало слово `n`: сразу после последнего тихого места перед ним.
     fn speech_starts(&self, body: f32, n: usize) -> Start {
         let spoken = self.words[n].from;
         let word = self.at(spoken).min(self.levels.len() - 1);
-        let from = word.saturating_sub((BEFORE_WORD / LEVEL_STEP).round() as usize);
+        let from = word.saturating_sub(steps(BEFORE_WORD));
         let hushed = self.hushed(body, from..word);
         let quiet = (from..=word).rev().find(|n| self.levels[*n] <= hushed);
         let quietest = || (from..=word).min_by(|a, b| self.levels[*a].total_cmp(&self.levels[*b]));
@@ -378,7 +404,7 @@ impl Sound<'_> {
             let to = (word + 8.0).min(next - BEFORE_FOREIGN);
             return End {
                 spoken: Some(word),
-                ..self.fades(word, to, body - MUSIC_ENDS_BELOW, n + 1)
+                ..self.fades(body, word, to, n + 1)
             };
         }
         let from = self.at(word + AFTER_WORD).min(self.levels.len() - 1);
@@ -414,7 +440,7 @@ impl Sound<'_> {
     fn quiet_before(&self, body: f32, start: &Start) -> f64 {
         let part = self.between(start.at - FADE_IN - NOT_A_KNOCK, start.at);
         let near = self.levels[part.clone()].iter().rev().copied();
-        let foreign = louder_again(near, body).map_or(0.0, |quiet| Self::seconds(part.end - quiet));
+        let foreign = louder_again(near, body, false).map_or(0.0, |quiet| Self::seconds(part.end - quiet));
         let from = (start.at - FADE_IN).max(start.foreign).max(foreign);
         from.min(start.at).max(0.0)
     }
@@ -422,9 +448,9 @@ impl Sound<'_> {
     /// Конец номера вместе с тишиной под плавный уход.
     fn quiet_after(&self, body: f32, end: &End) -> f64 {
         let to = end.at + end.fade;
-        let part = self.between(end.at, to + NOT_A_KNOCK);
+        let part = self.between(end.at, to);
         let near = self.levels[part.clone()].iter().copied();
-        let foreign = louder_again(near, body).map_or(to, |quiet| Self::seconds(part.start + quiet));
+        let foreign = louder_again(near, body, true).map_or(to, |quiet| Self::seconds(part.start + quiet));
         let word = self.words.get(end.next);
         let word = word.map_or(to, |word| word.from - BEFORE_FOREIGN);
         to.min(foreign).min(word).min(self.map.seconds()).max(end.at)
@@ -477,7 +503,7 @@ fn said_words(words: &[Word]) -> Vec<&Word> {
 
 /// Последние из этих звуков — аккорд, по которому певцы настраиваются: короткий и тише самой песни.
 fn is_chord(levels: &[f32], sounds: &[Range<usize>], body: f32) -> bool {
-    let rest = (REST / LEVEL_STEP).round() as usize;
+    let rest = steps(REST);
     let apart = |pair: &[Range<usize>]| pair[1].start - pair[0].end >= rest;
     let from = sounds.windows(2).rposition(apart).map_or(0, |n| n + 1);
     let Some((first, last)) = sounds.get(from).zip(sounds.last()) else {
@@ -488,45 +514,26 @@ fn is_chord(levels: &[f32], sounds: &[Range<usize>], body: f32) -> bool {
     chord.len() as f64 * LEVEL_STEP < CHORD && loudest < body - CHORD_BELOW
 }
 
-/// Где в этом отрезке музыка затихла, если позже снова что-то еле слышно. Последний аккорд громче, а
-/// короткий стук не в счёт.
-fn faded(levels: &[f32], threshold: f32) -> Option<usize> {
-    let least = (NOT_A_KNOCK / LEVEL_STEP).round() as usize;
-    let mut quiet = None;
-    let mut later = f32::MIN;
-    for (n, level) in levels.iter().enumerate().rev() {
-        if later > threshold + FAINT.end {
-            break;
-        }
-        let faint = later > threshold + FAINT.start && levels.len() - n > least;
-        if faint && *level < threshold + FADED {
-            quiet = Some(n);
-        }
-        later = later.max(*level);
-    }
-    quiet
+/// Сколько значений громкости в стольких секундах.
+fn steps(seconds: f64) -> usize {
+    (seconds / LEVEL_STEP).round() as usize
 }
 
-/// Звук короче стольких значений громкости — стук или шорох.
-fn knock() -> usize {
-    (KNOCK / LEVEL_STEP).round() as usize
-}
-
-/// Через сколько значений громкости от края номера снова зазвучало что-то другое. `body` — обычная
-/// громкость номера.
-fn louder_again(levels: impl Iterator<Item = f32>, body: f32) -> Option<usize> {
-    let least = (NOT_A_KNOCK / LEVEL_STEP).round() as usize;
+/// Через сколько значений громкости от края номера зазвучало что-то другое: долгий звук, а если
+/// `knocks`, то после тишины и любой короткий. `body` — обычная громкость номера.
+fn louder_again(levels: impl Iterator<Item = f32>, body: f32, knocks: bool) -> Option<usize> {
     let mut quietest = f32::MAX;
-    let mut sounds = 0;
+    let (mut hush, mut sounds) = (0, 0);
     for (n, level) in levels.enumerate() {
-        if level > (quietest + LOUDER_AGAIN).max(body - SURE_BELOW_BODY) {
+        quietest = quietest.min(level);
+        if level > (quietest + LOUDER_AGAIN).max(body - ENDS_BELOW) {
             sounds += 1;
         } else {
+            hush = if sounds > 0 { 1 } else { hush + 1 };
             sounds = 0;
-            quietest = quietest.min(level);
         }
-        if sounds == least {
-            return Some(n + 1 - least);
+        if sounds >= steps(NOT_A_KNOCK) || (knocks && sounds > 0 && hush >= steps(HUSH)) {
+            return Some(n + 1 - sounds);
         }
     }
     None

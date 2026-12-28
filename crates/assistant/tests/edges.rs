@@ -68,6 +68,28 @@ fn a_rustle_after_the_song_is_not_its_end() {
     // а последний аккорд, даже тихий, — ещё она
     near(song(|song| song.chord(1.5)), 52.3, 0.3);
     near(song(|song| song.music(1.5)), 52.4, 0.3);
+    // и короткий, если он громкий
+    near(song(|song| song.music(0.3)), 51.2, 0.3);
+}
+
+#[test]
+fn a_microphone_after_the_song_is_not_its_end() {
+    // песня отзвучала, ведущий прошуршал бумагами, громко взял микрофон и заговорил
+    let map = Service::new()
+        .quiet(10.0)
+        .singing(40.0, "")
+        .quiet(1.8)
+        .rustle(1.0)
+        .quiet(1.0)
+        .speech(1.5, 0, "")
+        .quiet(0.4)
+        .speech(8.0, 0, "Спасибо, друзья, продолжим наше собрание.")
+        .quiet(5.0)
+        .map();
+    let song = edges(&map, 11.0, 50.0, "", "");
+    near(sound(&song).1, 50.3, 0.3);
+    // и плавный уход кончается до шороха
+    near(song.to, 51.8, 0.15);
 }
 
 #[test]
@@ -138,7 +160,29 @@ fn a_foreign_sound_without_words_makes_the_fade_shorter_too() {
 }
 
 #[test]
-fn the_hum_of_the_hall_and_a_cough_are_not_foreign() {
+fn a_knock_after_the_number_is_left_out() {
+    // договорили, а через 0,8 с микрофон поставили на место: номер кончается до стука
+    let found = of_talk(&talk(|talk| talk.quiet(0.8).music(0.1)));
+    near(sound(&found).1, 20.3, 0.15);
+    near(found.to, 20.8, 0.1);
+    // то же после песни
+    let map = Service::new()
+        .quiet(10.0)
+        .singing(40.0, "")
+        .quiet(1.5)
+        .music(0.1)
+        .quiet(10.0)
+        .map();
+    let song = edges(&map, 11.0, 49.0, "", "");
+    near(sound(&song).1, 50.3, 0.3);
+    near(song.to, 51.5, 0.1);
+    // а сразу за словом не стук, а его отзвук: по нему номер не обрывается
+    let found = of_talk(&talk(|talk| talk.quiet(0.4).music(0.1)));
+    near(found.to, sound(&found).1 + SPEECH_OUT, 0.001);
+}
+
+#[test]
+fn the_hum_of_the_hall_and_a_knock_before_the_number_are_not_foreign() {
     let full = |found: Edges| {
         near(found.fade_in, FADE_IN, 0.001);
         near(found.fade_out, SPEECH_OUT, 0.001);
@@ -150,8 +194,15 @@ fn the_hum_of_the_hall_and_a_cough_are_not_foreign() {
         .hum(10.0)
         .map();
     full(of_talk(&map));
-    // через секунду после последнего слова кто-то кашлянул
-    full(of_talk(&talk(|talk| talk.quiet(1.0).music(0.1))));
+    // перед самым номером стукнули: в начале плавного входа этого почти не слышно
+    let map = Service::new()
+        .quiet(9.2)
+        .music(0.1)
+        .quiet(0.7)
+        .speech(10.0, 0, "Сегодня поговорим о доброте, друзья.")
+        .quiet(10.0)
+        .map();
+    full(of_talk(&map));
 }
 
 #[test]
