@@ -7,7 +7,9 @@ use crate::chat::{Act, Chat};
 use crate::commands::Command;
 use crate::delay::DelayWindow;
 use crate::dialogs::{Dialogs, Folders, Waited, PROJECT_EXTENSION};
-use crate::editor::{db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS};
+use crate::editor::{
+    db_text, rate_text, Editor, ExportStage, Exported, NoticeKind, Saved, CROSSFADE_MS, TRACK_HEIGHT,
+};
 use crate::effects::EffectsWindow;
 use crate::icons::{self, Icon};
 use crate::lesson::{LessonRun, Stage, REFERENCE_BUSY};
@@ -162,10 +164,15 @@ pub struct EditorApp {
     /// Где звук встал по кнопке «Пауза». Пока курсор там, кнопка горит, и второе нажатие
     /// продолжает с этого места.
     paused_at: Option<Time>,
-    /// Вид окна, который запомнен: масштаб окна и размер текста урока.
+    /// Вид окна, который запомнен: масштаб окна, размер текста урока и высота дорожек.
     prefs: Prefs,
     /// Куда он записывается. `None` — никуда: так в тестах.
     prefs_file: Option<PathBuf>,
+    /// Высота дорожек, какой она была в последнем кадре, и с какого времени она такая (egui, с).
+    height_since: (f32, f64),
+    /// Высота дорожек, которую человек выбрал до урока. Урок идёт на обычной: в нём показывают на
+    /// кнопки, которых на низкой дорожке нет.
+    height_before_lesson: Option<f32>,
     /// Окно «Задержка записи».
     delay: DelayWindow,
     /// Вход для записи и её задержки, которые запомнены, и куда они записываются.
@@ -242,6 +249,8 @@ impl EditorApp {
             opener: Box::new(open_in_system),
             prefs: Prefs::default(),
             prefs_file: None,
+            height_since: (TRACK_HEIGHT, 0.0),
+            height_before_lesson: None,
             delay: DelayWindow::default(),
             input: InputPrefs::default(),
             input_file: None,
@@ -289,8 +298,7 @@ impl EditorApp {
 
     /// Закрыть проект и урок: в окне снова пустой проект. О несохранённом к этому времени спросили.
     pub fn clear(&mut self) {
-        self.lesson = None;
-        self.pane.reset();
+        self.drop_lesson();
         self.settings = None;
         self.clock = None;
         self.results_open = false;
@@ -352,7 +360,7 @@ impl EditorApp {
     }
 
     /// Помнить вид окна в файле `file`: прочитать его оттуда сейчас и записывать туда, когда
-    /// масштаб окна или размер текста урока поменяют.
+    /// масштаб окна, размер текста урока или высоту дорожек поменяют.
     pub fn remember_view(&mut self, file: Option<PathBuf>, ctx: &egui::Context) {
         if let Some(file) = &file {
             self.prefs = Prefs::load(file);
@@ -361,20 +369,42 @@ impl EditorApp {
         ctx.set_zoom_factor(self.prefs.zoom);
         self.pane.set_text_scale(self.prefs.lesson_text);
         self.chat_open = self.prefs.chat;
+        match &mut self.height_before_lesson {
+            Some(height) => *height = self.prefs.track_height,
+            None => self.editor.heights.set_all(self.prefs.track_height),
+        }
     }
 
-    /// Вид окна сейчас: масштаб и размер текста урока.
+    /// Вид окна сейчас: масштаб, размер текста урока и высота дорожек.
     pub fn view_prefs(&self, ctx: &egui::Context) -> Prefs {
         Prefs {
             zoom: ctx.zoom_factor(),
             lesson_text: self.pane.text_scale(),
             chat: self.chat_open,
+            track_height: self.common_height(),
         }
     }
 
-    /// Масштаб окна или размер текста урока поменяли: запомнить. Файл пишется только при перемене.
+    /// Высота дорожек, которую выбрал человек. Во время урока это та, что была до него.
+    fn common_height(&self) -> f32 {
+        self.height_before_lesson
+            .unwrap_or_else(|| self.editor.heights().all())
+    }
+
+    /// Масштаб окна, размер текста урока или высоту дорожек поменяли: запомнить. Файл пишется
+    /// только при перемене. Высоту меняют плавно, колесом или ползунком, и она записывается, когда
+    /// постояла.
     fn keep_view(&mut self, ctx: &egui::Context) {
-        let now = self.view_prefs(ctx);
+        let mut now = self.view_prefs(ctx);
+        let time = ctx.input(|i| i.time);
+        if now.track_height != self.height_since.0 {
+            self.height_since = (now.track_height, time);
+        }
+        let left = HEIGHT_REST - (time - self.height_since.1);
+        if now.track_height != self.prefs.track_height && left > 0.0 {
+            now.track_height = self.prefs.track_height;
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
+        }
         if now == self.prefs {
             return;
         }
@@ -420,10 +450,23 @@ impl EditorApp {
         }
     }
 
-    /// Провести в этом окне урок: справа появляется его панель.
+    /// Провести в этом окне урок: справа появляется его панель, а дорожки становятся обычной высоты.
     pub fn set_lesson(&mut self, run: LessonRun) {
         self.lesson = Some(run);
         self.pane.reset();
+        if self.height_before_lesson.is_none() {
+            self.height_before_lesson = Some(self.editor.heights().all());
+        }
+        self.editor.heights.set_all(TRACK_HEIGHT);
+    }
+
+    /// Урока в окне больше нет, и дорожки снова такой высоты, какая была до него.
+    fn drop_lesson(&mut self) {
+        self.lesson = None;
+        self.pane.reset();
+        if let Some(height) = self.height_before_lesson.take() {
+            self.editor.heights.set_all(height);
+        }
     }
 
     pub fn lesson(&self) -> Option<&LessonRun> {
@@ -636,7 +679,8 @@ impl EditorApp {
                 self.timeline.show(ui, &mut self.editor, solution);
             });
         if let Some(places) = places {
-            // панель инструментов — в углу над панелями дорожек, масштаб — у полосы прокрутки
+            // панель инструментов — в углу над панелями дорожек, высота дорожек — под ними, масштаб
+            // — у полосы прокрутки
             let mut corner = ui.new_child(
                 UiBuilder::new()
                     .id_salt("toolbar")
@@ -644,6 +688,13 @@ impl EditorApp {
                     .layout(Layout::left_to_right(Align::Min)),
             );
             self.toolbar(&mut corner);
+            let mut heights = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("heights")
+                    .max_rect(places.bar_corner)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.height_tools(&mut heights);
             let mut zoom = ui.new_child(
                 UiBuilder::new()
                     .id_salt("zoom")
@@ -683,7 +734,9 @@ impl EditorApp {
     pub fn enabled(&self, command: Command) -> bool {
         let editor = &self.editor;
         match command {
-            Command::Save => editor.session().is_dirty() || editor.session().file().is_none(),
+            Command::Save => {
+                editor.session().is_dirty() || editor.session().file().is_none() || editor.look_unsaved()
+            }
             Command::Export => !editor.project().end().is_zero() && editor.export_progress().is_none(),
             Command::CollectMedia => {
                 !editor.project().sources.is_empty() && editor.collect_progress().is_none()
@@ -703,6 +756,9 @@ impl EditorApp {
             Command::VolumeEnvelope | Command::Effects => editor.envelope_target().is_some(),
             Command::SelectAll => !editor.project().tracks.is_empty(),
             Command::Split | Command::ZoomFit => editor.project().item_count() > 0,
+            Command::TracksTaller | Command::TracksLower | Command::TracksFit | Command::TracksNormal => {
+                !editor.project().tracks.is_empty()
+            }
             Command::StopReturn => editor.playing(),
             Command::Chat => self.chat.is_some() && self.lesson.is_none(),
             _ => true,
@@ -842,6 +898,10 @@ impl EditorApp {
             Command::ZoomIn => self.editor.zoom(1.5),
             Command::ZoomOut => self.editor.zoom(1.0 / 1.5),
             Command::ZoomFit => self.editor.zoom_fit(),
+            Command::TracksTaller => self.timeline.scale_tracks(&mut self.editor, HEIGHT_STEP),
+            Command::TracksLower => self.timeline.scale_tracks(&mut self.editor, 1.0 / HEIGHT_STEP),
+            Command::TracksFit => self.timeline.fit_tracks(&mut self.editor),
+            Command::TracksNormal => self.timeline.normal_tracks(&mut self.editor),
             Command::Mixer => self.editor.set_mixer_open(!self.editor.mixer_open()),
             Command::Chat => {
                 self.chat_open = !self.chat_open;
@@ -1086,10 +1146,7 @@ impl EditorApp {
             }
             // вокруг редактора есть начальный экран: урок закрывают вместе с его проектом
             PaneAction::Close if self.outer.is_some() => self.leave(Leave::Home, ctx),
-            PaneAction::Close => {
-                self.lesson = None;
-                self.pane.reset();
-            }
+            PaneAction::Close => self.drop_lesson(),
         }
     }
 
@@ -1599,6 +1656,15 @@ impl EditorApp {
             anchor::mark(ui.ctx(), Anchor::MenuEdit, menu.response.rect);
             let menu = ui.menu_button("Вид", |ui| {
                 for command in [Command::ZoomIn, Command::ZoomOut, Command::ZoomFit] {
+                    self.menu_item(ui, command);
+                }
+                ui.separator();
+                for command in [
+                    Command::TracksTaller,
+                    Command::TracksLower,
+                    Command::TracksFit,
+                    Command::TracksNormal,
+                ] {
                     self.menu_item(ui, command);
                 }
                 ui.separator();
@@ -2255,6 +2321,34 @@ impl EditorApp {
         }
     }
 
+    /// Высота дорожек под их панелями: ниже, ползунок, выше и все на экране.
+    fn height_tools(&mut self, ui: &mut Ui) {
+        let area = ui.max_rect().shrink2(vec2(3.0, 0.0));
+        let button = |left: f32| {
+            Rect::from_min_size(pos2(left, area.center().y - ZOOM_BUTTON.y / 2.0), ZOOM_BUTTON).round()
+        };
+        let lower = button(area.left());
+        let fit = button(area.right() - ZOOM_BUTTON.x);
+        let taller = button(fit.left() - 2.0 - ZOOM_BUTTON.x);
+        self.tool(ui, lower, Command::TracksLower, "Дорожки ниже", Icon::TracksLower);
+        let slider = Rect::from_x_y_ranges(lower.right() + 4.0..=taller.left() - 4.0, lower.y_range());
+        self.timeline.height_slider(ui, &mut self.editor, slider);
+        self.tool(
+            ui,
+            taller,
+            Command::TracksTaller,
+            "Дорожки выше",
+            Icon::TracksTaller,
+        );
+        self.tool(
+            ui,
+            fit,
+            Command::TracksFit,
+            "Все дорожки на экране",
+            Icon::TracksFit,
+        );
+    }
+
     /// Кнопки масштаба у правого конца полосы прокрутки: мельче, крупнее, весь проект.
     fn zoom_buttons(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
@@ -2601,6 +2695,10 @@ const GROUP_GAP: f32 = 10.0;
 const ROW_GAP: f32 = 4.0;
 /// Кнопка масштаба у полосы прокрутки.
 const ZOOM_BUTTON: egui::Vec2 = egui::Vec2::new(22.0, 16.0);
+/// Во сколько раз дорожки выше или ниже после одного нажатия клавиши или кнопки.
+const HEIGHT_STEP: f32 = 1.25;
+/// Сколько секунд высота дорожек стоит, прежде чем её запомнят.
+const HEIGHT_REST: f64 = 0.5;
 /// Рамка пустого проекта: высота не больше этой, кнопки в ней такого размера.
 const EMPTY_HEIGHT: f32 = 380.0;
 const EMPTY_BUTTON: egui::Vec2 = egui::Vec2::new(170.0, 40.0);
@@ -2877,6 +2975,16 @@ impl Drop for EditorApp {
         }
         if let Some(lesson) = &mut self.lesson {
             lesson.finish(&mut self.editor, "окно закрыто");
+        }
+        // высоту дорожек поменяли перед самым закрытием, и запомнить её ещё не успели
+        let height = self.common_height();
+        if let Some(file) = self
+            .prefs_file
+            .as_ref()
+            .filter(|_| height != self.prefs.track_height)
+        {
+            self.prefs.track_height = height;
+            let _ = self.prefs.save(file);
         }
         // окно закрыли как обычно: о несохранённом уже спросили, копия больше не нужна
         self.editor.discard_copy();

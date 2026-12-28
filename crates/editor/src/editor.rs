@@ -4,12 +4,14 @@
 //! проверяется тестами без единой нарисованной точки.
 
 mod delay;
+mod height;
 mod import;
 mod record;
 mod ticks;
 
 pub use crate::media::Prepared;
 pub use delay::{Correction, DelayState, DelayTrouble, Reminder, Route, DELAY_RANGE};
+pub use height::{Heights, TRACK_HEIGHT, TRACK_HEIGHT_LEAST, TRACK_HEIGHT_MOST};
 pub use record::{InputChannels, InputChoice, InputState, LiveTake, FOLDER as RECORD_FOLDER};
 
 use crate::autosave::{self, Autosave, Leftover};
@@ -22,6 +24,7 @@ use mixpilot_editor_audio::{
     item_peak, learn_noise, measure_file, render_to_file, Library, Measure, Player, PlayerState,
     RenderReport, RenderSpec, SampleFormat, SourceBank, Unopened, WavFile,
 };
+use mixpilot_editor_core::file::Look;
 use mixpilot_editor_core::{
     file, format_clock, parse_clock, Action, ActionError, ChainOf, EffectId, EffectKind, EffectType, Item,
     ItemGain, ItemId, Marker, MarkerId, Outcome, Project, Session, SourceId, Time, TrackId, GAIN_MAX_DB,
@@ -302,6 +305,10 @@ pub struct Editor {
     pub fit_pending: bool,
     /// Дорожка, до которой лента пролистается на следующем кадре.
     pub(crate) reveal_track: Option<TrackId>,
+    /// Высота дорожек на ленте.
+    pub(crate) heights: Heights,
+    /// Свои высоты дорожек, какими они записаны в файл проекта.
+    look_saved: Look,
     notice: Option<Notice>,
     export: Option<Export>,
     exported: Option<Exported>,
@@ -415,6 +422,8 @@ impl Editor {
             lane_width: 1000.0,
             fit_pending: false,
             reveal_track: None,
+            heights: Heights::default(),
+            look_saved: Look::default(),
             notice: None,
             export: None,
             exported: None,
@@ -761,9 +770,10 @@ impl Editor {
     pub fn autosave_tick(&mut self, now: Instant) {
         let key = (self.epoch, self.session.serial());
         let (project, file) = (self.session.project(), self.session.file());
+        let look = || self.heights.look(project);
         if let Some(why) = self
             .autosave
-            .tick(now, project, file, self.session.is_dirty(), key)
+            .tick(now, project, look, file, self.session.is_dirty(), key)
         {
             self.tell(Happened::AutosaveFailed(why.clone()));
             self.warn(format!(
@@ -798,8 +808,8 @@ impl Editor {
     /// несохранённым. Возвращает `false`, если копия не прочиталась.
     pub fn restore(&mut self, leftover: &Leftover) -> bool {
         let since = Instant::now();
-        let project = match file::load(&leftover.copy) {
-            Ok(project) => project,
+        let (project, look) = match file::load_with(&leftover.copy) {
+            Ok(read) => read,
             Err(e) => {
                 self.tell(Happened::OpenFailed(e.why()));
                 self.error(format!("Автосохранение не открылось. {e}"));
@@ -807,7 +817,7 @@ impl Editor {
             }
         };
         let when = leftover.when();
-        self.replace_session(Session::restored(project, leftover.project.clone()));
+        self.replace_session(Session::restored(project, leftover.project.clone()), look);
         self.autosave.adopt(leftover);
         self.fit_pending = true;
         let done = match &leftover.project {
@@ -962,12 +972,12 @@ impl Editor {
 
     /// Новый пустой проект. Несохранённое в прежнем пропадает: спросить об этом — дело экрана.
     pub fn new_project(&mut self) {
-        self.replace_session(Session::new(Project::new(DEFAULT_RATE)));
+        self.replace_session(Session::new(Project::new(DEFAULT_RATE)), Look::default());
         self.view = TimeView::default();
         self.info("Новый проект");
     }
 
-    fn replace_session(&mut self, session: Session) {
+    fn replace_session(&mut self, session: Session, look: Look) {
         self.forget_recording();
         // прежний проект либо сохранён, либо его правки решили не сохранять: копия не нужна
         self.autosave.discard();
@@ -987,6 +997,8 @@ impl Editor {
         self.selection.clear();
         self.selected_track = None;
         self.ticks.clear();
+        self.heights.take_look(look);
+        self.look_saved = self.heights.look(self.session.project());
         self.show_drawn_envelopes();
         // окно эффектов прежнего проекта закрывается, а шум, который запоминали, забывается
         self.effects_of = None;
@@ -1009,9 +1021,9 @@ impl Editor {
     pub fn open_project(&mut self, path: &Path) -> bool {
         let since = Instant::now();
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        match file::load(&path) {
-            Ok(project) => {
-                self.replace_session(Session::opened(project, path.clone()));
+        match file::load_with(&path) {
+            Ok((project, look)) => {
+                self.replace_session(Session::opened(project, path.clone()), look);
                 self.fit_pending = true;
                 self.report_opened(format!("Открыт проект «{}»", self.project_name()), since);
                 true
@@ -1075,8 +1087,10 @@ impl Editor {
         if path.extension().is_none() {
             path.set_extension(file::EXTENSION);
         }
-        match file::save(&path, self.session.project()) {
+        let look = self.heights.look(self.session.project());
+        match file::save_with(&path, self.session.project(), &look) {
             Ok(()) => {
+                self.look_saved = look;
                 let moved = self.session.file() != Some(path.as_path());
                 self.autosave.saved(&path);
                 self.session.mark_saved(path.clone());

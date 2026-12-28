@@ -1,11 +1,11 @@
-//! Что редактор помнит между запусками: вид окна (масштаб и размер текста урока), вход, с которого
-//! человек пишет звук, и задержки записи.
+//! Что редактор помнит между запусками: вид окна (масштаб, размер текста урока и высота дорожек),
+//! вход, с которого человек пишет звук, и задержки записи.
 //!
 //! Это файлы `view.json` и `input.json` рядом с папкой автосохранений этого пользователя. Нет файла
 //! или он испорчен — всё как в первый раз, а файл перепишется при первой перемене.
 
 use crate::autosave;
-use crate::editor::{Correction, InputChoice, Route};
+use crate::editor::{Correction, InputChoice, Route, TRACK_HEIGHT, TRACK_HEIGHT_LEAST, TRACK_HEIGHT_MOST};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,8 @@ pub struct Prefs {
     pub lesson_text: f32,
     /// Открыт ли чат с ИИ: у кого он есть, тот видит его сразу, пока сам не уберёт.
     pub chat: bool,
+    /// Высота дорожек на ленте, точек экрана: одна на все проекты.
+    pub track_height: f32,
 }
 
 impl Default for Prefs {
@@ -43,6 +45,7 @@ impl Default for Prefs {
             zoom: 1.0,
             lesson_text: LESSON_TEXT_DEFAULT,
             chat: true,
+            track_height: TRACK_HEIGHT,
         }
     }
 }
@@ -194,6 +197,12 @@ impl Prefs {
                 .get("chat")
                 .and_then(Value::as_bool)
                 .unwrap_or(defaults.chat),
+            track_height: number(
+                "trackHeight",
+                TRACK_HEIGHT_LEAST,
+                TRACK_HEIGHT_MOST,
+                defaults.track_height,
+            ),
         }
     }
 
@@ -205,6 +214,7 @@ impl Prefs {
                 "zoom": rounded(self.zoom),
                 "lessonText": rounded(self.lesson_text),
                 "chat": self.chat,
+                "trackHeight": rounded(self.track_height),
             }),
         )
     }
@@ -242,6 +252,7 @@ mod tests {
             zoom: 1.25,
             lesson_text: 1.75,
             chat: false,
+            track_height: 61.5,
         };
         prefs.save(&file).unwrap();
         assert_eq!(Prefs::load(&file), prefs);
@@ -346,6 +357,14 @@ mod tests {
                     ..Prefs::default()
                 },
             ),
+            (
+                r#"{"trackHeight": 5, "chat": "да"}"#,
+                Prefs {
+                    track_height: TRACK_HEIGHT_LEAST,
+                    ..Prefs::default()
+                },
+            ),
+            (r#"{"trackHeight": "высоко"}"#, Prefs::default()),
             (
                 r#"{"zoom": 1.1}"#,
                 Prefs {

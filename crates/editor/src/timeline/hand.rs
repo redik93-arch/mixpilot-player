@@ -23,6 +23,8 @@ pub(super) struct Scrolled {
     pub(super) by: f32,
     /// Дальше этого листать некуда. Ноль — видны все дорожки.
     pub(super) most: f32,
+    /// Высота этого места.
+    pub(super) room: f32,
 }
 
 /// Имя, под которым egui знает, что поле тянут.

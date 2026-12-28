@@ -1,6 +1,6 @@
 //! Файл проекта: что в нём написано, как он сохраняется и что не открывается.
 
-use mixpilot_editor_core::file::{self, FileError};
+use mixpilot_editor_core::file::{self, FileError, Look};
 use mixpilot_editor_core::{Action, Channels, FadeShape, Project, Time};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -147,14 +147,14 @@ fn a_copy_is_written_like_the_project_but_keeps_no_backup() {
     let dir = scratch("copy");
     let path = dir.join("урок.mixproj.autosave");
     let first = sample_project(&dir.join("media").join("проповедь.wav"));
-    file::save_copy(&path, &first).unwrap();
+    file::save_copy(&path, &first, &Look::default()).unwrap();
     let (second, _) = first
         .applied(&Action::AddMarker {
             pos: secs(60.0),
             name: "конец".into(),
         })
         .unwrap();
-    file::save_copy(&path, &second).unwrap();
+    file::save_copy(&path, &second, &Look::default()).unwrap();
     assert_eq!(file::load(&path).unwrap(), second);
     // записи в папке копии записаны от неё, как в проекте
     let text = fs::read_to_string(&path).unwrap();
@@ -239,6 +239,57 @@ fn the_file_is_readable_text_with_a_stable_shape() {
 "#;
     assert_eq!(text, expected);
     assert_eq!(file::from_text(&text, Path::new("/проекты")).unwrap(), project);
+}
+
+#[test]
+fn how_the_project_lies_on_the_screen_is_kept_beside_it() {
+    let dir = scratch("look");
+    let path = dir.join("урок.mixproj");
+    let project = sample_project(&dir.join("проповедь.wav"));
+    let track = project.tracks[0].id;
+    let look = Look {
+        track_heights: [(track, 1.5)].into(),
+    };
+    file::save_with(&path, &project, &look).unwrap();
+    assert_eq!(file::load_with(&path).unwrap(), (project.clone(), look.clone()));
+    assert_eq!(file::load(&path).unwrap(), project, "проекту вид не мешает");
+    // копия на случай сбоя помнит вид тоже
+    file::save_copy(&path, &project, &look).unwrap();
+    assert_eq!(file::load_with(&path).unwrap().1, look);
+
+    // формат файла прежний: Studio, которая о виде не знает, откроет такой проект
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"version\": 1,"), "{text}");
+    let height = format!(
+        "  \"look\": {{\n    \"trackHeights\": {{\n      \"{}\": 1.5\n    }}\n  }}",
+        track.0
+    );
+    assert!(text.contains(&height), "{text}");
+    // рассказать не о чем — в файле о виде ни слова
+    file::save_with(&path, &project, &Look::default()).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), file::to_text(&project, &dir));
+    assert!(!fs::read_to_string(&path).unwrap().contains("look"));
+
+    // непонятный вид — не повод не открыть проект
+    for odd in [
+        "null",
+        "7",
+        "[]",
+        r#"{"trackHeights": 5}"#,
+        r#"{"trackHeights": {"первая": 2}}"#,
+        r#"{"trackHeights": {"2": "высокая"}, "zoom": 3}"#,
+    ] {
+        let place = height.split_once(": ").unwrap().1;
+        fs::write(&path, text.replacen(place, odd, 1)).unwrap();
+        let (read, look) = file::load_with(&path).unwrap_or_else(|why| panic!("{odd}: {why}"));
+        assert_eq!((read, look), (project.clone(), Look::default()), "{odd}");
+    }
+    fs::write(
+        &path,
+        text.replacen("\"trackHeights\"", "\"zoom\": 3, \"trackHeights\"", 1),
+    )
+    .unwrap();
+    assert_eq!(file::load_with(&path).unwrap().1, look, "лишнее пропускается");
 }
 
 #[test]

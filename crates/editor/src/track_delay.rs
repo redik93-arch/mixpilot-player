@@ -4,10 +4,10 @@
 
 use crate::editor::Editor;
 use crate::theme;
-use crate::timeline::parse_db;
+use crate::timeline::{parse_db, Room};
 use egui::{
-    vec2, Align2, Button, DragValue, FontId, Key, Label, Popup, PopupCloseBehavior, Rect, RichText, Role,
-    Sense, SetOpenCommand, Ui, WidgetInfo,
+    vec2, Align2, Button, DragValue, FontId, Id, Key, Label, Popup, PopupCloseBehavior, Rect, Response,
+    RichText, Role, Sense, SetOpenCommand, Ui, WidgetInfo,
 };
 use mixpilot_editor_core::{Action, Project, Time, Track, TrackId, TRACK_DELAY_MAX};
 use mixpilot_ui::icons::{self, Icon};
@@ -156,8 +156,9 @@ impl DelayField {
 
     /// Часы в полоске с номером дорожки `strip`: они горят, когда у дорожки есть задержка, и под
     /// ними стоит её число. Щелчок открывает под панелью дорожки окошко, где её ставят; `asked` —
-    /// его просят открыть из меню. `number` — номер дорожки, а с ним выбрана ли она: её полоска
-    /// цвета выбора. Возвращает, открыто ли окошко.
+    /// его просят открыть из меню. На низкой дорожке часам места нет, и остаётся только меню.
+    /// `number` — номер дорожки, а с ним выбрана ли она: её полоска цвета выбора. Возвращает,
+    /// открыто ли окошко.
     pub(crate) fn clock(
         &mut self,
         ui: &mut Ui,
@@ -168,56 +169,13 @@ impl DelayField {
         asked: bool,
     ) -> bool {
         let ms = track.delay.as_millis_f64();
-        let center = strip.center_top() + vec2(0.0, CLOCK_DOWN);
         let set = !track.delay.is_zero();
-        let response = ui
-            .interact(
-                Rect::from_center_size(center, CLOCK),
-                ui.scope_id().with(("track-delay", track.id.0)),
-                Sense::click(),
-            )
-            .on_hover_text(if set {
-                format!("Задержка дорожки: {}. Щёлкните, чтобы изменить", delay_text(ms))
-            } else {
-                "Задержка дорожки: сдвинуть весь её звук раньше или позже".into()
-            });
-        response.widget_info(|| {
-            let mut info =
-                WidgetInfo::selected(Role::Button, true, set, format!("Задержка дорожки {number}"));
-            info.current_text_value = Some(delay_text(ms));
-            info
-        });
-        let ink = match (response.hovered(), set, selected) {
-            (true, _, false) => theme::text(),
-            (true, _, true) | (_, true, true) => theme::on_accent(),
-            (false, true, false) => theme::accent(),
-            (false, false, false) => theme::text_faint(),
-            (false, false, true) => theme::on_accent().gamma_multiply(0.55),
+        let id = ui.scope_id().with(("track-delay", track.id.0));
+        let response = if Room::of(strip.height()) == Room::Full {
+            clock_face(ui, id, ms, (number, selected), strip)
+        } else {
+            ui.interact(strip, id, Sense::hover())
         };
-        let painter = ui.painter();
-        icons::paint(
-            painter,
-            Rect::from_center_size(center, vec2(16.0, 16.0)),
-            Icon::Delay,
-            ink,
-        );
-        if set {
-            let color = if selected {
-                theme::on_accent()
-            } else {
-                theme::text()
-            };
-            let place = center + vec2(0.0, 15.0);
-            let text = short_text(ms);
-            let size = if text.chars().count() > 3 { 9.0 } else { 10.0 };
-            painter.text(
-                place,
-                Align2::CENTER_CENTER,
-                text,
-                FontId::proportional(size),
-                color,
-            );
-        }
         let command = match asked {
             true => Some(SetOpenCommand::Bool(true)),
             false => response.clicked().then_some(SetOpenCommand::Toggle),
@@ -255,6 +213,55 @@ impl DelayField {
             })
             .is_some()
     }
+}
+
+/// Сами часы и число под ними.
+fn clock_face(ui: &Ui, id: Id, ms: f64, (number, selected): (usize, bool), strip: Rect) -> Response {
+    let set = ms != 0.0;
+    let center = strip.center_top() + vec2(0.0, CLOCK_DOWN);
+    let response = ui
+        .interact(Rect::from_center_size(center, CLOCK), id, Sense::click())
+        .on_hover_text(if set {
+            format!("Задержка дорожки: {}. Щёлкните, чтобы изменить", delay_text(ms))
+        } else {
+            "Задержка дорожки: сдвинуть весь её звук раньше или позже".into()
+        });
+    response.widget_info(|| {
+        let mut info = WidgetInfo::selected(Role::Button, true, set, format!("Задержка дорожки {number}"));
+        info.current_text_value = Some(delay_text(ms));
+        info
+    });
+    let ink = match (response.hovered(), set, selected) {
+        (true, _, false) => theme::text(),
+        (true, _, true) | (_, true, true) => theme::on_accent(),
+        (false, true, false) => theme::accent(),
+        (false, false, false) => theme::text_faint(),
+        (false, false, true) => theme::on_accent().gamma_multiply(0.55),
+    };
+    let painter = ui.painter();
+    icons::paint(
+        painter,
+        Rect::from_center_size(center, vec2(16.0, 16.0)),
+        Icon::Delay,
+        ink,
+    );
+    if set {
+        let color = if selected {
+            theme::on_accent()
+        } else {
+            theme::text()
+        };
+        let text = short_text(ms);
+        let size = if text.chars().count() > 3 { 9.0 } else { 10.0 };
+        painter.text(
+            center + vec2(0.0, 15.0),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::proportional(size),
+            color,
+        );
+    }
+    response
 }
 
 #[cfg(test)]

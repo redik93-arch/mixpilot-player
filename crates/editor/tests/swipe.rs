@@ -7,7 +7,7 @@ mod common;
 
 use common::field::{assert_near, lane, live_tall_window, rect, under, untouched, view};
 use common::window::{move_to, right_click, send, Window};
-use egui::{vec2, Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, Role, TouchPhase, Vec2};
+use egui::{pos2, vec2, Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, Role, TouchPhase, Vec2};
 use egui_kittest::kittest::Queryable;
 
 const PLAIN: Modifiers = Modifiers::NONE;
@@ -262,6 +262,94 @@ fn the_field_stands_while_the_fingers_turn_the_gain() {
     swipe(&mut harness, at, &[vec2(0.0, -20.0); 2]);
     assert_eq!(lane(&harness, 5).top(), row - 40.0);
     assert_eq!(gain(&harness), turned_to);
+}
+
+/// С ⌘ пальцы меняют высоту дорожек: то, что под указателем, стоит, а время не едет, как бы криво их ни
+/// вели. Разгон после них ничего не двигает.
+#[test]
+fn the_fingers_with_the_key_stretch_the_tracks() {
+    let mut harness = live_tall_window("swipe-heights");
+    let (shown, before) = (view(&harness), untouched(&harness));
+    let height = |harness: &Window| harness.state().editor.heights().all();
+    let was = height(&harness);
+    let stretch = |phase, by| touch(MouseWheelSource::Trackpad, phase, by, Modifiers::COMMAND);
+    for place in ["Лента дорожки 3", "Панель дорожки 3"] {
+        let from = height(&harness);
+        let at = lane(&harness, 3).center();
+        let at = pos2(rect(&harness, place).center().x, at.y);
+        send(&mut harness, Event::PointerMoved(at));
+        send(&mut harness, Event::ModifiersChanged(Modifiers::COMMAND));
+        harness.run_steps(6);
+        send(&mut harness, stretch(TouchPhase::Start, Vec2::ZERO));
+        for _ in 0..8 {
+            send(&mut harness, stretch(TouchPhase::Move, vec2(0.0, 5.0)));
+        }
+        harness.run_steps(20);
+        let grown = height(&harness);
+        assert!(
+            (grown / from - 0.2_f32.exp()).abs() < 0.001,
+            "{place}: {from} → {grown}"
+        );
+        let middle = lane(&harness, 3).center().y;
+        // высота дорожек — целое число точек, и место под указателем сходится с точностью до точки
+        assert!((middle - at.y).abs() < 1.5, "{place}: {middle} вместо {}", at.y);
+        lift(&mut harness);
+        send(&mut harness, Event::ModifiersChanged(PLAIN));
+        run(&mut harness, &[vec2(-3.0, 20.0); 12]);
+        harness.run_steps(30);
+        assert_eq!(height(&harness), grown);
+        assert_eq!(lane(&harness, 3).center().y, middle);
+    }
+    assert!(height(&harness) > was * 1.4);
+
+    // ⌘ нажали, когда пальцы уже ведут поле: оно встаёт, и дальше растут дорожки
+    let from = height(&harness);
+    let at = lane(&harness, 3).center();
+    down(&mut harness, at);
+    go(&mut harness, vec2(0.0, -10.0));
+    go(&mut harness, vec2(0.0, 10.0));
+    send(&mut harness, Event::ModifiersChanged(Modifiers::COMMAND));
+    for _ in 0..8 {
+        send(&mut harness, stretch(TouchPhase::Move, vec2(0.0, 5.0)));
+    }
+    harness.run_steps(20);
+    let grown = height(&harness);
+    assert!(
+        (grown / from - 0.2_f32.exp()).abs() < 0.001,
+        "на ходу: {from} → {grown}"
+    );
+    assert_eq!(view(&harness), shown);
+    assert!(untouched(&harness) == before);
+}
+
+/// Дорожки ещё едут с разгона, а человек уже нажал ⌘Z: высота от этого не меняется.
+#[test]
+fn the_run_does_not_stretch_the_tracks_when_the_key_comes_late() {
+    let mut harness = live_tall_window("swipe-late-key");
+    let height = harness.state().editor.heights().all();
+    let row = lane(&harness, 5).top();
+    let at = lane(&harness, 3).center();
+    swipe(&mut harness, at, &[vec2(0.0, -20.0); 3]);
+    let momentum = |phase, modifiers| touch(MouseWheelSource::Momentum, phase, vec2(0.0, -15.0), modifiers);
+    send(&mut harness, momentum(TouchPhase::Start, PLAIN));
+    send(&mut harness, momentum(TouchPhase::Move, PLAIN));
+    // список показывает сдвиг кадром позже
+    harness.run_steps(1);
+    assert_eq!(lane(&harness, 5).top(), row - 75.0);
+    send(&mut harness, Event::ModifiersChanged(Modifiers::COMMAND));
+    harness.run_steps(6);
+    for _ in 0..10 {
+        send(&mut harness, momentum(TouchPhase::Move, Modifiers::COMMAND));
+    }
+    harness.run_steps(20);
+    assert_eq!(harness.state().editor.heights().all(), height);
+    // новое движение с той же клавишей высоту меняет
+    let fingers = |phase, by| touch(MouseWheelSource::Trackpad, phase, by, Modifiers::COMMAND);
+    send(&mut harness, momentum(TouchPhase::End, Modifiers::COMMAND));
+    send(&mut harness, fingers(TouchPhase::Start, Vec2::ZERO));
+    send(&mut harness, fingers(TouchPhase::Move, vec2(0.0, -20.0)));
+    harness.run_steps(20);
+    assert!(harness.state().editor.heights().all() < height);
 }
 
 /// Мышь — и в Windows, и на Mac — работает, как раньше: над лентой колесо меняет масштаб, над

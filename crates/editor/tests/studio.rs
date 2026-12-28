@@ -11,6 +11,7 @@ use common::{tone, RATE};
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
+use mixpilot_editor::editor::TRACK_HEIGHT;
 use mixpilot_editor::lesson::Stage;
 use mixpilot_editor::probe;
 use mixpilot_editor::studio::shell::Screen;
@@ -348,6 +349,38 @@ fn leaving_a_running_lesson_asks_first() {
     click(harness, "Начать урок");
     settle(harness);
     assert_eq!(harness.state().app.lesson().unwrap().regime().name(), "learn");
+}
+
+/// Урок показывает на кнопки панели дорожки, а на низкой дорожке их нет: в уроке дорожки обычной
+/// высоты, а после него снова такие, какие были.
+#[test]
+fn a_lesson_runs_on_tracks_of_the_normal_height() {
+    let world = World::new("heights");
+    let mut window = world.home(ANNA);
+    let harness = &mut window.harness;
+    let height = |harness: &Studio| harness.state().app.editor.heights().all();
+    click(harness, "Новый проект");
+    harness.state_mut().app.editor.add_track(true);
+    harness.run_steps(2);
+    for _ in 0..3 {
+        key(harness, CTRL, Key::ArrowDown);
+    }
+    let low = height(harness);
+    assert!(low < 60.0, "{low}");
+    click(harness, "На начальный экран");
+    click(harness, "Не сохранять");
+    assert_eq!(harness.state().screen(), Screen::Home);
+
+    unfold(harness, TOUR);
+    click(harness, "Начать урок");
+    settle(harness);
+    assert_eq!(height(harness), TRACK_HEIGHT);
+    // поменять её можно и в уроке, но только до его конца
+    key(harness, CTRL, Key::ArrowUp);
+    assert_eq!(height(harness), TRACK_HEIGHT * 1.25);
+    finish(harness);
+    click(harness, "Новый проект");
+    assert_eq!(height(harness), low);
 }
 
 #[test]

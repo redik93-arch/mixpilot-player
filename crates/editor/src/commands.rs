@@ -64,6 +64,14 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     ZoomFit,
+    /// Сделать все дорожки выше.
+    TracksTaller,
+    /// Сделать все дорожки ниже.
+    TracksLower,
+    /// Подобрать высоту, с которой на экране все дорожки сразу.
+    TracksFit,
+    /// Вернуть дорожкам обычную высоту.
+    TracksNormal,
     /// Показать или убрать микшер: полосу внизу окна с фейдерами и индикаторами дорожек.
     Mixer,
     /// Показать или убрать чат с ИИ справа от ленты.
@@ -101,7 +109,7 @@ const fn key(modifiers: Modifiers, logical_key: Key) -> KeyboardShortcut {
 impl Command {
     /// Все команды в том порядке, в каком проверяются клавиши: сочетание с Shift или Alt раньше
     /// того же сочетания без них, иначе «Ctrl+Shift+Z» сработало бы как «Ctrl+Z».
-    pub const ALL: [Command; 43] = [
+    pub const ALL: [Command; 47] = [
         Command::SaveAs,
         Command::Save,
         Command::New,
@@ -142,6 +150,10 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomFit,
+        Command::TracksTaller,
+        Command::TracksLower,
+        Command::TracksFit,
+        Command::TracksNormal,
         Command::Mixer,
         Command::Chat,
         Command::Results,
@@ -190,6 +202,10 @@ impl Command {
             Command::ZoomIn => "Крупнее",
             Command::ZoomOut => "Мельче",
             Command::ZoomFit => "Весь проект",
+            Command::TracksTaller => "Дорожки выше",
+            Command::TracksLower => "Дорожки ниже",
+            Command::TracksFit => "Все дорожки на экране",
+            Command::TracksNormal => "Обычная высота дорожек",
             Command::Mixer => "Микшер",
             Command::Chat => "Чат с ИИ",
             Command::Results => "Измерения готового файла",
@@ -233,6 +249,8 @@ impl Command {
         const ZOOM_OUT: [KeyboardShortcut; 1] = [key(NONE, Key::Minus)];
         // Ctrl+PgDn — этой клавише учат уроки курса
         const ZOOM_FIT: [KeyboardShortcut; 2] = [key(CTRL, Key::Num0), key(CTRL, Key::PageDown)];
+        const TRACKS_TALLER: [KeyboardShortcut; 1] = [key(CTRL, Key::ArrowUp)];
+        const TRACKS_LOWER: [KeyboardShortcut; 1] = [key(CTRL, Key::ArrowDown)];
         const MIXER: [KeyboardShortcut; 1] = [key(CTRL, Key::M)];
         const CHAT: [KeyboardShortcut; 1] = [key(CTRL, Key::L)];
         match self {
@@ -275,6 +293,9 @@ impl Command {
             Command::ZoomIn => &ZOOM_IN,
             Command::ZoomOut => &ZOOM_OUT,
             Command::ZoomFit => &ZOOM_FIT,
+            Command::TracksTaller => &TRACKS_TALLER,
+            Command::TracksLower => &TRACKS_LOWER,
+            Command::TracksFit | Command::TracksNormal => &[],
             Command::Mixer => &MIXER,
             Command::Chat => &CHAT,
             Command::Results => &[],
@@ -299,17 +320,25 @@ impl Command {
             Key::Plus => "+",
             Key::Minus => "−",
             Key::Num0 => "0",
+            Key::ArrowUp => "↑",
+            Key::ArrowDown => "↓",
             other => other.name(),
         });
         Some(os::keys(&text).into_owned())
     }
 
-    /// Команда повторяется, пока её клавишу держат: так листают масштаб и отмену. Остальные
-    /// срабатывают один раз на нажатие, иначе зажатый пробел то пускал бы звук, то останавливал.
+    /// Команда повторяется, пока её клавишу держат: так листают масштаб, высоту дорожек и отмену.
+    /// Остальные срабатывают один раз на нажатие, иначе зажатый пробел то пускал бы звук, то
+    /// останавливал.
     pub fn repeats(self) -> bool {
         matches!(
             self,
-            Command::ZoomIn | Command::ZoomOut | Command::Undo | Command::Redo
+            Command::ZoomIn
+                | Command::ZoomOut
+                | Command::TracksTaller
+                | Command::TracksLower
+                | Command::Undo
+                | Command::Redo
         )
     }
 
@@ -407,6 +436,8 @@ mod tests {
         assert_eq!(Command::Region.shortcut_text().as_deref(), Some("Shift+R"));
         assert_eq!(Command::RenameItem.shortcut_text().as_deref(), Some("F2"));
         assert_eq!(Command::ZoomFit.shortcut_text().as_deref(), Some("Ctrl+0"));
+        assert_eq!(Command::TracksTaller.shortcut_text().as_deref(), Some("Ctrl+↑"));
+        assert_eq!(Command::TracksLower.shortcut_text().as_deref(), Some("Ctrl+↓"));
         assert_eq!(Command::Repeat.shortcut_text().as_deref(), Some("R"));
         assert_eq!(Command::Record.shortcut_text().as_deref(), Some("Ctrl+R"));
         assert_eq!(Command::GoToTime.shortcut_text().as_deref(), Some("Ctrl+J"));

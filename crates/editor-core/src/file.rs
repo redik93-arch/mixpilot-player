@@ -8,9 +8,10 @@
 //! перенести на другой диск или другой компьютер, и проект откроется.
 
 use crate::effect::EffectKind;
-use crate::model::Project;
+use crate::model::{Project, TrackId};
 use crate::time::TICKS_PER_SECOND;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -58,6 +59,30 @@ struct ProjectFile {
     version: u32,
     ticks_per_second: i64,
     project: Project,
+    #[serde(default, skip_serializing_if = "Look::is_plain", deserialize_with = "look")]
+    look: Look,
+}
+
+/// Как человек разложил проект на экране. Звука это не меняет, поэтому лежит в файле рядом с
+/// проектом, а не в нём самом: отмена этого не трогает, и формат от этого не новее.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Look {
+    /// Дорожки, у которых своя высота: во сколько раз они выше остальных.
+    pub track_heights: BTreeMap<TrackId, f32>,
+}
+
+impl Look {
+    /// Рассказать не о чем: всё как у нового проекта.
+    pub fn is_plain(&self) -> bool {
+        *self == Look::default()
+    }
+}
+
+/// Непонятный вид — не повод не открыть проект: тогда всё на экране как у нового.
+fn look<'de, D: Deserializer<'de>>(from: D) -> Result<Look, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 #[derive(Debug)]
@@ -120,6 +145,10 @@ fn full_path(dir: &Path, stored: &str) -> String {
 
 /// Текст файла проекта. `dir` — папка, где файл будет лежать.
 pub fn to_text(project: &Project, dir: &Path) -> String {
+    to_text_with(project, &Look::default(), dir)
+}
+
+fn to_text_with(project: &Project, look: &Look, dir: &Path) -> String {
     let mut project = project.clone();
     for source in &mut project.sources {
         source.path = stored_path(dir, &source.path);
@@ -129,6 +158,7 @@ pub fn to_text(project: &Project, dir: &Path) -> String {
         version: version_of(&project),
         ticks_per_second: TICKS_PER_SECOND,
         project,
+        look: look.clone(),
     };
     let mut text = serde_json::to_string_pretty(&file).expect("проект всегда записывается в JSON");
     text.push('\n');
@@ -137,6 +167,10 @@ pub fn to_text(project: &Project, dir: &Path) -> String {
 
 /// Разобрать текст файла проекта. `dir` — папка, где файл лежит.
 pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
+    from_text_with(text, dir).map(|(project, _)| project)
+}
+
+fn from_text_with(text: &str, dir: &Path) -> Result<(Project, Look), FileError> {
     // сначала только шапка: по ней понятно, что это за файл, даже если остальное устроено иначе
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -171,7 +205,7 @@ pub fn from_text(text: &str, dir: &Path) -> Result<Project, FileError> {
     project
         .validate()
         .map_err(|why| FileError::Format(format!("проект повреждён: {why}")))?;
-    Ok(project)
+    Ok((project, file.look))
 }
 
 fn parent_of(path: &Path) -> &Path {
@@ -189,19 +223,24 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// Сохранить проект. Прежний файл остаётся рядом с окончанием `.bak`.
 pub fn save(path: &Path, project: &Project) -> Result<(), FileError> {
-    write(path, project, true)
+    save_with(path, project, &Look::default())
+}
+
+/// Сохранить проект и то, как он разложен на экране.
+pub fn save_with(path: &Path, project: &Project, look: &Look) -> Result<(), FileError> {
+    write(path, project, look, true)
 }
 
 /// Записать копию проекта на случай сбоя (автосохранение). Пишется так же надёжно, как сам
 /// проект, только прежняя копия в `.bak` не остаётся: нужна одна последняя. Пути записей в копии
 /// считаются от её папки, как в проекте, поэтому копия, которая лежит рядом с проектом, читается
 /// так же, как он.
-pub fn save_copy(path: &Path, project: &Project) -> Result<(), FileError> {
-    write(path, project, false)
+pub fn save_copy(path: &Path, project: &Project, look: &Look) -> Result<(), FileError> {
+    write(path, project, look, false)
 }
 
-fn write(path: &Path, project: &Project, keep_old: bool) -> Result<(), FileError> {
-    let text = to_text(project, parent_of(path));
+fn write(path: &Path, project: &Project, look: &Look, keep_old: bool) -> Result<(), FileError> {
+    let text = to_text_with(project, look, parent_of(path));
     let tmp = with_suffix(path, ".tmp");
     let io_err = |p: &Path| {
         let p = p.to_path_buf();
@@ -222,6 +261,11 @@ fn write(path: &Path, project: &Project, keep_old: bool) -> Result<(), FileError
 }
 
 pub fn load(path: &Path) -> Result<Project, FileError> {
+    load_with(path).map(|(project, _)| project)
+}
+
+/// Прочитать проект и то, как он был разложен на экране.
+pub fn load_with(path: &Path) -> Result<(Project, Look), FileError> {
     let text = fs::read_to_string(path).map_err(|e| FileError::Io(path.to_path_buf(), e))?;
-    from_text(&text, parent_of(path))
+    from_text_with(&text, parent_of(path))
 }

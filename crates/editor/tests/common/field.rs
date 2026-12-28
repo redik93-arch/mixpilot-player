@@ -30,22 +30,52 @@ pub fn assert_near(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-6, "{actual} вместо {expected}");
 }
 
+/// Нажать клавишу, с которой сейчас покрутят колесо. Человек делает это чуть раньше, чем крутит, а Ctrl,
+/// который пришёл вместе с колесом, считается щипком на сенсорной панели.
+fn hold_first(harness: &mut Window, modifiers: Modifiers) {
+    send(harness, Event::ModifiersChanged(modifiers));
+    harness.run_steps(3);
+}
+
 /// Повернуть колесо над точкой `at`: `notches` щелчков от себя (или на себя, если меньше нуля).
 pub fn turn(harness: &mut Window, at: Pos2, notches: f32, modifiers: Modifiers) {
     send(harness, Event::PointerMoved(at));
-    send(harness, Event::ModifiersChanged(modifiers));
+    hold_first(harness, modifiers);
     send(
         harness,
         Event::MouseWheel {
             unit: MouseWheelUnit::Line,
             delta: vec2(0.0, notches),
             phase: TouchPhase::Move,
-            source: MouseWheelSource::Wheel,
+            source: MouseWheelSource::Unknown,
             modifiers,
         },
     );
     harness.run_steps(12);
     send(harness, Event::ModifiersChanged(Modifiers::NONE));
+}
+
+/// Сделать все дорожки высотой `height` точек: колесом с Ctrl над линейкой. Мелкие шаги колеса, как у
+/// мыши с плавной прокруткой, складываются точно.
+pub fn stretch_tracks(harness: &mut Window, height: f32) {
+    let at = rect(harness, "Линейка времени").center();
+    let now = harness.state().editor.heights().all();
+    send(harness, Event::PointerMoved(at));
+    hold_first(harness, Modifiers::COMMAND);
+    send(
+        harness,
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, 200.0 * (height / now).ln()),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::COMMAND,
+        },
+    );
+    harness.run_steps(24);
+    send(harness, Event::ModifiersChanged(Modifiers::NONE));
+    let now = harness.state().editor.heights().all();
+    assert!((now - height).abs() < 0.1, "дорожки высотой {now}, а не {height}");
 }
 
 /// Окно с десятью дорожками, все сразу в него не помещаются. На первой лежит минута записи, лента

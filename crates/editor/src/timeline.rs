@@ -1,20 +1,24 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
-//! в `record`, галочки дорожек — в `ticks`, поле, которое двигают зажатым колёсиком, — в `hand`, а
-//! двумя пальцами на трекпаде — в `swipe`, участок, который слушают из чата, — в `listened`.
+//! в `record`, галочки дорожек — в `ticks`, высота дорожек — в `height`, поле, которое двигают
+//! зажатым колёсиком, — в `hand`, а двумя пальцами на трекпаде — в `swipe`, участок, который слушают
+//! из чата, — в `listened`.
 
 mod hand;
+mod height;
 mod listened;
 mod record;
 mod swipe;
 mod ticks;
 
+pub(crate) use height::Room;
+pub use height::ENVELOPE_HEIGHT;
 pub use listened::Listened;
 pub(crate) use record::{arm_button, delay_item, input_choices, input_field};
 pub(crate) use ticks::{panel_fill, pick_track};
 
 use crate::anchor;
 use crate::drag::{length_text, Grip, Held};
-use crate::editor::{db_text, Editor};
+use crate::editor::{db_text, Editor, Heights};
 use crate::media::{Spectrum, Wave};
 use crate::meters::{self, peak_number, PeakOf};
 use crate::mixer;
@@ -25,12 +29,13 @@ use egui::containers::menu::SubMenuButton;
 use egui::scroll_area::ScrollSource;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, Event, FontId, Key,
-    LayerId, Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef,
-    Rect, Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, LayerId,
+    Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
+    Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
+    Vec2, WidgetInfo,
 };
 use egui::{ColorImage, Galley, TextureHandle, TextureId, TextureOptions};
+use height::{ItemPlace, Strips};
 use mixpilot_editor_audio::peaks::BASE;
 use mixpilot_editor_audio::spectrogram::{byte_db, ROWS};
 use mixpilot_editor_audio::{db_to_gain, MinMax, Peaks, Spectrogram, WavFile};
@@ -71,9 +76,6 @@ pub const RULER_HEIGHT: f32 = 62.0;
 /// Высота полосы маркеров в линейке. У маркеров своя полоса, чтобы их флажки не закрывали
 /// подписи времени.
 const MARKER_BAND: f32 = 20.0;
-pub const LANE_HEIGHT: f32 = 104.0;
-/// Высота полосы огибающей громкости под дорожкой.
-pub const ENVELOPE_HEIGHT: f32 = 84.0;
 /// Отступ шкалы огибающей от краёв её полосы: крайние точки видны целиком.
 const ENVELOPE_PAD: f32 = 8.0;
 /// Точку огибающей берёт указатель, который ближе стольких точек экрана; так же близко к линии
@@ -89,7 +91,10 @@ pub const MASTER_HEIGHT: f32 = 46.0;
 const GAIN_FIELD: f32 = 62.0;
 /// Ручка панорамы.
 const KNOB: f32 = 22.0;
+/// Полоса имени вдоль верхнего края элемента.
 const TITLE_HEIGHT: f32 = 17.0;
+/// Уже этого элемент на низкой дорожке своего имени не показывает: плашка закрыла бы волну.
+const LOW_TITLE_FROM: f32 = 48.0;
 /// Мельче этого числа кадров на столбец экрана волна рисуется по самим сэмплам записи, а не
 /// по заранее посчитанным ячейкам: иначе были бы видны ступеньки.
 const SAMPLES_BELOW: f64 = 64.0;
@@ -166,6 +171,17 @@ pub struct Timeline {
     leafing: bool,
     /// Как пролистаны дорожки.
     scrolled: hand::Scrolled,
+    /// Чей Ctrl под колесом: человека или драйвера сенсорной панели.
+    ctrl_wheel: height::CtrlWheel,
+    /// Тянут нижний край панели дорожки: у неё меняется высота.
+    edge: Option<height::EdgeDrag>,
+    /// Тянут ползунок высоты дорожек: на каком расстоянии от середины его ручки её взяли.
+    height_grab: Option<f32>,
+    /// Высоты дорожек на прошлом кадре и когда они менялись в последний раз, секунды часов окна.
+    heights_seen: Option<(Heights, f64)>,
+    /// Высоту дорожек сейчас меняют: картинки спектрограмм растягиваются под неё, а не снимаются
+    /// заново на каждом кадре.
+    stretching: bool,
     /// Тянут громкость дорожки: значение, которое запишется с концом жеста.
     gain_drag: Option<(TrackId, f32)>,
     /// Тянут громкость мастера: значение, которое запишется с концом жеста.
@@ -208,9 +224,8 @@ pub struct Timeline {
     point_drag: Option<PointDrag>,
     /// Меню полосы огибающей: на какой дорожке его открыли и над какой точкой.
     envelope_menu: Option<(TrackId, Option<usize>)>,
-    /// Где по высоте стоят ряды дорожек вместе с их огибающими: по ним перенос элемента узнаёт
-    /// дорожку под указателем.
-    rows: Vec<Rangef>,
+    /// Где по высоте стоят ряды дорожек: по ним перенос элемента узнаёт дорожку под указателем.
+    rows: Vec<Row>,
     /// Громкость элемента крутят колесом с Alt.
     wheel_gain: Option<WheelGain>,
     /// Картинки спектрограмм записей: снимаются, когда спектрограмму впервые показали.
@@ -220,6 +235,15 @@ pub struct Timeline {
     empty: Option<Rect>,
     /// Участок, который сейчас слушают из чата.
     listened: Option<Listened>,
+}
+
+/// Ряд дорожки на экране.
+#[derive(Clone, Copy)]
+struct Row {
+    /// Лента дорожки.
+    lane: Rangef,
+    /// Где кончаются и полосы под ней: вход и огибающая.
+    bottom: f32,
 }
 
 /// Громкость элементов, которую крутят колесом с Alt: элемента под указателем, а если он
@@ -674,13 +698,24 @@ const SPECTRUM_HIGH_DB: f32 = -20.0;
 struct SpectrumTiles {
     /// Спектрограмма, с которой картинки сняты.
     of: Arc<Spectrogram>,
-    /// Картинки слоя. `None` — слой ещё не понадобился.
-    levels: Vec<Option<LevelTiles>>,
+    /// Картинки слоёв, которые уже понадобились: ключ — слой и сколько в его картинках строк. Запись,
+    /// которая лежит на дорожках разной высоты, снята для каждой из них.
+    levels: HashMap<(usize, usize), LevelTiles>,
 }
 
-/// Картинки одного слоя спектрограммы: сколько в них строк, и у каждой — с какого столбца
-/// слоя, сколько столбцов, картинка.
-type LevelTiles = (usize, Vec<(usize, usize, TextureHandle)>);
+/// Картинки одного слоя спектрограммы: у каждой — с какого столбца слоя, сколько столбцов, картинка.
+type LevelTiles = Vec<(usize, usize, TextureHandle)>;
+
+/// Сколько секунд высоты дорожек должны постоять, чтобы картинки спектрограммы сняли под них заново:
+/// пока их меняют, прежние растягиваются.
+const HEIGHTS_REST: f64 = 0.15;
+
+/// Сколько строк в картинке спектрограммы на такой ленте: по строке на точку экрана.
+fn spectrum_rows(lane: Rangef, pixels_per_point: f32) -> usize {
+    let rows = ItemPlace::on(lane).wave.span() * pixels_per_point;
+    // место на экране — разность дробных чисел: у дорожек одной высоты строк всё равно поровну
+    ((rows - 0.01).ceil() as usize).clamp(1, ROWS)
+}
 
 /// Ручка панорамы: её крутят, ведя указатель вверх или вправо (звук уходит вправо) и вниз или
 /// влево (влево), с Shift — медленнее. Пока крутят, панораму уже слышно, а в проект она
@@ -949,11 +984,6 @@ fn spectrum_level(spectrum: &Spectrogram, group: usize) -> Vec<u8> {
     out
 }
 
-/// Полоса ленты, в которой у элемента рисуется волна и кривые фейдов: под полосой его имени.
-fn wave_band(lane: Rect) -> Rangef {
-    Rangef::new(lane.top() + 5.0 + TITLE_HEIGHT + 1.0, lane.bottom() - 7.0)
-}
-
 /// Пунктир по горизонтали от `from` до `to`. Штрихи отсчитываются от `from`, а рисуются только
 /// те, что попали в `seen`: на крупном масштабе линия бывает длиной в миллион точек.
 fn dashes(painter: &Painter, y: f32, from: f32, to: f32, seen: Rangef, stroke: Stroke) {
@@ -985,17 +1015,15 @@ fn time_under(rect: Rect, view: &TimeView, pos: Pos2) -> Time {
 
 /// Где элемент на ленте, целиком: и то, что ушло за её края.
 fn item_rect(view: &TimeView, item: &Item, lane: Rect) -> Rect {
-    Rect::from_min_max(
-        pos2(screen_x(lane, view, item.pos), lane.top() + 5.0),
-        pos2(screen_x(lane, view, item.end()), lane.bottom() - 6.0),
-    )
+    let x = screen_x(lane, view, item.pos)..=screen_x(lane, view, item.end());
+    Rect::from_x_y_ranges(x, ItemPlace::on(lane.y_range()).frame)
 }
 
-/// Ручки фейдов элемента: в начале и в конце. Каждая стоит там, где её фейд кончается, в полосе
-/// имени; у элемента без фейда — в его верхнем углу.
+/// Ручки фейдов элемента: в начале и в конце. Каждая стоит там, где её фейд кончается, у верхнего
+/// края элемента; у элемента без фейда — в его верхнем углу.
 fn fade_handles(view: &TimeView, item: &Item, lane: Rect) -> (Pos2, Pos2) {
     let rect = item_rect(view, item, lane);
-    let y = rect.top() + TITLE_HEIGHT / 2.0;
+    let y = (rect.top() + ItemPlace::on(lane.y_range()).fades) / 2.0;
     // у совсем узкого элемента обе ручки сходятся в его середине
     let inset = HANDLE_INSET.min(rect.width() / 2.0);
     let fade_in = screen_x(lane, view, item.pos + item.fade_in.len).max(rect.left() + inset);
@@ -1003,8 +1031,8 @@ fn fade_handles(view: &TimeView, item: &Item, lane: Rect) -> (Pos2, Pos2) {
     (pos2(fade_in, y), pos2(fade_out, y))
 }
 
-/// За что указатель возьмёт элемент, если нажать в точке `pos`: за ручку фейда (в полосе
-/// имени), за край или за середину.
+/// За что указатель возьмёт элемент, если нажать в точке `pos`: за ручку фейда (у верхнего края, где
+/// стоит имя), за край или за середину.
 fn grip_at(view: &TimeView, item: &Item, lane: Rect, pos: Pos2) -> Option<Grip> {
     let rect = item_rect(view, item, lane);
     if !rect.contains(pos) {
@@ -1012,7 +1040,7 @@ fn grip_at(view: &TimeView, item: &Item, lane: Rect, pos: Pos2) -> Option<Grip> 
     }
     // у узкого элемента полосы уже, чтобы осталось место и середине
     let third = rect.width() / 3.0;
-    if pos.y <= rect.top() + TITLE_HEIGHT {
+    if pos.y <= ItemPlace::on(lane.y_range()).fades {
         let (fade_in, fade_out) = fade_handles(view, item, lane);
         let (to_in, to_out) = ((pos.x - fade_in.x).abs(), (pos.x - fade_out.x).abs());
         let reach = HANDLE_PX.min(third);
@@ -1331,6 +1359,7 @@ impl Timeline {
             && self.grab.is_none()
             && self.point_drag.is_none()
             && self.wheel_gain.is_none()
+            && self.edge.is_none()
             && self.naming.is_none()
             && !self.escape_was_taken
             && ui.memory(|memory| memory.is_above_modal_layer(ui.layer_id()));
@@ -1594,11 +1623,16 @@ impl Timeline {
 
     /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка; с Alt над элементом
     /// — его громкость, по 1 дБ на щелчок колеса. Над панелями дорожек колесо листает дорожки.
-    /// Два пальца на трекпаде Mac ведут всё поле, а масштаб меняет щипок.
+    /// С Ctrl оно и там и там меняет высоту дорожек. Два пальца на трекпаде Mac ведут всё поле, а
+    /// масштаб меняет щипок.
     fn wheel(&mut self, ui: &Ui, editor: &mut Editor, places: &Places) {
-        let (scroll, zoom, pointer) =
-            ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+        let (scroll, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.pointer.hover_pos()));
         ui.input(|i| self.swipe.watch(&i.events));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (zoom, mut taller) = ui.input(|i| self.ctrl_wheel.zooms(i, frame));
+        if self.swipe.coasts() {
+            taller = 1.0;
+        }
         self.leafing = false;
         let (alt, now, pressed, escape) = ui.input(|i| {
             (
@@ -1622,7 +1656,7 @@ impl Timeline {
         }
         // колёсико, которое зажали, чтобы двигать поле, легко повернуть заодно, и сглаженный
         // поворот приходит ещё несколько кадров после того, как его отпустили
-        let turning = scroll != Vec2::ZERO || zoom != 1.0;
+        let turning = scroll != Vec2::ZERO || zoom != 1.0 || taller != 1.0;
         self.stray_wheel = self.hand.is_some() || (self.stray_wheel && turning);
         if self.stray_wheel {
             return;
@@ -1649,9 +1683,12 @@ impl Timeline {
             if zoom != 1.0 {
                 editor.view.zoom_around(x, zoom as f64);
             }
-        } else if ui.input(|i| i.events.iter().any(|event| matches!(event, Event::Zoom(_)))) {
+        } else if zoom != 1.0 {
             // щипок над панелями: времени под указателем нет, и масштаб меняется, как от клавиш
             editor.zoom(zoom as f64);
+        }
+        if taller != 1.0 {
+            self.turn_heights(editor, pointer.y - places.body.top(), taller);
         }
         let on_tracks = ui.rect_contains_pointer(places.body);
         if self.swipe.on {
@@ -1694,10 +1731,7 @@ impl Timeline {
         if !lanes.contains(pointer) {
             return None;
         }
-        let index = self.rows.iter().position(|row| row.contains(pointer.y))?;
-        if pointer.y > self.rows[index].min + LANE_HEIGHT {
-            return None;
-        }
+        let index = self.rows.iter().position(|row| row.lane.contains(pointer.y))?;
         let at = editor.view.time_at((pointer.x - lanes.left()) as f64);
         editor
             .shown()
@@ -2328,6 +2362,8 @@ impl Timeline {
         if gone {
             self.naming = None;
         }
+        self.pull_edge(ui, editor);
+        self.watch_heights(ui, editor);
         ui.painter_at(body).rect_filled(body, 0.0, theme::window());
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -2348,11 +2384,12 @@ impl Timeline {
                 ..ScrollSource::SCROLL_BAR
             })
             .show(&mut child, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, height::GAP);
                 self.rows.clear();
                 for (index, track) in project.tracks.iter().enumerate() {
+                    let strips = Strips::of(editor, track.id);
                     let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), LANE_HEIGHT), Sense::hover());
+                        ui.allocate_exact_size(vec2(ui.available_width(), strips.lane), Sense::hover());
                     if editor.reveal_track == Some(track.id) {
                         editor.reveal_track = None;
                         ui.scroll_to_rect(row, None);
@@ -2365,16 +2402,17 @@ impl Timeline {
                     }
                     self.lane(ui, editor, project, index, track, lane);
                     self.header(ui, editor, index, track, header);
+                    self.track_edge(ui, editor, (index + 1, track.id), header);
                     let mut bottom = row.bottom();
-                    if editor.armed(track.id).is_some() {
-                        let size = vec2(ui.available_width(), record::INPUT_HEIGHT);
+                    if let Some(input) = strips.input {
+                        let size = vec2(ui.available_width(), input);
                         let (row, _) = ui.allocate_exact_size(size, Sense::hover());
                         self.input_row(ui, editor, index, track, row);
                         bottom = row.bottom();
                     }
-                    if editor.envelope_shown(track.id) {
-                        let (row, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), ENVELOPE_HEIGHT), Sense::hover());
+                    if let Some(envelope) = strips.envelope {
+                        let size = vec2(ui.available_width(), envelope);
+                        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
                         let header =
                             Rect::from_min_max(row.min, pos2(row.left() + HEADER_WIDTH, row.bottom()));
                         let lane = Rect::from_min_max(pos2(header.right(), row.top()), row.max);
@@ -2382,7 +2420,10 @@ impl Timeline {
                         self.envelope_header(ui, editor, index, track, header);
                         bottom = row.bottom();
                     }
-                    self.rows.push(Rangef::new(row.top(), bottom));
+                    self.rows.push(Row {
+                        lane: row.y_range(),
+                        bottom,
+                    });
                 }
                 // пустое место под дорожками тоже ставит курсор и снимает выделение
                 let mut free = ui.available_rect_before_wrap();
@@ -2416,7 +2457,45 @@ impl Timeline {
         self.scrolled = hand::Scrolled {
             by: list.state.unclamped_offset().y,
             most: (list.content_size.y - list.inner_rect.height()).max(0.0),
+            room: list.inner_rect.height(),
         };
+        self.drop_spare_spectra(ui.pixels_per_point());
+    }
+
+    /// Узнать, меняют ли сейчас высоту дорожек.
+    fn watch_heights(&mut self, ui: &Ui, editor: &Editor) {
+        let now = ui.input(|i| i.time);
+        let heights = editor.heights();
+        match &mut self.heights_seen {
+            Some((seen, _)) if seen == heights => {}
+            Some(seen) => *seen = (heights.clone(), now),
+            None => self.heights_seen = Some((heights.clone(), f64::NEG_INFINITY)),
+        }
+        let left = self
+            .heights_seen
+            .as_ref()
+            .map_or(0.0, |(_, since)| since + HEIGHTS_REST - now);
+        self.stretching = left > 0.0;
+        if self.stretching && editor.spectrogram() {
+            // картинки снимутся заново, даже если мышь больше не тронут
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+
+    /// Отпустить картинки спектрограмм, снятые под высоту, которой ни у одной дорожки больше нет.
+    fn drop_spare_spectra(&mut self, pixels_per_point: f32) {
+        if self.stretching {
+            return;
+        }
+        let used: HashSet<usize> = self
+            .rows
+            .iter()
+            .map(|row| spectrum_rows(row.lane, pixels_per_point))
+            .collect();
+        for tiles in self.spectra.values_mut() {
+            tiles.levels.retain(|(_, rows), _| used.contains(rows));
+        }
     }
 
     /// Пустое место под панелями дорожек: кнопка новой дорожки. Двойной щелчок по этому месту
@@ -2467,6 +2546,11 @@ impl Timeline {
         }
         if ui.button("Задержка дорожки…").clicked() {
             self.open_track_delay(editor, track);
+            ui.close();
+        }
+        if editor.heights().is_own(track) && ui.button("Высота как у остальных").clicked()
+        {
+            editor.heights.forget(track);
             ui.close();
         }
         let ready = if editor.armed(track).is_some() {
@@ -2557,7 +2641,7 @@ impl Timeline {
     /// Панель дорожки слева от её ленты, как в привычных звуковых редакторах: полоска с галочкой,
     /// номером, красной кнопкой записи и часами задержки, имя в рамке и кнопки M, S, FX; ползунок
     /// громкости, громкость числом и ручка панорамы; кнопка огибающей и панорама числом; справа
-    /// индикатор уровня.
+    /// индикатор уровня. На низкой дорожке остаётся то, что в неё помещается (`Room`).
     fn header(&mut self, ui: &mut Ui, editor: &mut Editor, index: usize, track: &Track, rect: Rect) {
         let selected = editor.selected_track() == Some(track.id);
         // щелчок по панели мимо кнопок и полей выбирает дорожку: импорт ляжет на неё
@@ -2580,14 +2664,19 @@ impl Timeline {
         panel.context_menu(|ui| self.track_menu(ui, editor, track.id));
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
+        let room = Room::of(rect.height());
         let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
         painter.rect_filled(
             strip,
             0.0,
             if selected { theme::accent() } else { theme::strip() },
         );
+        let number = match room {
+            Room::Tiny => strip.center(),
+            _ => strip.center_top() + vec2(0.0, NUMBER_DOWN),
+        };
         painter.text(
-            strip.center_top() + vec2(0.0, NUMBER_DOWN),
+            number,
             Align2::CENTER_CENTER,
             format!("{}", index + 1),
             theme::strong(12.0),
@@ -2602,8 +2691,10 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::panel_edge()),
         );
+        // на самой низкой дорожке строка кнопок стоит посередине
+        let down = ((rect.height() - ROW) / 2.0 - 1.0).floor().min(8.0);
         let inner = Rect::from_min_max(
-            pos2(strip.right() + 7.0, rect.top() + 8.0),
+            pos2(strip.right() + 7.0, rect.top() + down),
             pos2(rect.right() - METER_STRIP - 4.0, rect.bottom() - 6.0),
         );
         let row = |k: f32| {
@@ -2626,19 +2717,37 @@ impl Timeline {
             child
         };
 
-        // подсказки урока показывают на части панели первой дорожки
+        // подсказки урока показывают на части панели первой дорожки, а на низкой, где этой части не
+        // видно, — на всю панель
         let marked = index == 0;
-        let tick = ticks::tick_box(ui, editor, (index + 1, track.id), selected, strip);
+        if marked && room < Room::Full {
+            for hidden in [Anchor::Envelope, Anchor::Arm, Anchor::Volume, Anchor::Pan] {
+                anchor::mark_in(ui, hidden, rect);
+            }
+        }
+        let mut first_row = row(0.0);
+        let tick = if room == Room::Tiny {
+            // в полоске место только номеру: галочка стоит перед именем
+            let place = Rect::from_min_size(first_row.min - vec2(5.0, 0.0), vec2(20.0, ROW));
+            first_row.min.x += 17.0;
+            ticks::tick_box(ui, editor, (index + 1, track.id), false, (place, place.center()))
+        } else {
+            let place = strip.with_max_y(strip.top() + ticks::TICK_PLACE);
+            let center = strip.center_top() + vec2(0.0, ticks::TICK_DOWN);
+            ticks::tick_box(ui, editor, (index + 1, track.id), selected, (place, center))
+        };
         tick.context_menu(|ui| self.track_menu(ui, editor, track.id));
-        let arm = arm_button(
-            ui,
-            editor,
-            track.id,
-            strip.center_top() + vec2(0.0, record::ARM_DOWN),
-            format!("Запись на дорожку {}", index + 1),
-        );
-        if marked {
-            anchor::mark_in(ui, Anchor::Arm, arm.rect);
+        if room >= Room::Middle {
+            let arm = arm_button(
+                ui,
+                editor,
+                track.id,
+                strip.center_top() + vec2(0.0, record::ARM_DOWN),
+                format!("Запись на дорожку {}", index + 1),
+            );
+            if marked {
+                anchor::mark_in(ui, Anchor::Arm, arm.rect);
+            }
         }
         let asked = self.delay_asked.take_if(|asked| *asked == track.id).is_some();
         let open = self
@@ -2647,11 +2756,12 @@ impl Timeline {
         self.delay_shown |= open;
 
         // имя и кнопки M, S, FX
-        let mut first = child(ui, row(0.0), "header-name");
+        let mut first = child(ui, first_row, "header-name");
         let size = vec2(ROW, ROW);
         let buttons = 2.0 * ROW + 26.0 + 3.0 * 4.0;
-        let name = Rect::from_min_size(first.cursor().min, vec2(inner.width() - buttons, ROW));
-        self.track_name(&mut first, editor, index, track, inner.width() - buttons);
+        let width = first_row.width() - buttons;
+        let name = Rect::from_min_size(first.cursor().min, vec2(width, ROW));
+        self.track_name(&mut first, editor, index, track, width);
         let mute = mute_button(&mut first, editor, track, size, None);
         let solo = solo_button(&mut first, editor, track, size, None);
         let fx = effects_button(
@@ -2667,35 +2777,52 @@ impl Timeline {
             anchor::mark_in(&first, Anchor::Solo, solo.rect);
             anchor::mark_in(&first, Anchor::Fx, fx.rect);
         }
+        self.settle_hidden(editor, track.id, room);
+        if room >= Room::Middle {
+            let pan = self.volume_row(child(ui, row(1.0), "header-gain"), editor, index, track);
+            if room == Room::Full {
+                self.envelope_row(child(ui, row(2.0), "header-envelope"), editor, index, track, pan);
+            }
+        }
+        let last_row = (room == Room::Full).then(|| row(2.0));
+        let meter = self.track_meter(ui, editor, index, track, rect, last_row);
+        if marked {
+            anchor::mark_in(ui, Anchor::Meter, meter);
+        }
+    }
 
-        // ползунок громкости, громкость числом и ручка панорамы
-        let mut second = child(ui, row(1.0), "header-gain");
-        second.spacing_mut().item_spacing.x = 6.0;
+    /// Вторая строка панели дорожки: ползунок громкости, громкость числом и ручка панорамы.
+    /// Возвращает панораму, которую ручка даёт сейчас.
+    fn volume_row(&mut self, mut ui: Ui, editor: &mut Editor, index: usize, track: &Track) -> f32 {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let typed = match self.gain_drag {
             Some((id, value)) if id == track.id => value,
             _ => track.gain_db,
         };
-        let width = inner.width() - GAIN_FIELD - KNOB - 2.0 * 6.0;
-        let volume = Rect::from_min_size(second.cursor().min, vec2(width + 6.0 + GAIN_FIELD, ROW));
+        let width = ui.max_rect().width() - GAIN_FIELD - KNOB - 2.0 * 6.0;
+        let volume = Rect::from_min_size(ui.cursor().min, vec2(width + 6.0 + GAIN_FIELD, ROW));
         let gain = self.gain_slider(
-            &mut second,
+            &mut ui,
             editor,
             GainOf::Track(track.id),
             typed,
             width,
             format!("Ползунок громкости дорожки {}", index + 1),
         );
-        self.gain_field(&mut second, editor, index, track, gain);
-        let knob = Rect::from_min_size(second.cursor().min, vec2(KNOB, KNOB));
-        let pan = self.pan_knob(&mut second, editor, index, track);
-        if marked {
-            anchor::mark_in(&second, Anchor::Volume, volume);
-            anchor::mark_in(&second, Anchor::Pan, knob);
+        self.gain_field(&mut ui, editor, index, track, gain);
+        let knob = Rect::from_min_size(ui.cursor().min, vec2(KNOB, KNOB));
+        let pan = self.pan_knob(&mut ui, editor, index, track);
+        if index == 0 {
+            anchor::mark_in(&ui, Anchor::Volume, volume);
+            anchor::mark_in(&ui, Anchor::Pan, knob);
         }
+        pan
+    }
 
-        // огибающая, панорама числом, цифра пика
-        let mut third = child(ui, row(2.0), "header-envelope");
-        third.spacing_mut().item_spacing.x = 6.0;
+    /// Нижняя строка панели дорожки: кнопка огибающей и панорама числом. `pan` — панорама, которую
+    /// сейчас даёт ручка.
+    fn envelope_row(&mut self, mut ui: Ui, editor: &mut Editor, index: usize, track: &Track, pan: f32) {
+        ui.spacing_mut().item_spacing.x = 6.0;
         let shown = editor.envelope_shown(track.id);
         let points = track.volume_envelope.len();
         let text = if points == 0 {
@@ -2703,7 +2830,7 @@ impl Timeline {
         } else {
             format!("Огибающая · {points}")
         };
-        let response = third
+        let response = ui
             .add(
                 Button::new(RichText::new(text.as_str()).size(12.0).color(if shown {
                     theme::text()
@@ -2728,16 +2855,44 @@ impl Timeline {
             info.current_text_value = Some(text.clone());
             info
         });
-        if marked {
-            anchor::mark_in(&third, Anchor::Envelope, response.rect);
+        if index == 0 {
+            anchor::mark_in(&ui, Anchor::Envelope, response.rect);
         }
         if response.clicked() {
             editor.toggle_envelope(track.id);
         }
-        self.track_pan(&mut third, editor, index, track, pan);
-        let meter = self.track_meter(ui, editor, index, track, rect, row(2.0));
-        if marked {
-            anchor::mark_in(ui, Anchor::Meter, meter);
+        self.track_pan(&mut ui, editor, index, track, pan);
+    }
+
+    /// Дорожка стала ниже, пока в её панели тянули или набирали число, и поле пропало. Звук уже идёт с
+    /// этим числом: оно записывается, иначе на экране и в звуке осталось бы то, чего нет в проекте.
+    fn settle_hidden(&mut self, editor: &mut Editor, track: TrackId, room: Room) {
+        if room < Room::Middle {
+            if let Some((_, value)) = self.gain_drag.take_if(|(id, _)| *id == track) {
+                GainOf::Track(track).finish(editor, value);
+            }
+            if let Some(drag) = self.slider.take_if(|drag| drag.of == GainOf::Track(track)) {
+                drag.of.finish(editor, drag.db);
+            }
+        }
+        let turned = self
+            .knob
+            .take_if(|knob| room < Room::Middle && knob.track == track)
+            .map(|knob| knob.pan);
+        let typed = self
+            .pan_drag
+            .take_if(|(id, _)| room < Room::Full && *id == track)
+            .map(|(_, pan)| pan);
+        if let Some(pan) = turned.or(typed) {
+            let recorded = editor.project().track(track).map(|t| t.pan * 100.0);
+            if recorded.is_some_and(|recorded| recorded != pan) {
+                editor.apply(Action::SetTrackPan {
+                    track,
+                    pan: pan / 100.0,
+                });
+            } else {
+                editor.end_preview();
+            }
         }
     }
 
@@ -2899,8 +3054,8 @@ impl Timeline {
 
     /// Индикатор уровня у правого края панели дорожки: два столбика, левый и правый канал, того,
     /// что дорожка даёт после своей громкости и панорамы. Цифра самого громкого пика с момента
-    /// сброса стоит в нижней строке панели, у правого края (`row`); красная — был перегруз.
-    /// Щелчок по цифре её сбрасывает.
+    /// сброса стоит в нижней строке панели, у правого края (`row`, на низкой дорожке такой строки
+    /// нет); красная — был перегруз. Щелчок по цифре её сбрасывает.
     fn track_meter(
         &mut self,
         ui: &mut Ui,
@@ -2908,16 +3063,24 @@ impl Timeline {
         index: usize,
         track: &Track,
         rect: Rect,
-        row: Rect,
+        row: Option<Rect>,
     ) -> Rect {
         let channels = editor.track_level(track.id);
+        let (top, bottom) = if Room::of(rect.height()) < Room::Middle {
+            (4.0, 4.0)
+        } else {
+            (8.0, 7.0)
+        };
         let column = Rect::from_min_max(
-            pos2(rect.right() - METER_STRIP + 3.0, rect.top() + 8.0),
-            pos2(rect.right() - 5.0, rect.bottom() - 7.0),
+            pos2(rect.right() - METER_STRIP + 3.0, rect.top() + top),
+            pos2(rect.right() - 5.0, rect.bottom() - bottom),
         );
-        let number = Rect::from_min_max(pos2(row.right() - 40.0, row.top()), row.max);
         let painter = ui.painter_at(rect);
         meters::draw(&painter, column, channels, true);
+        let Some(row) = row else {
+            return column;
+        };
+        let number = Rect::from_min_max(pos2(row.right() - 40.0, row.top()), row.max);
         peak_number(
             ui,
             editor,
@@ -3048,7 +3211,10 @@ impl Timeline {
             theme::envelope(),
         );
         let points = track.volume_envelope.len();
-        let hint = if points == 0 {
+        let hint = if points == 0 && rect.height() < 64.0 {
+            // двум строкам в низкой полосе тесно
+            "двойной щелчок — точка".to_string()
+        } else if points == 0 {
             "двойной щелчок по линии\nставит точку".to_string()
         } else {
             mixpilot_editor_lesson::fmt::count(points, "точка", "точки", "точек")
@@ -3772,9 +3938,10 @@ impl Timeline {
         };
         let stroke = Stroke::new(1.5, theme::ghost());
         let seen = Rangef::new(lane.left() - 8.0, lane.right() + 8.0);
-        let frame = Rangef::new(lane.top() + 2.5, lane.bottom() - 3.5);
+        let place = ItemPlace::on(lane.y_range());
+        let frame = place.frame.expand(if place.low { 1.5 } else { 2.5 });
         // кривые фейдов идут там же, где у элемента ученика: их можно сравнить глазами
-        let band = wave_band(lane);
+        let band = place.wave;
         for item in ghost.items.iter().filter(|item| item.track == track) {
             let (xa, xb) = (screen_x(lane, view, item.pos), screen_x(lane, view, item.end()));
             if xb < seen.min || xa > seen.max {
@@ -3834,7 +4001,7 @@ impl Timeline {
                 if lb - la < galley.size().x + 16.0 {
                     continue;
                 }
-                let center = pos2((la + lb) / 2.0, lane.top() + 5.0 + TITLE_HEIGHT / 2.0);
+                let center = pos2((la + lb) / 2.0, place.title.center());
                 let tag = Rect::from_center_size(center, galley.size() + vec2(8.0, 2.0));
                 painter.rect_filled(tag, 3.0, theme::window().gamma_multiply(0.85));
                 painter.galley(tag.min + vec2(4.0, 1.0), galley, theme::ghost());
@@ -4058,7 +4225,7 @@ impl Timeline {
         let rows = &self.rows;
         let row_at = |y: f32| {
             rows.iter()
-                .position(|row| y < row.max)
+                .position(|row| y < row.bottom)
                 .unwrap_or(rows.len().saturating_sub(1))
         };
         let Some(grab) = self.grab.as_mut() else {
@@ -4106,7 +4273,7 @@ impl Timeline {
                         ..
                     } => match editor.shown().track_index(track) {
                         Some(from) if !rows.is_empty() => row_at(pointer.y) as i32 - from as i32,
-                        _ => ((pointer.y - lane.top()) / (LANE_HEIGHT + 1.0)).floor() as i32,
+                        _ => ((pointer.y - lane.top()) / (lane.height() + height::GAP)).floor() as i32,
                     },
                     _ => 0,
                 };
@@ -4225,10 +4392,8 @@ impl Timeline {
         }
         let left = lane.left() + x0.max(-8.0) as f32;
         let right = lane.left() + x1.min(width + 8.0) as f32;
-        let rect = Rect::from_min_max(
-            pos2(left, lane.top() + 5.0),
-            pos2(right.max(left + 1.0), lane.bottom() - 6.0),
-        );
+        let place = ItemPlace::on(lane.y_range());
+        let rect = Rect::from_x_y_ranges(left..=right.max(left + 1.0), place.frame);
         let selected = editor.is_selected(item.id);
         let silent = item.mute || track.mute;
         let (fill, title_fill) = match (silent, selected) {
@@ -4242,37 +4407,58 @@ impl Timeline {
             theme::item_edge()
         };
         painter.rect_filled(rect, 4.0, fill);
-        let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
-        painter.rect_filled(
-            title,
-            CornerRadius {
-                nw: 4,
-                ne: 4,
-                sw: 0,
-                se: 0,
-            },
-            title_fill,
-        );
-        if rect.width() > 20.0 {
-            // имя остаётся на виду, даже когда начало элемента ушло за левый край
-            let x = title.left().max(lane.left()) + 6.0;
-            let caption = item_caption(item);
-            painter.with_clip_rect(title.shrink2(vec2(4.0, 0.0))).text(
-                pos2(x, title.center().y),
-                Align2::LEFT_CENTER,
-                caption,
-                FontId::proportional(11.0),
-                if silent { theme::text_dim() } else { theme::text() },
+        let title = Rect::from_x_y_ranges(rect.x_range(), place.title);
+        if !place.low {
+            painter.rect_filled(
+                title,
+                CornerRadius {
+                    nw: 4,
+                    ne: 4,
+                    sw: 0,
+                    se: 0,
+                },
+                title_fill,
             );
         }
-        let area = Rect::from_x_y_ranges(rect.x_range(), wave_band(lane));
+        // имя остаётся на виду, даже когда начало элемента ушло за левый край
+        let from = title.left().max(lane.left());
+        let ink = if silent { theme::text_dim() } else { theme::text() };
+        let named = rect.width() > if place.low { LOW_TITLE_FROM } else { 20.0 };
+        let caption =
+            named.then(|| painter.layout_no_wrap(item_caption(item), FontId::proportional(11.0), ink));
+        let write = |caption: Arc<Galley>| {
+            let at = pos2(from + 6.0, title.center().y - caption.size().y / 2.0);
+            let clip = title.shrink2(vec2(4.0, 0.0));
+            painter.with_clip_rect(clip).galley(at, caption, ink);
+        };
+        let area = Rect::from_x_y_ranges(rect.x_range(), place.wave);
         let color = if silent {
             theme::wave_muted()
         } else {
             theme::wave()
         };
-        self.wave(painter, editor, project, item, area, lane, color);
-        self.fades(painter, &view, item, area, lane);
+        if place.low {
+            // имя лежит на волне: под ним плашка, а слова о записи встают правее неё
+            let plate = caption
+                .as_ref()
+                .map_or(from, |caption| from + caption.size().x + 9.0);
+            let words = Rect::from_x_y_ranges(plate..=rect.right(), place.wave);
+            self.wave(painter, editor, project, item, (area, words), lane, color);
+            self.fades(painter, &view, item, area, lane);
+            if let Some(caption) = caption.filter(|caption| !caption.is_empty()) {
+                let plate = title
+                    .with_min_x(from + 2.0)
+                    .with_max_x(plate.min(rect.right() - 2.0));
+                painter.rect_filled(plate, 3.0, title_fill.gamma_multiply(0.86));
+                write(caption);
+            }
+        } else {
+            if let Some(caption) = caption {
+                write(caption);
+            }
+            self.wave(painter, editor, project, item, (area, area), lane, color);
+            self.fades(painter, &view, item, area, lane);
+        }
         let stroke = Stroke::new(if selected { 1.5 } else { 1.0 }, edge);
         painter.rect_stroke(rect, 4.0, stroke, StrokeKind::Inside);
 
@@ -4369,7 +4555,7 @@ impl Timeline {
             if !covered {
                 continue;
             }
-            let band = wave_band(lane);
+            let band = ItemPlace::on(lane.y_range()).wave;
             if let Some(curve) = fade_curve(view, lane, band, from, item.end(), false, item.fade_out.shape) {
                 painter.line(curve, fade_line());
             }
@@ -4407,6 +4593,7 @@ impl Timeline {
         self.samples.get(&source)
     }
 
+    /// Волна элемента на месте `area`. Если её ещё нет, на месте `words` словами написано почему.
     #[allow(clippy::too_many_arguments)]
     fn wave(
         &mut self,
@@ -4414,7 +4601,7 @@ impl Timeline {
         editor: &Editor,
         project: &Project,
         item: &Item,
-        area: Rect,
+        (area, words): (Rect, Rect),
         lane: Rect,
         color: Color32,
     ) {
@@ -4422,8 +4609,8 @@ impl Timeline {
             return;
         };
         let note = |text: &str| {
-            painter.with_clip_rect(area.intersect(lane)).text(
-                pos2(area.left().max(lane.left()) + 8.0, area.center().y),
+            painter.with_clip_rect(words.intersect(lane)).text(
+                pos2(words.left().max(lane.left()) + 8.0, words.center().y),
                 Align2::LEFT_CENTER,
                 text,
                 FontId::proportional(11.5),
@@ -4655,8 +4842,7 @@ impl Timeline {
             Color32::WHITE
         };
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        // строк в картинке столько, сколько точек экрана в высоте полосы
-        let rows = (area.height() * painter.ctx().pixels_per_point()).round() as usize;
+        let rows = spectrum_rows(lane.y_range(), painter.ctx().pixels_per_point());
         for (first, count, texture) in self.spectrum_tiles(painter.ctx(), path, &spectrum, level, rows) {
             let (x0, x1) = (x_of_column(first), x_of_column(first + count));
             if x1 < clip.left() || x0 > clip.right() {
@@ -4671,7 +4857,7 @@ impl Timeline {
         }
         // шкала частот у левого края того, что видно
         let y_of = |hz: f64| area.bottom() - spectrum.share_of(hz) as f32 * area.height();
-        if area.height() >= 40.0 {
+        if area.height() >= 40.0 && !ItemPlace::on(lane.y_range()).low {
             for (hz, label) in [(100.0, "100"), (1000.0, "1к"), (10_000.0, "10к")] {
                 if hz >= spectrum.high() {
                     continue;
@@ -4717,8 +4903,8 @@ impl Timeline {
         true
     }
 
-    /// Картинки слоя `level` спектрограммы записи `path`: с какого столбца слоя, сколько
-    /// столбцов, картинка. Снимаются, когда слой впервые нужен.
+    /// Картинки слоя `level` спектрограммы записи `path`, в каждой `rows` строк: с какого столбца
+    /// слоя, сколько столбцов, картинка. Снимаются, когда впервые нужны.
     fn spectrum_tiles(
         &mut self,
         ctx: &egui::Context,
@@ -4727,7 +4913,6 @@ impl Timeline {
         level: usize,
         rows: usize,
     ) -> Vec<(usize, usize, TextureId)> {
-        let rows = rows.clamp(1, ROWS);
         let fresh = self
             .spectra
             .get(path)
@@ -4737,28 +4922,26 @@ impl Timeline {
                 path.to_string(),
                 SpectrumTiles {
                     of: spectrum.clone(),
-                    levels: Vec::new(),
+                    levels: HashMap::new(),
                 },
             );
         }
         let Some(entry) = self.spectra.get_mut(path) else {
             return Vec::new();
         };
-        if entry.levels.len() <= level {
-            entry.levels.resize_with(level + 1, || None);
-        }
-        // полоса стала другой высоты (масштаб окна): картинки слоя снимаются заново
-        if entry.levels[level]
-            .as_ref()
-            .is_some_and(|(made, _)| *made != rows)
-        {
-            entry.levels[level] = None;
-        }
-        let (_, tiles) = entry.levels[level].get_or_insert_with(|| {
+        // пока высоту дорожек меняют, годятся и картинки под прежнюю: берутся самые близкие
+        let made = |entry: &SpectrumTiles| {
+            let of_level = entry.levels.keys().filter(|(made, _)| *made == level);
+            of_level
+                .map(|(_, made)| *made)
+                .min_by_key(|made| made.abs_diff(rows))
+        };
+        let rows = made(entry).filter(|_| self.stretching).unwrap_or(rows);
+        let tiles = entry.levels.entry((level, rows)).or_insert_with(|| {
             let data = spectrum_level(spectrum, 4usize.pow(level as u32));
             let columns = data.len() / ROWS;
             let palette = spectrum_palette();
-            let tiles = (0..columns)
+            (0..columns)
                 .step_by(SPECTRUM_TILE)
                 .map(|first| {
                     let count = SPECTRUM_TILE.min(columns - first);
@@ -4781,8 +4964,7 @@ impl Timeline {
                     );
                     (first, count, texture)
                 })
-                .collect();
-            (rows, tiles)
+                .collect()
         });
         tiles
             .iter()

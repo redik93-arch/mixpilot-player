@@ -7,7 +7,8 @@
 //! не трогает. Проект сохранили, закрыли или отменили правки до сохранённого — копия больше не
 //! нужна и удаляется. Остаётся она только после сбоя, и тогда редактор предлагает её вернуть.
 
-use mixpilot_editor_core::{file, Project};
+use mixpilot_editor_core::file::{self, Look};
+use mixpilot_editor_core::Project;
 use mixpilot_editor_lesson::stamp::{self, Civil};
 use mixpilot_ui::os::Os;
 use std::fs::{self, File, TryLockError};
@@ -275,13 +276,14 @@ impl Autosave {
         }
     }
 
-    /// Записать копию, если пора. `key` — эпоха сессии и номер состояния проекта, `dirty` — в
-    /// проекте есть правки, которых нет в его файле `file`. Возвращает ошибку записи, о которой
-    /// ещё не говорили.
+    /// Записать копию, если пора. `look` — как проект разложен на экране, `key` — эпоха сессии и
+    /// номер состояния проекта, `dirty` — в проекте есть правки, которых нет в его файле `file`.
+    /// Возвращает ошибку записи, о которой ещё не говорили.
     pub(crate) fn tick(
         &mut self,
         now: Instant,
         project: &Project,
+        look: impl FnOnce() -> Look,
         file: Option<&Path>,
         dirty: bool,
         key: (u64, u64),
@@ -314,7 +316,7 @@ impl Autosave {
                 Err(why) => return self.complain(why),
             },
         };
-        match file::save_copy(&target, project) {
+        match file::save_copy(&target, project, &look()) {
             Ok(()) => {
                 self.copy = Some(target);
                 self.written = Some(key);

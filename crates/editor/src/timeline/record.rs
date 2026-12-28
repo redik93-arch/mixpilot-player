@@ -1,10 +1,8 @@
 //! Запись на дорожку в окне: красная кнопка на дорожке, полоса входа под ней и волна, которая
 //! рисуется, пока звук пишется.
 
-use super::{
-    panel_fill, pick_track, screen_x, truncated, wave_band, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW,
-    TITLE_HEIGHT,
-};
+use super::height::{ItemPlace, Room};
+use super::{panel_fill, pick_track, screen_x, truncated, Timeline, HEADER_WIDTH, NUMBER_STRIP, ROW};
 use crate::delay;
 use crate::editor::{Editor, InputChannels, InputChoice, InputState};
 use crate::meters::{self, peak_number, PeakOf};
@@ -296,8 +294,9 @@ impl Timeline {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, panel_fill(editor, track.id));
         // полоска с номером тянется и вдоль входа: видно, чья это полоса
+        let strip = Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height()));
         painter.rect_filled(
-            Rect::from_min_size(rect.min, vec2(NUMBER_STRIP, rect.height())),
+            strip,
             0.0,
             if selected { theme::accent() } else { theme::strip() },
         );
@@ -306,6 +305,11 @@ impl Timeline {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::panel_edge()),
         );
+        if Room::of(editor.heights().of(track.id)) < Room::Middle {
+            // в панели низкой дорожки красной кнопке места нет: она стоит здесь
+            let name = format!("Запись на дорожку {}", index + 1);
+            arm_button(ui, editor, track.id, strip.center() - vec2(0.0, 0.5), name);
+        }
 
         let field = |left: f32, right: f32| {
             let center = pos2((left + right) / 2.0, rect.center().y - 0.5);
@@ -411,23 +415,22 @@ impl Timeline {
         if to < seen.min || from > seen.max {
             return;
         }
-        let rect = Rect::from_min_max(
-            pos2(from.max(seen.min), lane.top() + 5.0),
-            pos2(
-                to.min(seen.max).max(from.max(seen.min) + 1.0),
-                lane.bottom() - 6.0,
-            ),
-        );
+        let place = ItemPlace::on(lane.y_range());
+        let left = from.max(seen.min);
+        let rect = Rect::from_x_y_ranges(left..=to.min(seen.max).max(left + 1.0), place.frame);
         painter.rect_filled(rect, 4.0, theme::bad_fill());
-        let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
+        let title = Rect::from_x_y_ranges(rect.x_range(), place.title);
         let corners = CornerRadius {
             nw: 4,
             ne: 4,
             sw: 0,
             se: 0,
         };
-        painter.rect_filled(title, corners, theme::bad_edge());
-        if rect.width() > 20.0 {
+        // на низкой дорожке вся плашка отдана волне: о том, что идёт запись, говорит полоса входа
+        if !place.low {
+            painter.rect_filled(title, corners, theme::bad_edge());
+        }
+        if !place.low && rect.width() > 20.0 {
             painter.with_clip_rect(title.shrink2(vec2(4.0, 0.0))).text(
                 pos2(title.left().max(lane.left()) + 6.0, title.center().y),
                 Align2::LEFT_CENTER,
@@ -437,7 +440,7 @@ impl Timeline {
             );
         }
         if let Some(wave) = take.wave() {
-            let area = Rect::from_x_y_ranges(rect.x_range(), wave_band(lane)).intersect(lane);
+            let area = Rect::from_x_y_ranges(rect.x_range(), place.wave).intersect(lane);
             let step = 1.0 / painter.pixels_per_point();
             let rate = f64::from(take.rate);
             let origin = f64::from(lane.left()) + view.x_of(take.pos);
