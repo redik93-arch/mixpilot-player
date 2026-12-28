@@ -252,7 +252,8 @@ fn dragging_an_edge_trims_the_item() {
     let editor = &harness.state().editor;
     assert_eq!(shown(&harness, id).len, secs(1.5));
     assert_eq!(editor.drag().unwrap().snapped(), Some(secs(1.5)));
-    assert_eq!(editor.drag_readout().unwrap(), "Конец: 0:01.500, длина 1,50 с");
+    let trimmed = "Конец: 0:01.500 (−0,50 с), длина 1,50 с";
+    assert_eq!(editor.drag_readout().unwrap(), trimmed);
 
     up(&mut harness, near_cursor);
     let editor = &harness.state().editor;
@@ -260,7 +261,7 @@ fn dragging_an_edge_trims_the_item() {
     assert_eq!(recorded(&harness, id).len, secs(1.5));
     assert_eq!(steps(&harness), before + 1);
     assert_eq!(editor.session().undo_label(), Some("Подрезать конец"));
-    assert_eq!(notice(&harness), "Конец: 0:01.500, длина 1,50 с");
+    assert_eq!(notice(&harness), trimmed);
     assert_eq!(editor.cursor(), secs(1.5), "протяжка курсор не двигает");
     assert_eq!(selection(&harness), [id]);
 

@@ -6,6 +6,7 @@
 //! отмены.
 
 use crate::editor::Editor;
+use crate::track_delay::delay_text;
 use mixpilot_editor_core::{format_clock, Action, Item, ItemId, Marker, MarkerId, Project, Time};
 
 /// На каком расстоянии (в точках экрана) край прилипает к курсору, маркеру или чужому краю.
@@ -104,19 +105,22 @@ impl Drag {
                 ),
                 None => String::new(),
             },
-            Target::Marker { marker, .. } => project.marker(*marker).map(marker_readout).unwrap_or_default(),
+            Target::Marker { marker, origin } => project
+                .marker(*marker)
+                .map(|marker| marker_readout(origin, marker))
+                .unwrap_or_default(),
         }
     }
 }
 
-/// Где сейчас маркер, словами.
-fn marker_readout(marker: &Marker) -> String {
+/// Где сейчас маркер и на сколько он ушёл от места, где его взяли, словами.
+fn marker_readout(origin: &Marker, marker: &Marker) -> String {
     let what = if marker.is_region() {
         "Регион"
     } else {
         "Маркер"
     };
-    let place = format_clock(marker.pos);
+    let place = place_text(origin.pos, marker.pos);
     if marker.name.is_empty() {
         format!("{what}: {place}")
     } else {
@@ -140,6 +144,22 @@ pub fn length_text(len: Time) -> String {
     } else {
         format_clock(len)
     }
+}
+
+/// На сколько что-то изменилось: «−0,99 с», «+3 мс». Минус — раньше или короче, плюс — позже или
+/// длиннее. Сотых долей секунды не хватает, когда правят у самых сэмплов.
+fn shift_text(shift: Time) -> String {
+    let size = Time(shift.0.abs());
+    if !shift.is_zero() && size < Time::from_millis(10) {
+        return delay_text(shift.as_millis_f64());
+    }
+    let sign = if shift < Time::ZERO { "−" } else { "+" };
+    format!("{sign}{}", length_text(size))
+}
+
+/// Место на ленте и рядом — на сколько оно ушло от прежнего.
+fn place_text(before: Time, now: Time) -> String {
+    format!("{} ({})", format_clock(now), shift_text(now - before))
 }
 
 impl Editor {
@@ -387,36 +407,38 @@ impl Editor {
 }
 
 /// Итог жеста словами: `origin` — элемент до жеста, `item` — он же сейчас, `track` — номер
-/// дорожки, на которую он переехал.
+/// дорожки, на которую он переехал. В скобках всегда разница с тем, что было до жеста.
 fn readout(grip: Grip, origin: &Item, item: &Item, track: Option<usize>) -> String {
     match grip {
         Grip::Start => format!(
             "Начало: {}, длина {}",
-            format_clock(item.pos),
+            place_text(origin.pos, item.pos),
             length_text(item.len)
         ),
         Grip::End => format!(
             "Конец: {}, длина {}",
-            format_clock(item.end()),
+            place_text(origin.end(), item.end()),
             length_text(item.len)
         ),
         Grip::Body => {
-            let delta = item.pos - origin.pos;
-            let sign = if delta < Time::ZERO { "−" } else { "+" };
-            let place = format!(
-                "Начало: {} ({sign}{})",
-                format_clock(item.pos),
-                length_text(Time(delta.0.abs()))
-            );
+            let place = format!("Начало: {}", place_text(origin.pos, item.pos));
             match track {
                 Some(number) => format!("{place}, дорожка {number}"),
                 None => place,
             }
         }
-        Grip::FadeIn if item.fade_in.len.is_zero() => "Фейда в начале нет".to_string(),
-        Grip::FadeIn => format!("Фейд в начале: {}", length_text(item.fade_in.len)),
-        Grip::FadeOut if item.fade_out.len.is_zero() => "Фейда в конце нет".to_string(),
-        Grip::FadeOut => format!("Фейд в конце: {}", length_text(item.fade_out.len)),
+        Grip::FadeIn => fade_readout("начале", origin.fade_in.len, item.fade_in.len),
+        Grip::FadeOut => fade_readout("конце", origin.fade_out.len, item.fade_out.len),
+    }
+}
+
+/// Фейд словами. Был он и раньше — рядом видно, на сколько стал длиннее или короче.
+fn fade_readout(edge: &str, before: Time, now: Time) -> String {
+    let len = length_text(now);
+    match (before.is_zero(), now.is_zero()) {
+        (_, true) => format!("Фейда в {edge} нет"),
+        (true, false) => format!("Фейд в {edge}: {len}"),
+        (false, false) => format!("Фейд в {edge}: {len} ({})", shift_text(now - before)),
     }
 }
 
@@ -451,5 +473,21 @@ mod tests {
         assert_eq!(length_text(Time::from_millis(500)), "0,50 с");
         assert_eq!(length_text(Time::from_millis(12_340)), "12,34 с");
         assert_eq!(length_text(Time::from_secs(75)), "1:15.000");
+    }
+
+    #[test]
+    fn a_shift_has_its_sign_and_is_never_a_false_zero() {
+        for (ms, text) in [
+            (-990.0, "−0,99 с"),
+            (1500.0, "+1,50 с"),
+            (0.0, "+0,00 с"),
+            (-75_000.0, "−1:15.000"),
+            // у самых сэмплов сотых долей секунды мало
+            (10.0, "+0,01 с"),
+            (-3.0, "−3 мс"),
+            (1000.0 / 48_000.0, "+0,02 мс"),
+        ] {
+            assert_eq!(shift_text(Time::from_millis_f64(ms)), text);
+        }
     }
 }
