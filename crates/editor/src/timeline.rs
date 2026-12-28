@@ -1,10 +1,11 @@
 //! Лента: линейка времени, дорожки с элементами и волной, курсор и прокрутка. Запись на дорожку —
-//! в `record`, галочки дорожек — в `ticks`, поле, которое двигают зажатым колёсиком, — в `hand`,
-//! участок, который слушают из чата, — в `listened`.
+//! в `record`, галочки дорожек — в `ticks`, поле, которое двигают зажатым колёсиком, — в `hand`, а
+//! двумя пальцами на трекпаде — в `swipe`, участок, который слушают из чата, — в `listened`.
 
 mod hand;
 mod listened;
 mod record;
+mod swipe;
 mod ticks;
 
 pub use listened::Listened;
@@ -24,10 +25,10 @@ use egui::containers::menu::SubMenuButton;
 use egui::scroll_area::ScrollSource;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Key, LayerId,
-    Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef, Rect,
-    Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui, UiBuilder,
-    Vec2, WidgetInfo,
+    pos2, vec2, Align, Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, Event, FontId, Key,
+    LayerId, Layout, Mesh, Modifiers, Order, Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rangef,
+    Rect, Response, RichText, Role, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, WidgetInfo,
 };
 use egui::{ColorImage, Galley, TextureHandle, TextureId, TextureOptions};
 use mixpilot_editor_audio::peaks::BASE;
@@ -45,6 +46,13 @@ use mixpilot_ui::knob::wheel_steps;
 use mixpilot_ui::os;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Подсказка у полосы прокрутки: чем ещё двигают ленту.
+const MOVE_HINT: &str = if cfg!(target_os = "macos") {
+    "Ещё ленту двигают двумя пальцами по трекпаду, зажатым колёсиком мыши или колесом с Shift"
+} else {
+    "Ещё ленту двигают зажатым колёсиком мыши или колесом с Shift"
+};
 
 /// Ширина панелей дорожек слева от ленты.
 pub const HEADER_WIDTH: f32 = 260.0;
@@ -152,6 +160,10 @@ pub struct Timeline {
     hand: Option<hand::Hand>,
     /// Зажатое колёсико ещё и повернулось: этот поворот масштаба не меняет.
     stray_wheel: bool,
+    /// Поле ведут двумя пальцами на трекпаде.
+    swipe: swipe::Swipe,
+    /// В этом кадре колесо мыши или пальцы на трекпаде листают дорожки.
+    leafing: bool,
     /// Как пролистаны дорожки.
     scrolled: hand::Scrolled,
     /// Тянут громкость дорожки: значение, которое запишется с концом жеста.
@@ -1258,7 +1270,7 @@ impl Timeline {
             body,
             bar,
             bar_corner,
-            zoom,
+            ..
         } = places;
 
         editor.lane_width = ruler.width().max(1.0) as f64;
@@ -1324,8 +1336,7 @@ impl Timeline {
             && ui.memory(|memory| memory.is_above_modal_layer(ui.layer_id()));
         self.follow(editor);
         self.hand_gesture(ui, editor, &places);
-        let lanes = Rect::from_min_max(pos2(ruler.left(), body.top()), body.max);
-        self.wheel(ui, editor, Rect::from_min_max(ruler.min, zoom.max), lanes);
+        self.wheel(ui, editor, &places);
         // жест ведётся до того, как лента нарисована: элемент едет в том же кадре, что и указатель
         if self.grab.is_some() {
             if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
@@ -1582,10 +1593,13 @@ impl Timeline {
     }
 
     /// Колесо мыши над лентой: масштаб вокруг указателя; с Shift — прокрутка; с Alt над элементом
-    /// — его громкость, по 1 дБ на щелчок колеса.
-    fn wheel(&mut self, ui: &Ui, editor: &mut Editor, area: Rect, lanes: Rect) {
+    /// — его громкость, по 1 дБ на щелчок колеса. Над панелями дорожек колесо листает дорожки.
+    /// Два пальца на трекпаде Mac ведут всё поле, а масштаб меняет щипок.
+    fn wheel(&mut self, ui: &Ui, editor: &mut Editor, places: &Places) {
         let (scroll, zoom, pointer) =
             ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
+        ui.input(|i| self.swipe.watch(&i.events));
+        self.leafing = false;
         let (alt, now, pressed, escape) = ui.input(|i| {
             (
                 i.modifiers.alt,
@@ -1613,31 +1627,65 @@ impl Timeline {
         if self.stray_wheel {
             return;
         }
-        // над лентой, а не над тем, что лежит поверх неё: меню или окно измерений
-        let Some(pointer) = pointer.filter(|_| ui.rect_contains_pointer(area)) else {
+        // над лентой или над панелями дорожек, а не над тем, что лежит поверх них: меню или окно
+        // измерений
+        let tape = Rect::from_min_max(places.ruler.min, places.zoom.max);
+        let panels = Rect::from_min_max(places.master.min, places.bar_corner.max);
+        let on_tape = ui.rect_contains_pointer(tape);
+        let Some(pointer) = pointer.filter(|_| on_tape || ui.rect_contains_pointer(panels)) else {
             return;
         };
-        if alt {
-            if let Some(item) = self.item_under(editor, lanes, pointer) {
+        let x = (pointer.x - tape.left()) as f64;
+        if on_tape {
+            let lanes = Rect::from_min_max(pos2(tape.left(), places.body.top()), places.body.max);
+            let item = alt.then(|| self.item_under(editor, lanes, pointer)).flatten();
+            if let Some(item) = item {
                 if notches != 0.0 {
                     self.turn_item_gain(ui, editor, item, notches, now);
                 }
                 // колесо с Alt над элементом крутит его громкость, а масштаб стоит
                 return;
             }
+            if zoom != 1.0 {
+                editor.view.zoom_around(x, zoom as f64);
+            }
+        } else if ui.input(|i| i.events.iter().any(|event| matches!(event, Event::Zoom(_)))) {
+            // щипок над панелями: времени под указателем нет, и масштаб меняется, как от клавиш
+            editor.zoom(zoom as f64);
         }
-        let x = (pointer.x - area.left()) as f64;
-        if zoom != 1.0 {
-            editor.view.zoom_around(x, zoom as f64);
+        let on_tracks = ui.rect_contains_pointer(places.body);
+        if self.swipe.on {
+            if scroll != Vec2::ZERO {
+                self.swipe_field(ui, editor, scroll, now, on_tracks);
+            }
+        } else if on_tape {
+            if scroll.y != 0.0 {
+                // один щелчок колеса — масштаб примерно в 1,25 раза
+                editor.view.zoom_around(x, (scroll.y as f64 * 0.0045).exp());
+            }
+            if scroll.x != 0.0 {
+                editor.view.scroll_px(-scroll.x as f64);
+                self.note_playhead(editor);
+            }
+        } else {
+            self.leafing = on_tracks;
         }
-        if scroll.y != 0.0 {
-            // один щелчок колеса — масштаб примерно в 1,25 раза
-            editor.view.zoom_around(x, (scroll.y as f64 * 0.0045).exp());
-        }
-        if scroll.x != 0.0 {
-            editor.view.scroll_px(-scroll.x as f64);
+    }
+
+    /// Пальцы прошли по трекпаду `by` точек: поле едет за ними, как лист на столе.
+    fn swipe_field(&mut self, ui: &Ui, editor: &mut Editor, by: Vec2, now: f64, on_tracks: bool) {
+        let by = self.swipe.lead(by, now);
+        if by.x != 0.0 {
+            editor.view.scroll_px(-by.x as f64);
             self.note_playhead(editor);
         }
+        // дорожки листает их список: у края он пружинит, как всё на Mac. Над линейкой, строкой
+        // мастера и полосой прокрутки он пальцев не видит, и дорожки двигает сама лента
+        self.leafing = on_tracks;
+        if !on_tracks {
+            self.scrolled.by = (self.scrolled.by - by.y).clamp(0.0, self.scrolled.most);
+        }
+        ui.input_mut(|i| i.smooth_scroll_delta = vec2(0.0, if on_tracks { by.y } else { 0.0 }));
     }
 
     /// Элемент под указателем на ленте дорожки: верхний из тех, что под ним лежат. Над полосой
@@ -2289,14 +2337,14 @@ impl Timeline {
         child.set_clip_rect(body.intersect(ui.clip_rect()));
         // ползунок виден и без указателя над ним: ниже есть ещё дорожки, и это должно быть заметно
         child.spacing_mut().scroll.dormant_handle_opacity = 0.45;
-        let headers = body.with_max_x(body.left() + HEADER_WIDTH);
         let list = ScrollArea::vertical()
             .id_salt("tracks")
             .auto_shrink([false, false])
             .vertical_scroll_offset(self.scrolled.by)
-            // на ленте колесо мыши занято масштабом, а над панелями дорожек листает дорожки
+            // на ленте колесо мыши занято масштабом, а над панелями дорожек листает дорожки; пальцы
+            // на трекпаде листают их везде
             .scroll_source(ScrollSource {
-                mouse_wheel: !self.stray_wheel && ui.rect_contains_pointer(headers),
+                mouse_wheel: self.leafing,
                 ..ScrollSource::SCROLL_BAR
             })
             .show(&mut child, |ui| {
@@ -4745,7 +4793,7 @@ impl Timeline {
     fn scrollbar(&mut self, ui: &mut Ui, editor: &mut Editor, project: &Project, rect: Rect) {
         let response = ui
             .interact(rect, ui.scope_id().with("hscroll"), Sense::click_and_drag())
-            .on_hover_text_at_pointer("Ещё ленту двигают зажатым колёсиком мыши или колесом с Shift");
+            .on_hover_text_at_pointer(MOVE_HINT);
         response.widget_info(|| WidgetInfo::labeled(Role::ScrollBar, true, "Прокрутка ленты"));
         let width = rect.width().max(1.0) as f64;
         let view = editor.view;

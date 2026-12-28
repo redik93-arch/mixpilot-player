@@ -2,6 +2,7 @@
 //! звуковой картой, роль которой играет сам тест.
 #![allow(dead_code)]
 
+pub mod field;
 pub mod mic;
 pub mod room;
 pub mod site;

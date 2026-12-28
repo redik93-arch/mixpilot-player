@@ -5,43 +5,20 @@
 
 mod common;
 
+use common::field::{assert_near, lane, rect, tall_window, turn, under, untouched, view};
 use common::window::{
     add_recording, button, click, drag, key, live_window, move_to, press, right_click, send, settle,
-    window_with_card, window_with_recording, Window,
+    window_with_card, Window,
 };
 use common::{scratch, secs, tone, Card, RATE};
 use egui::{
-    vec2, CursorIcon, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect,
-    Role, TouchPhase,
+    vec2, CursorIcon, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Role,
+    TouchPhase, Vec2,
 };
 use egui_kittest::kittest::Queryable;
 use mixpilot_editor::view::TimeView;
-use mixpilot_editor_core::{Project, Time, TrackId};
 
 const SHIFT: Modifiers = Modifiers::SHIFT;
-
-fn rect(harness: &Window, label: &str) -> Rect {
-    harness.get_by_label(label).rect()
-}
-
-fn lane(harness: &Window, number: usize) -> Rect {
-    rect(harness, &format!("Лента дорожки {number}"))
-}
-
-fn view(harness: &Window) -> TimeView {
-    harness.state().editor.view
-}
-
-/// Какой момент сейчас под точкой `x` окна, секунды.
-fn under(harness: &Window, x: f32) -> f64 {
-    let from = rect(harness, "Линейка времени").left();
-    view(harness).secs_at((x - from) as f64)
-}
-
-#[track_caller]
-fn assert_near(actual: f64, expected: f64) {
-    assert!((actual - expected).abs() < 1e-6, "{actual} вместо {expected}");
-}
 
 fn wheel_button(at: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
@@ -62,63 +39,6 @@ fn hold(harness: &mut Window, at: Pos2) {
 fn let_go(harness: &mut Window, at: Pos2) {
     send(harness, wheel_button(at, false));
     harness.step();
-}
-
-/// Повернуть колесо над точкой `at`: `notches` щелчков от себя (или на себя, если меньше нуля).
-fn turn(harness: &mut Window, at: Pos2, notches: f32, modifiers: Modifiers) {
-    send(harness, Event::PointerMoved(at));
-    send(harness, Event::ModifiersChanged(modifiers));
-    send(
-        harness,
-        Event::MouseWheel {
-            unit: MouseWheelUnit::Line,
-            delta: vec2(0.0, notches),
-            phase: TouchPhase::Move,
-            source: MouseWheelSource::Wheel,
-            modifiers,
-        },
-    );
-    harness.run_steps(12);
-    send(harness, Event::ModifiersChanged(Modifiers::NONE));
-}
-
-/// Окно с десятью дорожками, все сразу в него не помещаются. На первой лежит минута записи, лента
-/// стоит на десятой секунде, дорожки пролистаны до начала.
-fn tall_window(name: &str) -> Window {
-    let (mut harness, _) = window_with_recording(name, 60.0, vec![]);
-    for _ in 1..10 {
-        harness.state_mut().editor.add_track(true);
-        settle(&mut harness);
-    }
-    let first = harness.state().editor.project().tracks[0].id;
-    let editor = &mut harness.state_mut().editor;
-    editor.select_track(first);
-    editor.clear_selection();
-    editor.view = TimeView {
-        px_per_sec: 50.0,
-        left: 10.0,
-    };
-    let header = rect(&harness, "Панель дорожки 9").center();
-    turn(&mut harness, header, 100.0, Modifiers::NONE);
-    let top = rect(&harness, "Ползунок громкости мастера").bottom();
-    let row = lane(&harness, 1).top();
-    assert!(
-        row > top && row < top + 30.0,
-        "дорожки пролистаны до начала: {row}"
-    );
-    harness
-}
-
-/// Всё, чего движение поля менять не должно: проект, курсор, выделение и выбранная дорожка.
-fn untouched(harness: &Window) -> (Project, Time, usize, Option<TrackId>, u64) {
-    let editor = &harness.state().editor;
-    (
-        editor.shown().clone(),
-        editor.cursor(),
-        editor.selection().len(),
-        editor.selected_track(),
-        editor.session().serial(),
-    )
 }
 
 #[test]
@@ -522,11 +442,30 @@ fn play(harness: &mut Window, card: &mut Card, seconds: f64) {
     harness.step();
 }
 
+/// Провести двумя пальцами по трекпаду Mac, пока указатель над лентой первой дорожки: по одному
+/// движению из `moves` на кадр.
+fn swipe(harness: &mut Window, moves: &[Vec2]) {
+    let touch = |phase, delta| Event::MouseWheel {
+        unit: MouseWheelUnit::Point,
+        delta,
+        phase,
+        source: MouseWheelSource::Trackpad,
+        modifiers: Modifiers::NONE,
+    };
+    let at = lane(harness, 1).center();
+    send(harness, Event::PointerMoved(at));
+    send(harness, touch(TouchPhase::Start, Vec2::ZERO));
+    for by in moves {
+        send(harness, touch(TouchPhase::Move, *by));
+    }
+    send(harness, touch(TouchPhase::End, Vec2::ZERO));
+}
+
 #[test]
 fn the_tape_stays_where_it_was_moved_while_the_sound_plays() {
     type Move = fn(&mut Window);
     // каждым способом ленту уводят на секунду с лишним раньше: звучащее место уходит за правый край
-    let ways: [(&str, Move); 3] = [
+    let ways: [(&str, Move); 4] = [
         ("зажатым колёсиком", |harness| {
             let at = lane(harness, 1).center();
             hold(harness, at);
@@ -538,6 +477,9 @@ fn the_tape_stays_where_it_was_moved_while_the_sound_plays() {
         ("колесом с Shift", |harness| {
             let at = lane(harness, 1).center();
             turn(harness, at, 15.0, SHIFT);
+        }),
+        ("двумя пальцами на трекпаде", |harness| {
+            swipe(harness, &[vec2(200.0, 12.0); 3]);
         }),
         ("полосой прокрутки", |harness| {
             let bar = rect(harness, "Прокрутка ленты");
@@ -565,6 +507,24 @@ fn the_tape_stays_where_it_was_moved_while_the_sound_plays() {
             "{how}: не перелистнулась"
         );
     }
+}
+
+/// Дорожки листают двумя пальцами, и пальцы чуть уводит вбок: лента всё равно идёт за звуком.
+#[test]
+fn leafing_through_the_tracks_does_not_stop_the_tape() {
+    let (mut harness, mut card) = playing_window("hand-leafing");
+    swipe(
+        &mut harness,
+        &[vec2(4.0, -20.0), vec2(-9.0, -30.0), vec2(6.0, -25.0)],
+    );
+    assert_eq!(view(&harness).left, 11.0);
+    play(&mut harness, &mut card, 1.5);
+    let at = harness.state().editor.playhead().unwrap().as_secs_f64();
+    assert!(
+        view(&harness).left > 13.0 && view(&harness).left < at,
+        "лента перелистнулась к звуку: {}",
+        view(&harness).left
+    );
 }
 
 /// Пока поле держат, лента не перелистывается: место, которое рассматривают, не уезжает из-под руки.
